@@ -131,7 +131,7 @@ def test_logistic_missing_rows_are_excluded_per_variant() -> None:
         observation_count=jnp.asarray([4, 4]),
     )
 
-    logistic_result, allele_frequency, observation_count = compute_logistic_association_with_missing_exclusion(
+    logistic_evaluation = compute_logistic_association_with_missing_exclusion(
         covariate_matrix=covariate_matrix,
         phenotype_vector=phenotype_vector,
         genotype_chunk=genotype_chunk,
@@ -140,9 +140,11 @@ def test_logistic_missing_rows_are_excluded_per_variant() -> None:
         tolerance=1.0e-8,
     )
 
-    assert np.asarray(logistic_result.beta).shape == (2,)
-    np.testing.assert_array_equal(observation_count, np.asarray([3, 4]))
-    np.testing.assert_allclose(allele_frequency, np.asarray([1.0 / 3.0, 0.5]), atol=1e-8)
+    assert np.asarray(logistic_evaluation.logistic_result.beta).shape == (2,)
+    np.testing.assert_array_equal(np.asarray(logistic_evaluation.observation_count), np.asarray([3, 4]))
+    np.testing.assert_allclose(
+        np.asarray(logistic_evaluation.allele_one_frequency), np.asarray([1.0 / 3.0, 0.5]), atol=1e-8
+    )
 
 
 def test_linear_parity_matches_plink_baseline_subset() -> None:

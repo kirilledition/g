@@ -70,6 +70,11 @@ def iter_genotype_chunks(
     variant_table = load_variant_table(bed_prefix)
     total_variant_count = variant_table.height if variant_limit is None else min(variant_limit, variant_table.height)
     bed_path = bed_prefix.with_suffix(".bed")
+    chromosome_values = variant_table.get_column("chromosome").cast(pl.String).to_numpy()
+    variant_identifier_values = variant_table.get_column("variant_identifier").cast(pl.String).to_numpy()
+    position_values = variant_table.get_column("position").cast(pl.Int64).to_numpy()
+    allele_one_values = variant_table.get_column("allele_one").cast(pl.String).to_numpy()
+    allele_two_values = variant_table.get_column("allele_two").cast(pl.String).to_numpy()
 
     with open_bed(str(bed_path)) as bed_handle:
         observed_individual_identifiers = np.asarray(bed_handle.iid)[sample_indices]
@@ -93,18 +98,17 @@ def iter_genotype_chunks(
             sanitized_column_means = jnp.where(observation_count > 0, column_means, 0.0)
             imputed_matrix = jnp.where(missing_mask, sanitized_column_means[None, :], genotype_matrix)
             allele_one_frequency = sanitized_column_means / 2.0
-            metadata_table = variant_table.slice(variant_start, variant_stop - variant_start)
 
             yield GenotypeChunk(
-                genotypes=jnp.asarray(imputed_matrix),
-                missing_mask=jnp.asarray(missing_mask),
+                genotypes=imputed_matrix,
+                missing_mask=missing_mask,
                 metadata=VariantMetadata(
-                    chromosome=metadata_table.get_column("chromosome").cast(pl.String).to_numpy(),
-                    variant_identifiers=metadata_table.get_column("variant_identifier").cast(pl.String).to_numpy(),
-                    position=metadata_table.get_column("position").cast(pl.Int64).to_numpy(),
-                    allele_one=metadata_table.get_column("allele_one").cast(pl.String).to_numpy(),
-                    allele_two=metadata_table.get_column("allele_two").cast(pl.String).to_numpy(),
+                    chromosome=chromosome_values[variant_start:variant_stop],
+                    variant_identifiers=variant_identifier_values[variant_start:variant_stop],
+                    position=position_values[variant_start:variant_stop],
+                    allele_one=allele_one_values[variant_start:variant_stop],
+                    allele_two=allele_two_values[variant_start:variant_stop],
                 ),
-                allele_one_frequency=jnp.asarray(allele_one_frequency),
-                observation_count=jnp.asarray(observation_count),
+                allele_one_frequency=allele_one_frequency,
+                observation_count=observation_count,
             )
