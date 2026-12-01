@@ -1,0 +1,183 @@
+"""Prepare the public three-chromosome REGENIE example for the Step 2 matrix."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import shutil
+import subprocess
+from pathlib import Path
+
+from tooling.workbench import preflight, profile
+
+SOURCE = Path(__file__).resolve().parents[2] / "reference/regenie-patched/example"
+SOURCE_DIGESTS = {
+    "example_3chr.bgen": "f7860162ba0f29e23e74ebcbbaaaf0e2d8d2db8a836550f62d4ef94d1cfcc612",
+    "example_3chr.sample": "feaf0f9102223dccab2a3b5015db0a0e840230582f212e76362bb55802c6e6c5",
+    "example_3chr.bed": "04e77d32c4c499b2dd5cf8f7845553cb122df13abc874581fdbc037301a090b9",
+    "example_3chr.bim": "c583f94b51855dde94c9b99a1a44673c564f3dbe5f7f51940a5e80c890138fe2",
+    "example_3chr.fam": "ecce9445d618baf1469c83fcc828cad6212891ddf897f98d354c625696532a33",
+    "phenotype.txt": "11cefda9d6dcaf5e4501a484e9943666b06f8d659853537ba1b55a6bc5e28028",
+    "phenotype_bin.txt": "1f5878159e0d83290c01ed6d1da7f32dd244585111f1794e75d36ec41cdc3415",
+    "covariates.txt": "0d588a0cb4e335f50ace51734128232d5c24e49416182dee446bfaceea2d9749",
+}
+CHROMOSOMES = ["1", "2", "3"]
+COVARIATES = ["V1", "V2", "V3"]
+
+
+def file_digest(path: Path) -> str:
+    """Hash a file without buffering its entire contents."""
+    with path.open("rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+def write_selected_table(source: Path, destination: Path, columns: list[str], *, binary: bool = False) -> None:
+    """Normalize upstream whitespace and convert the selected binary trait to 1/2."""
+    with source.open() as records, destination.open("x") as output:
+        header = next(records).split()
+        indexes = [header.index(name) for name in ("FID", "IID", *columns)]
+        output.write("\t".join(header[index] for index in indexes) + "\n")
+        for record in records:
+            fields = record.split()
+            selected = [fields[index] for index in indexes]
+            if binary:
+                selected[-1] = {"0": "1", "1": "2"}[selected[-1]]
+            output.write("\t".join(selected) + "\n")
+
+
+def minimum_fixture_mac(path: Path) -> int:
+    """Check all selected calls in this pinned, complete, unphased 8-bit fixture."""
+    header = profile.read_header(path)
+    minimum = 2 * header.sample_count
+    with path.open("rb") as source:
+        source.seek(header.first_variant_offset)
+        for _ in range(header.variant_count):
+            extent = profile.read_variant_extent(source, header)
+            payload = profile.decompress_block(
+                source.read(extent.payload_length), header.compression, extent.expanded_length
+            )
+            encoding = profile.inspect_probability_block(payload, header, extent.allele_count)
+            if (
+                extent.allele_count != 2
+                or not encoding.all_samples_diploid
+                or encoding.phased
+                or encoding.probability_bits != 8
+                or encoding.missing_sample_count
+            ):
+                raise ValueError("Unexpected encoding in the pinned complete-genotype fixture.")
+            probabilities = payload[10 + header.sample_count :]
+            allele_count_times_255 = 2 * sum(probabilities[::2]) + sum(probabilities[1::2])
+            allele_count, remainder = divmod(allele_count_times_255, 255)
+            if remainder:
+                raise ValueError("Expected integer allele counts for the public hard-call fixture.")
+            minimum = min(minimum, allele_count, 2 * header.sample_count - allele_count)
+    return minimum
+
+
+def prepare(directory: Path, regenie: str) -> Path:
+    """Verify pinned public example bytes and train two upstream LOCO models."""
+    executable = shutil.which(regenie)
+    if executable is None:
+        raise FileNotFoundError(f"Official REGENIE executable unavailable: {regenie}")
+    executable = str(Path(executable).resolve())
+    for filename, expected_digest in SOURCE_DIGESTS.items():
+        if file_digest(SOURCE / filename) != expected_digest:
+            raise ValueError(f"Unexpected upstream example content: {filename}")
+    directory = directory.resolve()
+    directory.mkdir(parents=True, exist_ok=False)
+    sample = SOURCE / "example_3chr.sample"
+    bgen = SOURCE / "example_3chr.bgen"
+    header = profile.read_header(bgen)
+    selected_samples = set(preflight.read_sample_identifiers(sample, header.sample_count))
+    minimum_mac = minimum_fixture_mac(bgen)
+    if minimum_mac < 0.5:
+        raise ValueError("The public example contains a variant below the Step 2 minMAC threshold.")
+    covariates = directory / "covariates.tsv"
+    write_selected_table(SOURCE / "covariates.txt", covariates, COVARIATES)
+    data: dict[str, object] = {
+        "dataset": "REGENIE public simulated 3-chromosome example",
+        "bgen": str(bgen),
+        "sample": str(sample),
+        "covariates": covariates.name,
+        "covariate_columns": COVARIATES,
+        "chromosomes": CHROMOSOMES,
+        "expected_variant_count": header.variant_count,
+        "sample_count": header.sample_count,
+        "minimum_observed_mac": minimum_mac,
+        "source_sha256": SOURCE_DIGESTS,
+        "step1_executable_sha256": file_digest(Path(executable)),
+    }
+    tables = [preflight.read_selected_table(covariates, tuple(COVARIATES), binary=False)]
+    commands: list[list[str]] = []
+    for trait, name in (("qt", "phenotype.txt"), ("bt", "phenotype_bin.txt")):
+        phenotype = directory / f"{trait}.tsv"
+        write_selected_table(SOURCE / name, phenotype, ["Y1"], binary=trait == "bt")
+        observations = preflight.read_selected_table(phenotype, ("Y1",), binary=trait == "bt")
+        tables.append(observations)
+        if any(set(table) != selected_samples or any(None in row for row in table.values()) for table in tables):
+            raise ValueError(
+                "Computing minMAC over all BGEN samples requires identical complete phenotype and covariate masks."
+            )
+        if trait == "bt":
+            data["case_count"] = sum(values == (2.0,) for values in observations.values())
+            data["control_count"] = header.sample_count - int(data["case_count"])
+        prefix = directory / trait
+        command = [
+            executable,
+            "--step",
+            "1",
+            "--bed",
+            str(SOURCE / "example_3chr"),
+            "--phenoFile",
+            str(phenotype),
+            "--phenoCol",
+            "Y1",
+            "--covarFile",
+            str(covariates),
+            "--covarColList",
+            ",".join(COVARIATES),
+            *(["--bt", "--cc12"] if trait == "bt" else ["--qt"]),
+            "--bsize",
+            "50",
+            "--threads",
+            "1",
+            "--seed",
+            "42",
+            "--out",
+            str(prefix),
+        ]
+        commands.append(command)
+        (directory / "step1-commands.json").write_text(json.dumps(commands, indent=2) + "\n")
+        subprocess.run(command, check=True)
+        prediction_list = directory / f"{trait}_pred.list"
+        fields = prediction_list.read_text().split()
+        if len(fields) != 2 or fields[0] != "Y1" or not Path(fields[1]).is_absolute():
+            raise ValueError(f"Upstream Step 1 did not produce one absolute Y1 prediction entry for {trait}.")
+        loco = Path(fields[1])
+        if not set(CHROMOSOMES).issubset(preflight.validate_loco(loco, selected_samples)):
+            raise ValueError(f"Missing chromosome in {trait} Step 1 predictions.")
+        data.update(
+            {
+                f"{trait}_phenotypes": phenotype.name,
+                f"{trait}_column": "Y1",
+                f"{trait}_predictions": prediction_list.name,
+                f"{trait}_loco_sha256": file_digest(loco),
+            }
+        )
+    target = directory / "inputs.json"
+    target.write_text(json.dumps(data, indent=2) + "\n")
+    return target
+
+
+def main() -> None:
+    """Prepare the input manifest from a clean checkout and an upstream binary."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--regenie", required=True, help="Path to the official REGENIE executable.")
+    parser.add_argument("--out", type=Path, required=True, help="New local output directory.")
+    arguments = parser.parse_args()
+    print(prepare(arguments.out, arguments.regenie))
+
+
+if __name__ == "__main__":
+    main()

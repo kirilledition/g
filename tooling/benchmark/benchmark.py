@@ -17,6 +17,7 @@ import cpuinfo
 import hydra
 import psutil
 
+from tooling.benchmark import regenie_step2
 from tooling.common import hydra_arguments as tooling_hydra_arguments
 from tooling.common import hydra_compat as tooling_hydra_compat
 
@@ -434,32 +435,26 @@ def build_regenie_step1_command(regenie_executable: str, baseline_paths: Baselin
     ]
 
 
-def build_regenie_step2_command(regenie_executable: str, baseline_paths: BaselinePaths) -> list[str]:
-    """Build the Regenie step 2 command."""
-    return [
+def build_regenie_step2_command(
+    regenie_executable: str,
+    baseline_paths: BaselinePaths,
+    *,
+    mode: regenie_step2.AssociationMode = regenie_step2.AssociationMode.BINARY_FIRTH,
+) -> list[str]:
+    """Build the binary upstream command, preserving the historical Firth default."""
+    if mode == regenie_step2.AssociationMode.QUANTITATIVE:
+        raise ValueError("Use the continuous command builder for quantitative baselines.")
+    output_name = "regenie_step2" if mode == regenie_step2.AssociationMode.BINARY_FIRTH else "regenie_step2_score_only"
+    return regenie_step2.build_command(
         regenie_executable,
-        "--step",
-        "2",
-        "--bgen",
-        str(baseline_paths.bgen_path),
-        "--sample",
-        str(baseline_paths.sample_path),
-        "--ref-first",
-        "--phenoFile",
-        str(baseline_paths.binary_phenotype_path),
-        "--covarFile",
-        str(baseline_paths.covariate_path),
-        "--bt",
-        "--cc12",
-        "--firth",
-        "--approx",
-        "--bsize",
-        "400",
-        "--pred",
-        str(baseline_paths.regenie_prediction_list_path),
-        "--out",
-        str(baseline_paths.baseline_directory / "regenie_step2"),
-    ]
+        mode=mode,
+        bgen=baseline_paths.bgen_path,
+        sample=baseline_paths.sample_path,
+        phenotype=baseline_paths.binary_phenotype_path,
+        covariates=baseline_paths.covariate_path,
+        predictions=baseline_paths.regenie_prediction_list_path,
+        output=baseline_paths.baseline_directory / output_name,
+    )
 
 
 def build_regenie_step1_continuous_command(regenie_executable: str, baseline_paths: BaselinePaths) -> list[str]:
@@ -485,27 +480,18 @@ def build_regenie_step1_continuous_command(regenie_executable: str, baseline_pat
 
 def build_regenie_step2_continuous_command(regenie_executable: str, baseline_paths: BaselinePaths) -> list[str]:
     """Build the Regenie step 2 continuous trait command."""
-    return [
+    if baseline_paths.regenie_qt_prediction_list_path is None:
+        raise ValueError("Quantitative Step 2 requires a prediction list.")
+    return regenie_step2.build_command(
         regenie_executable,
-        "--step",
-        "2",
-        "--bgen",
-        str(baseline_paths.bgen_path),
-        "--sample",
-        str(baseline_paths.sample_path),
-        "--ref-first",
-        "--phenoFile",
-        str(baseline_paths.continuous_phenotype_path),
-        "--covarFile",
-        str(baseline_paths.covariate_path),
-        "--qt",
-        "--bsize",
-        "400",
-        "--pred",
-        str(baseline_paths.regenie_qt_prediction_list_path),
-        "--out",
-        str(baseline_paths.baseline_directory / "regenie_step2_qt"),
-    ]
+        mode=regenie_step2.AssociationMode.QUANTITATIVE,
+        bgen=baseline_paths.bgen_path,
+        sample=baseline_paths.sample_path,
+        phenotype=baseline_paths.continuous_phenotype_path,
+        covariates=baseline_paths.covariate_path,
+        predictions=baseline_paths.regenie_qt_prediction_list_path,
+        output=baseline_paths.baseline_directory / "regenie_step2_qt",
+    )
 
 
 def build_hail_cache_prepare_command(

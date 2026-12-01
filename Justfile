@@ -547,6 +547,29 @@ slurm-gpu-matrix-chr22 *overrides:
 
 # --- benchmarks ---
 
+# Run official REGENIE Step 1 and the three Step 2 modes on the small public example
+[positional-arguments]
+paper-open output_directory *matrix_options:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    output_directory="$1"
+    shift
+    mkdir -p -- "$(dirname -- "$output_directory")"
+    mkdir -- "$output_directory"
+    uv sync --group dev --frozen
+    uv run --no-sync python - <<'PY'
+    from pathlib import Path
+    from tooling.server import bootstrap_tools
+
+    archive = next(archive for archive in bootstrap_tools.TOOL_ARCHIVES if archive.tool_name == "regenie")
+    bootstrap_tools.install_tool_archive(archive, Path(".tools/downloads"), Path(".tools/paper/bin"))
+    PY
+    regenie="$PWD/.tools/paper/bin/regenie"
+    uv run --no-sync python -m tooling.benchmark.prepare_open \
+        --regenie "$regenie" --out "$output_directory/inputs"
+    uv run --no-sync python -m tooling.benchmark.paper_matrix \
+        --inputs "$output_directory/inputs/inputs.json" --regenie "$regenie" --out "$output_directory/matrix" "$@"
+
 # Run historical external baselines excluding the slow Hail suite
 legacy-baselines: data-prepare
     {{ server_env }} && uv run --no-sync python -m tooling.cli.benchmark --config-name benchmark_baselines

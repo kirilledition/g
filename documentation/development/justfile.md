@@ -120,6 +120,23 @@ checkout's gitignored `data/` directory from a temporary worktree.
 
 ## Matrices
 
+On Linux x86-64, `paper-open` downloads the checksum-pinned official REGENIE
+v4.1 release, prepares the small public example, fits its upstream Step 1
+models and runs the QT, binary score and approximate-Firth comparisons.
+Use a new output directory for each run. For example, on a machine with the
+project build prerequisites and no CUDA device, run
+
+```bash
+just paper-open results/open-cpu --threads 2 --skip-gpu
+```
+
+On a configured GPU node omit `--skip-gpu` to request all nine cells.
+The output directory contains the prepared inputs and Step 1 logs under
+`inputs/`, and the table, commands and per-cell records under `matrix/`.
+Pull requests changing the benchmark or parity code also run the CPU example
+in the `python-tests` job. The job summary displays the table, and the
+`open-paper-cpu` artifact retains the raw records for 14 days.
+
 ```bash
 just matrix-chr10-dry
 just slurm-gpu-matrix-chr10

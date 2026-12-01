@@ -163,3 +163,35 @@ Parquet hashes, output schema and column order, run-manifest/metadata hashes,
 row/correction counts, and every observed maximum absolute difference with its
 exclusive tolerance. Failed qualifications retain the assertion message in the
 report before pytest re-raises the failure.
+
+## Agreement in the paper benchmark
+
+The three paper modes use the exclusive tolerances in the table above. The
+benchmark applies an additional exclusive absolute tolerance of `1e-6` to
+`A1FREQ` to allow for upstream text precision and native float32 output.
+`N`, the sign of finite effects, allele order and both significance decisions
+must agree exactly. The maximum, median and 99th percentile use the jointly
+finite pairs. The JSON report also records upstream, native and differing
+mask counts for NaN and each sign of infinity. An upstream `NA` in a statistic
+participates in the NaN mask. A missing Firth log summary fails a Firth run,
+including when the native correction count is zero.
+
+Duplicate or one-sided composite keys are written to `parity-key-differences.tsv`
+inside the native output directory, with the row multiplicity on each side.
+The report counts reversed allele pairs among one-sided keys. Other discrepancies
+are written to `parity-statistic-differences.tsv` with both sets of values and a
+flag for each violated criterion. Use the following review groups before making
+a compatibility claim about a new cohort.
+
+- Review MAC below 5, from 5 to below 20, and at least 20. The TSV estimates
+  MAC from upstream `A1FREQ` and `N`. Resolve borderline counts and missing keys
+  directly from the BGEN in the complete-case phenotype sample.
+- Compare sites with zero and nonzero missing genotypes in that sample. Retain
+  both reported `N` values. Verify the missingness mask from the BGEN when either
+  implementation's definition of `N` is in question.
+- Split discrepancies by upstream p-value into p ≥ 0.05,
+  5 × 10⁻⁸ ≤ p < 0.05 and p < 5 × 10⁻⁸. For Firth, inspect score-only
+  results near the correction threshold and compare the aggregate log totals.
+
+Keep the original failed report when investigating a discrepancy. For Controlled
+Tier data, keep variant-level TSVs and logs in the authorized workspace.

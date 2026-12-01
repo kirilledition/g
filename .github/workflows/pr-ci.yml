@@ -164,11 +164,24 @@ jobs:
   python-tests:
     name: python-tests
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+          fetch-depth: 2
+
+      - name: Detect changes to the public comparison
+        id: paper
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The PR checkout is GitHub's test merge. Its first parent is the base.
+          changed=$(git diff --name-only HEAD^1 HEAD -- tooling/benchmark tests/parity reference/regenie-patched/example)
+          if [[ -n "$changed" ]]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
 
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
         with:
@@ -212,6 +225,30 @@ jobs:
           name: python-tests
           path: artifacts/python-tests/**
           if-no-files-found: ignore
+          retention-days: 14
+
+      - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
+        if: steps.paper.outputs.run == 'true'
+
+      - name: Compare public Step 2 outputs on CPU
+        if: steps.paper.outputs.run == 'true'
+        run: just paper-open artifacts/open-paper --threads 2 --skip-gpu
+
+      - name: Display public comparison
+        if: always() && steps.paper.outputs.run == 'true'
+        shell: bash
+        run: |
+          if [[ -f artifacts/open-paper/matrix/report.md ]]; then
+            tee -a "$GITHUB_STEP_SUMMARY" < artifacts/open-paper/matrix/report.md
+          fi
+
+      - name: Upload public comparison and logs
+        if: always() && steps.paper.outputs.run == 'true'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: open-paper-cpu
+          path: artifacts/open-paper/
+          if-no-files-found: warn
           retention-days: 14
 
   package-install:

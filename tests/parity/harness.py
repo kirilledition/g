@@ -128,7 +128,20 @@ class ParityMetadata:
 
 def read_regenie_table(table_path: Path) -> pl.DataFrame:
     """Read an upstream REGENIE whitespace-delimited results table."""
-    return pl.read_csv(table_path, separator=" ", null_values="NA")
+    return pl.read_csv(
+        table_path,
+        separator=" ",
+        null_values="NA",
+        schema_overrides={
+            "CHROM": pl.String,
+            "GENPOS": pl.Int64,
+            "ID": pl.String,
+            "ALLELE0": pl.String,
+            "ALLELE1": pl.String,
+            "N": pl.Int64,
+            **dict.fromkeys(("A1FREQ", "BETA", "SE", "CHISQ", "LOG10P"), pl.Float64),
+        },
+    )
 
 
 def read_direct_parquet_dataset(output_root: Path) -> pl.DataFrame:

@@ -21,7 +21,7 @@ prediction lists, then use `g` for Step 2 scans.
 | Commands | `g regenie` runs one Step 2 request; `g batch` runs complete TOML configurations sequentially in one process. |
 | Quantitative REGENIE Step 2 (`--qt`) | Supported. |
 | Binary score-test Step 2 (`--bt`) | Supported. |
-| Binary approximate Firth fallback (`--bt --binary-fallback firth_approximate`) | Experimental; upstream golden parity is not complete. |
+| Binary approximate Firth fallback (`--bt --binary-fallback firth_approximate`) | Covered by the [full-chromosome REGENIE v4.1 parity test](documentation/development/regenie-parity-suite.md). |
 | REGENIE Step 1 | Not implemented |
 | Genotype input | Layout 2 BGEN with uncompressed, zlib, or BGEN v1.3 Zstandard blocks; an Oxford `.sample` file is required. |
 | Sample identity | Strict non-empty, unique `(FID, IID)` pairs across aligned inputs. |
@@ -143,7 +143,7 @@ Contributor guidance starts at [Development](documentation/development/index.md)
 - [Architecture](documentation/development/architecture.md)
 - [Configuration frontend](documentation/development/configuration-frontend.md)
 - [Testing and parity](documentation/development/testing-and-parity.md)
-- [Benchmarking](documentation/development/benchmarking.md)
+- [Benchmarking](documentation/development/benchmarking.md), including the [three-mode public Step 2 comparison](documentation/development/justfile.md#matrices)
 - [Development tooling](documentation/development/tooling.md)
 - [Justfile command reference](documentation/development/justfile.md)
 - [Style guide](documentation/development/style-guide.md)
