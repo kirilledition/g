@@ -378,11 +378,11 @@ def test_linear_loco_covariate_components_enter_null_variance() -> None:
     tests.numerical.assert_absolute_difference_less_than(
         observed.beta, baseline_reference.beta, LINEAR_BETA_ABSOLUTE_TOLERANCE
     )
-    # With a large offset compare the uncertainty in units of its expected SE.
+    # Measure relative SE on this large-offset fixture within four float32 epsilons.
     tests.numerical.assert_absolute_difference_less_than(
         np.asarray(observed.standard_error) / transformed_reference.standard_error,
         np.ones_like(transformed_reference.standard_error),
-        LINEAR_STANDARD_ERROR_ABSOLUTE_TOLERANCE,
+        4 * np.finfo(np.float32).eps,
     )
     assert np.all(np.asarray(observed.standard_error) > baseline_reference.standard_error)
     tests.numerical.assert_absolute_difference_less_than(
