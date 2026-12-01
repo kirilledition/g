@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
-from tooling.workbench import preflight, profile
+from tooling.workbench import preflight, profile, storage
 
 SOURCE = Path(__file__).resolve().parents[2] / "reference/regenie-patched/example"
 SOURCE_DIGESTS = {
@@ -24,12 +24,6 @@ SOURCE_DIGESTS = {
 }
 CHROMOSOMES = ["1", "2", "3"]
 COVARIATES = ["V1", "V2", "V3"]
-
-
-def file_digest(path: Path) -> str:
-    """Hash a file without buffering its entire contents."""
-    with path.open("rb") as source:
-        return hashlib.file_digest(source, "sha256").hexdigest()
 
 
 def write_selected_table(source: Path, destination: Path, columns: list[str], *, binary: bool = False) -> None:
@@ -82,7 +76,7 @@ def prepare(directory: Path, regenie: str) -> Path:
         raise FileNotFoundError(f"Official REGENIE executable unavailable: {regenie}")
     executable = str(Path(executable).resolve())
     for filename, expected_digest in SOURCE_DIGESTS.items():
-        if file_digest(SOURCE / filename) != expected_digest:
+        if storage.file_digest(SOURCE / filename).sha256 != expected_digest:
             raise ValueError(f"Unexpected upstream example content: {filename}")
     directory = directory.resolve()
     directory.mkdir(parents=True, exist_ok=False)
@@ -106,22 +100,25 @@ def prepare(directory: Path, regenie: str) -> Path:
         "sample_count": header.sample_count,
         "minimum_observed_mac": minimum_mac,
         "source_sha256": SOURCE_DIGESTS,
-        "step1_executable_sha256": file_digest(Path(executable)),
+        "step1_executable_sha256": storage.file_digest(Path(executable)).sha256,
     }
-    tables = [preflight.read_selected_table(covariates, tuple(COVARIATES), binary=False)]
-    commands: list[list[str]] = []
+    covariate_values = preflight.read_selected_table(covariates, tuple(COVARIATES), binary=False)
+    history: list[dict[str, object]] = []
     for trait, name in (("qt", "phenotype.txt"), ("bt", "phenotype_bin.txt")):
         phenotype = directory / f"{trait}.tsv"
         write_selected_table(SOURCE / name, phenotype, ["Y1"], binary=trait == "bt")
         observations = preflight.read_selected_table(phenotype, ("Y1",), binary=trait == "bt")
-        tables.append(observations)
-        if any(set(table) != selected_samples or any(None in row for row in table.values()) for table in tables):
+        if any(
+            set(table) != selected_samples or any(None in row for row in table.values())
+            for table in (covariate_values, observations)
+        ):
             raise ValueError(
                 "Computing minMAC over all BGEN samples requires identical complete phenotype and covariate masks."
             )
         if trait == "bt":
-            data["case_count"] = sum(values == (2.0,) for values in observations.values())
-            data["control_count"] = header.sample_count - int(data["case_count"])
+            case_count = sum(values == (2.0,) for values in observations.values())
+            data["case_count"] = case_count
+            data["control_count"] = header.sample_count - case_count
         prefix = directory / trait
         command = [
             executable,
@@ -147,9 +144,18 @@ def prepare(directory: Path, regenie: str) -> Path:
             "--out",
             str(prefix),
         ]
-        commands.append(command)
-        (directory / "step1-commands.json").write_text(json.dumps(commands, indent=2) + "\n")
-        subprocess.run(command, check=True)
+        log_path = directory / f"{trait}-step1.stdout.log"
+        entry: dict[str, object] = {"command": command, "log": log_path.name}
+        history.append(entry)
+        receipt = directory / "step1-commands.json"
+        receipt.write_text(json.dumps(history, indent=2) + "\n")
+        start = time.monotonic()
+        with log_path.open("x") as log:
+            result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=False)
+        entry.update(return_code=result.returncode, wall_seconds=time.monotonic() - start)
+        receipt.write_text(json.dumps(history, indent=2) + "\n")
+        if result.returncode:
+            raise RuntimeError(f"Upstream Step 1 exited {result.returncode}; see {log_path}.")
         prediction_list = directory / f"{trait}_pred.list"
         fields = prediction_list.read_text().split()
         if len(fields) != 2 or fields[0] != "Y1" or not Path(fields[1]).is_absolute():
@@ -162,7 +168,7 @@ def prepare(directory: Path, regenie: str) -> Path:
                 f"{trait}_phenotypes": phenotype.name,
                 f"{trait}_column": "Y1",
                 f"{trait}_predictions": prediction_list.name,
-                f"{trait}_loco_sha256": file_digest(loco),
+                f"{trait}_loco_sha256": storage.file_digest(loco).sha256,
             }
         )
     target = directory / "inputs.json"

@@ -335,6 +335,16 @@ def render_report(dataset: str, cells: list[Cell]) -> str:
         if issues := cell.comparison.get("issues"):
             details = "; ".join(typing.cast("list[str]", issues))
             lines.append(f"- {cell.mode}/{cell.implementation} agreement: {details}")
+    for cell in cells:
+        if cell.mode != regenie_step2.AssociationMode.BINARY_FIRTH or "corrections" not in cell.comparison:
+            continue
+        totals = typing.cast("dict[str, dict[str, int] | None]", cell.comparison["corrections"])
+        for source, counts in totals.items():
+            if counts is not None:
+                lines.append(
+                    f"- {cell.implementation}, {source} Firth: {counts['correction_count']} corrections, "
+                    f"{counts['correction_failure_count']} failures."
+                )
     measured = [cell for cell in cells if cell.comparison.get("statistics")]
     if measured:
         lines.extend(
@@ -443,6 +453,7 @@ def main() -> int:
                 compare(cell, reference, trait)
                 success &= cell.comparison["status"] != Status.FAILED
     result = {
+        "schema_version": 1,
         "dataset": dataset,
         "created_at_utc": datetime.datetime.now(datetime.UTC).isoformat(),
         "environment": provenance,

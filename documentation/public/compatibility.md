@@ -78,3 +78,9 @@ Until the project declares a stable release:
   evolve.
 - Performance assumptions are workload-dependent and should be re-measured on
   the target machine.
+
+On the public three-chromosome hard-call example, REGENIE v4.1 reports
+`INFO=1` for every variant. The native `INFO` column measures a dosage-variance
+ratio and can be below one on the same hard calls. Apply a common external
+variant list for QC when comparing association statistics.
+See [column definitions](algorithm.md) and the [public comparison](../development/regenie-parity-suite.md#running-the-comparison).

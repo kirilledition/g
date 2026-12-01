@@ -130,6 +130,25 @@ project build prerequisites and no CUDA device, run
 just paper-open results/open-cpu --threads 2 --skip-gpu
 ```
 
+The fixture is the public simulated REGENIE `example_3chr` dataset already
+included in the checkout. It has 500 samples and 500 diploid biallelic hard-call
+variants on three chromosomes. The binary Y1 trait has 121 cases and 379
+controls. Both traits use all 500 participants and covariates V1, V2 and V3.
+Preparation verifies eight source file hashes, decodes all 250,000 calls and
+checks that the complete phenotype and covariate masks cover every sample.
+The smallest observed minor allele count is 13. All 500 variants therefore pass
+the shared Step 2 minMAC of 0.5. The comparison preserves the example's original
+case-sensitive allele strings. Full chr22 1000 Genomes results use the separate
+[parity suite](regenie-parity-suite.md).
+
+Both Step 1 fits use the public BED markers on chromosomes 1–3, a seed of 42,
+one thread and blocks of 50. Each Step 2 implementation receives the resulting
+trait-specific LOCO predictions, including the same binary predictions for the
+score and Firth runs. `inputs/step1-commands.json` records the commands, exit
+codes, elapsed seconds and log locations. `inputs/inputs.json` pins the detected
+minimum MAC, original inputs, Step 1 executable and generated LOCO bytes. Its
+absolute LOCO paths require regeneration when moving to a different machine.
+
 On a configured GPU node omit `--skip-gpu` to request all nine cells.
 The output directory contains the prepared inputs and Step 1 logs under
 `inputs/`, and the table, commands and per-cell records under `matrix/`.

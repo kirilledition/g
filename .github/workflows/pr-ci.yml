@@ -241,6 +241,22 @@ jobs:
           if [[ -f artifacts/open-paper/matrix/report.md ]]; then
             tee -a "$GITHUB_STEP_SUMMARY" < artifacts/open-paper/matrix/report.md
           fi
+          [[ -f artifacts/open-paper/matrix/report.json ]] || exit 0
+          python - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import json
+          from pathlib import Path
+
+          record = json.loads(Path("artifacts/open-paper/matrix/report.json").read_text())
+          metadata = record["environment"]
+          processor = metadata.get("cpu") or "unavailable"
+          model = next((line.partition(":")[2].strip() for line in processor.splitlines()
+                        if line.strip().startswith("Model name:")), processor.splitlines()[0])
+          print(f"\nCPU: {model}. Threads: {record['threads']}. Tested checkout: `{metadata['source_sha']}`.")
+          for name, key in (("regenie", "executable_sha256"), ("g", "native_extension_sha256")):
+              tool = metadata[name]
+              version = " ".join((tool.get("version") or "unavailable").split())
+              print(f"\n{name} version: `{version}`. SHA-256: `{tool.get(key) or 'unavailable'}`.")
+          PY
 
       - name: Upload public comparison and logs
         if: always() && steps.paper.outputs.run == 'true'

@@ -77,8 +77,8 @@ fn every_association_mode_rejects_legacy_genotype_summary_policy() {
 }
 
 #[test]
-fn linear_resume_rejects_legacy_projection_policy() {
-    for policy_name in ["linear_projection_policy", "linear_residual_resolution"] {
+fn linear_resume_rejects_legacy_projection_and_loco_policies() {
+    for policy_name in ["linear_projection_policy", "linear_residual_resolution", "linear_loco_policy"] {
         assert_legacy_policy_rejected_before_mutation(
             g_plan::AssociationMode::Regenie2Linear,
             g_plan::BinaryFallbackMethod::ScoreOnly,
