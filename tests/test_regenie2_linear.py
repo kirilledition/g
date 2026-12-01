@@ -382,7 +382,7 @@ def test_linear_loco_covariate_components_enter_null_variance() -> None:
     tests.numerical.assert_absolute_difference_less_than(
         np.asarray(observed.standard_error) / transformed_reference.standard_error,
         np.ones_like(transformed_reference.standard_error),
-        4 * np.finfo(np.float32).eps,
+        4 * float(np.finfo(np.float32).eps),
     )
     assert np.all(np.asarray(observed.standard_error) > baseline_reference.standard_error)
     tests.numerical.assert_absolute_difference_less_than(

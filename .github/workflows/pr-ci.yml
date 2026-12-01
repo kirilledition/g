@@ -178,7 +178,9 @@ jobs:
         run: |
           set -euo pipefail
           # The PR checkout is GitHub's test merge. Its first parent is the base.
-          changed=$(git diff --name-only HEAD^1 HEAD -- tooling/benchmark tests/parity reference/regenie-patched/example)
+          changed=$(git diff --name-only HEAD^1 HEAD -- \
+            .github/workflows/pr-ci.yml Justfile pyproject.toml uv.lock \
+            src/g crates tooling/benchmark tests/parity reference/regenie-patched/example)
           if [[ -n "$changed" ]]; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           fi

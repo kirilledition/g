@@ -198,6 +198,8 @@ Tier data, keep variant-level TSVs and logs in the authorized workspace.
 
 ### Running the comparison
 
+The [measured public example](step2-public-results.md) records the three CPU comparisons, the unmeasured GPU cells and the input size.
+
 On a prepared Linux x86-64 checkout, `just paper-open results/open --threads 2 --skip-gpu`
 fits upstream Step 1 on the public three-chromosome simulated dataset and runs
 all three association modes on CPU. On a CUDA node omit `--skip-gpu` to run all nine
