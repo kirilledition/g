@@ -121,12 +121,17 @@ def compute_linear_reference_with_genotype_statistics(
     orthonormal_covariates, _, _ = np.linalg.svd(conditioned_covariates, full_matrices=False)
     whitened_covariate_transpose = orthonormal_covariates.T
     phenotype_residual_matrix = phenotypes - (phenotypes @ orthonormal_covariates) @ whitened_covariate_transpose
-    adjusted_residual_matrix = phenotype_residual_matrix - fixture.loco_prediction_matrix
+    degrees_of_freedom = covariates.shape[0] - covariates.shape[1]
+    phenotype_scale = np.linalg.norm(phenotype_residual_matrix, axis=1) / math.sqrt(degrees_of_freedom)
+    # Upstream standardizes the residual phenotype before subtracting Step 1
+    # predictions, then converts the reported coefficients back to trait units.
+    standardized_adjusted = phenotype_residual_matrix / phenotype_scale[:, None] - fixture.loco_prediction_matrix
+    adjusted_residual_matrix = standardized_adjusted * phenotype_scale[:, None]
     residual_projection_coordinates = adjusted_residual_matrix @ whitened_covariate_transpose.T
     projected_adjusted_residual_matrix = adjusted_residual_matrix - (
         residual_projection_coordinates @ whitened_covariate_transpose
     )
-    adjusted_residual_sum_squares = np.sum(projected_adjusted_residual_matrix**2, axis=1)
+    adjusted_residual_sum_squares = np.sum(adjusted_residual_matrix**2, axis=1)
 
     genotype_offsets = np.where(genotype_means > 1.0, 2.0, 0.0)
     normalized_genotypes = fixture.genotype_matrix_by_variant - genotype_offsets[:, None]
@@ -140,7 +145,6 @@ def compute_linear_reference_with_genotype_statistics(
     genotype_projection_coordinates = whitened_covariate_transpose @ normalized_genotypes.T
     genotype_residual_sum_squares = genotype_sum_squares - np.sum(genotype_projection_coordinates**2, axis=0)
     covariance = projected_adjusted_residual_matrix @ normalized_genotypes.T
-    degrees_of_freedom = covariates.shape[0] - covariates.shape[1]
     null_mean_squared_error = adjusted_residual_sum_squares / degrees_of_freedom
 
     beta = covariance / genotype_residual_sum_squares[None, :]
@@ -337,8 +341,8 @@ def test_linear_covariate_affine_changes_preserve_statistics(
     assert chromosome_state.score_left_hand_matrix.dtype == jnp.float32
 
 
-def test_linear_loco_covariate_components_preserve_statistics() -> None:
-    """Project large LOCO covariate components before computing residual norms."""
+def test_linear_loco_covariate_components_enter_null_variance() -> None:
+    """Retain LOCO covariate components in the null variance and remove them from the score numerator."""
     fixture = build_linear_fixture()
     baseline_fixture = LinearFixture(
         covariate_matrix=fixture.covariate_matrix,
@@ -369,14 +373,22 @@ def test_linear_loco_covariate_components_preserve_statistics() -> None:
         linear_minimum_variance=1.0e-8,
         linear_relative_variance_tolerance=1.0e-7,
     )
-    baseline_state = build_linear_chromosome_state(baseline_fixture)
-
-    assert_linear_statistics_match_reference(observed, compute_linear_reference(baseline_fixture))
-    assert_linear_statistics_match_reference(observed, compute_linear_reference(transformed_fixture))
+    baseline_reference = compute_linear_reference(baseline_fixture)
+    transformed_reference = compute_linear_reference(transformed_fixture)
     tests.numerical.assert_absolute_difference_less_than(
-        chromosome_state.adjusted_residual_sum_squares,
-        baseline_state.adjusted_residual_sum_squares,
-        1.0e-7,
+        observed.beta, baseline_reference.beta, LINEAR_BETA_ABSOLUTE_TOLERANCE
+    )
+    # Measure relative SE on this large-offset fixture within four float32 epsilons.
+    tests.numerical.assert_absolute_difference_less_than(
+        np.asarray(observed.standard_error) / transformed_reference.standard_error,
+        np.ones_like(transformed_reference.standard_error),
+        4 * float(np.finfo(np.float32).eps),
+    )
+    assert np.all(np.asarray(observed.standard_error) > baseline_reference.standard_error)
+    tests.numerical.assert_absolute_difference_less_than(
+        observed.chi_squared,
+        transformed_reference.chi_squared,
+        LINEAR_CHI_SQUARED_ABSOLUTE_TOLERANCE,
     )
 
 
@@ -529,19 +541,20 @@ def test_linear_phenotype_in_covariate_span_has_invalid_statistics(covariate_coe
 
 
 def test_linear_loco_explaining_residual_has_invalid_statistics() -> None:
-    """Reject zero residual variance after an exact LOCO fit with covariate components."""
+    """An exact match between standardized phenotype residual and upstream LOCO leaves zero variance."""
     fixture = build_linear_fixture()
-    phenotype_matrix = np.asarray([[1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0]])
+    covariates = np.asarray([[1.0, 1.0], [1.0, 1.0], [1.0, -1.0], [1.0, -1.0]])
+    predictions = np.asarray([[1.0, -1.0, 0.0, 0.0]])
     zero_variance_fixture = LinearFixture(
-        covariate_matrix=fixture.covariate_matrix,
-        phenotype_matrix=phenotype_matrix,
-        loco_prediction_matrix=phenotype_matrix + 2_048.0 + 4_096.0 * fixture.covariate_matrix[:, 1],
-        genotype_matrix_by_variant=fixture.genotype_matrix_by_variant,
+        covariate_matrix=covariates,
+        phenotype_matrix=4.0 * predictions,
+        loco_prediction_matrix=predictions,
+        genotype_matrix_by_variant=fixture.genotype_matrix_by_variant[:, :4],
     )
     chromosome_state = build_linear_chromosome_state(zero_variance_fixture)
     observed = regenie2_linear_score.compute_regenie2_linear_chunk_trait_major_variant_major_core(
         chromosome_state=chromosome_state,
-        genotype_matrix_by_variant=jnp.asarray(fixture.genotype_matrix_by_variant, dtype=jnp.float32),
+        genotype_matrix_by_variant=jnp.asarray(zero_variance_fixture.genotype_matrix_by_variant, dtype=jnp.float32),
         native_genotype_mean=None,
         genotype_imputed_dosage_square_sum=None,
         linear_minimum_variance=1.0e-8,
@@ -622,6 +635,39 @@ def test_linear_chunk_matches_independent_numpy_reference() -> None:
         LINEAR_LOG10_P_VALUE_ABSOLUTE_TOLERANCE,
     )
     assert observed.correction_code is None
+
+
+def test_linear_scaled_traits_share_their_standardized_loco_predictions() -> None:
+    """Changing phenotype units scales effect and SE, while preserving both test statistics."""
+    fixture = build_linear_fixture()
+    scales = np.asarray([[4.0], [0.125]])
+    converted = LinearFixture(
+        covariate_matrix=fixture.covariate_matrix,
+        phenotype_matrix=fixture.phenotype_matrix * scales,
+        loco_prediction_matrix=fixture.loco_prediction_matrix,
+        genotype_matrix_by_variant=fixture.genotype_matrix_by_variant,
+    )
+    observed = regenie2_linear_score.compute_regenie2_linear_chunk_trait_major_variant_major_core(
+        chromosome_state=build_linear_chromosome_state(converted),
+        genotype_matrix_by_variant=jnp.asarray(fixture.genotype_matrix_by_variant, dtype=jnp.float32),
+        native_genotype_mean=None,
+        genotype_imputed_dosage_square_sum=None,
+        linear_minimum_variance=1.0e-8,
+        linear_relative_variance_tolerance=1.0e-7,
+    )
+    reference = compute_linear_reference(fixture)
+    tests.numerical.assert_absolute_difference_less_than(
+        np.asarray(observed.beta) / scales, reference.beta, LINEAR_BETA_ABSOLUTE_TOLERANCE
+    )
+    tests.numerical.assert_absolute_difference_less_than(
+        np.asarray(observed.standard_error) / scales, reference.standard_error, LINEAR_STANDARD_ERROR_ABSOLUTE_TOLERANCE
+    )
+    tests.numerical.assert_absolute_difference_less_than(
+        observed.chi_squared, reference.chi_squared, LINEAR_CHI_SQUARED_ABSOLUTE_TOLERANCE
+    )
+    tests.numerical.assert_absolute_difference_less_than(
+        observed.log10_p_value, reference.log10_p_value, LINEAR_LOG10_P_VALUE_ABSOLUTE_TOLERANCE
+    )
 
 
 def test_linear_native_statistics_path_uses_unshifted_supplied_moments() -> None:

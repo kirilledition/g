@@ -100,6 +100,7 @@ pub(crate) fn build_current_run_manifest_header_value_with_cache(
         g_plan::AssociationMode::Regenie2Linear => {
             jax_policy["linear_projection_policy"] = json!("centered_scaled_float64_qr_explicit_residual_v1");
             jax_policy["linear_residual_resolution"] = json!("relative_float64_dimension_epsilon_v1");
+            jax_policy["linear_loco_policy"] = json!("upstream_standardized_residual_full_norm_v1");
         }
         g_plan::AssociationMode::Regenie2Binary => {
             jax_policy["binary_null_logistic_policy"] = json!("float64_centered_loco_safeguarded_newton_v1");

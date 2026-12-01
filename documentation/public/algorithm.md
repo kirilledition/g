@@ -96,24 +96,23 @@ This sample set is part of the scientific analysis. Changing it changes `N`, cov
 
 ## Quantitative Step 2
 
-For `--qt`, the intended model for one variant is:
+Upstream REGENIE Step 1 fits quantitative predictions in units of the
+covariate-adjusted phenotype's residual standard deviation. Step 2 computes
+that scale in the current analysis sample and converts LOCO back to the
+phenotype's units. With $n$ participants and $k$ covariate columns (including
+the intercept), the calculation for one phenotype and chromosome is:[^quantitative]
 
 ```text
-Trait = Covariates × covariate effects
-      + LOCO
-      + Genotype × β
-      + error
+TraitResidual = Residualize(Trait)
+ResidualDegreesOfFreedom = n - k
+TraitScale = sqrt(sum(TraitResidual²) / ResidualDegreesOfFreedom)
+AdjustedTrait = TraitResidual - TraitScale × LOCO
+ResidualVariance = sum(AdjustedTrait²) / ResidualDegreesOfFreedom
 ```
 
-`g` avoids refitting this full model for every variant. Instead, it removes covariate effects once, then reuses the result across BGEN chunks.[^quantitative]
-
-For each phenotype and chromosome:
-
-```text
-AdjustedTrait = Trait - LOCO
-TraitResidual = Residualize(AdjustedTrait)
-ResidualVariance = sum(TraitResidual²) / residualDegreesOfFreedom
-```
+The null variance includes the entire adjusted trait, including any component
+of LOCO along the covariates. Residualizing each genotype removes those
+components from the score numerator.
 
 For each variant:
 
@@ -122,7 +121,7 @@ GenotypeResidual = Residualize(Genotype)
 
 GenotypeInformation = sum(GenotypeResidual²)
 
-β = dot(GenotypeResidual, TraitResidual) / GenotypeInformation
+β = dot(GenotypeResidual, AdjustedTrait) / GenotypeInformation
 
 SE = sqrt(ResidualVariance / GenotypeInformation)
 
@@ -139,8 +138,9 @@ Numerical policy:
   arithmetic. Large sample counts or a change in a covariate's units should
   not by themselves make a full-rank design invalid.
 - Quantitative preparation uses a `float64` QR basis for the covariate span.
-  Phenotype and LOCO residuals are projected explicitly before their norms are
-  reduced, avoiding subtraction of large, nearly equal sums of squares.
+  The score uses an explicitly projected offset-adjusted phenotype to limit
+  cancellation in the dot product. The null variance uses its full norm
+  before that projection.
   Residuals below the scale-dependent `float64` projection resolution are
   treated as zero variance, so roundoff from a trait in the covariate span
   cannot become an association signal.

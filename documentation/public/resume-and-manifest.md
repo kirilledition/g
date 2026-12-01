@@ -174,6 +174,13 @@ Quantitative manifests include the linear kernel settings. Older pre-release
 quantitative manifests without those settings cannot be resumed; start a new
 output directory so that every part uses the same numerical policy.
 
+For quantitative traits, `execution_plan.jax_policy.linear_loco_policy` records
+how the scan applies upstream Step 1 predictions and computes the chromosome
+residual sum of squares. Its value is `upstream_standardized_residual_full_norm_v1`.
+Start a fresh QT output directory after upgrading from a build whose manifest
+lacks this field. Strict resume rejects the old parts before writing output.
+Binary score and approximate-Firth runs retain their existing execution plans.
+
 Approximate-Firth manifests also identify the null solver's initial-convergence
 policy. Runs created before valid initial convergence was accepted require a
 new output directory. Binary score-only manifests omit this Firth-specific

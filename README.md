@@ -21,7 +21,7 @@ prediction lists, then use `g` for Step 2 scans.
 | Commands | `g regenie` runs one Step 2 request; `g batch` runs complete TOML configurations sequentially in one process. |
 | Quantitative REGENIE Step 2 (`--qt`) | Supported. |
 | Binary score-test Step 2 (`--bt`) | Supported. |
-| Binary approximate Firth fallback (`--bt --binary-fallback firth_approximate`) | Experimental; upstream golden parity is not complete. |
+| Binary approximate Firth fallback (`--bt --binary-fallback firth_approximate`) | Covered by the [full-chromosome REGENIE v4.1 parity test](documentation/development/regenie-parity-suite.md). |
 | REGENIE Step 1 | Not implemented |
 | Genotype input | Layout 2 BGEN with uncompressed, zlib, or BGEN v1.3 Zstandard blocks; an Oxford `.sample` file is required. |
 | Sample identity | Strict non-empty, unique `(FID, IID)` pairs across aligned inputs. |
@@ -143,7 +143,7 @@ Contributor guidance starts at [Development](documentation/development/index.md)
 - [Architecture](documentation/development/architecture.md)
 - [Configuration frontend](documentation/development/configuration-frontend.md)
 - [Testing and parity](documentation/development/testing-and-parity.md)
-- [Benchmarking](documentation/development/benchmarking.md)
+- [Benchmarking](documentation/development/benchmarking.md), including the [three-mode public Step 2 comparison](documentation/development/justfile.md#matrices)
 - [Development tooling](documentation/development/tooling.md)
 - [Justfile command reference](documentation/development/justfile.md)
 - [Style guide](documentation/development/style-guide.md)
@@ -183,14 +183,14 @@ Generated from Git-tracked files under `crates/` and `src/` using [`cloc`](https
 
 | Language | Files | Blank | Comment | Code |
 | --- | ---: | ---: | ---: | ---: |
-| Rust | 192 | 3,133 | 1,218 | 33,442 |
-| Python | 40 | 740 | 583 | 4,453 |
+| Rust | 192 | 3,133 | 1,218 | 33,443 |
+| Python | 40 | 740 | 587 | 4,459 |
 | C++ | 2 | 119 | 6 | 1,108 |
 | Markdown | 13 | 141 | 0 | 585 |
 | CUDA | 2 | 24 | 2 | 474 |
 | TOML | 12 | 39 | 5 | 240 |
 | C/C++ Header | 1 | 12 | 3 | 56 |
-| **Total** | 262 | 4,208 | 1,817 | 40,358 |
+| **Total** | 262 | 4,208 | 1,821 | 40,365 |
 
 `cloc` version: `2.10`.
 <!-- code-size-summary:end -->

@@ -163,3 +163,89 @@ Parquet hashes, output schema and column order, run-manifest/metadata hashes,
 row/correction counts, and every observed maximum absolute difference with its
 exclusive tolerance. Failed qualifications retain the assertion message in the
 report before pytest re-raises the failure.
+
+## Agreement in the paper benchmark
+
+The three paper modes use the exclusive tolerances in the table above. The
+benchmark applies an additional exclusive absolute tolerance of `1e-6` to
+`A1FREQ` to allow for upstream text precision and native float32 output.
+`N`, the sign of finite effects, allele order and both significance decisions
+must agree exactly. The maximum, median and 99th percentile use the jointly
+finite pairs. The JSON report also records upstream, native and differing
+mask counts for NaN and each sign of infinity. An upstream `NA` in a statistic
+participates in the NaN mask. A missing Firth log summary fails a Firth run,
+including when the native correction count is zero.
+
+Duplicate or one-sided composite keys are written to `parity-key-differences.tsv`
+inside the native output directory, with the row multiplicity on each side.
+The report counts reversed allele pairs among one-sided keys. Other discrepancies
+are written to `parity-statistic-differences.tsv` with both sets of values and a
+flag for each violated criterion. Use the following review groups before making
+a compatibility claim about a new cohort.
+
+- Review MAC below 5, from 5 to below 20, and at least 20. The TSV estimates
+  MAC from upstream `A1FREQ` and `N`. Resolve borderline counts and missing keys
+  directly from the BGEN in the complete-case phenotype sample.
+- Compare sites with zero and nonzero missing genotypes in that sample. Retain
+  both reported `N` values. Verify the missingness mask from the BGEN when either
+  implementation's definition of `N` is in question.
+- Split discrepancies by upstream p-value into p ≥ 0.05,
+  5 × 10⁻⁸ ≤ p < 0.05 and p < 5 × 10⁻⁸. For Firth, inspect score-only
+  results near the correction threshold and compare the aggregate log totals.
+
+Keep the original failed report when investigating a discrepancy. For Controlled
+Tier data, keep variant-level TSVs and logs in the authorized workspace.
+
+### Running the comparison
+
+The [measured public example](step2-public-results.md) records the three CPU comparisons, the unmeasured GPU cells and the input size.
+
+On a prepared Linux x86-64 checkout, `just paper-open results/open --threads 2 --skip-gpu`
+fits upstream Step 1 on the public three-chromosome simulated dataset and runs
+all three association modes on CPU. On a CUDA node omit `--skip-gpu` to run all nine
+cells. Choose a new output directory for each run.
+
+For an analysis-ready cohort:
+
+```bash
+uv run --no-sync python -m tooling.benchmark.paper_matrix \
+  --inputs /analysis/inputs.json --out /analysis/attempt-01 \
+  --regenie /tools/official/regenie --threads 4 --modes qt
+```
+
+The manifest requires `dataset`, `bgen`, `sample`, `covariates`, `covariate_columns`
+(an array), `chromosomes` (an array of autosomes), and `expected_variant_count`.
+Set `qt_phenotypes`, `qt_column`, and `qt_predictions` for QT and the equivalent
+three `bt_` keys for either binary mode. Input paths in this JSON resolve relative
+to its directory. Each prediction list contains the selected phenotype and the
+absolute path to its upstream LOCO file. Use 1 for control, 2 for case, numeric
+covariates, tab-delimited tables and a ref-first BGEN. Select variants with MAC
+at least 0.5 within every requested complete-case sample before running. Preparation
+checks this directly on the public fixture. For new data keep the variant-selection
+record and report the final sample counts alongside the comparison.
+
+`report.md` contains the process outcomes, timing and agreement. `report.json`
+retains the commands, versions, hashes, hardware, sample counts and numerical
+checks. Each timer covers a fresh process through output writes. Each native
+cell uses its own empty JAX cache. The OS file cache is uncontrolled. A single
+fixed-order run on this small dataset measures startup and does not establish
+steady-state performance. `commands.sh` records the invocations for inspection.
+Reproduce the experiment with the matrix entry point and a fresh output directory.
+`--plan-only` validates the inputs and records commands without running Step 2.
+
+### Quantitative discrepancy found by the public example
+
+The [first run](https://github.com/kirilledition/g/actions/runs/46613016510/job/142522780370)
+matched all 500 variant keys, allele frequencies within tolerance, and sample
+counts. On the quantitative trait, 13 estimates changed sign and three variants
+crossed p = 0.05. All three crossings were on chromosome 2
+(`inf_57`, `inf_222`, `inf_372`). There were no crossings at 5 × 10⁻⁸.
+Both binary modes passed, with 25 approximate-Firth corrections and zero failures.
+
+On this trait the residual SD after covariate adjustment was 0.58565809.
+The old quantitative path interpreted trained LOCO in raw phenotype units.
+Upstream v4.1 fits LOCO on the standardized residual scale. It also retains
+the full LOCO-adjusted residual norm for the null variance. Reconstructing
+the upstream formula in float64 on the BGEN and the actual predictions
+reproduced all 500 estimates to within 4.7 × 10⁻⁷ in β and 4.8 × 10⁻⁷
+in SE. The original tolerances are retained.

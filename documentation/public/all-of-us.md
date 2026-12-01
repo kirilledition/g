@@ -9,6 +9,8 @@ inside an authorized All of Us Researcher Workbench workspace. Participant
 data remains in that workspace. The engine still requires external REGENIE
 Step 1 predictions; it does not train them.
 
+For the LDL-C chromosome 22 pilot, see the [inputs, commands and cost worksheet](../development/all-of-us-chr22-pilot.md).
+
 ## Start with the synthetic smoke test
 
 Install the repository with the minimal `workbench` dependency group in your
