@@ -162,6 +162,12 @@ and freeze the 2,000-sample count, hashes and Step 1 receipt as described in the
 Run the matrix with `--strict` in a new output directory. A changed prediction
 list after relocation requires a new documented preparation record.
 
+For large result tables, the matrix can use
+[SQLite comparisons](regenie-parity-suite.md#comparing-large-result-tables)
+with `--parity-scratch PATH`. Keep this private local directory inside the
+authorized workspace. Include temporary database space in disk planning
+and check for leftover files after an interrupted attempt.
+
 Check three process outcomes and both comparisons against REGENIE. Expect equal variant keys, alleles, N and nonfinite masks. Pre-register the paper matrix tolerances. Inspect any sign or significance discordance and summarize discrepancies against MAC, missingness and signal strength. Save per-cell wall time, peak RAM/VRAM, CPU threads, chunk size, source and exported BGEN routes, GPU/driver, compile and file-cache state, bytes localized, durable outputs and actual billed hours. For GPU memory, sample `nvidia-smi` during the run; the process-level `time` summary does not measure VRAM. With a single run, report engineering comparability and observed timing only. All three cells here run on the GPU VM for a common technical environment; price-isolated CPU-vs-GPU comparisons need separate machines.
 
 ## Conditional extension: type 2 diabetes

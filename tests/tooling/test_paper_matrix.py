@@ -127,12 +127,34 @@ def test_loco_permutation_rejected_without_header_change(tmp_path: Path, monkeyp
     assert "qt_loco_sha256 mismatch" in (output / "report.md").read_text()
 
 
+@pytest.mark.parametrize("scratch_name", ["", "absent", "file"])
+def test_invalid_parity_scratch_blocks_matrix_before_reading_inputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], scratch_name: str
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "file").touch()
+    arguments = ["matrix", "--inputs", "unread.json", "--out", "results", "--parity-scratch", scratch_name]
+    monkeypatch.setattr(sys, "argv", arguments)
+    with pytest.raises(SystemExit) as error:
+        paper_matrix.main()
+    assert error.value.code == 2
+    assert "--parity-scratch" in capsys.readouterr().err
+    assert not (tmp_path / "results").exists()
+
+
+@pytest.mark.parametrize("scratch_name", [None, "private scratch"])
 def test_score_scan_supplied_to_firth_and_skip_excluded_from_commands(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scratch_name: str | None
 ) -> None:
     path = synthetic_inputs(tmp_path / "fixture")
     output = tmp_path / "results"
     arguments = ["paper_matrix", "--inputs", str(path), "--out", str(output), "--skip-gpu"]
+    scratch = None
+    if scratch_name is not None:
+        monkeypatch.chdir(tmp_path)
+        scratch = tmp_path / scratch_name
+        scratch.mkdir()
+        arguments.extend(["--parity-scratch", scratch_name])
     monkeypatch.setattr(sys, "argv", [*arguments, "--modes", "bt_firth", "bt_score"])
     observed: list[Path | None] = []
 
@@ -142,14 +164,21 @@ def test_score_scan_supplied_to_firth_and_skip_excluded_from_commands(
 
     def record_comparison(*, upstream_score_table: Path | None, **options: object) -> dict[str, object]:
         observed.append(upstream_score_table)
+        assert options["parity_scratch"] == scratch
+        assert options["strict"] is False
         assert "association_binary.regenie" in str(options["upstream_table"])
         return {"status": "passed"}
 
+    monkeypatch.setattr(paper_matrix, "environment", lambda *args: {})
     monkeypatch.setattr(paper_matrix, "run_cell", successful_run)
     monkeypatch.setattr(paper_matrix, "inspect_output", lambda cell, trait, expected: None)
     monkeypatch.setattr("tooling.benchmark.paper_parity.compare_outputs", record_comparison)
     assert paper_matrix.main() == 0
     assert observed == [None, output / "bt_score/regenie_cpu/association_binary.regenie"]
+    report = json.loads((output / "report.json").read_text())
+    assert report.get("parity_storage") == ("sqlite" if scratch else None)
+    assert ("SQLite" in (output / "report.md").read_text()) == (scratch is not None)
+    assert all("--parity-scratch" not in cell["command"] for cell in report["cells"])
     assert len((output / "commands.sh").read_text().splitlines()[2:]) == 4
     assert "g_gpu" not in (output / "commands.sh").read_text()
     assert "g_gpu" in (output / "planned-commands.sh").read_text()
@@ -375,16 +404,17 @@ def test_strict_rejects_partial_requests(tmp_path: Path, monkeypatch: pytest.Mon
 
 
 @pytest.mark.parametrize(
-    "scenario", ["ok", "missing_gpu", "input_changed", "missing_binary_hash", "comparison_skipped"]
+    "scenario", ["ok", "missing_gpu", "input_changed", "missing_binary_hash", "comparison_skipped", "scratch_error"]
 )
 def test_strict_comparison_requires_complete_evidence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str
 ) -> None:
     path = strict_inputs(tmp_path / "fixture")
     output = tmp_path / "results"
-    monkeypatch.setattr(
-        sys, "argv", ["matrix", "--strict", "--inputs", str(path), "--out", str(output), "--modes", "qt"]
-    )
+    arguments = ["matrix", "--strict", "--inputs", str(path), "--out", str(output), "--modes", "qt"]
+    if scenario == "scratch_error":
+        arguments.extend(["--parity-scratch", str(tmp_path)])
+    monkeypatch.setattr(sys, "argv", arguments)
     provenance = {
         "g": {"executable_sha256": "a" * 64, "native_extension_sha256": "b" * 64},
         "regenie": {"executable_sha256": None if scenario == "missing_binary_hash" else "c" * 64},
@@ -402,6 +432,9 @@ def test_strict_comparison_requires_complete_evidence(
 
     def record(**arguments: object) -> dict[str, str]:
         comparisons.append(arguments["strict"])
+        if scenario == "scratch_error":
+            assert arguments["parity_scratch"] == tmp_path
+            raise ValueError("Scratch space exhausted")
         return {"status": "not_run" if scenario == "comparison_skipped" else "passed"}
 
     monkeypatch.setattr(paper_matrix, "environment", lambda *args: provenance)
@@ -409,6 +442,8 @@ def test_strict_comparison_requires_complete_evidence(
     monkeypatch.setattr(paper_matrix, "inspect_output", lambda *args: None)
     monkeypatch.setattr("tooling.benchmark.paper_parity.compare_outputs", record)
     assert paper_matrix.main() == (0 if scenario == "ok" else 1)
-    assert comparisons == ([True, True] if scenario in ("ok", "comparison_skipped") else [])
+    assert comparisons == ([True, True] if scenario in ("ok", "comparison_skipped", "scratch_error") else [])
     report = json.loads((output / "report.json").read_text())
     assert report["status"] == ("passed" if scenario == "ok" else "failed")
+    if scenario == "scratch_error":
+        assert "Scratch space exhausted" in (output / "report.md").read_text()

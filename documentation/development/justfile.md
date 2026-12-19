@@ -130,6 +130,11 @@ project build prerequisites and no CUDA device, run
 just paper-open results/open-cpu --threads 2 --skip-gpu
 ```
 
+The recipe forwards `--parity-scratch PATH` to the Step 2 matrix after
+preparing the inputs. Supply an existing private directory on local disk
+for [SQLite comparisons](regenie-parity-suite.md#comparing-large-result-tables).
+The default comparison runs in memory.
+
 The fixture is the public simulated REGENIE `example_3chr` dataset already
 included in the checkout. It has 500 samples and 500 diploid biallelic hard-call
 variants on three chromosomes. The binary Y1 trait has 121 cases and 379

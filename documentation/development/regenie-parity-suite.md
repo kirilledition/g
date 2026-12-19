@@ -259,6 +259,46 @@ fits upstream Step 1 on the public three-chromosome simulated dataset and runs
 all three association modes on CPU. On a CUDA node omit `--skip-gpu` to run all nine
 cells. Choose a new output directory for each run.
 
+### Comparing large result tables
+
+The matrix compares results in memory by default. To use SQLite for the
+comparison, pass `--parity-scratch PATH` to `paper_matrix` or `just paper-open`.
+Choose an existing, writable directory on local disk. For example, on a GPU
+node with a prepared strict manifest and a private scratch volume, run
+
+```bash
+mkdir -m 700 /local/scratch/parity-01
+uv run --no-sync python -m tooling.benchmark.paper_matrix \
+  --inputs /analysis/inputs.json --out /analysis/attempt-01 \
+  --regenie /tools/official/regenie --threads 4 --modes qt --strict \
+  --parity-scratch /local/scratch/parity-01
+```
+
+The matrix checks that it can create a temporary directory before reading
+the input manifest.
+Each comparison uses a temporary subdirectory there. Reserve space for the
+SQLite database and indexes as well as the permanent outputs. The database
+can contain variant-level results. Restrict access to the authorized users
+and workspace. After an abrupt termination, remove any leftover temporary
+subdirectories for that attempt once the process has stopped. SQLite may
+also use the system temporary directory for sorting. For restricted data,
+set both `SQLITE_TMPDIR` and `TMPDIR` to approved private local storage.
+
+A completed comparison replaces its own evidence files and clears obsolete
+`parity-key-differences.tsv`, `parity-statistic-differences.tsv` and
+`parity-decisions.tsv` files. Use a fresh output directory to retain earlier
+attempts. Mixed Parquet schemas and fractional `GENPOS` coordinates fail
+comparison. If errors overflow, the report marks agreement as failed and
+uses JSON `null` for unrepresentable summary values.
+
+Disk I/O can slow comparison. Peak memory depends on the schema width,
+the 8,192-row comparison batches and the decoder. There is no fixed memory
+ceiling. The option leaves the timed Step 2 commands, inputs, thresholds,
+strict checks, full TSV evidence and hash calculations unchanged.
+`report.md` identifies the selected mode and `report.json` records
+`"parity_storage": "sqlite"` when requested. Check each comparison status
+to determine which checks actually ran.
+
 ### Strict publication comparison
 
 Use the current preparation step and a GPU allocation for a complete comparison.

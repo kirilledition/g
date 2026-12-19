@@ -22,6 +22,15 @@ if typing.TYPE_CHECKING:
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_METADATA_PATH = Path(__file__).with_name("golden_metadata.json")
 VARIANT_KEY_COLUMNS = ("CHROM", "GENPOS", "ID", "ALLELE0", "ALLELE1")
+REGENIE_SCHEMA_OVERRIDES = {
+    "CHROM": pl.String,
+    "GENPOS": pl.Int64,
+    "ID": pl.String,
+    "ALLELE0": pl.String,
+    "ALLELE1": pl.String,
+    "N": pl.Int64,
+    **dict.fromkeys(("A1FREQ", "INFO", "BETA", "SE", "CHISQ", "LOG10P"), pl.Float64),
+}
 REQUIRED_INPUT_OPTION_NAMES = ("bgen", "sample", "phenotype_file", "covariate_file", "prediction_list")
 REQUIRED_WORKFLOW_IDENTIFIERS = frozenset(
     {
@@ -140,15 +149,7 @@ def read_regenie_table(table_path: Path) -> pl.DataFrame:
         table_path,
         separator=" ",
         null_values="NA",
-        schema_overrides={
-            "CHROM": pl.String,
-            "GENPOS": pl.Int64,
-            "ID": pl.String,
-            "ALLELE0": pl.String,
-            "ALLELE1": pl.String,
-            "N": pl.Int64,
-            **dict.fromkeys(("A1FREQ", "INFO", "BETA", "SE", "CHISQ", "LOG10P"), pl.Float64),
-        },
+        schema_overrides=REGENIE_SCHEMA_OVERRIDES,
     )
 
 
@@ -279,7 +280,13 @@ def resolve_prediction_files(prediction_list_path: Path, *, data_directory: Path
 
 
 def cast_variant_key_columns(data_frame: pl.DataFrame) -> pl.DataFrame:
-    """Cast variant identity columns to stable comparison types."""
+    """Cast variant identity columns without silently truncating coordinates."""
+    positions = data_frame.get_column("GENPOS")
+    if positions.dtype.is_float():
+        if (positions != positions.floor()).any():
+            raise ValueError("Variant GENPOS must contain integer coordinates")
+    elif not positions.dtype.is_integer() and positions.dtype not in (pl.String, pl.Null):
+        raise ValueError(f"Unsupported GENPOS type: {positions.dtype}")
     return data_frame.with_columns(
         pl.col("CHROM").cast(pl.String),
         pl.col("GENPOS").cast(pl.Int64),
@@ -369,8 +376,8 @@ def upstream_failure_mask(reference: pl.DataFrame) -> pl.Series:
     )
 
 
-def compare_firth_candidates(results: pl.DataFrame, scores: pl.DataFrame) -> pl.DataFrame:
-    """Align additive score-only evidence and flag unambiguous Firth method discrepancies."""
+def align_firth_scores(results: pl.DataFrame, scores: pl.DataFrame) -> pl.DataFrame:
+    """Validate score-only evidence against all Firth keys and sample counts."""
     keys = list(VARIANT_KEY_COLUMNS)
     scores = cast_variant_key_columns(scores)
     assert_unique_variant_keys(scores, label="REGENIE score-only")
@@ -394,6 +401,13 @@ def compare_firth_candidates(results: pl.DataFrame, scores: pl.DataFrame) -> pl.
     score = aligned.get_column("score_log10p")
     if (~score.is_finite() | (score < 0)).fill_null(value=True).any():
         raise AssertionError("Score-only LOG10P must be finite and nonnegative")
+    return aligned
+
+
+def compare_firth_candidates(results: pl.DataFrame, scores: pl.DataFrame) -> pl.DataFrame:
+    """Align additive score-only evidence and flag unambiguous Firth method discrepancies."""
+    aligned = align_firth_scores(results, scores)
+    score = aligned.get_column("score_log10p")
     threshold = -math.log10(FIRTH_P_VALUE_THRESHOLD)
     ambiguous = (score - threshold).abs() <= SCORE_LOG10P_ROUNDING_RADIUS
     selected = aligned.get_column("CORRECTION_METHOD") == "firth_approximate"

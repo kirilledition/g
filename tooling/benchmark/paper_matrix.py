@@ -14,6 +14,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import typing
 from pathlib import Path
@@ -442,7 +443,13 @@ def inspect_output(cell: Cell, trait: str, expected: int) -> None:
 
 
 def compare(
-    cell: Cell, reference: Cell, phenotype: str, *, upstream_score_table: Path | None = None, strict: bool = False
+    cell: Cell,
+    reference: Cell,
+    phenotype: str,
+    *,
+    upstream_score_table: Path | None = None,
+    strict: bool = False,
+    parity_scratch: Path | None = None,
 ) -> None:
     """Keep failed comparisons, including name-level evidence for mismatched row counts."""
     if cell.return_code != 0 or reference.return_code != 0:
@@ -458,6 +465,7 @@ def compare(
             native_output_root=cell.output_root,
             upstream_score_table=upstream_score_table,
             strict=strict,
+            parity_scratch=parity_scratch,
         )
         if cell.status != Status.PASSED or reference.status != Status.PASSED:
             cell.comparison["status"] = Status.FAILED
@@ -467,7 +475,9 @@ def compare(
         cell.comparison = {"status": Status.FAILED, "issues": [str(error)]}
 
 
-def render_report(dataset: str, cells: list[Cell], *, strict: bool = False, evidence_error: str = "") -> str:
+def render_report(
+    dataset: str, cells: list[Cell], *, strict: bool = False, evidence_error: str = "", disk_parity: bool = False
+) -> str:
     """Render one line per planned cell and quantitative accuracy details when available."""
     lines = [
         "# Step 2 comparison",
@@ -483,6 +493,8 @@ def render_report(dataset: str, cells: list[Cell], *, strict: bool = False, evid
         rows = cell.variant_rows if cell.variant_rows is not None else "—"
         lines.append(f"| {cell.mode} | {cell.implementation} | {cell.status} | {rows} | {seconds} | {agreement} |")
     lines.extend(["", "Each timed cell is one fresh process. The filesystem cache is uncontrolled.", ""])
+    if disk_parity:
+        lines.append("SQLite storage selected for numerical comparisons.")
     if strict:
         lines.append("Strict comparison requires verified inputs and all requested CPU and GPU executions.")
     if evidence_error:
@@ -529,6 +541,18 @@ def render_report(dataset: str, cells: list[Cell], *, strict: bool = False, evid
     return "\n".join(lines) + "\n"
 
 
+def parity_scratch_directory(value: str) -> Path:
+    """Resolve an existing directory before any matrix inputs or outputs are opened."""
+    directory = Path(value)
+    if not value or not directory.is_dir():
+        raise argparse.ArgumentTypeError("Choose an existing directory for temporary SQLite files.")
+    try:
+        with tempfile.TemporaryDirectory(dir=directory, prefix="g-parity-check-"):
+            return directory.resolve()
+    except OSError as error:
+        raise argparse.ArgumentTypeError(f"Cannot create a temporary directory under {directory}") from error
+
+
 def main() -> int:
     """Run all selected cells, record their outcomes, and fail on incomplete required checks."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -538,6 +562,15 @@ def main() -> int:
     parser.add_argument("--threads", type=int, default=2)
     parser.add_argument("--skip-gpu", action="store_true")
     parser.add_argument("--plan-only", action="store_true")
+    parser.add_argument(
+        "--parity-scratch",
+        type=parity_scratch_directory,
+        metavar="PATH",
+        help=(
+            "Compare results using a temporary SQLite database under an existing private directory on local disk. "
+            "The default comparison runs in memory."
+        ),
+    )
     parser.add_argument(
         "--strict", action="store_true", help="Require pinned Step 1, ordered samples and all CPU/GPU results."
     )
@@ -662,7 +695,14 @@ def main() -> int:
             score = references.get(score_mode)
             if cell.mode == firth_mode and score is not None and score.status == Status.PASSED:
                 score_table = Path(f"{score.output_root}_{trait}.regenie")
-            compare(cell, references[cell.mode], trait, upstream_score_table=score_table, strict=args.strict)
+            compare(
+                cell,
+                references[cell.mode],
+                trait,
+                upstream_score_table=score_table,
+                strict=args.strict,
+                parity_scratch=args.parity_scratch,
+            )
             outcome = cell.comparison["status"]
             success &= outcome == Status.PASSED if args.strict else outcome != Status.FAILED
     result = {
@@ -685,13 +725,17 @@ def main() -> int:
         "cache": "new process and empty per-cell JAX cache; OS uncontrolled",
         "cells": [dataclasses.asdict(cell) for cell in cells],
     }
+    if args.parity_scratch is not None:
+        result["parity_storage"] = "sqlite"
     (directory / "report.json").write_text(json.dumps(result, indent=2, default=str, allow_nan=False) + "\n")
     commands = [shlex.join(cell.command) for cell in cells if cell.return_code is not None]
     (directory / "commands.sh").write_text("#!/bin/sh\nset -eu\n" + "\n".join(commands) + "\n")
     (directory / "planned-commands.sh").write_text(
         "#!/bin/sh\nset -eu\n" + "\n".join(shlex.join(cell.command) for cell in cells if cell.command) + "\n"
     )
-    markdown = render_report(dataset, cells, strict=args.strict, evidence_error=evidence_error)
+    markdown = render_report(
+        dataset, cells, strict=args.strict, evidence_error=evidence_error, disk_parity=args.parity_scratch is not None
+    )
     (directory / "report.md").write_text(markdown)
     print(markdown)
     return 0 if success else 1

@@ -1,6 +1,7 @@
 """Benchmark comparisons detect cohort, orientation and statistical discrepancies."""
 
 import json
+import sqlite3
 import typing
 from pathlib import Path
 
@@ -9,6 +10,12 @@ import polars as pl
 import pytest
 
 import tooling.benchmark.paper_parity as comparison
+import tooling.benchmark.paper_storage as storage
+
+
+@pytest.fixture(autouse=True)
+def small_batches(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(storage, "BATCH_SIZE", 1)
 
 
 @pytest.fixture
@@ -52,14 +59,50 @@ def compare(
     observed.drop("TEST").write_parquet(parts / "part0.parquet")
     if scores is not None:
         scores.write_csv(tmp_path / "scores.regenie", separator=" ", null_value="NA")
+    return compare_saved(
+        tmp_path,
+        mode,
+        scores=tmp_path / "scores.regenie" if scores is not None else None,
+        strict=strict,
+    )
+
+
+def run_saved(
+    tmp_path: Path, scratch: Path | None, mode: str = "qt", *, scores: Path | None = None, strict: bool = False
+) -> dict[str, object]:
+    output = tmp_path / "native"
+    for path in output.glob("parity-*.tsv"):
+        path.unlink()
     return comparison.compare_outputs(
         upstream_table=tmp_path / "upstream.regenie",
         upstream_log=tmp_path / "upstream.log",
-        native_output_root=tmp_path / "native",
+        native_output_root=output,
         mode=mode,
-        upstream_score_table=tmp_path / "scores.regenie" if scores is not None else None,
+        upstream_score_table=scores,
         strict=strict,
+        parity_scratch=scratch,
     )
+
+
+def compare_saved(tmp_path: Path, mode: str, *, scores: Path | None = None, strict: bool = False) -> dict[str, object]:
+    """Compare both backends on identical input paths, including hashes and ordered TSV bytes."""
+    scratch = tmp_path / "scratch"
+    scratch.mkdir(exist_ok=True)
+    marker = scratch / "keep"
+    marker.write_bytes(b"unrelated")
+
+    def evidence() -> dict[str, bytes]:
+        return {path.name: path.read_bytes() for path in (tmp_path / "native").glob("parity-*.tsv")}
+
+    memory = run_saved(tmp_path, None, mode, scores=scores, strict=strict)
+    expected = json.dumps(memory, sort_keys=True, allow_nan=False)
+    expected_files = evidence()
+    report = run_saved(tmp_path, scratch, mode, scores=scores, strict=strict)
+    assert list(scratch.iterdir()) == [marker]
+    assert marker.read_bytes() == b"unrelated"
+    assert json.dumps(report, sort_keys=True, allow_nan=False) == expected
+    assert evidence() == expected_files
+    return report
 
 
 def test_reordered_composite_keys_and_rounded_frequencies_pass(tmp_path: Path, table: pl.DataFrame) -> None:
@@ -101,14 +144,33 @@ def test_duplicate_key_across_parquet_parts_fails(tmp_path: Path, table: pl.Data
     assert compare(tmp_path, table, table)["status"] == "passed"
     parts = tmp_path / "native" / "trait.run" / "parts"
     pl.read_parquet(parts / "part0.parquet").head(1).write_parquet(parts / "part1.parquet")
-    report = comparison.compare_outputs(
-        mode="qt",
-        upstream_table=tmp_path / "upstream.regenie",
-        upstream_log=tmp_path / "upstream.log",
-        native_output_root=tmp_path / "native",
-    )
+    report = compare_saved(tmp_path, "qt", strict=True)
     assert report["status"] == "failed"
     assert typing.cast("dict[str, int]", report["rows"])["native_duplicate_keys"] == 1
+
+
+def test_split_parts_with_empty_middle_and_late_invalid_key(tmp_path: Path, table: pl.DataFrame) -> None:
+    assert compare(tmp_path, table, table)["status"] == "passed"
+    parts = tmp_path / "native" / "trait.run" / "parts"
+    original = pl.read_parquet(parts / "part0.parquet")
+    original.tail(1).write_parquet(parts / "part0.parquet")
+    original.clear().write_parquet(parts / "part1.parquet")
+    original.head(2).reverse().write_parquet(parts / "part2.parquet")
+    passed = compare_saved(tmp_path, "qt", strict=True)
+    assert passed["status"] == "passed"
+    assert len(typing.cast("dict[str, str]", passed["output_sha256"])) == 5
+    original.head(1).with_columns(ID=pl.lit(None, dtype=pl.String)).write_parquet(parts / "part3.parquet")
+    failed = compare_saved(tmp_path, "qt", strict=True)
+    assert failed["status"] == "failed"
+    assert typing.cast("dict[str, int]", failed["rows"])["native_only"] == 1
+    assert "decision_table" not in failed
+
+
+def test_empty_tables_stop_before_statistics(tmp_path: Path, table: pl.DataFrame) -> None:
+    report = compare(tmp_path, table.clear(), table.clear(), strict=True)
+    assert report["status"] == "failed"
+    assert report["issues"] == ["Empty association table"]
+    assert report["statistics"] == {}
 
 
 def test_decisions_and_nonfinite_masks_report_discrepant_rows(tmp_path: Path, table: pl.DataFrame) -> None:
@@ -167,6 +229,42 @@ def test_equal_nonfinite_masks_fail_without_fabricating_zero_error(tmp_path: Pat
     json.dumps(report, allow_nan=False)
 
 
+def test_global_quantiles_and_late_flags_preserve_float_types(
+    tmp_path: Path, table: pl.DataFrame, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(storage, "BATCH_SIZE", 2)
+    reference = (
+        pl.concat([table] * 4)
+        .head(10)
+        .with_columns(
+            GENPOS=pl.int_range(1, 11),
+            BETA=pl.Series([-0.0, 0.0, None, np.nan, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+            INFO=pl.Series([0.99, 1.0, np.nan, None, np.inf, -np.inf, 1.0, 1.0, 1.0, 1.0]),
+        )
+    )
+    observed = reference.with_columns(
+        pl.col("INFO", "SE", "A1FREQ").cast(pl.Float32),
+        BETA=pl.Series([-0.0, 0.0, np.nan, None, 1.25, 2.5, 4.5, 8.0, 10.0, 32.0], dtype=pl.Float32),
+        N=pl.when(pl.col("GENPOS") == 9).then(0).otherwise(pl.col("N")),
+        LOG10P=pl.when(pl.col("GENPOS") == 10).then(7.31).otherwise(pl.col("LOG10P")),
+    )
+    report = compare(tmp_path, reference, observed.reverse(), strict=True)
+    assert report["status"] == "failed"
+    statistics = typing.cast("dict[str, comparison.StatisticSummary]", report["statistics"])
+    beta = statistics["BETA"]
+    assert beta["finite_pairs"] == 8
+    assert beta["median_abs_error"] == 3.5
+    assert beta["p99_abs_error"] == np.quantile([0.0, 0.0, 1.25, 2.5, 4.5, 8.0, 10.0, 32.0], 0.99)
+    assert report["sign_mismatches"] == 6
+    assert report["significance_mismatches"] == {"0.05": 1, "5e-08": 1}
+    details = pl.read_csv(str(report["statistic_differences"]), separator="\t")
+    assert details.get_column("GENPOS").to_list() == list(range(3, 11))
+    assert details.get_column("mismatch_sample_count").to_list() == [False] * 6 + [True, False]
+    assert details.get_column("mismatch_significance_5e-08").to_list() == [False] * 7 + [True]
+    decisions = pl.read_csv(str(report["decision_table"]), separator="\t")
+    assert np.signbit(decisions.get_column("BETA_native").to_numpy()[:2]).tolist() == [True, False]
+
+
 @pytest.mark.parametrize(
     ("column", "value"),
     [("SE", 0.0), ("LOG10P", -0.1), ("CHISQ", -1.0), ("BETA", np.nan), ("SE", np.inf), ("A1FREQ", 1.1)],
@@ -194,6 +292,25 @@ def test_invalid_score_status_rejected_in_both_modes(tmp_path: Path, table: pl.D
     assert report["failure_status"] == {"upstream": 0, "native": 1, "mismatched": 1}
 
 
+def test_late_identity_and_correction_errors_keep_both_diagnostics(tmp_path: Path, table: pl.DataFrame) -> None:
+    reference = pl.concat([table, table.head(1).with_columns(TEST=pl.lit("DOM"))])
+    observed = table.with_columns(CORRECTION_STATUS=pl.Series(["success", "success", None]))
+    report = compare(tmp_path, reference, observed, "bt_score", strict=True)
+    assert report["status"] == "failed"
+    assert typing.cast("dict[str, int]", report["rows"])["upstream_duplicate_keys"] == 1
+    assert report["issues"] == [
+        "Invalid correction method/status",
+        "Upstream table contains tests other than ADD",
+        "Composite variant keys differ, including multiplicity or allele orientation",
+    ]
+    assert report["gates"] == {
+        "identity": "failed",
+        "validity": "not_evaluated",
+        "agreement": "not_evaluated",
+        "decisions": "failed",
+    }
+
+
 def test_failure_locations_checked_by_key_even_if_log_totals_match(tmp_path: Path, table: pl.DataFrame) -> None:
     log = "Number of tests with Firth correction : 2\nNumber of failed tests : (1/2)\n"
     upstream = table.with_columns(
@@ -214,6 +331,10 @@ def test_failure_locations_checked_by_key_even_if_log_totals_match(tmp_path: Pat
     assert coverage["native"] == {"tested": 3, "success": 2, "failed": 1, "excluded_from_comparison": 0}
     assert matched["failure_status"] == {"upstream": 1, "native": 1, "mismatched": 0}
     assert typing.cast("dict[str, str]", matched["firth_candidates"])["status"] == "not_checked"
+    scores = table.with_columns(LOG10P=pl.Series([1.3, 7.2, 2.0]))
+    strict = compare(tmp_path, upstream, observed.reverse(), "bt_firth", log, scores, strict=True)
+    assert strict["status"] == "passed"
+    assert typing.cast("dict[str, comparison.StatisticSummary]", strict["statistics"])["BETA"]["finite_pairs"] == 2
     retained = upstream.with_columns(table.get_column("BETA"), table.get_column("SE"))
     raw_difference = compare(tmp_path, retained, observed, "bt_firth", log)
     assert raw_difference["status"] == "failed"
@@ -265,6 +386,34 @@ def test_invalid_candidate_evidence_cannot_pass(tmp_path: Path, table: pl.DataFr
     assert typing.cast("dict[str, str]", report["firth_candidates"])["status"] == "failed"
 
 
+@pytest.mark.parametrize(
+    ("column", "value", "reason"),
+    [
+        ("ID", None, "REGENIE score-only results contain null variant keys"),
+        ("N", None, "Score-only and Firth sample counts differ"),
+        ("LOG10P", -0.1, "Score-only LOG10P must be finite and nonnegative"),
+        ("EXTRA", "CONVERGED;TEST_FAIL", "Score-only evidence contains failed tests"),
+        ("TEST", "DOM", "Score-only evidence must contain only ADD tests"),
+    ],
+)
+def test_late_invalid_score_discards_all_candidate_flags(
+    tmp_path: Path, table: pl.DataFrame, column: str, value: str | float | None, reason: str
+) -> None:
+    log = "Number of tests with Firth correction : 1\nNumber of failed tests : (0/1)\n"
+    observed = table.with_columns(CORRECTION_METHOD=pl.Series(["firth_approximate", "score", "score"]))
+    scores = table.with_columns(EXTRA=pl.lit(None, dtype=pl.String)).with_columns(
+        pl.when(pl.col("GENPOS") == 30).then(pl.lit(value)).otherwise(pl.col(column)).alias(column)
+    )
+    report = compare(tmp_path, table, observed, "bt_firth", log, scores, strict=True)
+    assert report["status"] == "failed"
+    assert report["firth_candidates"] == {"status": "failed", "reason": reason}
+    assert report["issues"] == [reason]
+    assert "statistic_differences" not in report
+    decisions = pl.read_csv(str(report["decision_table"]), separator="\t")
+    assert decisions.height == 3
+    assert {"upstream_candidate", "candidate_mismatch", "score_count"}.isdisjoint(decisions.columns)
+
+
 def test_strict_firth_requires_unambiguous_matched_scores(tmp_path: Path, table: pl.DataFrame) -> None:
     log = "Number of tests with Firth correction : 1\nNumber of failed tests : (0/1)\n"
     observed = table.with_columns(CORRECTION_METHOD=pl.Series(["score", "firth_approximate", "score"]))
@@ -278,6 +427,12 @@ def test_strict_firth_requires_unambiguous_matched_scores(tmp_path: Path, table:
     decisions = pl.read_csv(str(ambiguous["decision_table"]), separator="\t")
     assert decisions.get_column("ambiguous_candidate").to_list() == [True, False, False]
     assert decisions.get_column("upstream_candidate").to_list() == [None, True, False]
+    late = table.with_columns(LOG10P=pl.Series([1.3, 7.2, 1.30103]))
+    unresolved = compare(tmp_path, table, observed, "bt_firth", log, late, strict=True)
+    assert unresolved["status"] == "failed"
+    assert unresolved["issues"] == ["Unresolved Firth membership from rounded score: 1 rows"]
+    decisions = pl.read_csv(str(unresolved["decision_table"]), separator="\t")
+    assert decisions.get_column("upstream_candidate").to_list() == [False, True, None]
     complete = compare(tmp_path, table, observed.reverse(), "bt_firth", log, table, strict=True)
     assert complete["status"] == "passed"
     assert len(typing.cast("dict[str, str]", complete["output_sha256"])) == 4
@@ -305,3 +460,36 @@ def test_strict_decisions_retain_both_sides_and_separate_information(tmp_path: P
         "mismatched": 1,
     }
     assert pl.read_csv(str(failed["decision_table"]), separator="\t").height == 3
+
+
+def test_scratch_requires_existing_directory(tmp_path: Path, table: pl.DataFrame) -> None:
+    assert compare(tmp_path, table, table)["status"] == "passed"
+    missing = tmp_path / "missing"
+    regular_file = tmp_path / "not-a-directory"
+    regular_file.write_bytes(b"keep")
+    for invalid in (missing, regular_file):
+        with pytest.raises(ValueError, match=invalid.name):
+            run_saved(tmp_path, invalid)
+    assert not missing.exists()
+    assert regular_file.read_bytes() == b"keep"
+
+
+def test_scratch_database_cleaned_after_write_error(
+    tmp_path: Path, table: pl.DataFrame, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert compare(tmp_path, table, table)["status"] == "passed"
+    scratch = tmp_path / "scratch"
+    append = storage.DiskTable.append
+
+    def interrupt_write(index: storage.DiskTable, frame: pl.DataFrame) -> None:
+        append(index, frame)
+        database = Path(index.connection.execute("PRAGMA database_list").fetchone()[2])
+        assert database.is_file()
+        assert database.parent.parent == scratch.resolve()
+        raise sqlite3.OperationalError("interrupted parity write")
+
+    monkeypatch.setattr(storage.DiskTable, "append", interrupt_write)
+    with pytest.raises(ValueError, match="interrupted parity write"):
+        run_saved(tmp_path, scratch)
+    assert list(scratch.iterdir()) == [scratch / "keep"]
+    assert (scratch / "keep").read_bytes() == b"unrelated"

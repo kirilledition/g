@@ -2,18 +2,21 @@
 
 from __future__ import annotations
 
-import dataclasses
+import contextlib
 import math
+import sqlite3
+import tempfile
 import typing
+from pathlib import Path
 
 import numpy as np
 import polars as pl
 
 import tests.parity.harness as parity
+import tooling.benchmark.paper_errors as errors
+import tooling.benchmark.paper_sources as inputs
 
 if typing.TYPE_CHECKING:
-    from pathlib import Path
-
     import numpy.typing as npt
 
 WORKFLOWS = {
@@ -22,69 +25,362 @@ WORKFLOWS = {
     "bt_firth": "binary_approximate_firth",
 }
 
-
-class StatisticSummary(typing.TypedDict):
-    """Error distribution and threshold counts for one aligned statistic."""
-
-    finite_pairs: int
-    median_abs_error: float | None
-    p99_abs_error: float | None
-    max_abs_error: float | None
-    exclusive_absolute_tolerance: float
-    outside_tolerance: int
-    nonfinite_masks: dict[str, dict[str, int]]
+StatisticSummary = errors.StatisticSummary
 
 
-def measure_column(
-    observed: npt.NDArray[np.float64],
-    reference: npt.NDArray[np.float64],
-    tolerance: float,
-) -> StatisticSummary:
-    """Summarize finite differences and distinguish NaN and both signs of infinity."""
-    finite = np.isfinite(observed) & np.isfinite(reference)
-    differences = np.abs(observed[finite] - reference[finite])
-    return {
-        "finite_pairs": int(differences.size),
-        "median_abs_error": float(np.median(differences)) if differences.size else None,
-        "p99_abs_error": float(np.quantile(differences, 0.99)) if differences.size else None,
-        "max_abs_error": float(np.max(differences)) if differences.size else None,
-        "exclusive_absolute_tolerance": tolerance,
-        "outside_tolerance": int(np.count_nonzero(differences >= tolerance)),
-        "nonfinite_masks": parity.nonfinite_counts(observed, reference),
+class Evidence:
+    """Stage ordered diagnostic tables before replacing any published output."""
+
+    def __init__(self, directory: Path, scratch: Path) -> None:
+        """Use the output filesystem for final TSV files and scratch for intermediate blocks."""
+        self.directory = directory
+        self.scratch = scratch
+        self.discrepancies = 0
+
+    def record(
+        self,
+        frame: pl.DataFrame,
+        decisions: list[pl.Expr],
+        flags: dict[str, npt.NDArray[np.bool_]],
+        *,
+        strict: bool,
+    ) -> None:
+        """Preserve all strict decisions and store only discrepant rows for the final flag schema."""
+        if strict:
+            path = self.directory / "parity-decisions.tsv"
+            with path.open("ab") as stream:
+                frame.with_columns(decisions).sort(inputs.KEYS).write_csv(
+                    stream,
+                    separator="\t",
+                    include_header=stream.tell() == 0,
+                )
+        if any(mask.any() for mask in flags.values()):
+            differences = (
+                frame.with_columns(pl.Series(name, mask) for name, mask in flags.items())
+                .filter(pl.any_horizontal(list(flags)))
+                .with_columns(
+                    (2 * pl.col("N") * pl.min_horizontal("A1FREQ", 1 - pl.col("A1FREQ"))).alias(
+                        "estimated_reference_MAC"
+                    ),
+                )
+                .sort(inputs.KEYS)
+            )
+            differences.write_ipc(self.scratch / f"differences-{self.discrepancies}.arrow")
+            self.discrepancies += 1
+
+    def finish(self, counts: dict[str, int]) -> None:
+        """Include every mismatch column observed anywhere, even on the first page."""
+        if not self.discrepancies:
+            return
+        inactive = [f"mismatch_{name}" for name, count in counts.items() if not count]
+        with (self.directory / "parity-statistic-differences.tsv").open("wb") as stream:
+            for index in range(self.discrepancies):
+                frame = pl.read_ipc(self.scratch / f"differences-{index}.arrow", memory_map=False)
+                frame.drop(inactive).write_csv(stream, separator="\t", include_header=index == 0)
+
+    def publish(self, destination: Path, report: dict[str, object]) -> None:
+        """Install completed evidence tables next to the phenotype output."""
+        for field, name in (
+            ("key_differences", "parity-key-differences.tsv"),
+            ("decision_table", "parity-decisions.tsv"),
+            ("statistic_differences", "parity-statistic-differences.tsv"),
+        ):
+            staged = self.directory / name
+            if staged.exists() and staged.stat().st_size:
+                result = destination / name
+                staged.replace(result)
+                report[field] = str(result)
+            else:
+                # These three filenames are owned by the comparator. A later run
+                # must not leave stale rows from a previous, different verdict.
+                (destination / name).unlink(missing_ok=True)
+
+
+class Findings:
+    """Count per-row flags in protocol order across all aligned batches."""
+
+    def __init__(self) -> None:
+        """Track both failed checks and gates that are only meaningful globally."""
+        self.gates = dict.fromkeys(("identity", "validity", "agreement", "decisions"), "not_evaluated")
+        self.issues: list[str] = []
+        self.counts: dict[str, int] = {}
+        self.flags: dict[str, npt.NDArray[np.bool_]] = {}
+
+    def flag(self, gate: str, reason: str, mask: npt.NDArray[np.bool_]) -> None:
+        """Register a flag even for a clean batch, keeping column order stable."""
+        count = int(mask.sum())
+        self.counts[reason] = self.counts.get(reason, 0) + count
+        self.flags[f"mismatch_{reason}"] = mask
+        if count:
+            self.gates[gate] = "failed"
+
+    def summarize(self, statistics: dict[str, StatisticSummary], *, ambiguous: int, strict: bool) -> None:
+        """Apply population-level requirements after all keys have been examined."""
+        missing = {
+            f"invalid_native_{column}": column for column, summary in statistics.items() if not summary["finite_pairs"]
+        }
+        for reason, count in self.counts.items():
+            if reason in missing:
+                self.gates["validity"] = "failed"
+                self.gates["agreement"] = "failed"
+                self.issues.append(f"No finite pairs for {missing[reason]}")
+            if count:
+                self.issues.append(f"{reason}: {count} rows")
+            if reason == "firth_candidate" and strict and ambiguous:
+                self.gates["decisions"] = "failed"
+                self.issues.append(f"Unresolved Firth membership from rounded score: {ambiguous} rows")
+        for column, summary in statistics.items():
+            # A subtraction or an interpolated quantile can overflow even for two
+            # finite inputs. Preserve counts and original TSVs in a failed report.
+            if any(
+                value is not None and not math.isfinite(value)
+                for value in (summary["median_abs_error"], summary["p99_abs_error"], summary["max_abs_error"])
+            ):
+                self.gates["agreement"] = "failed"
+                self.issues.append(f"Nonfinite absolute error summary for {column}")
+                summary["median_abs_error"] = finite_or_none(summary["median_abs_error"])
+                summary["p99_abs_error"] = finite_or_none(summary["p99_abs_error"])
+                summary["max_abs_error"] = finite_or_none(summary["max_abs_error"])
+        for name in self.gates:
+            if self.gates[name] == "not_evaluated":
+                self.gates[name] = "passed"
+
+
+def finite_or_none(value: float | None) -> float | None:
+    """Keep a numerical diagnostic representable in standard JSON."""
+    return value if value is None or math.isfinite(value) else None
+
+
+def values(frame: pl.DataFrame, column: str) -> npt.NDArray[np.float64]:
+    """Use float64 for comparisons without changing the types retained in evidence."""
+    return np.asarray(frame.get_column(column).to_numpy(), dtype=np.float64)
+
+
+class Information:
+    """Keep diagnostic INFO discrepancies separate from strict agreement."""
+
+    def __init__(self) -> None:
+        """Start with no INFO column observed."""
+        self.finite = 0
+        self.nonfinite: dict[str, dict[str, int]] = {}
+        self.above = 0
+        self.maximum: float | None = None
+
+    def add(self, frame: pl.DataFrame) -> None:
+        """Count finite and nonfinite pairs without excluding failed rows."""
+        if "INFO" not in frame.columns:
+            return
+        info = values(frame, "INFO")
+        native_info = values(frame, "INFO_native")
+        finite = np.isfinite(info) & np.isfinite(native_info)
+        differences = np.abs(native_info[finite] - info[finite])
+        self.finite += int(differences.size)
+        errors.add_nonfinite_counts(self.nonfinite, parity.nonfinite_counts(native_info, info))
+        self.above += int(np.count_nonzero(differences > 1.0e-6))
+        if differences.size:
+            self.maximum = max(self.maximum or 0.0, float(differences.max()))
+
+    def summary(self) -> dict[str, object]:
+        """Return the diagnostic or label missing INFO explicitly."""
+        if not self.nonfinite:
+            return {"status": "unavailable"}
+        return {
+            "status": "diagnostic",
+            "finite_pairs": self.finite,
+            "nonfinite_masks": self.nonfinite,
+            "above_1e-6": self.above,
+            "max_abs_error": finite_or_none(self.maximum),
+        }
+
+
+def check_statistics(
+    aligned: pl.DataFrame,
+    findings: Findings,
+    workflow: parity.GoldenWorkflow,
+    distributions: dict[str, errors.ErrorDistribution],
+) -> None:
+    """Check sample counts, failure locations, statistical validity and absolute tolerances."""
+    reference_failed = aligned.get_column("upstream_failed").to_numpy()
+    observed_failed = (aligned.get_column("CORRECTION_STATUS") == "failed").fill_null(value=False).to_numpy()
+    findings.flag("decisions", "failure_status", reference_failed != observed_failed)
+    reference_count, observed_count = values(aligned, "N"), values(aligned, "N_native")
+    findings.flag(
+        "identity",
+        "sample_count",
+        (reference_count != observed_count)
+        | ~np.isfinite(reference_count)
+        | (reference_count <= 0)
+        | (reference_count != np.floor(reference_count)),
+    )
+    for limit in workflow.tolerances:
+        column, tolerance = limit.baseline_column, limit.absolute_tolerance
+        actual, expected = values(aligned, f"{column}_native"), values(aligned, column)
+        finite = np.isfinite(actual) & np.isfinite(expected)
+        different = (actual != expected) & ~(np.isnan(actual) & np.isnan(expected))
+        different[finite] = np.abs(actual[finite] - expected[finite]) >= tolerance
+        for side, measurements, failed in (
+            ("native", actual, observed_failed),
+            ("upstream", expected, reference_failed),
+        ):
+            invalid = parity.invalid_statistic(column, measurements)
+            # g masks all four failed statistics. v4.1 may retain BETA and SE.
+            if column in {"CHISQ", "LOG10P"} or (column in {"BETA", "SE"} and side == "native"):
+                invalid[failed] = ~np.isnan(measurements[failed])
+            elif column in {"BETA", "SE"}:
+                invalid &= ~(failed & np.isnan(measurements))
+            findings.flag("validity", f"invalid_{side}_{column}", invalid)
+        findings.flag("agreement", column, different)
+        distributions[column].add(actual, expected)
+
+
+def check_decisions(
+    aligned: pl.DataFrame,
+    findings: Findings,
+    decisions: dict[str, dict[str, int]],
+) -> list[pl.Expr]:
+    """Count discrepancies at both thresholds with the unaltered printing interval."""
+    actual_beta, expected_beta = values(aligned, "BETA_native"), values(aligned, "BETA")
+    sign_mask = np.isfinite(actual_beta) & np.isfinite(expected_beta) & (np.sign(actual_beta) != np.sign(expected_beta))
+    findings.flag("decisions", "effect_sign", sign_mask)
+    decision_columns = [
+        pl.col("BETA").sign().alias("upstream_sign"),
+        pl.col("BETA_native").sign().alias("native_sign"),
+    ]
+    actual_significance, expected_significance = values(aligned, "LOG10P_native"), values(aligned, "LOG10P")
+    for threshold in parity.SIGNIFICANCE_P_VALUE_THRESHOLDS:
+        boundary = -math.log10(threshold)
+        mask = (actual_significance > boundary) != (expected_significance > boundary)
+        # Both thresholds are between 1 and 10 on the LOG10P scale. REGENIE v4.1
+        # prints six significant digits, leaving up to half a unit in the last place.
+        ambiguous_significance = np.abs(expected_significance - boundary) <= parity.SCORE_LOG10P_ROUNDING_RADIUS
+        totals = decisions[str(threshold)]
+        totals["upstream"] += int(np.count_nonzero(expected_significance > boundary))
+        totals["native"] += int(np.count_nonzero(actual_significance > boundary))
+        totals["ambiguous_upstream"] += int(ambiguous_significance.sum())
+        totals["mismatched"] += int(mask.sum())
+        for column, source in (("LOG10P", "upstream"), ("LOG10P_native", "native")):
+            decision_columns.append(
+                pl.when(pl.col(column).is_finite())
+                .then(pl.col(column) > boundary)
+                .alias(f"{source}_significant_{threshold}")
+            )
+        decision_columns.append(pl.lit(pl.Series(ambiguous_significance)).alias(f"ambiguous_upstream_{threshold}"))
+        findings.flag("decisions", f"significance_{threshold}", mask)
+    return decision_columns
+
+
+def compare_sources(
+    sources: inputs.Sources,
+    *,
+    mode: str,
+    upstream_log: Path,
+    evidence: Evidence,
+    strict: bool,
+) -> dict[str, object]:
+    """Apply identical checks and generate equivalent evidence for either storage backend."""
+    workflow = parity.load_golden_metadata().workflow_by_identifier(WORKFLOWS[mode])
+    findings = Findings()
+    inventory = sources.inventory
+    counts = sources.audit_keys(evidence.directory / "parity-key-differences.tsv")
+    corrections = inventory.corrections(mode, upstream_log, findings.issues)
+    if findings.issues:
+        findings.gates["decisions"] = "failed"
+    checks: dict[str, object] = {
+        "strict": strict,
+        "rows": counts,
+        "corrections": corrections,
+        "coverage": inventory.coverage(),
+        "gates": findings.gates,
+        "issues": findings.issues,
+        "statistics": {},
     }
+    findings.gates["identity"] = "passed"
+    if not inventory.upstream or not inventory.native:
+        findings.gates["identity"] = "failed"
+        findings.issues.append("Empty association table")
+    if inventory.invalid_test:
+        findings.gates["identity"] = "failed"
+        findings.issues.append("Upstream table contains tests other than ADD")
+    if "reversed_allele_pairs" in counts:
+        findings.gates["identity"] = "failed"
+        findings.issues.append("Composite variant keys differ, including multiplicity or allele orientation")
+    if "reversed_allele_pairs" in counts or not inventory.upstream:
+        checks["status"] = "failed"
+        return checks
+    include_scores = False
+    if mode == "bt_firth":
+        reason = sources.score_error()
+        if sources.scores is None:
+            checks["firth_candidates"] = {"status": "not_checked", "reason": reason}
+            if strict:
+                findings.gates["decisions"] = "failed"
+                findings.issues.append("Strict Firth comparison requires the paired upstream score-only table")
+        elif reason:
+            checks["firth_candidates"] = {"status": "failed", "reason": reason}
+            findings.gates["decisions"] = "failed"
+            findings.issues.append(reason)
+        else:
+            include_scores = True
 
-
-def key_audit(reference: pl.DataFrame, observed: pl.DataFrame) -> pl.DataFrame:
-    """Find missing or duplicated full variant keys before joining statistics."""
-    keys = list(parity.VARIANT_KEY_COLUMNS)
-    return (
-        reference.group_by(keys)
-        .len(name="upstream_count")
-        .join(observed.group_by(keys).len(name="native_count"), on=keys, how="full", coalesce=True)
-        .with_columns(pl.col("upstream_count", "native_count").fill_null(0))
-        .filter((pl.col("upstream_count") != 1) | (pl.col("native_count") != 1))
-        .sort(keys)
-    )
-
-
-def compare_corrections(mode: str, observed: pl.DataFrame, log_path: Path, issues: list[str]) -> dict[str, object]:
-    """Compare native method/status counts with the upstream Firth log summary."""
-    reference = parity.parse_regenie_correction_summary(log_path)
-    if (mode == "bt_firth") != (reference is not None):
-        issues.append("Upstream Firth log summary inconsistent with the requested mode")
-    method = observed.get_column("CORRECTION_METHOD")
-    status = observed.get_column("CORRECTION_STATUS")
-    firth = method == "firth_approximate"
-    invalid = (~method.is_in(["score", "firth_approximate"])) | (~status.is_in(["failed", "success"]))
-    if (invalid.fill_null(value=True) | ((~firth) & (status == "failed"))).any():
-        issues.append("Invalid correction method/status")
-    native = parity.RegenieCorrectionSummary(
-        correction_count=int(firth.sum()),
-        correction_failure_count=int((firth & (status == "failed")).sum()),
-    )
-    if native != (reference or parity.RegenieCorrectionSummary(0, 0)):
-        issues.append("Firth correction/failure totals differ")
-    return {"upstream": dataclasses.asdict(reference) if reference else None, "native": dataclasses.asdict(native)}
+    information = Information()
+    distributions = {
+        limit.baseline_column: errors.ErrorDistribution(
+            sources.connection, limit.baseline_column, limit.absolute_tolerance
+        )
+        for limit in workflow.tolerances
+    }
+    decisions = {
+        str(threshold): dict.fromkeys(("upstream", "native", "ambiguous_upstream", "mismatched"), 0)
+        for threshold in parity.SIGNIFICANCE_P_VALUE_THRESHOLDS
+    }
+    ambiguous = 0
+    compared = 0
+    for frame in sources.aligned(list(distributions), include_scores=include_scores):
+        findings.flags.clear()
+        compared += frame.height
+        if include_scores:
+            ambiguous += int(frame.get_column("ambiguous_candidate").sum())
+            findings.flag("decisions", "firth_candidate", frame.get_column("candidate_mismatch").to_numpy())
+            if strict:
+                frame = frame.with_columns(
+                    pl.when(~pl.col("ambiguous_candidate"))
+                    .then(pl.col("score_log10p") > -math.log10(parity.FIRTH_P_VALUE_THRESHOLD))
+                    .alias("upstream_candidate")
+                )
+        check_statistics(frame, findings, workflow, distributions)
+        information.add(frame)
+        columns = check_decisions(frame, findings, decisions)
+        evidence.record(frame, columns, findings.flags, strict=strict)
+    if compared != inventory.native or compared != inventory.upstream:
+        raise ValueError("Aligned blocks do not cover the complete input populations")
+    if include_scores:
+        mismatched = findings.counts["firth_candidate"]
+        checked = compared - ambiguous
+        if not checked:
+            findings.gates["decisions"] = "failed"
+            findings.issues.append("No unambiguous score-only Firth candidates to compare")
+        checks["firth_candidates"] = {
+            "status": "failed" if mismatched or not checked or (strict and ambiguous) else "consistent",
+            "p_threshold": parity.FIRTH_P_VALUE_THRESHOLD,
+            "checked": checked,
+            "ambiguous": ambiguous,
+            "mismatched": mismatched,
+        }
+    checks["failure_status"] = {
+        "upstream": inventory.upstream_failed,
+        "native": inventory.native_failed,
+        "mismatched": findings.counts["failure_status"],
+    }
+    summaries = {name: distribution.summary() for name, distribution in distributions.items()}
+    findings.summarize(summaries, ambiguous=ambiguous, strict=strict)
+    checks["statistics"] = summaries
+    checks["info"] = information.summary()
+    checks["sign_mismatches"] = findings.counts["effect_sign"]
+    checks["significance_mismatches"] = {name: entry["mismatched"] for name, entry in decisions.items()}
+    checks["significance_decisions"] = decisions
+    evidence.finish(findings.counts)
+    checks["status"] = "failed" if findings.issues else "passed"
+    return checks
 
 
 def compare_frames(
@@ -97,248 +393,13 @@ def compare_frames(
     upstream_scores: pl.DataFrame | None = None,
     strict: bool = False,
 ) -> dict[str, object]:
-    """Audit identity and sample counts, then measure statistics on a single full-key join."""
-    workflow = parity.load_golden_metadata().workflow_by_identifier(WORKFLOWS[mode])
-    keys = list(parity.VARIANT_KEY_COLUMNS)
-    reference = parity.cast_variant_key_columns(reference)
-    observed = parity.cast_variant_key_columns(observed)
-    issues: list[str] = []
-    differences = key_audit(reference, observed)
-    counts = {
-        "upstream": reference.height,
-        "native": observed.height,
-        "upstream_only": differences.filter(pl.col("native_count") == 0).height,
-        "native_only": differences.filter(pl.col("upstream_count") == 0).height,
-        "upstream_duplicate_keys": differences.filter(pl.col("upstream_count") > 1).height,
-        "native_duplicate_keys": differences.filter(pl.col("native_count") > 1).height,
-    }
-    corrections = compare_corrections(mode, observed, upstream_log, issues)
-    gates = {
-        "identity": "passed",
-        "validity": "not_evaluated",
-        "agreement": "not_evaluated",
-        "decisions": "failed" if issues else "not_evaluated",
-    }
-    upstream_failure = parity.upstream_failure_mask(reference)
-    status = observed.get_column("CORRECTION_STATUS")
-    checks: dict[str, object] = {
-        "strict": strict,
-        "rows": counts,
-        "issues": issues,
-        "statistics": {},
-        "corrections": corrections,
-        "gates": gates,
-        "coverage": {
-            "upstream": {
-                "tested": reference.height,
-                "success": int((~upstream_failure).sum()),
-                "failed": int(upstream_failure.sum()),
-                "excluded_from_comparison": 0,
-            },
-            "native": {
-                "tested": observed.height,
-                "success": int((status == "success").sum()),
-                "failed": int((status == "failed").sum()),
-                "excluded_from_comparison": 0,
-            },
-        },
-    }
-    if reference.height == 0 or observed.height == 0:
-        gates["identity"] = "failed"
-        issues.append("Empty association table")
-    if reference.get_column("TEST").null_count() or (reference.get_column("TEST") != "ADD").any():
-        gates["identity"] = "failed"
-        issues.append("Upstream table contains tests other than ADD")
-    if differences.height:
-        gates["identity"] = "failed"
-        path = native_output_root / "parity-key-differences.tsv"
-        differences.write_csv(path, separator="\t")
-        checks["key_differences"] = str(path)
-        # Match reversed tuples only among one-sided keys. Repeated IDs and positions are valid.
-        upstream_only = differences.filter(pl.col("native_count") == 0).select(*keys)
-        native_only = differences.filter(pl.col("upstream_count") == 0).select(*keys)
-        reversed_keys = native_only.rename({"ALLELE0": "ALLELE1", "ALLELE1": "ALLELE0"})
-        counts["reversed_allele_pairs"] = upstream_only.join(reversed_keys, on=keys, how="semi").height
-        issues.append("Composite variant keys differ, including multiplicity or allele orientation")
-    if differences.height or not reference.height:
-        checks["status"] = "failed"
-        return checks
-
-    statistics = [tolerance.baseline_column for tolerance in workflow.tolerances]
-    columns = ["N", *statistics]
-    has_information = "INFO" in reference.columns and "INFO" in observed.columns
-    if has_information:
-        columns.append("INFO")
-    extra = pl.col("EXTRA") if "EXTRA" in reference.columns else pl.lit(None, dtype=pl.String).alias("EXTRA")
-    aligned = reference.select(*keys, *columns, upstream_failure, extra).join(
-        observed.select(*keys, *columns, "CORRECTION_METHOD", "CORRECTION_STATUS"),
-        on=keys,
-        how="inner",
-        suffix="_native",
-        validate="1:1",
-    )
-    discrepancy_flags: dict[str, npt.NDArray[np.bool_]] = {}
-    for gate, outcome in gates.items():
-        if outcome == "not_evaluated":
-            gates[gate] = "passed"
-
-    def flag(gate: str, reason: str, mask: npt.NDArray[np.bool_]) -> None:
-        if mask.any():
-            gates[gate] = "failed"
-            discrepancy_flags[f"mismatch_{reason}"] = mask
-            issues.append(f"{reason}: {int(mask.sum())} rows")
-
-    def values(column: str) -> npt.NDArray[np.float64]:
-        return np.asarray(aligned.get_column(column).to_numpy(), dtype=np.float64)
-
-    if mode == "bt_firth":
-        if upstream_scores is None:
-            checks["firth_candidates"] = {"status": "not_checked", "reason": "No upstream score-only table"}
-            if strict:
-                issues.append("Strict Firth comparison requires the paired upstream score-only table")
-                gates["decisions"] = "failed"
-        else:
-            try:
-                aligned = parity.compare_firth_candidates(aligned, upstream_scores)
-            except AssertionError as error:
-                checks["firth_candidates"] = {"status": "failed", "reason": str(error)}
-                gates["decisions"] = "failed"
-                issues.append(str(error))
-            else:
-                mismatches = aligned.get_column("candidate_mismatch").to_numpy()
-                ambiguous = int(aligned.get_column("ambiguous_candidate").sum())
-                checked = aligned.height - ambiguous
-                if not checked:
-                    gates["decisions"] = "failed"
-                    issues.append("No unambiguous score-only Firth candidates to compare")
-                unresolved = strict and ambiguous > 0
-                checks["firth_candidates"] = {
-                    "status": "failed" if mismatches.any() or not checked or unresolved else "consistent",
-                    "p_threshold": parity.FIRTH_P_VALUE_THRESHOLD,
-                    "checked": checked,
-                    "ambiguous": ambiguous,
-                    "mismatched": int(mismatches.sum()),
-                }
-                flag("decisions", "firth_candidate", mismatches)
-                if unresolved:
-                    gates["decisions"] = "failed"
-                    issues.append(f"Unresolved Firth membership from rounded score: {ambiguous} rows")
-                if strict:
-                    aligned = aligned.with_columns(
-                        pl.when(~pl.col("ambiguous_candidate"))
-                        .then(pl.col("score_log10p") > -math.log10(parity.FIRTH_P_VALUE_THRESHOLD))
-                        .alias("upstream_candidate")
-                    )
-
-    reference_failed = aligned.get_column("upstream_failed").to_numpy()
-    observed_failed = (aligned.get_column("CORRECTION_STATUS") == "failed").fill_null(value=False).to_numpy()
-    checks["failure_status"] = {
-        "upstream": int(reference_failed.sum()),
-        "native": int(observed_failed.sum()),
-        "mismatched": int((reference_failed != observed_failed).sum()),
-    }
-    flag("decisions", "failure_status", reference_failed != observed_failed)
-    reference_count, observed_count = values("N"), values("N_native")
-    flag(
-        "identity",
-        "sample_count",
-        (reference_count != observed_count)
-        | ~np.isfinite(reference_count)
-        | (reference_count <= 0)
-        | (reference_count != np.floor(reference_count)),
-    )
-    summaries: dict[str, StatisticSummary] = {}
-    for limit in workflow.tolerances:
-        column, tolerance = limit.baseline_column, limit.absolute_tolerance
-        actual, expected = values(f"{column}_native"), values(column)
-        finite = np.isfinite(actual) & np.isfinite(expected)
-        different = (actual != expected) & ~(np.isnan(actual) & np.isnan(expected))
-        different[finite] = np.abs(actual[finite] - expected[finite]) >= tolerance
-        if not finite.any():
-            gates["validity"] = "failed"
-            gates["agreement"] = "failed"
-            issues.append(f"No finite pairs for {column}")
-        for side, measurements, failed in (
-            ("native", actual, observed_failed),
-            ("upstream", expected, reference_failed),
-        ):
-            invalid = parity.invalid_statistic(column, measurements)
-            # g masks all four failed statistics. v4.1 may retain BETA and SE.
-            if column in {"CHISQ", "LOG10P"} or (column in {"BETA", "SE"} and side == "native"):
-                invalid[failed] = ~np.isnan(measurements[failed])
-            elif column in {"BETA", "SE"}:
-                invalid &= ~(failed & np.isnan(measurements))
-            flag("validity", f"invalid_{side}_{column}", invalid)
-        flag("agreement", column, different)
-        summaries[column] = measure_column(actual, expected, tolerance)
-    checks["statistics"] = summaries
-    if has_information:
-        info = values("INFO")
-        native_info = values("INFO_native")
-        finite_info = np.isfinite(info) & np.isfinite(native_info)
-        info_errors = np.abs(native_info[finite_info] - info[finite_info])
-        checks["info"] = {
-            "status": "diagnostic",
-            "finite_pairs": int(info_errors.size),
-            "nonfinite_masks": parity.nonfinite_counts(native_info, info),
-            "above_1e-6": int(np.count_nonzero(info_errors > 1.0e-6)),
-            "max_abs_error": float(info_errors.max()) if info_errors.size else None,
-        }
-    else:
-        checks["info"] = {"status": "unavailable"}
-    actual_beta, expected_beta = values("BETA_native"), values("BETA")
-    sign_mask = np.isfinite(actual_beta) & np.isfinite(expected_beta) & (np.sign(actual_beta) != np.sign(expected_beta))
-    checks["sign_mismatches"] = int(sign_mask.sum())
-    flag("decisions", "effect_sign", sign_mask)
-    classifications: dict[str, int] = {}
-    decisions: dict[str, dict[str, int]] = {}
-    decision_columns = [
-        pl.col("BETA").sign().alias("upstream_sign"),
-        pl.col("BETA_native").sign().alias("native_sign"),
-    ]
-    actual_significance, expected_significance = values("LOG10P_native"), values("LOG10P")
-    for threshold in parity.SIGNIFICANCE_P_VALUE_THRESHOLDS:
-        boundary = -math.log10(threshold)
-        mask = (actual_significance > boundary) != (expected_significance > boundary)
-        classifications[str(threshold)] = int(mask.sum())
-        # Both thresholds are between 1 and 10 on the LOG10P scale. REGENIE v4.1
-        # prints six significant digits, leaving up to half a unit in the last place.
-        ambiguous_significance = np.abs(expected_significance - boundary) <= parity.SCORE_LOG10P_ROUNDING_RADIUS
-        decisions[str(threshold)] = {
-            "upstream": int(np.count_nonzero(expected_significance > boundary)),
-            "native": int(np.count_nonzero(actual_significance > boundary)),
-            "ambiguous_upstream": int(ambiguous_significance.sum()),
-            "mismatched": int(mask.sum()),
-        }
-        for column, source in (("LOG10P", "upstream"), ("LOG10P_native", "native")):
-            decision_columns.append(
-                pl.when(pl.col(column).is_finite())
-                .then(pl.col(column) > boundary)
-                .alias(f"{source}_significant_{threshold}")
-            )
-        decision_columns.append(pl.lit(pl.Series(ambiguous_significance)).alias(f"ambiguous_upstream_{threshold}"))
-        flag("decisions", f"significance_{threshold}", mask)
-    checks["significance_mismatches"] = classifications
-    checks["significance_decisions"] = decisions
-    if strict:
-        evidence_path = native_output_root / "parity-decisions.tsv"
-        aligned.with_columns(decision_columns).sort(keys).write_csv(evidence_path, separator="\t")
-        checks["decision_table"] = str(evidence_path)
-    if discrepancy_flags:
-        path = native_output_root / "parity-statistic-differences.tsv"
-        # N, frequency and signal strength are retained for pre-specified discrepancy review.
-        (
-            aligned.with_columns(pl.Series(name, mask) for name, mask in discrepancy_flags.items())
-            .filter(pl.any_horizontal(list(discrepancy_flags)))
-            .with_columns(
-                (2 * pl.col("N") * pl.min_horizontal("A1FREQ", 1 - pl.col("A1FREQ"))).alias("estimated_reference_MAC"),
-            )
-            .sort(keys)
-            .write_csv(path, separator="\t")
-        )
-        checks["statistic_differences"] = str(path)
-    checks["status"] = "failed" if issues else "passed"
-    return checks
+    """Compare resident tables with the same whole-population gates as the disk route."""
+    sources = inputs.Sources.in_memory(reference, observed, upstream_scores)
+    with tempfile.TemporaryDirectory(dir=native_output_root, prefix=".parity-") as directory:
+        evidence = Evidence(Path(directory), Path(directory))
+        report = compare_sources(sources, mode=mode, upstream_log=upstream_log, evidence=evidence, strict=strict)
+        evidence.publish(native_output_root, report)
+        return report
 
 
 def compare_outputs(
@@ -349,6 +410,7 @@ def compare_outputs(
     native_output_root: Path,
     upstream_score_table: Path | None = None,
     strict: bool = False,
+    parity_scratch: Path | None = None,
 ) -> dict[str, object]:
     """Compare a standard upstream table and log with one native phenotype directory.
 
@@ -359,6 +421,7 @@ def compare_outputs(
         native_output_root: Directory containing exactly one native phenotype run.
         upstream_score_table: Matched upstream score-only table for the Firth candidate check.
         strict: Require complete Firth evidence and retain decisions for every key.
+        parity_scratch: Optional existing scratch directory for ordered, disk-backed comparison.
 
     Returns:
         JSON-serializable report with a passed or failed status. Discrepancy tables
@@ -372,23 +435,34 @@ def compare_outputs(
         raise ValueError(f"Unknown paper benchmark mode: {mode}")
     if upstream_score_table is not None and mode != "bt_firth":
         raise ValueError("A score-only candidate table is only valid for bt_firth")
+    if parity_scratch is not None and not parity_scratch.is_dir():
+        raise ValueError(f"Parity scratch directory does not exist or is not a directory: {parity_scratch}")
     try:
-        reference = parity.read_regenie_table(upstream_table)
-        observed = parity.read_direct_parquet_dataset(native_output_root)
-        report = compare_frames(
-            reference,
-            observed,
-            mode=mode,
-            upstream_log=upstream_log,
-            native_output_root=native_output_root,
-            upstream_scores=parity.read_regenie_table(upstream_score_table) if upstream_score_table else None,
-            strict=strict,
-        )
-        if strict:
-            sources = [upstream_table, upstream_log, *parity.direct_parquet_paths(native_output_root)]
-            if upstream_score_table is not None:
-                sources.append(upstream_score_table)
-            report["output_sha256"] = {str(path): parity.sha256_file(path) for path in sources}
-        return report
-    except (pl.exceptions.PolarsError, AssertionError, OSError) as error:
+        paths = parity.direct_parquet_paths(native_output_root)
+        with contextlib.ExitStack() as stack:
+            staging = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=native_output_root, prefix=".parity-")))
+            scratch = staging
+            if parity_scratch is None:
+                sources = inputs.Sources.in_memory(
+                    parity.read_regenie_table(upstream_table),
+                    pl.concat((pl.read_parquet(path) for path in paths), how="vertical"),
+                    parity.read_regenie_table(upstream_score_table) if upstream_score_table else None,
+                )
+            else:
+                scratch = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=parity_scratch, prefix="g-parity-")))
+                database = stack.enter_context(contextlib.closing(sqlite3.connect(scratch / "parity.sqlite3")))
+                database.execute("PRAGMA temp_store=FILE")
+                database.execute("PRAGMA mmap_size=0")
+                database.execute("PRAGMA cache_size=-8192")
+                sources = inputs.Sources.on_disk(database, upstream_table, paths, upstream_score_table)
+            evidence = Evidence(staging, scratch)
+            report = compare_sources(sources, mode=mode, upstream_log=upstream_log, evidence=evidence, strict=strict)
+            if strict:
+                outputs = [upstream_table, upstream_log, *paths]
+                if upstream_score_table is not None:
+                    outputs.append(upstream_score_table)
+                report["output_sha256"] = {str(path): parity.sha256_file(path) for path in outputs}
+            evidence.publish(native_output_root, report)
+            return report
+    except (pl.exceptions.PolarsError, AssertionError, OSError, sqlite3.Error) as error:
         raise ValueError(f"Could not compare {mode} results: {error}") from error
