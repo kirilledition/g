@@ -83,6 +83,7 @@ impl Drop for ComputeGateRelease {
 
 struct TestBackend {
     failure_stage: TestFailureStage,
+    firth_candidates_per_batch: usize,
     events: Mutex<Vec<String>>,
     transfer_count: AtomicUsize,
     chromosome_release_count: AtomicUsize,
@@ -96,6 +97,7 @@ impl TestBackend {
     fn new(failure_stage: TestFailureStage) -> Self {
         Self {
             failure_stage,
+            firth_candidates_per_batch: 0,
             events: Mutex::new(Vec::new()),
             transfer_count: AtomicUsize::new(0),
             chromosome_release_count: AtomicUsize::new(0),
@@ -143,7 +145,7 @@ impl AssociationBackend for TestBackend {
         _predictions: g_input::ChromosomePredictionMatrix,
     ) -> Result<PreparedChromosome<Self::ChromosomeState>, Self::Error> {
         self.record_event("prepare_chromosome".to_string());
-        Ok(PreparedChromosome { state: 0, null_logistic_converged: None })
+        Ok(PreparedChromosome { state: 0, null_logistic_converged: None, null_firth_converged: None })
     }
 
     fn release_chromosome(&self, chromosome: Self::ChromosomeState) {
@@ -217,6 +219,7 @@ impl AssociationBackend for TestBackend {
             u16::try_from(result.variant_start_index).expect("test variant start index fits into float fixture range"),
         );
         Ok(MaterializedAssociationBatch {
+            firth_candidate_count: self.firth_candidates_per_batch,
             association: Regenie2StatisticBatch {
                 trait_count,
                 variant_count: logical_variant_count,
@@ -316,7 +319,7 @@ fn finish_pipeline(pipeline: &mut AssociationBatchPipeline<'_, TestBackend>) {
 
 #[test]
 fn scheduler_preserves_batch_order_context_and_chromosome_lifecycle() {
-    let backend = Arc::new(TestBackend::new(TestFailureStage::None));
+    let backend = Arc::new(TestBackend { firth_candidates_per_batch: 1, ..TestBackend::new(TestFailureStage::None) });
     let group = ();
     let mut pipeline = AssociationBatchPipeline::new(Arc::clone(&backend), &group).expect("scheduler starts");
 
@@ -349,6 +352,7 @@ fn scheduler_preserves_batch_order_context_and_chromosome_lifecycle() {
     completed_batches.sort_by_key(|batch| batch.context.variant_start_index);
 
     assert_eq!(completed_batches.len(), 2);
+    assert_eq!(pipeline.firth_candidate_count(), 2);
     assert_eq!(completed_batches[0].context.variant_start_index, 0);
     assert_eq!(completed_batches[1].context.variant_start_index, 2);
     assert!((completed_batches[0].result.beta[0] - 0.0).abs() < f32::EPSILON);
@@ -644,7 +648,8 @@ fn preflight_accepts_full_rank_finite_quantitative_and_binary_inputs() {
 #[test]
 fn preflight_accepts_shifted_and_scaled_covariates_for_both_trait_modes() {
     for covariate_values in [
-        [1_000_000.0_f32, 1_000_001.0, 1_000_002.0, 1_000_003.0],
+        [1_000_000.0_f64, 1_000_001.0, 1_000_002.0, 1_000_003.0],
+        [99_999_999.0, 100_000_001.0, 99_999_999.0, 100_000_001.0],
         [1.0e-12, 2.0e-12, 3.0e-12, 4.0e-12],
         [1.0e12, 2.0e12, 3.0e12, 4.0e12],
     ] {
@@ -660,7 +665,7 @@ fn preflight_accepts_shifted_and_scaled_covariates_for_both_trait_modes() {
 
 #[test]
 fn preflight_rejects_dependent_covariates_after_conditioning() {
-    for dependent_column in [[0.0_f32; 5], [1.0; 5], [0.0, 2.0, 4.0, 6.0, 8.0], [1.0, 3.0, 5.0, 7.0, 9.0]] {
+    for dependent_column in [[0.0_f64; 5], [1.0; 5], [0.0, 2.0, 4.0, 6.0, 8.0], [1.0, 3.0, 5.0, 7.0, 9.0]] {
         let covariates = [0.0, 1.0, 2.0, 3.0, 4.0]
             .into_iter()
             .zip(dependent_column)
@@ -727,8 +732,8 @@ fn preflight_rejects_shape_finiteness_rank_and_binary_contract_violations() {
         validate_multi_trait_preflight_values(usize::MAX, 2, &[], 2, 0, &[], false),
         validate_multi_trait_preflight_values(1, 2, &[0.0], 2, 0, &[], false),
         validate_multi_trait_preflight_values(1, 2, &[0.0, 1.0], 2, 1, &[1.0], false),
-        validate_multi_trait_preflight_values(1, 2, &[0.0, f32::NAN], 2, 0, &[], false),
-        validate_multi_trait_preflight_values(1, 2, &[0.0, 1.0], 2, 1, &[1.0, f32::INFINITY], false),
+        validate_multi_trait_preflight_values(1, 2, &[0.0, f64::NAN], 2, 0, &[], false),
+        validate_multi_trait_preflight_values(1, 2, &[0.0, 1.0], 2, 1, &[1.0, f64::INFINITY], false),
         validate_multi_trait_preflight_values(1, 3, &[0.0, 1.0, 2.0], 3, 2, &[1.0; 6], false),
         validate_multi_trait_preflight_values(1, 2, &[0.0, 0.5], 2, 0, &[], true),
         validate_multi_trait_preflight_values(1, 2, &[1.0, 1.0], 2, 0, &[], true),
@@ -780,14 +785,28 @@ fn jax_capacity_validation_covers_scalar_flattened_and_padded_domains() {
 #[test]
 fn null_logistic_policy_handles_convergence_warnings_failures_and_names() {
     let names = vec!["trait-a".to_string(), "trait-b".to_string(), "trait-c".to_string()];
-    let converged = plan_null_logistic_nonconvergence("22", &[true, true, true], false, Some(&names), "fail")
-        .expect("converged multi-trait plan succeeds");
+    let converged = plan_null_logistic_nonconvergence(
+        g_plan::BinaryNullModel::Logistic,
+        "22",
+        &[true, true, true],
+        false,
+        Some(&names),
+        "fail",
+    )
+    .expect("converged multi-trait plan succeeds");
     assert_eq!(converged.action, NullLogisticNonconvergenceAction::Continue);
     assert!(converged.failed_trait_indices.is_empty());
     assert!(converged.message.is_none());
 
-    let warning = plan_null_logistic_nonconvergence("22", &[false, true, false], false, Some(&names), "warn")
-        .expect("warning plan succeeds");
+    let warning = plan_null_logistic_nonconvergence(
+        g_plan::BinaryNullModel::Logistic,
+        "22",
+        &[false, true, false],
+        false,
+        Some(&names),
+        "warn",
+    )
+    .expect("warning plan succeeds");
     assert_eq!(warning.action, NullLogisticNonconvergenceAction::Warn);
     assert_eq!(warning.failed_trait_indices, vec![0, 2]);
     assert_eq!(warning.nonconverged_count, 2);
@@ -796,7 +815,8 @@ fn null_logistic_policy_handles_convergence_warnings_failures_and_names() {
     assert!(warning.warning_message.as_deref().is_some_and(|message| message.contains("Continuing")));
 
     let failure =
-        plan_null_logistic_nonconvergence("7", &[false], true, None, "fail").expect("scalar failure plan succeeds");
+        plan_null_logistic_nonconvergence(g_plan::BinaryNullModel::Logistic, "7", &[false], true, None, "fail")
+            .expect("scalar failure plan succeeds");
     assert_eq!(failure.action, NullLogisticNonconvergenceAction::Fail);
     assert!(failure.scalar_convergence);
     assert_eq!(failure.failed_trait_indices, vec![0]);
@@ -807,22 +827,30 @@ fn null_logistic_policy_handles_convergence_warnings_failures_and_names() {
 fn null_logistic_policy_rejects_invalid_flag_and_policy_shapes() {
     let names = vec!["trait-a".to_string()];
     assert_eq!(
-        plan_null_logistic_nonconvergence("1", &[], false, None, "fail")
+        plan_null_logistic_nonconvergence(g_plan::BinaryNullModel::Logistic, "1", &[], false, None, "fail")
             .expect_err("empty convergence flags are rejected"),
         NullLogisticPolicyError::EmptyConvergenceFlags
     );
     assert_eq!(
-        plan_null_logistic_nonconvergence("1", &[true, false], true, None, "fail")
+        plan_null_logistic_nonconvergence(g_plan::BinaryNullModel::Logistic, "1", &[true, false], true, None, "fail")
             .expect_err("scalar convergence requires one flag"),
         NullLogisticPolicyError::ScalarConvergenceFlagCount { observed_count: 2 }
     );
     assert_eq!(
-        plan_null_logistic_nonconvergence("1", &[true, false], false, Some(&names), "warn")
-            .expect_err("phenotype names must match flags"),
+        plan_null_logistic_nonconvergence(
+            g_plan::BinaryNullModel::Logistic,
+            "1",
+            &[true, false],
+            false,
+            Some(&names),
+            "warn"
+        )
+        .expect_err("phenotype names must match flags"),
         NullLogisticPolicyError::PhenotypeNameCountMismatch { phenotype_name_count: 1, convergence_flag_count: 2 }
     );
     assert_eq!(
-        plan_null_logistic_nonconvergence("1", &[true], false, None, "ignore").expect_err("unknown policy is rejected"),
+        plan_null_logistic_nonconvergence(g_plan::BinaryNullModel::Logistic, "1", &[true], false, None, "ignore")
+            .expect_err("unknown policy is rejected"),
         NullLogisticPolicyError::UnsupportedNullLogisticPolicy { policy: "ignore".to_string() }
     );
 }

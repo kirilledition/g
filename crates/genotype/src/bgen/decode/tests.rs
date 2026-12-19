@@ -146,6 +146,7 @@ fn decode_blocks(
         sample_count,
         sample_indices,
         collect_sparse_candidate_counts,
+        false,
     )
 }
 
@@ -155,6 +156,7 @@ fn decode_encoded_blocks(
     sample_count: usize,
     sample_indices: &[usize],
     collect_sparse_candidate_counts: bool,
+    orient_dosages: bool,
 ) -> Result<DecodedTile, VariantDecodeFailure> {
     let sample_selection = build_sample_selection(sample_count, sample_indices).expect("sample selection should build");
     let mut mmap = Vec::new();
@@ -196,6 +198,7 @@ fn decode_encoded_blocks(
             &mut output_values,
             &mut tile_stats,
             &mut thread_scratch,
+            orient_dosages,
         )?;
     }
 
@@ -241,7 +244,7 @@ fn compressed_decode_error_message(
     declared_uncompressed_block_length: usize,
 ) -> String {
     let encoded_probability_block = EncodedProbabilityBlock { probability_payload, declared_uncompressed_block_length };
-    match decode_encoded_blocks(&[encoded_probability_block], compression_type, 3, &[0, 1, 2], false) {
+    match decode_encoded_blocks(&[encoded_probability_block], compression_type, 3, &[0, 1, 2], false, false) {
         Ok(_) => panic!("invalid compressed probability block should fail"),
         Err(failure) => failure.source.to_string(),
     }
@@ -341,10 +344,11 @@ fn compressed_variant_major_decode_accepts_valid_zlib_and_zstandard_payloads() {
             probability_payload,
             declared_uncompressed_block_length: probability_block.len(),
         };
-        let decoded = decode_encoded_blocks(&[encoded_probability_block], compression_type, 3, &[0, 1, 2], false)
-            .unwrap_or_else(|failure| {
-                panic!("{compression_type:?} probability block should decode: {}", failure.source)
-            });
+        let decoded =
+            decode_encoded_blocks(&[encoded_probability_block], compression_type, 3, &[0, 1, 2], false, false)
+                .unwrap_or_else(|failure| {
+                    panic!("{compression_type:?} probability block should decode: {}", failure.source)
+                });
         assert_three_sample_hard_call_decode(&decoded);
     }
 }
@@ -765,6 +769,84 @@ fn generic_sparsity_counts_exact_endpoints_before_rounding_and_includes_imputed_
     assert_eq!(decoded.into_sparse_mask(4), [true, false, false, false]);
 }
 
+fn compare_oriented_dosage_pair(blocks: &[Vec<u8>; 2], sample_count: usize, sample_indices: &[usize]) -> Vec<f32> {
+    let alternate = decode_blocks(blocks, sample_count, sample_indices, true)
+        .unwrap_or_else(|_| panic!("ordinary ALT dosage decode should succeed"));
+    let encoded = blocks.each_ref().map(|block| EncodedProbabilityBlock {
+        probability_payload: block,
+        declared_uncompressed_block_length: block.len(),
+    });
+    let oriented = decode_encoded_blocks(&encoded, CompressionType::None, sample_count, sample_indices, true, true)
+        .unwrap_or_else(|_| panic!("oriented Firth dosage decode should succeed"));
+    assert_eq!(oriented.dosage_sum, alternate.dosage_sum);
+    assert_eq!(oriented.dosage_square_sum, alternate.dosage_square_sum);
+    assert_eq!(oriented.observation_count, alternate.observation_count);
+    let (forward, reverse) = oriented.output_values.split_at(sample_indices.len());
+    assert_eq!(forward, &alternate.output_values[..sample_indices.len()]);
+    assert_eq!(forward, reverse);
+    assert_ne!(reverse, &alternate.output_values[sample_indices.len()..]);
+    let values = forward.to_vec();
+    assert_eq!(oriented.into_sparse_mask(sample_indices.len()), alternate.into_sparse_mask(sample_indices.len()));
+    values
+}
+
+#[test]
+fn oriented_firth_dosage_uses_exact_probability_numerators_around_the_carrier_threshold() {
+    let maximum = u32::MAX;
+    let raw_dosages = [429_490, 429_497, 1, 0, 0, 0, 0, 0];
+    for phased in [0, 1] {
+        let blocks = [false, true].map(|reverse| {
+            let probabilities = raw_dosages
+                .iter()
+                .flat_map(|&raw| match (phased, reverse) {
+                    (0, false) => [maximum - raw, raw],
+                    (_, false) => [maximum, maximum - raw],
+                    (_, true) => [0, raw],
+                })
+                .collect::<Vec<_>>();
+            probability_block(8, &[2; 8], phased, 32, &probabilities)
+        });
+        let dosages = compare_oriented_dosage_pair(&blocks, 8, &[0, 1, 2, 3, 4, 5, 6, 7]);
+        assert!(dosages[0] < 1.0e-4 && dosages[1] > 1.0e-4);
+        assert!(dosages[2] > 0.0);
+        let reordered = compare_oriented_dosage_pair(&blocks, 8, &[2, 1, 0, 7, 6, 5]);
+        assert_eq!(reordered, [dosages[2], dosages[1], dosages[0], 0.0, 0.0, 0.0]);
+    }
+}
+
+#[test]
+fn oriented_firth_dosage_imputes_before_narrowing_at_eight_bit_carrier_boundary() {
+    for observed in [79_999_usize, 80_000, 80_002] {
+        let sample_count = observed + 138;
+        let mut flags = vec![2; sample_count];
+        flags[observed..].fill(0x82);
+        let blocks = [[255, 0], [0, 0]].map(|homozygous| {
+            let mut probabilities = homozygous.repeat(observed);
+            probabilities[..16].copy_from_slice(&[0, 255].repeat(8));
+            probabilities.resize(2 * sample_count, 0);
+            probability_block(u32::try_from(sample_count).expect("sample count fits u32"), &flags, 0, 8, &probabilities)
+        });
+        let indices = (0..sample_count).collect::<Vec<_>>();
+        let dosages = compare_oriented_dosage_pair(&blocks, sample_count, &indices);
+        assert_eq!(dosages[observed] > 1.0e-4, observed < 80_000);
+        if observed == 80_000 {
+            assert_eq!(dosages[observed].to_bits(), 1.0e-4_f32.to_bits());
+        }
+    }
+}
+
+#[test]
+fn oriented_firth_dosage_uses_the_native_float32_mean_for_orientation_ties() {
+    let maximum = u32::MAX;
+    let block = probability_block(3, &[2; 3], 0, 32, &[maximum, 0, 0, 0, 0, maximum - 1]);
+    let encoded =
+        EncodedProbabilityBlock { probability_payload: &block, declared_uncompressed_block_length: block.len() };
+    let decoded = decode_encoded_blocks(&[encoded], CompressionType::None, 3, &[0, 1, 2], true, true)
+        .unwrap_or_else(|_| panic!("near-equal allele frequencies should decode"));
+    assert!(decoded.dosage_sum[0] > 3.0);
+    assert_eq!(decoded.output_values, [0.0, 2.0, 1.0]);
+}
+
 #[test]
 fn sparse_candidates_respect_exact_minor_allele_count_across_encodings_and_sample_orders() {
     let sample_indices = (0..200).collect::<Vec<_>>();
@@ -885,6 +967,7 @@ fn variant_major_tile_collects_statistics_and_rejects_shape_mismatches() {
         &mut output_values,
         &mut tile_stats,
         &mut thread_scratch,
+        false,
     )
     .expect_err("short output should fail");
     assert!(shape_failure.source.to_string().contains("contains 3 values, expected 4"));
@@ -902,6 +985,26 @@ fn variant_major_tile_collects_statistics_and_rejects_shape_mismatches() {
             .to_string()
             .contains("shape mismatch")
     );
+}
+
+#[test]
+fn eight_bit_subset_decode_rejects_invalid_pairs_even_outside_the_sample_selection() {
+    for excluded in [0_usize, 17, 33] {
+        let mut probabilities = [255, 0].repeat(34);
+        probabilities[2 * excluded + 1] = 1;
+        let block = probability_block(34, &[2; 34], 0, 8, &probabilities);
+        let encoded =
+            EncodedProbabilityBlock { probability_payload: &block, declared_uncompressed_block_length: block.len() };
+        for selected in [[1, 2], [31, 32], [32, 1]] {
+            for oriented in [false, true] {
+                let failure =
+                    decode_encoded_blocks(&[encoded], CompressionType::None, 34, &selected, oriented, oriented)
+                        .expect_err("subset decoding must validate excluded 8-bit probabilities");
+                assert_eq!(failure.relative_variant_index, Some(0));
+                assert!(failure.source.to_string().contains("sum above 255"));
+            }
+        }
+    }
 }
 
 #[test]

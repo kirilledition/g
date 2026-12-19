@@ -834,8 +834,8 @@ def test_linear_backend_runs_decoded_batch_against_independent_oracle() -> None:
     )
     backend = build_linear_backend()
     group_state = backend.prepare_group(
-        phenotype_matrix=np.asarray(fixture.phenotype_matrix, dtype=np.float32),
-        covariate_matrix=np.asarray(fixture.covariate_matrix, dtype=np.float32),
+        phenotype_matrix=np.asarray(fixture.phenotype_matrix, dtype=np.float64),
+        covariate_matrix=np.asarray(fixture.covariate_matrix, dtype=np.float64),
         source_sample_count=None,
         selected_sample_count=None,
         selection_start=None,
@@ -843,7 +843,7 @@ def test_linear_backend_runs_decoded_batch_against_independent_oracle() -> None:
     )
     chromosome_state = backend.prepare_chromosome(
         group_state=group_state,
-        prediction_matrix=np.asarray(fixture.loco_prediction_matrix, dtype=np.float32),
+        prediction_matrix=np.asarray(fixture.loco_prediction_matrix, dtype=np.float64),
     )
     batch = backend.transfer_batch(
         genotype_values=np.asarray(fixture.genotype_matrix_by_variant, dtype=np.float32),
@@ -911,8 +911,8 @@ def test_linear_backend_runs_packed8_batch_equivalent_to_decoded_probabilities()
     )
     backend = build_linear_backend()
     group_state = backend.prepare_group(
-        phenotype_matrix=np.asarray(fixture.phenotype_matrix, dtype=np.float32),
-        covariate_matrix=np.asarray(fixture.covariate_matrix, dtype=np.float32),
+        phenotype_matrix=np.asarray(fixture.phenotype_matrix, dtype=np.float64),
+        covariate_matrix=np.asarray(fixture.covariate_matrix, dtype=np.float64),
         source_sample_count=None,
         selected_sample_count=None,
         selection_start=None,
@@ -920,7 +920,7 @@ def test_linear_backend_runs_packed8_batch_equivalent_to_decoded_probabilities()
     )
     chromosome_state = backend.prepare_chromosome(
         group_state=group_state,
-        prediction_matrix=np.asarray(fixture.loco_prediction_matrix, dtype=np.float32),
+        prediction_matrix=np.asarray(fixture.loco_prediction_matrix, dtype=np.float64),
     )
     batch = backend.transfer_batch(
         genotype_values=packed_probabilities,
@@ -994,6 +994,7 @@ def build_decoded_genotype_batch(
             None if sparse_candidate_mask is None else jnp.asarray(sparse_candidate_mask, dtype=jnp.bool_)
         ),
         packed8=False,
+        native_oriented_dosage=False,
         raw_packed8_statistics=None,
     )
 
@@ -1004,8 +1005,8 @@ def test_binary_score_backend_matches_independent_oracle() -> None:
     reference = tests.test_regenie2_binary.compute_binary_score_reference(fixture, config)
     backend = build_binary_score_backend()
     group_state = backend.prepare_group(
-        phenotype_matrix=np.asarray(fixture.phenotype_matrix, dtype=np.float32),
-        covariate_matrix=np.asarray(fixture.covariate_matrix, dtype=np.float32),
+        phenotype_matrix=np.asarray(fixture.phenotype_matrix, dtype=np.float64),
+        covariate_matrix=np.asarray(fixture.covariate_matrix, dtype=np.float64),
         source_sample_count=None,
         selected_sample_count=None,
         selection_start=None,
@@ -1013,7 +1014,7 @@ def test_binary_score_backend_matches_independent_oracle() -> None:
     )
     chromosome_state = backend.prepare_chromosome(
         group_state=group_state,
-        prediction_matrix=np.asarray(fixture.loco_offset_matrix, dtype=np.float32),
+        prediction_matrix=np.asarray(fixture.loco_offset_matrix, dtype=np.float64),
     )
     batch = backend.transfer_batch(
         genotype_values=np.asarray(fixture.genotype_matrix_by_variant, dtype=np.float32),
@@ -1067,8 +1068,8 @@ def test_binary_score_backend_packed8_route_matches_decoded_route() -> None:
     ) / 255.0
     backend = build_binary_score_backend()
     group_state = backend.prepare_group(
-        phenotype_matrix=np.asarray(fixture.phenotype_matrix, dtype=np.float32),
-        covariate_matrix=np.asarray(fixture.covariate_matrix, dtype=np.float32),
+        phenotype_matrix=np.asarray(fixture.phenotype_matrix, dtype=np.float64),
+        covariate_matrix=np.asarray(fixture.covariate_matrix, dtype=np.float64),
         source_sample_count=None,
         selected_sample_count=None,
         selection_start=None,
@@ -1076,7 +1077,7 @@ def test_binary_score_backend_packed8_route_matches_decoded_route() -> None:
     )
     chromosome_state = backend.prepare_chromosome(
         group_state=group_state,
-        prediction_matrix=np.asarray(fixture.loco_offset_matrix, dtype=np.float32),
+        prediction_matrix=np.asarray(fixture.loco_offset_matrix, dtype=np.float64),
     )
     packed_batch = backend.transfer_batch(
         genotype_values=packed_probabilities,
@@ -1159,8 +1160,8 @@ def run_firth_backend_fixture(
     """Run one Firth fixture through the production adapter and selected delivery route."""
     backend = build_firth_backend()
     group_state = backend.prepare_group(
-        phenotype_matrix=np.asarray(fixture.phenotype_matrix, dtype=np.float32),
-        covariate_matrix=np.asarray(fixture.covariate_matrix, dtype=np.float32),
+        phenotype_matrix=np.asarray(fixture.phenotype_matrix, dtype=np.float64),
+        covariate_matrix=np.asarray(fixture.covariate_matrix, dtype=np.float64),
         source_sample_count=None,
         selected_sample_count=None,
         selection_start=None,
@@ -1168,7 +1169,7 @@ def run_firth_backend_fixture(
     )
     chromosome_state = backend.prepare_chromosome(
         group_state=group_state,
-        prediction_matrix=np.asarray(fixture.loco_offset_matrix, dtype=np.float32),
+        prediction_matrix=np.asarray(fixture.loco_offset_matrix, dtype=np.float64),
     )
     genotype_values: npt.NDArray[np.float32] | npt.NDArray[np.uint8]
     if packed8:

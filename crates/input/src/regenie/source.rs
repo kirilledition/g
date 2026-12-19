@@ -44,7 +44,7 @@ pub(crate) struct PredictionSourceLoader<'paths> {
 pub struct ChromosomePredictionMatrix {
     pub trait_count: usize,
     pub sample_count: usize,
-    pub prediction_values: Vec<f32>,
+    pub prediction_values: Vec<f64>,
 }
 
 impl<'paths> PredictionSourceLoader<'paths> {

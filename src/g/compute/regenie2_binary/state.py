@@ -121,6 +121,7 @@ class Regenie2MultiBinaryFirthChromosomeState:
         weighted_genotype_projection_matrix: Per-trait weighted covariate projection matrix.
         full_null_deviance: Per-trait full-sample null deviance.
         null_firth_penalized_log_likelihood: Per-trait Firth null likelihood.
+        null_firth_converged: Per-trait validity of the Firth null fit before candidate selection.
 
     """
 
@@ -131,6 +132,7 @@ class Regenie2MultiBinaryFirthChromosomeState:
     weighted_genotype_projection_matrix: jax.Array
     full_null_deviance: jax.Array
     null_firth_penalized_log_likelihood: jax.Array
+    null_firth_converged: jax.Array
 
 
 def build_multi_binary_state(
@@ -217,11 +219,21 @@ def prepare_binary_trait_state(
         covariate_matrix.astype(jnp.float64) @ null_logistic_coefficients + loco_offset_compute,
         kernel_config,
     )
+    if covariate_matrix.shape[1] == 1:
+        # With a constant offset the intercept absorbs the entire predictor.
+        # Preserve the exact fitted case fraction without a logit round trip.
+        constant_offset = jnp.all(loco_offset_float64 == loco_offset_float64[0])
+        minimum_probability = kernel_config.numerical.minimum_probability
+        case_fraction = jnp.mean(phenotype_vector, dtype=jnp.float64)
+        fitted_probability = jnp.where(
+            null_logistic_fit_state.converged & constant_offset,
+            jnp.clip(case_fraction, minimum_probability, 1.0 - minimum_probability),
+            fitted_probability,
+        )
     bernoulli_weight_float64 = jnp.maximum(
         fitted_probability * (1.0 - fitted_probability),
         kernel_config.numerical.minimum_variance,
     )
-    bernoulli_weight = jnp.asarray(bernoulli_weight_float64, dtype=jnp.float32)
     square_root_weight_float64 = jnp.sqrt(bernoulli_weight_float64)
     square_root_weight = jnp.asarray(square_root_weight_float64, dtype=jnp.float32)
     weighted_covariate_matrix = square_root_weight_float64[:, None] * covariate_matrix.astype(jnp.float64)
@@ -238,19 +250,18 @@ def prepare_binary_trait_state(
         left_side=True,
         lower=True,
     )
-    score_residual = jnp.asarray(phenotype_vector - fitted_probability, dtype=jnp.float32)
+    # A float32 projection can lose a small but identifiable variance before
+    # the score kernel sees it. Keep both terms in the null fit's precision.
+    score_residual = phenotype_vector - fitted_probability
     return PreparedBinaryTraitState(
         phenotype_vector=phenotype_vector,
         null_logistic_coefficients=null_logistic_coefficients,
         score_residual=score_residual,
         loco_offset=loco_offset_compute,
         square_root_weight=square_root_weight,
-        bernoulli_weight=bernoulli_weight,
+        bernoulli_weight=bernoulli_weight_float64,
         weighted_genotype_projection_matrix=jnp.asarray(weighted_genotype_projection_matrix_float64, dtype=jnp.float32),
-        score_projection_matrix=jnp.asarray(
-            weighted_genotype_projection_matrix_float64 * square_root_weight_float64[None, :],
-            dtype=jnp.float32,
-        ),
+        score_projection_matrix=weighted_genotype_projection_matrix_float64 * square_root_weight_float64[None, :],
         null_logistic_converged=null_logistic_fit_state.converged,
     )
 
@@ -355,4 +366,7 @@ def build_multi_binary_firth_chromosome_state(
         weighted_genotype_projection_matrix=score_trait_states.weighted_genotype_projection_matrix,
         full_null_deviance=firth_trait_states.full_null_deviance,
         null_firth_penalized_log_likelihood=firth_trait_states.null_firth_penalized_log_likelihood,
+        # Failed fits have a NaN likelihood. Use the candidate solver's same
+        # validity predicate even for traits that will have no candidates.
+        null_firth_converged=jnp.isfinite(firth_trait_states.null_firth_penalized_log_likelihood),
     )

@@ -112,6 +112,7 @@ class DeviceGenotypeBatch:
         imputed_dosage_square_sum: Linear-test square sums when required.
         sparse_candidate_mask: Binary-Firth sparse candidates when required.
         packed8: Whether genotype values contain packed probability pairs.
+        native_oriented_dosage: Whether native dosage rows already use REGENIE orientation.
         raw_packed8_statistics: Exact compressed-input summaries when applicable.
 
     """
@@ -121,6 +122,7 @@ class DeviceGenotypeBatch:
     imputed_dosage_square_sum: jax.Array | None
     sparse_candidate_mask: jax.Array | None
     packed8: bool
+    native_oriented_dosage: bool
     raw_packed8_statistics: DevicePacked8RawStatistics | None
 
 

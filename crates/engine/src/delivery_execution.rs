@@ -32,15 +32,29 @@ pub(crate) struct DeliveryWarning {
     pub(crate) total_fit_count: usize,
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug, Default, Eq, PartialEq)]
 pub(crate) struct AssociationDeliveryReport {
     pub(crate) processed_chunk_count: usize,
+    pub(crate) host_decode_count: usize,
+    pub(crate) nvcomp_decode_count: usize,
+    pub(crate) shared_source_decode_count: usize,
+    pub(crate) firth_candidate_count: usize,
     pub(crate) warnings: Vec<DeliveryWarning>,
 }
 
 enum PlannedGenotypeDelivery {
     Host,
     CompressedPacked8(Arc<g_genotype::CompressedPacked8BatchLayout>),
+}
+
+impl AssociationDeliveryReport {
+    fn finish_direct_delivery(&mut self, delivery: &PlannedGenotypeDelivery, firth_candidate_count: usize) {
+        self.firth_candidate_count = firth_candidate_count;
+        match delivery {
+            PlannedGenotypeDelivery::Host => self.host_decode_count = self.processed_chunk_count,
+            PlannedGenotypeDelivery::CompressedPacked8(_) => self.nvcomp_decode_count = self.processed_chunk_count,
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -69,7 +83,7 @@ pub(crate) enum DeliveryError<BackendError, InterruptionError> {
     Scheduler(#[from] SchedulerError<BackendError>),
     #[error("invalid association delivery: {0}")]
     InvalidInput(String),
-    #[error("binary null logistic model did not converge: {0}")]
+    #[error("{0}")]
     NullLogisticNonconvergence(String),
 }
 
@@ -110,7 +124,7 @@ where
 {
     if chunk_specs.is_empty() {
         check_interruption().map_err(DeliveryError::Interrupted)?;
-        return Ok(AssociationDeliveryReport { processed_chunk_count: 0, warnings: Vec::new() });
+        return Ok(AssociationDeliveryReport::default());
     }
     let backend = backend.ok_or_else(|| {
         DeliveryError::InvalidInput("Pending association chunks require an initialized backend.".to_string())
@@ -156,8 +170,7 @@ where
     let delivery_result: DeliveryResult<AssociationDeliveryReport, Backend::Error, InterruptionError> = (|| {
         let mut pipeline = AssociationBatchPipeline::new(Arc::clone(backend), &group_state)?;
         let mut current_chromosome = None;
-        let mut processed_chunk_count = 0_usize;
-        let mut warnings = Vec::new();
+        let mut report = AssociationDeliveryReport::default();
         let compute_variant_count = genotype_input.chunk_size.min(genotype_input.reader.variant_count());
 
         for chunk_spec in chunk_specs {
@@ -179,7 +192,7 @@ where
                     &mut request.group,
                     &request.settings,
                     &chromosome,
-                    &mut warnings,
+                    &mut report.warnings,
                 )?;
                 pipeline.prepare_chromosome(chromosome_state)?;
                 current_chromosome = Some(chromosome);
@@ -198,11 +211,17 @@ where
             }
             let sample_count = request.group.sample_indices.len();
             let genotypes = match &genotype_delivery {
-                PlannedGenotypeDelivery::Host => read_session.decode_variant_major_batch(
+                PlannedGenotypeDelivery::Host => read_session.decode_variant_major_batch_with_format(
                     chunk_spec.variant_start_index,
                     chunk_spec.variant_stop_index,
                     compute_variant_count,
-                    request.settings.gpu_genotype_format == g_plan::GpuGenotypeFormat::Packed8,
+                    if request.settings.gpu_genotype_format == g_plan::GpuGenotypeFormat::Packed8 {
+                        g_genotype::VariantMajorFormat::Packed8
+                    } else if request.settings.orient_firth_dosages {
+                        g_genotype::VariantMajorFormat::OrientedDosage
+                    } else {
+                        g_genotype::VariantMajorFormat::Dosage
+                    },
                     request.settings.statistics_policy,
                 )?,
                 PlannedGenotypeDelivery::CompressedPacked8(layout) => {
@@ -227,13 +246,14 @@ where
                 active_trait_selection,
             };
             submit_batch(&mut pipeline, scheduled_batch, &request.settings)?;
-            processed_chunk_count += 1;
+            report.processed_chunk_count += 1;
             drain_available_batches(&mut pipeline, &request.settings)?;
         }
 
         finish_and_drain_pipeline(&mut pipeline, &request.settings)?;
         check_interruption().map_err(DeliveryError::Interrupted)?;
-        Ok(AssociationDeliveryReport { processed_chunk_count, warnings })
+        report.finish_direct_delivery(&genotype_delivery, pipeline.firth_candidate_count());
+        Ok(report)
     })();
     backend.release_group(group_state);
     delivery_result
@@ -334,52 +354,65 @@ where
     let prepared_chromosome = backend
         .prepare_chromosome(group_state, predictions)
         .map_err(|source| DeliveryError::Backend { stage: "prepare_chromosome", source })?;
-    if let Some(logistic_converged) = prepared_chromosome.null_logistic_converged.as_ref()
-        && let Err(error) = enforce_null_logistic_policy::<Backend::Error, InterruptionError>(
-            chromosome,
-            logistic_converged,
-            &group.phenotype_group.phenotype_names,
-            settings.null_logistic_nonconvergence_policy,
-            warnings,
-        )
-    {
+    let result = enforce_null_model_policy::<Backend::Error, InterruptionError>(
+        chromosome,
+        prepared_chromosome.null_logistic_converged.as_deref(),
+        prepared_chromosome.null_firth_converged.as_deref(),
+        &group.phenotype_group.phenotype_names,
+        settings.null_logistic_nonconvergence_policy,
+        warnings,
+        |trait_index, model| settings.writer_sessions[trait_index].record_null_model_failure(model, chromosome),
+    );
+    if let Err(error) = result {
         backend.release_chromosome(prepared_chromosome.state);
         return Err(error);
     }
     Ok(prepared_chromosome.state)
 }
 
-fn enforce_null_logistic_policy<BackendError, InterruptionError>(
+fn enforce_null_model_policy<BackendError, InterruptionError>(
     chromosome: &str,
-    convergence_flags: &[bool],
+    logistic_converged: Option<&[bool]>,
+    firth_converged: Option<&[bool]>,
     phenotype_names: &[String],
     policy: g_plan::NullLogisticNonconvergencePolicy,
     warnings: &mut Vec<DeliveryWarning>,
+    mut record_failure: impl FnMut(usize, g_plan::BinaryNullModel) -> Result<(), OutputError>,
 ) -> DeliveryResult<(), BackendError, InterruptionError> {
-    let plan = plan_null_logistic_nonconvergence(
-        chromosome,
-        convergence_flags,
-        false,
-        Some(phenotype_names),
-        policy.as_str(),
-    )?;
-    match plan.action {
-        NullLogisticNonconvergenceAction::Continue => Ok(()),
-        NullLogisticNonconvergenceAction::Fail => Err(DeliveryError::NullLogisticNonconvergence(
-            plan.message.unwrap_or_else(|| "unknown null-logistic failure".to_string()),
-        )),
-        NullLogisticNonconvergenceAction::Warn => {
-            warnings.push(DeliveryWarning {
-                chromosome: chromosome.to_string(),
-                message: plan.warning_message.unwrap_or_else(|| {
-                    "Binary null logistic model did not converge; continuing under warning policy.".to_string()
-                }),
-                nonconverged_count: plan.nonconverged_count,
-                total_fit_count: plan.total_fit_count,
-            });
-            Ok(())
+    let mut errors = Vec::new();
+    for (model, flags) in
+        [(g_plan::BinaryNullModel::Logistic, logistic_converged), (g_plan::BinaryNullModel::Firth, firth_converged)]
+    {
+        let Some(convergence_flags) = flags else { continue };
+        let plan = plan_null_logistic_nonconvergence(
+            model,
+            chromosome,
+            convergence_flags,
+            false,
+            Some(phenotype_names),
+            policy.as_str(),
+        )?;
+        for &trait_index in &plan.failed_trait_indices {
+            record_failure(trait_index, model)?;
+        }
+        match plan.action {
+            NullLogisticNonconvergenceAction::Continue => {}
+            NullLogisticNonconvergenceAction::Fail => {
+                errors.push(plan.message.unwrap_or_else(|| "Binary null model did not converge.".to_string()));
+            }
+            NullLogisticNonconvergenceAction::Warn => {
+                warnings.push(DeliveryWarning {
+                    chromosome: chromosome.to_string(),
+                    message: plan.warning_message.unwrap_or_else(|| {
+                        "Binary null model did not converge. Continuing under warning policy.".to_string()
+                    }),
+                    nonconverged_count: plan.nonconverged_count,
+                    total_fit_count: plan.total_fit_count,
+                });
+            }
         }
     }
+    if errors.is_empty() { Ok(()) } else { Err(DeliveryError::NullLogisticNonconvergence(errors.join(" "))) }
 }
 
 pub(crate) fn validate_delivery_request<BackendError, InterruptionError>(
@@ -471,7 +504,7 @@ fn write_completed_batch<BackendError, InterruptionError>(
     completed_batch: CompletedAssociationBatch,
     settings: &AssociationDeliverySettings,
 ) -> DeliveryResult<(), BackendError, InterruptionError> {
-    let CompletedAssociationBatch { context, statistics, result } = completed_batch;
+    let CompletedAssociationBatch { context, statistics, result, .. } = completed_batch;
     let crate::association_scheduler::AssociationBatchContext { variant_start_index, metadata, active_trait_selection } =
         context;
     let active_trait_indices = match &active_trait_selection {
@@ -508,12 +541,14 @@ mod tests {
     #[test]
     fn delivery_policy_continues_when_every_null_model_converges() {
         let mut warnings = Vec::new();
-        enforce_null_logistic_policy::<TestBackendError, TestInterruption>(
+        enforce_null_model_policy::<TestBackendError, TestInterruption>(
             "22",
-            &[true, true],
+            Some(&[true, true]),
+            None,
             &["trait-a".to_string(), "trait-b".to_string()],
             g_plan::NullLogisticNonconvergencePolicy::Fail,
             &mut warnings,
+            |_, _| Ok(()),
         )
         .expect("converged models continue");
         assert!(warnings.is_empty());
@@ -522,12 +557,14 @@ mod tests {
     #[test]
     fn delivery_policy_records_structured_warning_counts() {
         let mut warnings = Vec::new();
-        enforce_null_logistic_policy::<TestBackendError, TestInterruption>(
+        enforce_null_model_policy::<TestBackendError, TestInterruption>(
             "7",
-            &[false, true, false],
+            Some(&[false, true, false]),
+            None,
             &["trait-a".to_string(), "trait-b".to_string(), "trait-c".to_string()],
             g_plan::NullLogisticNonconvergencePolicy::Warn,
             &mut warnings,
+            |_, _| Ok(()),
         )
         .expect("warning policy continues");
         assert_eq!(
@@ -542,14 +579,39 @@ mod tests {
     }
 
     #[test]
-    fn delivery_policy_stops_without_recording_a_warning_under_fail_policy() {
+    fn delivery_policy_records_both_failed_models_before_stopping() {
         let mut warnings = Vec::new();
-        let error = enforce_null_logistic_policy::<TestBackendError, TestInterruption>(
+        let mut failures = Vec::new();
+        let error = enforce_null_model_policy::<TestBackendError, TestInterruption>(
             "1",
-            &[true, false],
+            Some(&[false, true]),
+            Some(&[true, false]),
             &["trait-a".to_string(), "trait-b".to_string()],
             g_plan::NullLogisticNonconvergencePolicy::Fail,
             &mut warnings,
+            |trait_index, model| {
+                failures.push((trait_index, model));
+                Ok(())
+            },
+        )
+        .expect_err("both models failed");
+        assert_eq!(failures, vec![(0, g_plan::BinaryNullModel::Logistic), (1, g_plan::BinaryNullModel::Firth)]);
+        assert!(error.to_string().contains("logistic model did not converge for chromosome 1: trait-a"));
+        assert!(error.to_string().contains("Firth model did not converge for chromosome 1: trait-b"));
+        assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn delivery_policy_stops_without_recording_a_warning_under_fail_policy() {
+        let mut warnings = Vec::new();
+        let error = enforce_null_model_policy::<TestBackendError, TestInterruption>(
+            "1",
+            Some(&[true, false]),
+            None,
+            &["trait-a".to_string(), "trait-b".to_string()],
+            g_plan::NullLogisticNonconvergencePolicy::Fail,
+            &mut warnings,
+            |_, _| Ok(()),
         )
         .expect_err("fail policy stops the delivery");
         assert!(matches!(

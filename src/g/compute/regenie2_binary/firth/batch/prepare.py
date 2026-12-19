@@ -133,13 +133,22 @@ def prepare_scalar_firth_candidate_batch(
     order_candidates: bool,
     kernel_config: regenie2_binary_config.BinaryKernelConfig | regenie2_binary_config.BinaryChunkConfig,
     native_genotype_mean: jax.Array | None,
+    native_oriented_dosage: bool,
 ) -> regenie2_binary_candidate_planning.ScalarFirthCandidateBatchInputs:
     """Prepare only the arrays consumed by scalar approximate Firth."""
     candidate_genotype_mean = take_candidate_stat_vector(native_genotype_mean, selected_rows.flat_variant_indices)
-    genotype_flip_result = compute_genotype.build_regenie_flipped_genotypes(
-        selected_rows.genotype_matrix_by_variant,
-        native_genotype_mean=candidate_genotype_mean,
-    )
+    if native_oriented_dosage:
+        if candidate_genotype_mean is None:
+            raise ValueError("Native oriented Firth dosages require original ALT means.")
+        genotype_flip_result = compute_genotype.RegenieGenotypeFlipResult(
+            genotype_matrix_by_variant=selected_rows.genotype_matrix_by_variant,
+            flip_mask=candidate_genotype_mean > 1.0,
+        )
+    else:
+        genotype_flip_result = compute_genotype.build_regenie_flipped_genotypes(
+            selected_rows.genotype_matrix_by_variant,
+            native_genotype_mean=candidate_genotype_mean,
+        )
     raw_genotype_matrix_by_variant = genotype_flip_result.genotype_matrix_by_variant
     carrier_sample_mask = (
         raw_genotype_matrix_by_variant > kernel_config.approximate_firth.sparse_carrier_dosage_threshold

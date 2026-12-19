@@ -30,6 +30,38 @@ fn initialization_rejects_incomplete_plans_before_creating_output() {
     assert!(!run_directory.exists());
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn competing_resume_cannot_clean_live_staging_or_replace_the_manifest() {
+    let directory = TestDirectory::new("competing-resume");
+    let names = [PRIMARY_PHENOTYPE];
+    let inputs = test_inputs(&directory, &names);
+    let ranges = single_chunk_plan(0..2);
+    let fresh = run_plan(&directory, &inputs, &names, false, 1);
+    let output = planned_run_directories(&fresh).remove(0);
+    let owner = initialize_manager(fresh, &inputs, &names, &ranges);
+    let staged = output.join("parts").join(format!(".{}.tmp", crate::writer::build_part_file_name(0, 0)));
+    std::fs::write(&staged, b"in progress").expect("simulate live staged part");
+    let original = read_manifest(&output);
+    let resume = run_plan(&directory, &inputs, &names, true, 1);
+    let mut contender = OutputManager::open(resume, String::new()).expect("read-only inspection");
+    let error = contender
+        .initialize(vec![header(PRIMARY_PHENOTYPE, &inputs, 2)], &ranges, false)
+        .expect_err("competing writer must not initialize");
+    assert!(error.to_string().contains("Another writer"), "{error}");
+    assert_eq!(read_manifest(&output), original);
+    assert_eq!(std::fs::read(&staged).expect("live staging remains"), b"in progress");
+    owner.abort().expect("release locks after abort");
+    contender.initialize(vec![header(PRIMARY_PHENOTYPE, &inputs, 2)], &ranges, false).expect("retry after owner exits");
+    assert!(!staged.exists());
+    submit(&contender, &names, 0..2).expect("commit after retry");
+    contender.finish().expect("finish releases locks");
+    let completed = run_plan(&directory, &inputs, &names, true, 1);
+    drop(initialize_manager(completed, &inputs, &names, &ranges));
+    let after_drop = run_plan(&directory, &inputs, &names, true, 1);
+    initialize_manager(after_drop, &inputs, &names, &ranges).finish().expect("lock released on drop");
+}
+
 #[test]
 fn partial_finish_can_only_complete_after_exact_repair() {
     let directory = TestDirectory::new("missing-chunk");
@@ -128,5 +160,62 @@ fn resume_rejects_foreign_parts_with_identical_geometry_before_any_run_changes()
         assert!(error.to_string().contains("execution_plan_hash"), "unexpected error: {error}");
         assert_eq!(std::fs::read(&target_manifest).expect("target remains readable"), original);
         assert_eq!(std::fs::read(&first_manifest).expect("sibling remains readable"), first_bytes);
+    }
+}
+
+#[test]
+fn strict_resume_checks_data_bytes_even_when_the_footer_and_lengths_are_intact() {
+    use sha2::{Digest, Sha256};
+
+    let directory = TestDirectory::new("part-digest");
+    let names = [PRIMARY_PHENOTYPE];
+    let inputs = test_inputs(&directory, &names);
+    let initial_plan = run_plan(&directory, &inputs, &names, false, 1);
+    let ranges = single_chunk_plan(0..2);
+    let manager = initialize_manager(initial_plan, &inputs, &names, &ranges);
+    submit(&manager, &names, 0..2).expect("first chunk is accepted");
+    let completed = manager.finish().expect("part is written");
+    let run_directory = &completed[0].run_directory;
+    let manifest_path = run_directory.join("run_manifest.json");
+    let part = only_parquet_part(&completed[0].parts_directory);
+    let name = part.file_name().expect("part has a file name").to_str().expect("name is UTF-8");
+    let original = std::fs::read(&part).expect("part is readable");
+    let original_manifest = read_manifest(run_directory);
+    assert_eq!(original_manifest["part_sha256"][name], hex::encode(Sha256::digest(&original)));
+    let mut damaged = original.clone();
+    damaged[8] ^= 1;
+    for scenario in ["committed", "orphan", "missing", "unexpected", "mismatch"] {
+        let mut manifest = original_manifest.clone();
+        let bytes = match scenario {
+            "committed" => &damaged,
+            "orphan" => {
+                manifest["committed_chunks"] = serde_json::json!([]);
+                manifest["part_sha256"] = serde_json::json!({});
+                &damaged
+            }
+            "missing" => {
+                manifest["part_sha256"] = serde_json::json!({});
+                &original
+            }
+            "unexpected" => {
+                manifest["part_sha256"]["no_part.parquet"] = Value::String("0".repeat(64));
+                &original
+            }
+            "mismatch" => {
+                manifest["part_sha256"][name] = Value::String("0".repeat(64));
+                &original
+            }
+            _ => unreachable!(),
+        };
+        let manifest_bytes = serde_json::to_vec(&manifest).expect("manifest serializes");
+        std::fs::write(&part, bytes).expect("write part fixture");
+        std::fs::write(&manifest_path, &manifest_bytes).expect("write manifest fixture");
+        let resume_plan = run_plan(&directory, &inputs, &names, true, 1);
+        let mut resumed = OutputManager::open(resume_plan, String::new()).expect("resume opens");
+        let error = resumed
+            .initialize(vec![header(PRIMARY_PHENOTYPE, &inputs, 2)], &ranges, false)
+            .expect_err("part checksum or inventory mismatch prevents resume");
+        assert!(error.to_string().contains("SHA-256") || error.to_string().contains("part_sha256"), "{error}");
+        assert_eq!(std::fs::read(&manifest_path).expect("manifest is readable"), manifest_bytes);
     }
 }

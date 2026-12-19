@@ -4,9 +4,42 @@
 | --- | --- | --- |
 | Pre-release draft | main branch as of 2026-06-30 `g regenie` examples | Public user docs |
 
-These examples assume you installed `g` with [Installation](installation.md) and are running commands
-from the repository checkout. Replace the paths with your own BGEN, phenotype, covariate, and
-upstream REGENIE Step 1 prediction files.
+Run the examples from a repository checkout with the prerequisites in
+[Installation](installation.md).
+
+## Public Example
+
+For a first check on Linux x86-64, install `just` and use a directory that
+does not yet exist. The recipe syncs the development environment and downloads
+the official REGENIE v4.1 executable with a pinned checksum. It fits both
+Step 1 models on the public example included in the repository. REGENIE and
+`g` then use the same predictions for each trait.
+
+```bash
+just paper-open results/open-cpu --threads 2 --skip-gpu
+cat results/open-cpu/matrix/report.md
+```
+
+Check the CPU rows for 500 variants and passing comparisons in all three
+modes (QT, BT score and BT Firth). GPU rows are skipped in this example.
+The [comparison guide](../development/justfile.md#matrices) describes the
+data, matching rules and artifacts. The two engines use different definitions
+of [INFO](compatibility.md).
+
+Use a new directory for each comparison, including a repeat. To run both
+CPU and GPU on a [configured GPU node](gpu-and-clusters.md), use
+
+```bash
+just paper-open results/open-gpu --threads 2
+cat results/open-gpu/matrix/report.md
+```
+
+## Run On Your Data
+
+Replace the paths below with your own BGEN, sample, phenotype, covariate
+and upstream REGENIE Step 1 prediction files. Start with a fresh output
+prefix. Enable [resume](resume-and-manifest.md#enabling-resume) only when
+continuing an existing scan with its original manifest.
 
 ## Inputs You Need
 

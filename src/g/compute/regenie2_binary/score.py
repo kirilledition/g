@@ -45,18 +45,18 @@ def reduce_materialized_score_genotypes(
     chromosome_state: regenie2_binary_state.Regenie2MultiBinaryScoreChromosomeState,
     score_genotype_matrix_by_variant: jax.Array,
 ) -> ScoreReduction:
-    """Reduce a materialized minor-allele genotype matrix in two matrix products."""
+    """Accumulate both products in float64 before subtracting the projection."""
+    # Promoting only the dot results cannot recover precision lost inside a
+    # tile. The calling loop bounds the promoted matrices by the tile width.
+    dosages = score_genotype_matrix_by_variant.astype(jnp.float64)
     return ScoreReduction(
-        stacked_product_by_variant=score_genotype_matrix_by_variant @ chromosome_state.score_right_hand_matrix.T,
+        stacked_product_by_variant=dosages @ chromosome_state.score_right_hand_matrix.astype(jnp.float64).T,
         weighted_genotype_sum_squares=jnp.einsum(
             "vs,ts->tv",
-            score_genotype_matrix_by_variant * score_genotype_matrix_by_variant,
-            chromosome_state.bernoulli_weight,
+            dosages * dosages,
+            chromosome_state.bernoulli_weight.astype(jnp.float64),
         ),
-        variable_genotype_mask=jnp.any(
-            score_genotype_matrix_by_variant != score_genotype_matrix_by_variant[:, :1],
-            axis=1,
-        ),
+        variable_genotype_mask=jnp.any(dosages != dosages[:, :1], axis=1),
     )
 
 
@@ -65,100 +65,53 @@ def reduce_tiled_score_genotypes(
     raw_genotype_matrix_by_variant: jax.Array,
     genotype_flip_mask: jax.Array,
 ) -> ScoreReduction:
-    """Reduce decoded genotypes in bounded minor-allele-coded sample tiles."""
-    variant_count = raw_genotype_matrix_by_variant.shape[0]
+    """Reduce dosage rows or packed8 pairs without widening a full genotype chunk."""
     sample_count = raw_genotype_matrix_by_variant.shape[1]
     sample_tile_size = min(sample_count, DECODED_SCORE_SAMPLE_TILE_SIZE)
-    full_tile_count = sample_count // sample_tile_size
-    tiled_sample_count = full_tile_count * sample_tile_size
-    initial_reduction = ScoreReduction(
-        stacked_product_by_variant=jnp.zeros(
-            (variant_count, chromosome_state.score_right_hand_matrix.shape[0]),
-            dtype=raw_genotype_matrix_by_variant.dtype,
-        ),
-        weighted_genotype_sum_squares=jnp.zeros(
-            (chromosome_state.null_logistic_converged.shape[0], variant_count),
-            dtype=raw_genotype_matrix_by_variant.dtype,
-        ),
-        variable_genotype_mask=jnp.zeros((variant_count,), dtype=jnp.bool_),
-    )
+    full_tile_count, tail_size = divmod(sample_count, sample_tile_size)
 
-    def reduce_tile(tile_index: jax.Array, reduction: ScoreReduction) -> ScoreReduction:
-        tile_start = tile_index * sample_tile_size
-        raw_genotype_tile = jax.lax.dynamic_slice_in_dim(
-            raw_genotype_matrix_by_variant,
-            tile_start,
-            sample_tile_size,
-            axis=1,
+    def orient_tile(values: jax.Array) -> jax.Array:
+        # Packed8 adds a trailing probability-pair axis to the dosage layout.
+        if values.ndim == 3:
+            return genotype.decode_packed8_probability_pairs_to_regenie_score_genotypes(values, genotype_flip_mask)
+        return jnp.where(genotype_flip_mask[:, None], genotype.ALLELE_COUNT_MULTIPLIER - values, values)
+
+    first_dosages = orient_tile(raw_genotype_matrix_by_variant[:, :1])
+
+    def reduce_tile(start: int | jax.Array, width: int) -> ScoreReduction:
+        def sample_slice(values: jax.Array) -> jax.Array:
+            return jax.lax.dynamic_slice_in_dim(values, start, width, axis=1)
+
+        tile_state = regenie2_binary_state.Regenie2MultiBinaryScoreChromosomeState(
+            score_right_hand_matrix=sample_slice(chromosome_state.score_right_hand_matrix),
+            bernoulli_weight=sample_slice(chromosome_state.bernoulli_weight),
+            null_logistic_converged=chromosome_state.null_logistic_converged,
         )
-        score_genotype_tile = jnp.where(
-            genotype_flip_mask[:, None],
-            genotype.ALLELE_COUNT_MULTIPLIER - raw_genotype_tile,
-            raw_genotype_tile,
-        )
-        score_right_hand_tile = jax.lax.dynamic_slice_in_dim(
-            chromosome_state.score_right_hand_matrix,
-            tile_start,
-            sample_tile_size,
-            axis=1,
-        )
-        bernoulli_weight_tile = jax.lax.dynamic_slice_in_dim(
-            chromosome_state.bernoulli_weight,
-            tile_start,
-            sample_tile_size,
-            axis=1,
-        )
+        tile_dosages = orient_tile(sample_slice(raw_genotype_matrix_by_variant))
+        tile = reduce_materialized_score_genotypes(tile_state, tile_dosages)
+        # Individually constant tiles can still contain different dosages.
         return ScoreReduction(
-            stacked_product_by_variant=(
-                reduction.stacked_product_by_variant + score_genotype_tile @ score_right_hand_tile.T
-            ),
-            weighted_genotype_sum_squares=(
-                reduction.weighted_genotype_sum_squares
-                + jnp.einsum(
-                    "vs,ts->tv",
-                    score_genotype_tile * score_genotype_tile,
-                    bernoulli_weight_tile,
-                )
-            ),
-            variable_genotype_mask=(
-                reduction.variable_genotype_mask
-                | jnp.any(raw_genotype_tile != raw_genotype_matrix_by_variant[:, :1], axis=1)
-            ),
+            stacked_product_by_variant=tile.stacked_product_by_variant,
+            weighted_genotype_sum_squares=tile.weighted_genotype_sum_squares,
+            variable_genotype_mask=tile.variable_genotype_mask | (tile_dosages[:, 0] != first_dosages[:, 0]),
         )
 
-    reduction = jax.lax.fori_loop(
-        0,
-        full_tile_count,
-        reduce_tile,
-        initial_reduction,
-    )
-    if tiled_sample_count == sample_count:
-        return reduction
+    def add_tile(reduction: ScoreReduction, tile: ScoreReduction) -> ScoreReduction:
+        return ScoreReduction(
+            stacked_product_by_variant=reduction.stacked_product_by_variant + tile.stacked_product_by_variant,
+            weighted_genotype_sum_squares=reduction.weighted_genotype_sum_squares + tile.weighted_genotype_sum_squares,
+            variable_genotype_mask=reduction.variable_genotype_mask | tile.variable_genotype_mask,
+        )
 
-    raw_genotype_tail = raw_genotype_matrix_by_variant[:, tiled_sample_count:]
-    score_genotype_tail = jnp.where(
-        genotype_flip_mask[:, None],
-        genotype.ALLELE_COUNT_MULTIPLIER - raw_genotype_tail,
-        raw_genotype_tail,
-    )
-    return ScoreReduction(
-        stacked_product_by_variant=(
-            reduction.stacked_product_by_variant
-            + score_genotype_tail @ chromosome_state.score_right_hand_matrix[:, tiled_sample_count:].T
-        ),
-        weighted_genotype_sum_squares=(
-            reduction.weighted_genotype_sum_squares
-            + jnp.einsum(
-                "vs,ts->tv",
-                score_genotype_tail * score_genotype_tail,
-                chromosome_state.bernoulli_weight[:, tiled_sample_count:],
-            )
-        ),
-        variable_genotype_mask=(
-            reduction.variable_genotype_mask
-            | jnp.any(raw_genotype_tail != raw_genotype_matrix_by_variant[:, :1], axis=1)
-        ),
-    )
+    def accumulate_tile(tile_index: jax.Array, reduction: ScoreReduction) -> ScoreReduction:
+        return add_tile(reduction, reduce_tile(tile_index * sample_tile_size, sample_tile_size))
+
+    reduction = reduce_tile(0, sample_tile_size)
+    if full_tile_count > 1:
+        reduction = jax.lax.fori_loop(1, full_tile_count, accumulate_tile, reduction)
+    if tail_size:
+        reduction = add_tile(reduction, reduce_tile(full_tile_count * sample_tile_size, tail_size))
+    return reduction
 
 
 def build_multi_binary_score_result(
@@ -194,7 +147,7 @@ def build_multi_binary_score_result(
         relative_variance_tolerance,
     )
     # Every native design includes an intercept, so a uniform dosage has no
-    # residual variance even when float32 projection roundoff leaves it positive.
+    # residual variance even when rounded projection operands leave it positive.
     statistic_mask = positive_variance_mask & null_logistic_converged & score_reduction.variable_genotype_mask[None, :]
     inverse_variance = jnp.where(statistic_mask, jnp.reciprocal(variance), 0.0)
     beta = jnp.where(
@@ -213,6 +166,12 @@ def build_multi_binary_score_result(
         pvalue.chi_squared_to_log10_p_value(chi_squared),
         jnp.nan,
     )
+    # Keep the association payload and correction threshold comparisons on
+    # the public float32 scale after completing the float64 score arithmetic.
+    beta = beta.astype(jnp.float32)
+    standard_error = standard_error.astype(jnp.float32)
+    chi_squared = chi_squared.astype(jnp.float32)
+    log10_p_value = log10_p_value.astype(jnp.float32)
     valid_mask = null_logistic_converged & jnp.isfinite(beta) & jnp.isfinite(standard_error) & (standard_error > 0.0)
     correction_code = regenie2_binary_correction.build_correction_code(
         log10_p_value,
@@ -270,6 +229,33 @@ def compute_multi_binary_score_test_chunk_variant_major(
     )
 
 
+@jax.jit(static_argnames=SCORE_STATIC_ARGNAMES)
+def compute_multi_binary_score_test_oriented_variant_major(
+    chromosome_state: regenie2_binary_state.Regenie2MultiBinaryScoreChromosomeState,
+    genotype_matrix_by_variant: jax.Array,
+    firth_candidate_p_threshold: float | None,
+    minimum_variance: float,
+    relative_variance_tolerance: float,
+    native_genotype_mean: jax.Array,
+) -> regenie2_binary_result.Regenie2MultiBinaryScoreChunkResult:
+    """Score native minor-allele dosages and restore the original effect direction."""
+    # Native delivery already oriented the dosages before float32 rounding.
+    # The supplied means still refer to the reported allele.
+    genotype_flip_mask = native_genotype_mean > 1.0
+    return build_multi_binary_score_result(
+        chromosome_state,
+        reduce_tiled_score_genotypes(
+            chromosome_state,
+            genotype_matrix_by_variant,
+            jnp.zeros_like(genotype_flip_mask),
+        ),
+        genotype_flip_mask,
+        firth_candidate_p_threshold,
+        minimum_variance,
+        relative_variance_tolerance,
+    )
+
+
 def compute_multi_binary_score_test_packed8_with_flip_mask(
     chromosome_state: regenie2_binary_state.Regenie2MultiBinaryScoreChromosomeState,
     packed_probability_pairs_by_variant: jax.Array,
@@ -281,12 +267,10 @@ def compute_multi_binary_score_test_packed8_with_flip_mask(
     """Compute packed8 scores from an established REGENIE allele orientation."""
     return build_multi_binary_score_result(
         chromosome_state,
-        reduce_materialized_score_genotypes(
+        reduce_tiled_score_genotypes(
             chromosome_state,
-            genotype.decode_packed8_probability_pairs_to_regenie_score_genotypes(
-                packed_probability_pairs_by_variant,
-                genotype_flip_mask,
-            ),
+            packed_probability_pairs_by_variant,
+            genotype_flip_mask,
         ),
         genotype_flip_mask,
         firth_candidate_p_threshold,

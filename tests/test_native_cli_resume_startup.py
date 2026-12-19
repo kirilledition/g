@@ -107,6 +107,7 @@ class ObservedJaxConfig:
 
 class ObservedJaxModule(types.ModuleType):
     __version__ = interruption_tests.StubJaxModule.__version__
+    default_backend = staticmethod(interruption_tests.StubJaxModule.default_backend)
 
     def __init__(self, probe: StartupProbe) -> None:
         super().__init__("jax")
@@ -273,6 +274,43 @@ def complete_fixture(directory: Path) -> ArtifactSignatures:
     assert StartupStage.BACKEND in observed.startup_calls
     assert interruption_tests.read_manifest(directory)["status"] == "completed"
     return artifact_signatures(directory)
+
+
+def read_execution_summary(directory: Path) -> dict[str, object]:
+    """Return the latest invocation's completion counters from the native telemetry stream."""
+    events_path = directory / "output.g" / "logs" / "events.jsonl"
+    lines = events_path.read_text(encoding="utf-8").splitlines()
+    records = [typing.cast("dict[str, object]", json.loads(line)) for line in lines]
+    return next(record for record in reversed(records) if record.get("event") == "association_execution_summary")
+
+
+def test_execution_summary_counts_only_current_invocation(tmp_path: Path) -> None:
+    """Distinguish an executed CPU scan from a resume that bypasses JAX entirely."""
+    config = interruption_tests.write_native_inputs(tmp_path)
+    initial_config = config.read_text(encoding="utf-8")
+    config.write_text(initial_config.replace("telemetry = 'off'", "telemetry = 'progress'"), encoding="utf-8")
+    first = observe_startup(StartupScenario(tmp_path))
+    assert first.exit_code == 0, first
+    summary = read_execution_summary(tmp_path)
+    assert summary["requested_device"] == "cpu"
+    assert summary["jax_platform"] == "cpu"
+    assert summary["decoder"] == "host"
+    assert summary["genotype_format"] == "dosage"
+    assert summary["processed_chunk_count"] == summary["host_decode_count"] == 2
+    assert summary["shared_source_decode_count"] == summary["nvcomp_decode_count"] == 0
+    assert summary["firth_candidate_count"] == 0
+    assert summary["firth_components"] == "not_applicable"
+    assert summary["firth_fallback_reason"] is None
+    assert summary["decoder_fallback_reason"] is None
+
+    enable_resume(tmp_path)
+    scenario = StartupScenario(tmp_path, StartupStage.IMPORT, interruption_tests.FailureKind.RUNTIME_ERROR)
+    resumed = observe_startup(scenario)
+    assert resumed.exit_code == 0, resumed
+    assert not resumed.jax_imported
+    summary = read_execution_summary(tmp_path)
+    assert summary["jax_platform"] == summary["decoder"] == "none"
+    assert summary["processed_chunk_count"] == summary["host_decode_count"] == 0
 
 
 @pytest.mark.parametrize("stage", [StartupStage.IMPORT, StartupStage.CONFIGURATION, StartupStage.BACKEND])

@@ -57,6 +57,19 @@ impl OutputWriterSession {
         }
     }
 
+    /// Persist a failed null fit before submitting any affected chromosome rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the phenotype's manifest cannot be updated.
+    pub fn record_null_model_failure(
+        &self,
+        model: g_plan::BinaryNullModel,
+        chromosome: &str,
+    ) -> Result<(), OutputError> {
+        manifest::record_null_model_failure(&self.config.run_directory, model, chromosome)
+    }
+
     pub(crate) fn finish(&self) -> Result<(), OutputError> {
         let finish_start_time = start_optional_timing(self.config.collect_stage_timings);
         self.flush_and_finalize(manifest::TerminalRunState::Completed {
@@ -144,10 +157,8 @@ impl OutputWriterSession {
             }
             pending_chunks.chunks.push(job);
             if pending_chunks.chunks.len() >= crate::CHUNKS_PER_PARQUET_FILE {
-                let chunks = std::mem::replace(
-                    &mut pending_chunks.chunks,
-                    Vec::with_capacity(crate::CHUNKS_PER_PARQUET_FILE),
-                );
+                let chunks =
+                    std::mem::replace(&mut pending_chunks.chunks, Vec::with_capacity(crate::CHUNKS_PER_PARQUET_FILE));
                 // Closing must wait until the writer pool registers this batch.
                 self.enqueue_write_batch(build_chunk_write_batch(chunks))?;
             }
@@ -386,8 +397,8 @@ mod tests {
         let empty = create_output_writer_sessions(Vec::new(), &output_plan(0)).expect("empty set needs no workers");
         assert!(empty.is_empty());
 
-        let zero_workers = validate_output_writer_settings(&output_plan(0), 1)
-            .expect_err("nonempty session set needs workers");
+        let zero_workers =
+            validate_output_writer_settings(&output_plan(0), 1).expect_err("nonempty session set needs workers");
         assert!(zero_workers.to_string().contains("Writer thread count must be at least 1"));
     }
 

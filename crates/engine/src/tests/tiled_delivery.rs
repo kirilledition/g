@@ -23,7 +23,7 @@ struct SharedGroup {
 
 struct SharedChromosome {
     group_identifier: usize,
-    prediction_marker: u32,
+    prediction_marker: u64,
 }
 
 struct SharedSource {
@@ -267,6 +267,7 @@ impl AssociationBackend for SharedBackend {
         Ok(PreparedChromosome {
             state: SharedChromosome { group_identifier: group.identifier, prediction_marker },
             null_logistic_converged: None,
+            null_firth_converged: None,
         })
     }
 
@@ -351,6 +352,7 @@ impl AssociationBackend for SharedBackend {
         statistics.observation_count =
             vec![i32::try_from(result.sample_count).expect("fixture sample count fits i32"); logical_variant_count];
         Ok(MaterializedAssociationBatch {
+            firth_candidate_count: 0,
             association: Regenie2StatisticBatch {
                 trait_count,
                 variant_count: logical_variant_count,
@@ -579,7 +581,7 @@ fn second_selection_failure_joins_pending_materialization_before_source_release(
     assert_eq!(event_count(&events, "release_source:"), 1, "{events:?}");
     let waiting = event_position(&events, "first_materialization_waiting");
     let rejected_selection = event_position(&events, "second_selection_with_pending_first");
-    let abort_release = event_position(&events, &format!("release_chromosome:0:{}", 1_f32.to_bits()));
+    let abort_release = event_position(&events, &format!("release_chromosome:0:{}", 1_f64.to_bits()));
     let finished = event_position(&events, "first_materialization_finished");
     let source_release = event_position(&events, "release_source:0");
     assert!(waiting < rejected_selection && rejected_selection < abort_release, "{events:?}");
@@ -793,8 +795,8 @@ fn asymmetric_resume_preserves_skipped_chromosome_state_and_reentry() {
     assert_eq!(event_count(&events, "transfer:"), 1, "{events:?}");
     assert_eq!(event_count(&events, "compute:"), 5, "{events:?}");
     assert!(events.contains(&"transfer:1:1".to_string()), "{events:?}");
-    let chromosome_one = 1_f32.to_bits();
-    let chromosome_two = 2_f32.to_bits();
+    let chromosome_one = 1_f64.to_bits();
+    let chromosome_two = 2_f64.to_bits();
     assert_eq!(
         event_count(&events, &format!("chromosome:0:{chromosome_one}")),
         1,

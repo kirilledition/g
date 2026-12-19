@@ -147,8 +147,12 @@ Numerical policy:
 - If allele-one mean dosage is greater than `1`, `g` may shift or flip the internal genotype representation to reduce cancellation. The public `BETA` is restored to `ALLELE1` orientation.
 - Quantitative tests calculate shifted genotype sums of squares directly from
   shifted dosages. Reconstructing them from rounded raw moments can lose rare
-  allele contributions in large cohorts. Unshifted variants can reuse native
-  sums of squares.
+  allele contributions in large cohorts. Unshifted variants also recompute
+  their norm from dosages whenever the native summary has lower precision
+  than the projection. When subtracting the projected sum of squares could
+  lose a unit of output precision, the kernel uses the squared norm of the
+  explicit residual in the same tile. Both paths apply the same validity
+  rules to the resulting variance.
 - A variant is invalid when residualized genotype variance is too close to zero under `[compute].linear_minimum_variance` and `[compute].linear_relative_variance_tolerance`.
 - A phenotype/chromosome state is invalid when the adjusted residual variance is not positive.
 
@@ -166,6 +170,23 @@ The null coefficients are estimated by iteratively reweighted least squares. The
 - `[compute].binary_null_coefficient_tolerance`
 - `[compute].null_logistic_nonconvergence_policy`
 
+The `null_logistic_nonconvergence_policy` setting applies to the logistic
+null model and, when enabled, the approximate Firth null model. Both fits
+are checked before candidate selection, even if no variant needs correction.
+
+- The default `fail` stops the run before writing any rows for the affected
+  chromosome and phenotype group.
+- With `warn`, a failed logistic fit invalidates every score for that phenotype
+  and chromosome. A failed Firth fit invalidates only selected corrections.
+  Failed rows have `CORRECTION_STATUS=failed` and NaN statistics. Valid score
+  rows and other phenotypes retain their usual results.
+
+For either policy, the affected phenotype's `run_manifest.json` records
+`null_model_failures` as a list of distinct `model` (`logistic` or `firth`)
+and `chromosome` pairs. The list survives interruption and resume, even if
+telemetry is disabled. Binary runs created before this check need a fresh
+output directory because the execution plan now includes this policy.
+
 Binary preparation centers and scales nuisance covariates in `float64`, then
 uses a QR basis with the intercept preserved. The conditioned design is shared
 by the null fit, score projection, and approximate-Firth correction. The null
@@ -173,8 +194,14 @@ solver absorbs the mean LOCO offset into the intercept, initializes from the
 observed case fraction, fits in `float64`, and safeguards Newton proposals with a finite
 likelihood check and step reduction. A small reduced step alone does not
 establish convergence; the full Newton correction must satisfy tolerance.
-The centered offset representation is retained for score and Firth preparation;
-the score kernel's final operands remain `float32`.
+For a converged intercept-only null with a constant LOCO offset, the fitted
+probability is the observed case fraction with the usual probability floors.
+Using it directly avoids a logit round trip. Varying offsets retain individual
+fitted probabilities.
+The centered offset representation is retained for score and Firth preparation.
+The score residuals, Bernoulli weights and score projection matrix retain
+the null fit's `float64` precision. The score kernel widens genotype tiles
+before multiplication and returns `float32` statistics.
 Variants with identical dosage in every selected sample are explicitly invalid
 for the score test. This includes fractional constant dosages; small projection
 roundoff cannot make them eligible for Firth correction.
@@ -320,7 +347,10 @@ Missing genotype dosages are represented as `NaN` during decode. Before the stat
 Native dosage moments remain in `float64` through accumulation, imputation,
 and summary-statistic calculation. Packed probability records retain exact
 integer moments until this conversion, including GPU-produced summaries.
-Only the final compute and output columns are converted to `float32`.
+When native dosage delivery feeds approximate Firth, high-frequency rows
+are oriented before conversion to `float32`. This preserves small dosages
+near the sparse carrier threshold, including imputed values. The allele-one
+mean still controls the effect direction and the reported frequency.
 
 | Field | Meaning |
 | --- | --- |
@@ -350,8 +380,8 @@ Multiple phenotypes are requested with repeated `--phenoCol` options.
 | `--pThresh` | Changes which score-test rows become Firth candidates. |
 | `--firth-se` | Changes reported `SE` for successful Firth rows only. |
 
-Association scores and persisted public statistics use fixed `float32`
-precision. Approximate-Firth follows the mixed inner-proposal and `float64`
+The QT projection and BT score reductions use `float64` arithmetic on
+bounded tiles. Persisted public statistics use `float32` precision. Approximate-Firth follows the mixed inner-proposal and `float64`
 validation policy above before corrected results are converted to public output
 precision.
 

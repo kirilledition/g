@@ -138,11 +138,24 @@ pub struct ChunkComputeStatistics {
     pub sparse_candidate_mask: Option<Vec<bool>>,
 }
 
+/// Representation requested for a host-decoded variant-major batch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VariantMajorFormat {
+    /// Standard alternate-allele dosages.
+    Dosage,
+    /// REGENIE-oriented dosages, with the original ALT mean retained for effect signs.
+    OrientedDosage,
+    /// Unmodified BGEN probability pairs.
+    Packed8,
+}
+
 /// Owned variant-major genotype values transferred into association compute.
 #[derive(Debug, PartialEq)]
 pub enum OwnedGenotypeBuffer {
-    /// Dosage values with shape `variants x samples`.
+    /// Alternate-allele dosage values with shape `variants x samples`.
     Dosage(Vec<f32>),
+    /// Dosages already flipped where the native ALT mean exceeds one.
+    OrientedDosage(Vec<f32>),
     /// BGEN probability pairs with shape `variants x samples x 2`.
     Packed8(PooledPacked8Buffer),
 }

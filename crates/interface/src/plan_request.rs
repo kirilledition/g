@@ -17,7 +17,6 @@ pub(crate) fn compile_run_plan(config: &RegenieConfigData) -> ConfigResult<plan:
         plan::RegenieTraitType::Binary => plan::AssociationMode::Regenie2Binary,
         plan::RegenieTraitType::Quantitative => plan::AssociationMode::Regenie2Linear,
     };
-    let phenotype_names = config.input.pheno_columns.clone();
     Ok(plan::RunPlan {
         association_mode,
         chunk_size: config.trait_config.bsize.get(),
@@ -26,7 +25,7 @@ pub(crate) fn compile_run_plan(config: &RegenieConfigData) -> ConfigResult<plan:
         correction: build_correction_plan(config),
         output: build_output_plan(config)?,
         telemetry: config.g_diagnostics.telemetry,
-        phenotype_runs: build_phenotype_run_plans(&phenotype_names)?,
+        phenotype_runs: build_phenotype_run_plans(&config.input.pheno_columns, association_mode)?,
     })
 }
 
@@ -132,16 +131,22 @@ fn default_output_run_root(output_prefix: &str) -> String {
 
 // Phenotype plans
 
-fn build_phenotype_run_plans(phenotype_names: &[String]) -> ConfigResult<Vec<plan::PhenotypeRunPlan>> {
+fn build_phenotype_run_plans(
+    phenotype_names: &[String],
+    association_mode: plan::AssociationMode,
+) -> ConfigResult<Vec<plan::PhenotypeRunPlan>> {
     phenotype_names
         .iter()
         .enumerate()
         .map(|(phenotype_index, phenotype_name)| {
             let output_index = u32::try_from(phenotype_index + 1)
                 .map_err(|_| ConfigError::new("Phenotype count exceeds native u32 capacity."))?;
+            // Append the mode after sanitizing and truncating. A phenotype ending
+            // in ".run" must not be treated as an explicit run path.
+            let prefix = plan::build_phenotype_output_directory_name(output_index, phenotype_name);
             Ok(plan::PhenotypeRunPlan {
                 phenotype_name: phenotype_name.clone(),
-                output_directory_name: plan::build_phenotype_output_directory_name(output_index, phenotype_name),
+                output_directory_name: format!("{prefix}.{}.run", association_mode.as_str()),
             })
         })
         .collect()

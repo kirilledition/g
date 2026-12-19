@@ -8,9 +8,10 @@ use pyo3::types::PyCapsule;
 use pyo3::types::{PyDict, PyModule};
 
 use crate::binding::cli::python_interruption_signal_name;
+use g_engine::FirthComponents;
 
 static NVCOMP_FFI_REGISTRATION: PyOnceLock<()> = PyOnceLock::new();
-static FIRTH_COMPONENTS_FFI_REGISTRATION: PyOnceLock<bool> = PyOnceLock::new();
+static FIRTH_COMPONENTS_FFI_REGISTRATION: PyOnceLock<FirthComponents> = PyOnceLock::new();
 const SUPPORTED_JAX_VERSION: &str = "0.11.0";
 const SUPPORTED_JAXLIB_VERSION: &str = "0.11.0";
 
@@ -84,20 +85,41 @@ fn register_nvcomp_ffi_target_once(_py: Python<'_>) -> PyResult<()> {
     Err(PyRuntimeError::new_err("GPU packed8 delivery through nvCOMP is supported only on Linux."))
 }
 
-pub(super) fn register_firth_components_ffi_target(py: Python<'_>) -> PyResult<bool> {
+pub(super) fn register_firth_components_ffi_target(py: Python<'_>) -> PyResult<FirthComponents> {
     FIRTH_COMPONENTS_FFI_REGISTRATION
         .get_or_try_init(py, || optional_ffi_registration_result(py, register_firth_components_ffi_target_once(py)))
         .copied()
 }
 
-fn optional_ffi_registration_result(py: Python<'_>, result: PyResult<bool>) -> PyResult<bool> {
-    result.or_else(|error| if python_interruption_signal_name(py, &error).is_some() { Err(error) } else { Ok(false) })
+fn optional_ffi_registration_result(py: Python<'_>, result: PyResult<FirthComponents>) -> PyResult<FirthComponents> {
+    result.or_else(|error| {
+        if python_interruption_signal_name(py, &error).is_some() {
+            Err(error)
+        } else {
+            Ok(FirthComponents::JaxFallback { reason: "ffi_registration_failed" })
+        }
+    })
 }
 
 #[cfg(target_os = "linux")]
-fn register_firth_components_ffi_target_once(py: Python<'_>) -> PyResult<bool> {
-    let Ok(capability) = g_compute_cuda::initialize_firth_components_runtime(0) else {
-        return Ok(false);
+fn register_firth_components_ffi_target_once(py: Python<'_>) -> PyResult<FirthComponents> {
+    use g_compute_cuda::FirthComponentsInitializationError as InitializationError;
+
+    let capability = match g_compute_cuda::initialize_firth_components_runtime(0) {
+        Ok(capability) => capability,
+        Err(error) => {
+            let reason = match error {
+                InitializationError::UnsupportedPlatform => "unsupported_platform",
+                InitializationError::CudaDriverUnavailable { .. } => "cuda_driver_unavailable",
+                InitializationError::RequiredSymbolUnavailable { .. } => "cuda_symbol_unavailable",
+                InitializationError::CudaDriverFailure { .. } => "cuda_driver_failure",
+                InitializationError::CudaDriverTooOld { .. } => "cuda_driver_too_old",
+                InitializationError::CudaDeviceUnavailable { .. } => "cuda_device_unavailable",
+                InitializationError::UnsupportedComputeCapability { .. } => "unsupported_compute_capability",
+                InitializationError::Internal { .. } => "cuda_initialization_failed",
+            };
+            return Ok(FirthComponents::JaxFallback { reason });
+        }
     };
     let handler = g_compute_cuda::firth_components_ffi_handler(&capability);
     // SAFETY: The linked typed-XLA FFI handler has process lifetime, and the
@@ -111,12 +133,12 @@ fn register_firth_components_ffi_target_once(py: Python<'_>) -> PyResult<bool> {
         (g_compute_cuda::FIRTH_COMPONENTS_FFI_TARGET, capsule),
         Some(&keyword_arguments),
     )?;
-    Ok(true)
+    Ok(FirthComponents::Cuda)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn register_firth_components_ffi_target_once(_py: Python<'_>) -> PyResult<bool> {
-    Ok(false)
+fn register_firth_components_ffi_target_once(_py: Python<'_>) -> PyResult<FirthComponents> {
+    Ok(FirthComponents::JaxFallback { reason: "unsupported_platform" })
 }
 
 #[cfg(test)]
@@ -126,8 +148,8 @@ mod tests {
     use pyo3::sync::PyOnceLock;
 
     use super::{
-        SUPPORTED_JAX_VERSION, SUPPORTED_JAXLIB_VERSION, contextual_backend_error, jax_runtime_version_error,
-        optional_ffi_registration_result,
+        FirthComponents, SUPPORTED_JAX_VERSION, SUPPORTED_JAXLIB_VERSION, contextual_backend_error,
+        jax_runtime_version_error, optional_ffi_registration_result,
     };
     use crate::binding::cli::NativeSigtermRequested;
 
@@ -156,14 +178,16 @@ mod tests {
                 .expect_err("optional setup must preserve interruption");
             assert!(error.is_instance_of::<PyKeyboardInterrupt>(py));
             assert!(registration.get(py).is_none());
-            assert!(
+            assert_eq!(
                 *registration
-                    .get_or_try_init(py, || optional_ffi_registration_result(py, Ok(true)))
-                    .expect("interrupted setup can be retried")
+                    .get_or_try_init(py, || optional_ffi_registration_result(py, Ok(FirthComponents::Cuda)))
+                    .expect("interrupted setup can be retried"),
+                FirthComponents::Cuda
             );
-            assert!(
-                !optional_ffi_registration_result(py, Err(PyRuntimeError::new_err("optional GPU support unavailable")))
-                    .expect("ordinary optional-support failures retain fallback")
+            assert_eq!(
+                optional_ffi_registration_result(py, Err(PyRuntimeError::new_err("optional GPU support unavailable")))
+                    .expect("ordinary optional-support failures retain fallback"),
+                FirthComponents::JaxFallback { reason: "ffi_registration_failed" }
             );
         });
     }

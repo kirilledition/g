@@ -22,18 +22,15 @@ from g.compute.regenie2_binary import null_logistic as regenie2_binary_null_logi
 from g.compute.regenie2_binary import score as regenie2_binary_score
 from g.compute.regenie2_binary import state as regenie2_binary_state
 
-# The oracle evaluates the null fit and score algebra in float64, while the
-# production path performs its null fit and sample reductions in float32.
-# These exclusive bounds are approximately twice the largest observed errors
-# (5.94e-6, 1.26e-6, 1.05e-5, and 2.74e-6 respectively), leaving architecture
-# headroom at the expected float32 forward-error scale without masking a change
-# in an individual statistic.
+# The oracle uses float64 throughout. Production retains float32 genotype
+# and output buffers, with float64 null fitting, projection and reductions.
+# Keep the original exclusive per-statistic error bounds.
 BINARY_BETA_ABSOLUTE_TOLERANCE = 1.2e-5
 BINARY_STANDARD_ERROR_ABSOLUTE_TOLERANCE = 2.6e-6
 BINARY_CHI_SQUARED_ABSOLUTE_TOLERANCE = 2.2e-5
 BINARY_LOG10_P_VALUE_ABSOLUTE_TOLERANCE = 5.6e-6
 
-# Packed delivery and explicit decoding feed the same float32 score kernel.
+# Packed delivery and explicit decoding share the same score reductions.
 # Separate bounds keep a regression in one statistic from borrowing the wider
 # chi-square allowance.
 BINARY_PACKED_BETA_ABSOLUTE_TOLERANCE = 6.0e-6
@@ -595,6 +592,105 @@ def test_packed8_score_uses_exact_minor_dosage_numerators(sample_count: int) -> 
         np.asarray(observed.correction_code[0]),
         np.full(2, types.BinaryCorrectionCode.SCORE_SUCCESS.value, dtype=np.uint8),
     )
+
+
+def test_oriented_binary_score_restores_candidate_and_non_candidate_directions() -> None:
+    """Use the reported allele mean only for sign restoration on pre-oriented rows."""
+    sample_count = 200
+    shared_state = regenie2_binary_state.build_multi_binary_state(
+        covariate_matrix=jnp.ones((sample_count, 1), dtype=jnp.float64),
+        phenotype_matrix=jnp.asarray((np.arange(sample_count) < 100)[None, :], dtype=jnp.float64),
+    )
+    chromosome_state = regenie2_binary_state.build_multi_binary_score_chromosome_state(
+        state=shared_state,
+        loco_offset_matrix=jnp.zeros((1, sample_count), dtype=jnp.float64),
+        kernel_config=build_binary_score_config(),
+    )
+    # Each variant has 100 minor dosages of 0.2, then mean-centred information
+    # 0.5. Of these, 70 and 51 occur in cases, giving scores 4 and 0.2.
+    dosages = np.zeros((4, sample_count), dtype=np.float32)
+    dosages[:2, 30:130] = 0.2
+    dosages[2:, 49:149] = 0.2
+    observed = regenie2_binary_score.compute_multi_binary_score_test_oriented_variant_major(
+        chromosome_state=chromosome_state,
+        genotype_matrix_by_variant=jnp.asarray(dosages),
+        firth_candidate_p_threshold=0.05,
+        minimum_variance=1.0e-8,
+        relative_variance_tolerance=1.0e-6,
+        native_genotype_mean=jnp.asarray([0.1, 1.9, 0.1, 1.9], dtype=jnp.float32),
+    )
+    tests.numerical.assert_absolute_difference_less_than(
+        observed.beta, [[8.0, -8.0, 0.4, -0.4]], BINARY_BETA_ABSOLUTE_TOLERANCE
+    )
+    tests.numerical.assert_absolute_difference_less_than(
+        observed.chi_squared, [[32.0, 32.0, 0.08, 0.08]], BINARY_CHI_SQUARED_ABSOLUTE_TOLERANCE
+    )
+    np.testing.assert_array_equal(
+        observed.correction_code,
+        [[types.BinaryCorrectionCode.FIRTH_SUCCESS.value] * 2 + [types.BinaryCorrectionCode.SCORE_SUCCESS.value] * 2],
+    )
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_binary_score_rejects_large_collinear_dosage_series(*, packed: bool) -> None:
+    """Reject all 256 dosages in the design span and retain an identifiable score."""
+    sample_count = 98_304
+    covariate = np.tile([-1.0, 1.0], sample_count // 2)
+    phenotype = np.tile([1.0, 1.0, 0.0, 0.0], sample_count // 4)
+    shared_state = regenie2_binary_state.build_multi_binary_state(
+        covariate_matrix=jnp.asarray(np.column_stack([np.ones(sample_count), covariate])),
+        phenotype_matrix=jnp.asarray(phenotype[None, :]),
+    )
+    chromosome_state = regenie2_binary_state.build_multi_binary_score_chromosome_state(
+        state=shared_state,
+        loco_offset_matrix=jnp.zeros((1, sample_count), dtype=jnp.float64),
+        kernel_config=build_binary_score_config(),
+    )
+    assert bool(chromosome_state.null_logistic_converged[0])
+
+    # Each row equals a multiple of (1 + covariate). The last row is twice
+    # the phenotype, giving score N/2, information N/4 and chi-square N.
+    numerators = np.arange(256, dtype=np.uint8)
+    means = np.append(numerators.astype(np.float64) / 510.0, 1.0)
+    if packed:
+        pairs = np.zeros((257, sample_count, 2), dtype=np.uint8)
+        pairs[:-1, ::2, 0] = 255
+        pairs[:-1, 1::2, 0] = 255 - numerators[:, None]
+        pairs[:-1, 1::2, 1] = numerators[:, None]
+        pairs[-1, :, 0] = 255 * (phenotype == 0.0)
+        observed = regenie2_binary_score.compute_multi_binary_score_test_packed8_donating_inputs(
+            chromosome_state=chromosome_state,
+            packed_probability_pairs_by_variant=jnp.asarray(pairs),
+            firth_candidate_p_threshold=None,
+            minimum_variance=1.0e-8,
+            relative_variance_tolerance=1.0e-6,
+            native_genotype_mean=jnp.asarray(means, dtype=jnp.float32),
+        )
+    else:
+        dosages = np.zeros((257, sample_count), dtype=np.float32)
+        dosages[:-1, 1::2] = numerators[:, None] / 255.0
+        dosages[-1] = 2.0 * phenotype
+        observed = regenie2_binary_score.compute_multi_binary_score_test_variant_major_donating_inputs(
+            chromosome_state=chromosome_state,
+            genotype_matrix_by_variant=jnp.asarray(dosages),
+            firth_candidate_p_threshold=None,
+            minimum_variance=1.0e-8,
+            relative_variance_tolerance=1.0e-6,
+            native_genotype_mean=jnp.asarray(means, dtype=jnp.float32),
+        )
+
+    expected = np.full((1, 257), types.BinaryCorrectionCode.SCORE_FAILED.value, dtype=np.uint8)
+    expected[0, -1] = types.BinaryCorrectionCode.SCORE_SUCCESS.value
+    np.testing.assert_array_equal(observed.correction_code, expected)
+    for values in (observed.beta, observed.standard_error, observed.chi_squared, observed.log10_p_value):
+        assert values.dtype == jnp.float32
+        assert bool(np.all(np.isnan(np.asarray(values)[:, :-1])))
+        assert bool(np.isfinite(np.asarray(values)[0, -1]))
+    tests.numerical.assert_absolute_difference_less_than(observed.beta[0, -1], 2.0, BINARY_BETA_ABSOLUTE_TOLERANCE)
+    tests.numerical.assert_absolute_difference_less_than(
+        observed.standard_error[0, -1], 2.0 / math.sqrt(sample_count), BINARY_STANDARD_ERROR_ABSOLUTE_TOLERANCE
+    )
+    tests.numerical.assert_absolute_difference_less_than(observed.chi_squared[0, -1], float(sample_count), 0.02)
 
 
 def test_binary_monomorphic_variant_is_score_failure() -> None:

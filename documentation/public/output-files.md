@@ -26,10 +26,17 @@ Each phenotype gets a deterministic directory:
   trait_0002_<phenotype>.regenie2_linear.run/
 ```
 
-Binary runs use `.regenie2_binary.run`. Unsafe characters in phenotype names are
-replaced with underscores and long names are truncated in directory slugs.
+Binary runs use `.regenie2_binary.run`. The engine replaces unsafe characters
+with underscores and truncates the phenotype slug to 80 characters before
+appending the model suffix. A phenotype called `x.run` therefore produces
+`trait_0001_x.run.regenie2_linear.run/` for QT and
+`trait_0001_x.run.regenie2_binary.run/` for BT when listed first. Older
+builds could omit the model suffix for slugs ending in `.run`. Start a fresh
+scan if an older output directory lacks this suffix.
 
-`[output].output_run_directory` overrides the default `<out>.g` run root.
+`[output].output_run_directory` overrides the default `<out>.g` run root,
+even with an explicit `--out` on the command line. The prefix is still
+required. Omit `output_run_directory` to choose the root using `--out`.
 
 Before creating output metadata, `g` resolves existing symlinks and rejects
 equal or nested physical output locations across phenotypes, including their
@@ -89,6 +96,12 @@ table = results.to_table()
 Part files are committed atomically. Each Parquet footer carries
 `g.output.chunk_commits` and `g.output.execution_plan_hash`. The latter must
 match the execution plan hash in the corresponding phenotype manifest.
+The manifest's `part_sha256` object maps each final filename to the SHA-256
+of the entire file, including the footer. The writer checks the staged file
+against the bytes it wrote before publishing it. Keep the hidden
+`.<filename>.sha256` receipts with the parts for recovery if a process exits
+between the rename and the manifest update. These checks detect accidental
+changes and do not authenticate the source of a dataset.
 Keep filenames unchanged and store backups outside `parts/`.
 In-progress part files use hidden temporary names, so the directory reader
 above excludes them. After every selected run passes resume compatibility,
@@ -180,6 +193,27 @@ Common files:
 
 Diagnostics paths are derived from the output run directory; the production
 frontend currently exposes only `[diagnostics].telemetry`.
+
+### Execution summary
+
+A completed invocation emits `association_execution_summary` in
+`events.jsonl`. With telemetry off, the same fields appear in an info-level
+diagnostic on stderr. This event describes the current invocation, including
+partial resumes, independently of the original run manifest.
+
+| Field | Meaning |
+| --- | --- |
+| `requested_device`, `jax_platform` | Requested CPU or GPU and the observed default platform (`cpu`, `cuda`, or `none` when no backend was initialized). |
+| `genotype_format`, `decoder` | Resolved `dosage` or `packed8` representation and actual decoder (`host`, `nvcomp`, `mixed` or `none`). GPU association can use host decoding. |
+| `decoder_fallback_reason` | GPU runs using host decoding report `dosage_required`, `non_zlib_compression` or `backend_host_only`. Otherwise null. |
+| `processed_chunk_count` | Completed group-by-chunk computations. A complete resume with zero new work reports zero. Exclude it from throughput measurements. |
+| `host_decode_count`, `nvcomp_decode_count`, `shared_source_decode_count` | Host decodes, direct device decodes and shared device decodes. A shared decode serves two group computations and counts once. |
+| `firth_components`, `firth_fallback_reason` | Selected implementation (`jax`, `cuda`, `not_applicable`) and a reason code for an unavailable CUDA runtime, incompatible device or failed optional FFI registration, otherwise null. |
+| `firth_candidate_count` | Candidate lanes computed across the group, including traits calculated before filtering out previously committed outputs during resume. |
+
+The selected implementation can have zero candidates. Use a CUDA trace to
+verify actual kernel launches and their duration. The summary adds no
+device-to-host synchronization.
 
 Successful CLI runs print each phenotype run directory and its `parts/`
 Parquet dataset directory.

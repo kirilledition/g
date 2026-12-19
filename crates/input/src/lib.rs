@@ -11,3 +11,9 @@ mod test_support;
 mod tests;
 
 pub use api::*;
+
+/// Keep the historical finite float32 range without rounding stored table inputs.
+#[allow(clippy::cast_possible_truncation)]
+fn fits_finite_float32(value: f64) -> bool {
+    (value as f32).is_finite()
+}

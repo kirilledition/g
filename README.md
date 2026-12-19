@@ -61,6 +61,21 @@ installs use its CUDA 12 extra for the project's NVIDIA V100/R535 deployment.
 For CPU and GPU prerequisites, cluster installs, and development setup, use
 [Installation](documentation/public/installation.md).
 
+## Try The Public Example
+
+On Linux x86-64 with the build prerequisites and `just`, run this from the
+checkout with a fresh output directory. The recipe downloads a checksum-pinned
+official REGENIE binary, prepares its public 500-sample, 500-variant example,
+and compares quantitative, binary score and approximate Firth results on CPU.
+
+```bash
+just paper-open results/open-cpu --threads 2 --skip-gpu
+cat results/open-cpu/matrix/report.md
+```
+
+See [Quickstart](documentation/public/quickstart.md#public-example) for what
+to check, how to repeat the comparison and how to include a GPU.
+
 ## First Step 2 Run
 
 ```bash
@@ -94,9 +109,10 @@ uv run g batch \
   --config chromosome_22.toml
 ```
 
-Batch mode validates shared process policy and output-root separation before
-starting work, executes configurations in argument order, and stops at the
-first failure. See [CLI](documentation/public/cli.md#batch-runs) and
+Batch mode checks every config, input path existence, shared process policy
+and output-root separation before the first scan. It checks file contents
+when each scan starts and stops at the first failure. See
+[CLI](documentation/public/cli.md#batch-runs) and
 [Configuration](documentation/public/configuration.md) for the complete
 contract.
 

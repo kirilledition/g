@@ -1,5 +1,7 @@
 //! Coarse native run orchestration above the prepared engine.
 
+mod execution_summary;
+
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -251,6 +253,8 @@ where
     } else {
         None
     };
+    let mut summary =
+        execution_summary::ExecutionSummary::new(device, resolved_gpu_genotype_format, backend.as_deref());
     let execution_start_time = Instant::now();
     let execution = prepared_run.execute_with_progress(backend, hooks, progress_reporter.as_ref())?;
     record_stage_duration(stage_timing_recorder, "native_run_execution", execution_start_time);
@@ -260,6 +264,8 @@ where
     }
 
     record_delivery_reports::<Backend::Error, Hooks::Error>(&execution.delivery_reports)?;
+    summary.record_completed_deliveries(&execution.delivery_reports);
+    summary.emit(telemetry_session, thread_name)?;
     complete_artifacts::<Backend::Error, Hooks::Error>(
         execution.completed_outputs,
         telemetry_session,
@@ -454,13 +460,14 @@ mod tests {
                 nonconverged_count: 1,
                 total_fit_count: 3,
             }],
+            ..AssociationDeliveryReport::default()
         }])
         .expect("bounded report counters are observed");
 
         assert!(matches!(
             record_delivery_reports::<TestBackendError, TestInterruption>(&[AssociationDeliveryReport {
                 processed_chunk_count: usize::MAX,
-                warnings: Vec::new(),
+                ..AssociationDeliveryReport::default()
             }]),
             Err(CoordinatedRunDetailError::ProcessedChunkCountOutOfRange)
         ));

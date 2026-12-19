@@ -91,6 +91,28 @@ pub(crate) fn extend_run_manifest_metadata(
     })
 }
 
+/// Retain failure history per phenotype even when the next attempt skips this chromosome.
+pub(crate) fn record_null_model_failure(
+    run_directory: &Path,
+    model: g_plan::BinaryNullModel,
+    chromosome: &str,
+) -> OutputResult<()> {
+    update_run_manifest(run_directory, |manifest| {
+        let fields = manifest
+            .as_object_mut()
+            .ok_or_else(|| OutputError::InvalidInput("Run manifest must contain a JSON object.".to_string()))?;
+        let failures =
+            fields.entry("null_model_failures").or_insert_with(|| Value::Array(Vec::new())).as_array_mut().ok_or_else(
+                || OutputError::InvalidInput("Run manifest null_model_failures must be an array.".to_string()),
+            )?;
+        let failure = serde_json::json!({"model": model, "chromosome": chromosome});
+        if !failures.contains(&failure) {
+            failures.push(failure);
+        }
+        Ok(())
+    })
+}
+
 fn validate_run_manifest_compatibility(manifest_json: &str, current_header: &Value) -> Result<(), OutputError> {
     let manifest = parse_run_manifest_text(manifest_json, None)?;
     validation::validate_manifest_compatibility_values(&manifest, current_header)
@@ -103,12 +125,15 @@ pub(crate) fn reconcile_output_run_resume(
     planned_chunk_stops_by_start: &BTreeMap<usize, usize>,
 ) -> Result<Vec<RunManifestChunkCommit>, OutputError> {
     validate_run_manifest_compatibility(manifest_json, current_header)?;
-    resume::repair_strict_manifest_chunk_commits(
+    let commits = resume::repair_strict_manifest_chunk_commits(
         parts_directory,
         manifest_json,
         planned_chunk_stops_by_start,
         execution_plan_hash(current_header)?,
-    )
+    )?;
+    let manifest = parse_run_manifest_text(manifest_json, None)?;
+    super::parts::verify_resume(parts_directory, &manifest, &commits)?;
+    Ok(commits)
 }
 
 pub(crate) fn execution_plan_hash(current_header: &Value) -> OutputResult<&str> {
@@ -152,6 +177,7 @@ pub(crate) fn initialize_output_run(
     manifest_object.insert("committed_chunks".to_string(), Value::Array(committed_chunks));
     manifest_object.insert("status".to_string(), Value::String("running".to_string()));
     manifest_object.remove("interrupted_signal");
+    super::parts::add_receipts(run_directory, &mut manifest)?;
     write_run_manifest_value(run_directory, &manifest)?;
     Ok(committed_chunk_identifiers)
 }

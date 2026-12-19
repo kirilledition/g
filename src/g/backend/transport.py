@@ -20,6 +20,7 @@ def device_genotype_batch_from_decoded(
         imputed_dosage_square_sum=decoded_batch.imputed_dosage_square_sum,
         sparse_candidate_mask=decoded_batch.sparse_candidate_mask,
         packed8=True,
+        native_oriented_dosage=False,
         raw_packed8_statistics=decoded_batch.raw_packed8_statistics,
     )
 
@@ -105,6 +106,7 @@ class BackendTransport:
             ),
             sparse_candidate_mask=(None if sparse_candidate_mask is None else jax.device_put(sparse_candidate_mask)),
             packed8=packed8,
+            native_oriented_dosage=False,
             raw_packed8_statistics=None,
         )
 

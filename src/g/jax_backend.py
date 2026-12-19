@@ -40,8 +40,8 @@ class LinearJaxBackend(transport.BackendTransport):
 
     def prepare_group(
         self,
-        phenotype_matrix: npt.NDArray[np.float32],
-        covariate_matrix: npt.NDArray[np.float32],
+        phenotype_matrix: npt.NDArray[np.float64],
+        covariate_matrix: npt.NDArray[np.float64],
         source_sample_count: int | None,
         selected_sample_count: int | None,
         selection_start: int | None,
@@ -67,7 +67,7 @@ class LinearJaxBackend(transport.BackendTransport):
     def prepare_chromosome(
         self,
         group_state: contracts.DeviceGroupState[regenie2_linear_state.Regenie2MultiLinearState],
-        prediction_matrix: npt.NDArray[np.float32],
+        prediction_matrix: npt.NDArray[np.float64],
     ) -> regenie2_linear_state.Regenie2MultiLinearChromosomeState:
         """Prepare reusable device state for one chromosome."""
         chromosome_state = self._linear_state.build_multi_linear_chromosome_state(
@@ -144,8 +144,8 @@ class BinaryJaxBackendBase(transport.BackendTransport):
 
     def prepare_group(
         self,
-        phenotype_matrix: npt.NDArray[np.float32],
-        covariate_matrix: npt.NDArray[np.float32],
+        phenotype_matrix: npt.NDArray[np.float64],
+        covariate_matrix: npt.NDArray[np.float64],
         source_sample_count: int | None,
         selected_sample_count: int | None,
         selection_start: int | None,
@@ -176,7 +176,7 @@ class BinaryScoreJaxBackend(BinaryJaxBackendBase):
     def prepare_chromosome(
         self,
         group_state: contracts.DeviceGroupState[regenie2_binary_state.Regenie2MultiBinaryState],
-        prediction_matrix: npt.NDArray[np.float32],
+        prediction_matrix: npt.NDArray[np.float64],
     ) -> regenie2_binary_state.Regenie2MultiBinaryScoreChromosomeState:
         """Prepare only the chromosome operands consumed by score kernels."""
         return self._binary_state.build_multi_binary_score_chromosome_state(
@@ -222,6 +222,24 @@ class BinaryFirthJaxBackend(BinaryJaxBackendBase):
 
     retain_compressed_imputed_dosage_square_sum = False
     collect_compressed_sparse_candidate_mask = True
+
+    def transfer_oriented_dosage(
+        self,
+        genotype_values: npt.NDArray[np.float32],
+        genotype_mean: npt.NDArray[np.float32],
+        imputed_dosage_square_sum: None,
+        sparse_candidate_mask: npt.NDArray[np.bool_],
+    ) -> contracts.DeviceGenotypeBatch:
+        """Transfer native Firth dosages while retaining ALT means for effect signs."""
+        return contracts.DeviceGenotypeBatch(
+            genotype_values=jax.device_put(genotype_values),
+            genotype_mean=jax.device_put(genotype_mean),
+            imputed_dosage_square_sum=imputed_dosage_square_sum,
+            sparse_candidate_mask=jax.device_put(sparse_candidate_mask),
+            packed8=False,
+            native_oriented_dosage=True,
+            raw_packed8_statistics=None,
+        )
 
     def __init__(
         self,
@@ -298,7 +316,7 @@ class BinaryFirthJaxBackend(BinaryJaxBackendBase):
     def prepare_chromosome(
         self,
         group_state: contracts.DeviceGroupState[regenie2_binary_state.Regenie2MultiBinaryState],
-        prediction_matrix: npt.NDArray[np.float32],
+        prediction_matrix: npt.NDArray[np.float64],
     ) -> regenie2_binary_state.Regenie2MultiBinaryFirthChromosomeState:
         """Prepare score operands and approximate-Firth null state."""
         return self._binary_state.build_multi_binary_firth_chromosome_state(
@@ -319,6 +337,15 @@ class BinaryFirthJaxBackend(BinaryJaxBackendBase):
             corrected_result = self._binary_api.compute_regenie2_multi_binary_chunk_from_chromosome_state_packed8(
                 chromosome_state=chromosome_state,
                 packed_probability_pairs_by_variant=batch.genotype_values,
+                correction_plan=self.correction_plan,
+                kernel_config=self.binary_config,
+                sparse_candidate_mask=batch.sparse_candidate_mask,
+                native_genotype_mean=batch.genotype_mean,
+            )
+        elif batch.native_oriented_dosage:
+            corrected_result = self._binary_api.compute_native_oriented_binary_firth_chunk(
+                chromosome_state=chromosome_state,
+                genotype_matrix_by_variant=batch.genotype_values,
                 correction_plan=self.correction_plan,
                 kernel_config=self.binary_config,
                 sparse_candidate_mask=batch.sparse_candidate_mask,

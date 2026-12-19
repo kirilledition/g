@@ -99,15 +99,17 @@ fn cli_help_version_and_errors_use_current_dispatch_contract() {
     assert_eq!(help_code, 0);
     assert!(help_stdout.contains("regenie"));
     assert!(help_stdout.contains("batch"));
+    assert!(help_stdout.contains("--version"));
     assert!(help_stderr.is_empty());
     let (regenie_help_code, regenie_help, _) = exit_dispatch(&["regenie", "--help"]);
     assert_eq!(regenie_help_code, 0);
     assert!(regenie_help.contains("--phenoCol"));
 
     let (version_code, version_stdout, version_stderr) = exit_dispatch(&["--version"]);
-    assert_eq!(version_code, 2);
-    assert!(version_stdout.is_empty());
-    assert_eq!(version_stderr, "No such command: --version\n");
+    assert_eq!(version_code, 0);
+    assert_eq!(version_stdout, format!("g {}\n", env!("CARGO_PKG_VERSION")));
+    assert!(version_stderr.is_empty());
+    assert_ne!(exit_dispatch(&["--version", "regenie"]).0, 0);
     let (unknown_code, unknown_stdout, unknown_stderr) = exit_dispatch(&["unknown"]);
     assert_eq!(unknown_code, 2);
     assert!(unknown_stdout.is_empty());
@@ -296,6 +298,27 @@ fn covariate_selection_is_validated_after_merging_toml_and_cli() {
 }
 
 #[test]
+fn data_columns_must_be_distinct_and_exclude_sample_identifiers() {
+    let fixture = CliFixture::new("data-columns");
+    let covariate_path = fixture.directory.write("covariates.tsv", "FID\tIID\tage\n");
+    for (phenotype, covariate, message) in [
+        ("FID", "sex", "Sample identifier 'FID' cannot be selected as a phenotype"),
+        ("trait-a", "IID", "Sample identifier 'IID' cannot be selected as a covariate"),
+        ("trait-a", "age", "Duplicate covariate names are not allowed"),
+    ] {
+        let mut arguments = fixture.valid_cli_arguments(&[phenotype], "output");
+        arguments.extend(
+            ["--covarFile", path_text(&covariate_path), "--covarCol", "age", "--covarCol", covariate]
+                .map(str::to_string),
+        );
+        match dispatch_cli(&arguments) {
+            CliDispatch::Exit { exit_code: 1, stderr, .. } => assert!(stderr.contains(message), "{stderr}"),
+            dispatch => panic!("expected invalid column selection, observed {dispatch:?}"),
+        }
+    }
+}
+
+#[test]
 fn explicit_threshold_requires_firth_after_config_precedence() {
     let fixture = CliFixture::new("binary-threshold");
     let mut arguments = fixture.valid_cli_arguments(&["trait-a"], "output");
@@ -382,8 +405,11 @@ fn run_plan_and_batch_dispatch_preserve_geometry_and_disjoint_outputs() {
     assert_eq!(compiled_run.run_plan.output.writer_thread_count, 4);
     assert_eq!(compiled_run.run_plan.compute.kernels.firth.batch_size, 512);
     assert_eq!(compiled_run.run_plan.compute.kernels.firth.candidate_capacity, 1024);
-    assert_eq!(compiled_run.run_plan.phenotype_runs[0].output_directory_name, "trait_0001_alpha");
-    assert_eq!(compiled_run.run_plan.phenotype_runs[1].output_directory_name, "trait_0002_Beta_gamma");
+    assert_eq!(compiled_run.run_plan.phenotype_runs[0].output_directory_name, "trait_0001_alpha.regenie2_linear.run");
+    assert_eq!(
+        compiled_run.run_plan.phenotype_runs[1].output_directory_name,
+        "trait_0002_Beta_gamma.regenie2_linear.run"
+    );
 
     let first_config =
         fixture.write_config("first.toml", &["alpha"], &fixture.directory.path().join("batch-first"), "");
@@ -419,6 +445,23 @@ fn run_plan_and_batch_dispatch_preserve_geometry_and_disjoint_outputs() {
             assert!(stderr.contains("equal or nested output run roots"));
         }
         dispatch => panic!("expected nested-output error, observed {dispatch:?}"),
+    }
+}
+
+#[test]
+fn phenotype_slugs_ending_in_run_keep_distinct_model_suffixes_after_truncation() {
+    let fixture = CliFixture::new("model-suffix");
+    let truncated = format!("{}.run", "a".repeat(76));
+    let long_name = format!("{truncated}_discarded");
+    for (flag, mode) in [("--qt", "regenie2_linear"), ("--bt", "regenie2_binary")] {
+        let mut arguments = fixture.valid_cli_arguments(&["x.run", &long_name], "shared");
+        arguments.retain(|argument| argument != "--qt");
+        arguments.push(flag.to_string());
+        let plan = one_compiled_run(&arguments).run_plan;
+        assert_eq!(plan.output.output_run_root, path_text(&fixture.directory.path().join("shared.g")));
+        assert_eq!(plan.phenotype_runs[0].output_directory_name, format!("trait_0001_x.run.{mode}.run"));
+        assert_eq!(plan.phenotype_runs[1].output_directory_name, format!("trait_0002_{truncated}.{mode}.run"));
+        assert_eq!(plan.phenotype_runs[1].phenotype_name, long_name);
     }
 }
 

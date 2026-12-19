@@ -9,19 +9,26 @@ use super::matrix::{
     selected_sample_count_to_i32, unphased_eight_bit_dosage,
 };
 use super::probability::{
-    PackedProbabilityReader, ParsedLayoutTwoProbabilityBlock, layout_two_probability_byte_count,
-    parse_layout_two_probability_block, read_exact_bytes, read_probability_block, validate_diploid_sample_flags,
-    validate_stored_probability_pair,
+    MISSING_SAMPLE_FLAG_MASK, PackedProbabilityReader, ParsedLayoutTwoProbabilityBlock,
+    layout_two_probability_byte_count, parse_layout_two_probability_block, read_exact_bytes, read_probability_block,
+    validate_diploid_sample_flags, validate_stored_probability_pair, validate_unphased_eight_bit_pairs,
 };
 use super::{VariantDecodeFailure, VariantMajorTileDecodeRequest};
-use crate::common::DosageSummary;
+use crate::common::{DosageSummary, EIGHT_BIT_PROBABILITY_SCALE_RECIPROCAL};
 use crate::preprocess;
+
+#[derive(Clone, Copy)]
+struct DosageDecodePolicy {
+    collect_sparse_candidate_counts: bool,
+    orient_dosages: bool,
+}
 
 pub(in crate::bgen) fn decode_variant_major_dosage_tile(
     request: VariantMajorTileDecodeRequest<'_>,
     output_values: &mut [MaybeUninit<f32>],
     tile_stats: &mut VariantMajorTileStatsMut<'_>,
     thread_scratch: &mut ThreadScratch,
+    orient_dosages: bool,
 ) -> Result<(), VariantDecodeFailure> {
     let VariantMajorTileDecodeRequest {
         mmap,
@@ -51,7 +58,10 @@ pub(in crate::bgen) fn decode_variant_major_dosage_tile(
     if selected_sample_count == 0 {
         return Ok(());
     }
-    let collect_sparse_candidate_counts = tile_stats.sparse_candidate_counts.is_some();
+    let policy = DosageDecodePolicy {
+        collect_sparse_candidate_counts: tile_stats.sparse_candidate_counts.is_some(),
+        orient_dosages,
+    };
     for ((tile_variant_index, variant_record), output_row) in
         variant_records.iter().enumerate().zip(output_values.chunks_exact_mut(selected_sample_count))
     {
@@ -62,7 +72,7 @@ pub(in crate::bgen) fn decode_variant_major_dosage_tile(
             sample_selection,
             variant_record,
             output_row,
-            collect_sparse_candidate_counts,
+            policy,
             thread_scratch,
         )
         .map_err(|source| VariantDecodeFailure {
@@ -100,7 +110,7 @@ fn decode_variant_dosages_into_variant_major_row(
     sample_selection: &SampleSelection,
     variant_record: &VariantRecord,
     output_row: &mut [MaybeUninit<f32>],
-    collect_sparse_candidate_counts: bool,
+    policy: DosageDecodePolicy,
     thread_scratch: &mut ThreadScratch,
 ) -> Result<DosageSummary, BgenError> {
     let probability_block = read_probability_block(mmap, compression_type, variant_record, thread_scratch)?;
@@ -124,22 +134,79 @@ fn decode_variant_dosages_into_variant_major_row(
         )));
     }
 
-    if phased_flag == 0 && probability_bit_count == 8 {
-        return decode_unphased_eight_bit_dosages_into_variant_major_row(
+    let summary = if phased_flag == 0 && probability_bit_count == 8 {
+        decode_unphased_eight_bit_dosages_into_variant_major_row(
             parsed_probability_block.sample_ploidy_and_missingness,
             parsed_probability_block.probability_bytes,
             sample_selection,
             output_row,
-            collect_sparse_candidate_counts,
-        );
-    }
+            policy.collect_sparse_candidate_counts,
+        )?
+    } else {
+        decode_generic_dosages_into_variant_major_row(
+            &parsed_probability_block,
+            sample_selection,
+            output_row,
+            policy.collect_sparse_candidate_counts,
+        )?
+    };
 
-    decode_generic_dosages_into_variant_major_row(
-        &parsed_probability_block,
-        sample_selection,
-        output_row,
-        collect_sparse_candidate_counts,
-    )
+    // Match the f32 ALT mean supplied to JAX, including rounding ties at one.
+    #[allow(clippy::cast_possible_truncation)]
+    let native_mean = (summary.dosage_sum / f64::from(summary.observation_count.max(1))) as f32;
+    if policy.orient_dosages && native_mean > 1.0 {
+        write_reference_dosages(&parsed_probability_block, sample_selection, output_row, summary.observation_count)?;
+    }
+    Ok(summary)
+}
+
+// Reuse the validated, decompressed probabilities only for flipped rows.
+// Subtracting rounded ALT dosages (or the rounded ALT imputation mean) from
+// two can move a rare dosage across the Firth carrier threshold.
+fn write_reference_dosages(
+    block: &ParsedLayoutTwoProbabilityBlock<'_>,
+    sample_selection: &SampleSelection,
+    output_row: &mut [MaybeUninit<f32>],
+    observation_count: i32,
+) -> Result<(), BgenError> {
+    let bit_count = block.probability_bit_count;
+    let denominator = f64::from(u32::MAX >> (32 - bit_count));
+    let unphased_eight_bit = block.phased_flag == 0 && bit_count == 8;
+    let mut reader = PackedProbabilityReader::new(block.probability_bytes);
+    let mut raw_sum = 0_u64;
+    let mut has_missing = false;
+    for (file_index, &flags) in block.sample_ploidy_and_missingness.iter().enumerate() {
+        let raw_reference = if unphased_eight_bit {
+            let pair = &block.probability_bytes[2 * file_index..];
+            2 * u64::from(pair[0]) + u64::from(pair[1])
+        } else {
+            let first = reader.read_probability(bit_count)?;
+            let second = reader.read_probability(bit_count)?;
+            u64::from(2 - block.phased_flag) * u64::from(first) + u64::from(second)
+        };
+        let Some(selected_index) = sample_selection.selected_index(file_index) else {
+            continue;
+        };
+        if flags & MISSING_SAMPLE_FLAG_MASK != 0 {
+            output_row[selected_index].write(f32::NAN);
+            has_missing = true;
+            continue;
+        }
+        // The same numerator bounds and scaling as the ALT decoders apply.
+        // In particular, the 8-bit path multiplies by the rounded reciprocal.
+        #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+        let dosage = if unphased_eight_bit {
+            raw_reference as f32 * EIGHT_BIT_PROBABILITY_SCALE_RECIPROCAL
+        } else {
+            (raw_reference as f64 / denominator) as f32
+        };
+        output_row[selected_index].write(dosage);
+        raw_sum += raw_reference;
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let dosage_sum = raw_sum as f64 / denominator;
+    impute_variant_major_row_if_needed(output_row, dosage_sum, observation_count, has_missing);
+    Ok(())
 }
 
 fn decode_generic_dosages_into_variant_major_row(
@@ -334,6 +401,12 @@ fn decode_all_present_unphased_eight_bit_subset(
         })?;
         let selected_probability_bytes =
             read_exact_bytes(packed_probability_bytes, probability_offset, selected_probability_byte_count)?;
+        // The selected slice is validated by the fused SIMD decoder. Check
+        // the excluded prefix and suffix too, independent of sample filtering.
+        validate_unphased_eight_bit_pairs(&packed_probability_bytes[..probability_offset])?;
+        validate_unphased_eight_bit_pairs(
+            &packed_probability_bytes[probability_offset + selected_probability_byte_count..],
+        )?;
         return simd::decode_unphased_eight_bit_identity_simd_or_scalar(
             selected_probability_bytes,
             output_row,
@@ -347,20 +420,15 @@ fn decode_all_present_unphased_eight_bit_subset(
     let selected_file_indices = sample_selection
         .indexed_file_indices()
         .expect("non-identity, non-contiguous sample selections store explicit file indices");
+    // A single sequential validation covers arbitrary gaps and avoids
+    // rechecking selected pairs during the indexed gather.
+    validate_unphased_eight_bit_pairs(packed_probability_bytes)?;
     let mut integer_summary = simd::EightBitRawIntegerSummary::new(collect_sparse_candidate_counts);
     for (selected_index, file_sample_index) in selected_file_indices.iter().copied().enumerate() {
         let probability_offset = file_sample_index.checked_mul(2).ok_or_else(|| {
             BgenError::InvalidFormat("Integer overflow while indexing 8-bit BGEN probabilities.".to_string())
         })?;
         let probability_pair = read_eight_bit_probability_pair(packed_probability_bytes, probability_offset)?;
-        validate_stored_probability_pair(
-            u32::from(probability_pair[0]),
-            u32::from(probability_pair[1]),
-            u64::from(u8::MAX),
-            0,
-            false,
-            file_sample_index,
-        )?;
         let dosage_value = unphased_eight_bit_dosage(probability_pair);
         output_row[selected_index].write(dosage_value);
         integer_summary.record_probability_pair(probability_pair);

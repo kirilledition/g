@@ -10,9 +10,15 @@ stability.
 
 ## Contract
 
-1. Phenotypes, covariates, LOCO predictions, dosages, and genotype summary
-   buffers are stored as `f32` on the Rust host.
-2. JAX score-test arithmetic and public result statistics use `float32`.
+1. Phenotypes, covariates and LOCO predictions reach the JAX boundary as
+   `f64`. Host dosage and genotype summary buffers remain `f32`. For native
+   dosage delivery to Firth, orient high-frequency rows before rounding.
+   The original allele-one mean still determines the reported direction.
+2. QT projection and BT score reductions use bounded tiles in `float64`.
+   BT retains the score projection, residuals and Bernoulli weights in
+   `float64`. Rounding the projection before a precise dot product can
+   dominate a nearly collinear genotype's remaining variance.
+   Persisted association statistics use `float32`.
 3. Null Firth, approximate-Firth outer components, convergence checks,
    likelihood, information, corrected statistics, and fallback Newton-Raphson
    use JAX `float64`.
@@ -25,6 +31,20 @@ stability.
    user option.
 7. Epsilon is derived from the active array dtype with `jnp.finfo(dtype).eps`.
    A float64 epsilon must never be cast down and used as a float32 tolerance.
+
+## Quantitative projection
+
+QT uses bounded variant tiles for both packed and decoded input. Recompute a
+norm from the delivered dosages if its supplied summary has lower precision
+than the projection. The ordinary path subtracts the squared projection norm
+from the genotype sum of squares. For an identifiable row, compare an error
+scale of `N × eps64 × genotype_sum_squares` with
+`eps32 × residual_sum_squares`. When the former is larger, evaluate the same
+quantity directly by projecting the genotype onto the covariate basis,
+subtracting that projection from the genotype and summing the squared
+residuals. A tile without such rows skips this second projection. This
+selection governs numerical evaluation only. The configured absolute and
+relative variance checks are identical on both paths.
 
 ## Configuration Values
 

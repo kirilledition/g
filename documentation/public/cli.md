@@ -9,9 +9,14 @@ and compatibility rules, then use live command help for the exact option list in
 the checked-out commit:
 
 ```bash
+uv run g --version
 uv run g --help
 uv run g regenie --help
 ```
+
+`g --version` prints the version compiled into the native extension and exits
+without importing JAX or reading a Git checkout. For reproducible scans, also
+record the wheel digest or exact source revision.
 
 This experimental Rust CLI/config branch does not expose the previous
 `g config init`, `g config validate`, or `g config explain` helper commands.
@@ -22,6 +27,7 @@ and merge behavior, see [Configuration](configuration.md).
 ## Command Grammar
 
 ```text
+g --version
 g [OPTIONS] COMMAND [ARGS]...
 g regenie [--config PATH] [supported REGENIE-style options]
 g batch --config PATH [--config PATH ...]
@@ -50,12 +56,12 @@ paths. Batch mode does not accept per-run CLI overrides. Before starting the
 first scan, `g` constructs every frontend config, rejects equal or nested output
 run roots including aliases through existing symlink ancestors and paths with
 `..` after a symlink, and verifies that process-global logging, native thread,
-device, and JAX cache policies are
-compatible. Missing output-directory suffixes are allowed; dangling symlinks
-and paths that traverse a regular file fail validation. Input files, sample
-and prediction compatibility, existing output
-state, and resume manifests are checked by each entry's engine preflight when
-that entry starts.
+device, and JAX cache policies are compatible. Missing output-directory
+suffixes are allowed. Dangling symlinks and paths that traverse a regular
+file fail validation. The frontend also checks every configured input path
+for existence before any scan runs. Each entry's engine preflight checks
+file contents, sample and prediction compatibility, existing output state
+and resume manifests when that entry starts.
 
 Runs execute in argument order. The batch stops on the first runtime failure or
 interruption; outputs completed by earlier entries remain valid, and later

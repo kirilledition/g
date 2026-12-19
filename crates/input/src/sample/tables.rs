@@ -35,7 +35,7 @@ struct StreamingTabularReader<R: Read> {
 }
 
 pub(super) struct MultiPhenotypeTable {
-    pub(super) phenotype_values: Vec<f32>,
+    pub(super) phenotype_values: Vec<f64>,
     pub(super) phenotype_masks: Vec<bool>,
     pub(super) phenotype_count: usize,
     pub(super) sample_count: usize,
@@ -43,7 +43,7 @@ pub(super) struct MultiPhenotypeTable {
 
 pub(super) struct CovariateTable {
     pub(super) selected_covariate_names: Vec<String>,
-    pub(super) covariate_values: Vec<f32>,
+    pub(super) covariate_values: Vec<f64>,
     pub(super) covariate_mask: Vec<bool>,
     pub(super) selected_covariate_count: usize,
 }
@@ -431,7 +431,7 @@ fn read_covariate_table(
             let covariate_value = selection.record_value(record, selection.data_value_indices[covariate_index]);
             if is_tabular_null_value(covariate_value) {
                 row_has_missing_covariates = true;
-                break;
+                continue;
             }
             let value_index = sample_array_index * selected_covariate_count + covariate_index;
             covariate_values[value_index] = parse_covariate_value(covariate_value, covariate_name)?;
@@ -456,7 +456,7 @@ fn parse_phenotype_value(
     phenotype_value: &str,
     phenotype_name: &str,
     is_binary_trait: bool,
-) -> SampleAlignmentResult<f32> {
+) -> SampleAlignmentResult<f64> {
     let parse_error = |error: std::num::ParseFloatError| {
         format!("Failed to parse phenotype column '{phenotype_name}' value '{phenotype_value}': {error}.")
     };
@@ -464,12 +464,10 @@ fn parse_phenotype_value(
         phenotype_name: phenotype_name.to_string(),
         value: phenotype_value.to_string(),
     };
-    if !is_binary_trait {
-        let parsed_value = phenotype_value.parse::<f32>().map_err(parse_error)?;
-        return parsed_value.is_finite().then_some(parsed_value).ok_or_else(nonfinite_error);
-    }
-
     let parsed_value = phenotype_value.parse::<f64>().map_err(parse_error)?;
+    if !is_binary_trait {
+        return crate::fits_finite_float32(parsed_value).then_some(parsed_value).ok_or_else(nonfinite_error);
+    }
     if !parsed_value.is_finite() {
         return Err(nonfinite_error());
     }
@@ -487,11 +485,11 @@ fn parse_phenotype_value(
     Err(format!("Binary phenotype must contain only values 1 and 2, found value {phenotype_value}.").into())
 }
 
-fn parse_covariate_value(covariate_value: &str, covariate_name: &str) -> SampleAlignmentResult<f32> {
+fn parse_covariate_value(covariate_value: &str, covariate_name: &str) -> SampleAlignmentResult<f64> {
     let parsed_value = covariate_value
-        .parse::<f32>()
+        .parse::<f64>()
         .map_err(|error| format!("Failed to parse covariate value '{covariate_value}': {error}."))?;
-    if !parsed_value.is_finite() {
+    if !crate::fits_finite_float32(parsed_value) {
         return Err(InputError::NonFiniteCovariateValue {
             covariate_name: covariate_name.to_string(),
             value: covariate_value.to_string(),
@@ -525,14 +523,14 @@ mod tests {
         }
         for (encoded_value, expected) in [("1", 0.0), ("2", 1.0), ("+01.00", 0.0), ("20e-1", 1.0), (".1E1", 0.0)] {
             let result = parse_phenotype_value(encoded_value, "trait-a", true).expect("exact binary label");
-            assert!((result - expected).abs() < f32::EPSILON);
+            assert!((result - expected).abs() < f64::EPSILON);
         }
         assert!(parse_phenotype_value("1.00000001", "trait-a", false).is_ok());
     }
 
     #[test]
     fn quantitative_phenotypes_and_covariates_reject_nonfinite_values() {
-        for nonfinite_value in ["inf", "-inf", "Infinity", "NAN"] {
+        for nonfinite_value in ["inf", "-inf", "Infinity", "NAN", "1e100", "-1e100"] {
             assert!(matches!(
                 parse_phenotype_value(nonfinite_value, "trait-a", false),
                 Err(InputError::NonFinitePhenotypeValue { .. })

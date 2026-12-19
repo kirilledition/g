@@ -76,7 +76,8 @@ Examples:
 - null logistic nonconvergence policy;
 - Firth iteration, tolerance, and line-search limits.
 
-Score arithmetic uses `float32`. Approximate-Firth outer components, reductions,
+QT projection and BT score reductions use `float64` tiles. The result columns
+use `float32`. Approximate-Firth outer components, reductions,
 solver state, convergence, likelihood, corrected statistics, and Newton
 fallback use `float64`; only the inner pseudo-logistic elementwise proposal
 uses `float32` before widening its products for `float64` reductions. JAX x64

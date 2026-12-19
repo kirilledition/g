@@ -40,6 +40,11 @@ fn dispatch_cli_result(args: &[String]) -> ConfigResult<CliDispatch> {
     }
     match args[0].as_str() {
         "--help" | "-h" => Ok(CliDispatch::Exit { exit_code: 0, stdout: root_help("g"), stderr: String::new() }),
+        "--version" if args.len() == 1 => Ok(CliDispatch::Exit {
+            exit_code: 0,
+            stdout: concat!("g ", env!("CARGO_PKG_VERSION"), "\n").to_owned(),
+            stderr: String::new(),
+        }),
         "regenie" => dispatch_regenie_command(&args[1..], "g regenie"),
         "batch" => dispatch_batch_command(&args[1..], "g batch"),
         command_name => Ok(CliDispatch::Exit {
@@ -163,7 +168,7 @@ fn resolve_output_root(path: &Path) -> ConfigResult<PathBuf> {
 
 fn root_help(program_name: &str) -> String {
     format!(
-        "Blazing fast REGENIE step 2 GWAS engine.\n\nUsage: {program_name} <COMMAND> [OPTIONS]\n\nCommands:\n  regenie  Run a REGENIE-compatible step 2 association scan.\n  batch    Run complete configurations sequentially in one process.\n\nOptions:\n  -h, --help  Print help\n"
+        "REGENIE step 2 GWAS engine.\n\nUsage: {program_name} <COMMAND> [OPTIONS]\n\nCommands:\n  regenie  Run a REGENIE-compatible step 2 association scan.\n  batch    Run complete configurations sequentially in one process.\n\nOptions:\n  -h, --help  Print help\n      --version  Print version\n"
     )
 }
 

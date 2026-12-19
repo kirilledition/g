@@ -91,7 +91,7 @@ chunks. The pre-release Parquet output schema is version `0`; `INFO` is nullable
 when its expected-variance denominator is undefined.
 
 Each compute group records a required fingerprint of its trait-major aligned
-phenotype matrix, including phenotype names, shape, and float32 values. Resume
+phenotype matrix, including phenotype names, shape, and float64 values. Resume
 therefore rejects phenotype-value changes even if a source path changes between
 input loading and manifest preparation.
 

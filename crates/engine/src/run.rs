@@ -260,6 +260,8 @@ impl PreparedRun {
         Hooks: RunHooks<BackendError = Backend::Error>,
     {
         let PreparedRun { run_plan, resolved_gpu_genotype_format, genotype_input, groups, output_manager, .. } = self;
+        let use_firth = run_plan.association_mode == g_plan::AssociationMode::Regenie2Binary
+            && run_plan.correction.method == g_plan::BinaryFallbackMethod::FirthApproximate;
         let statistics_policy = match run_plan.association_mode {
             g_plan::AssociationMode::Regenie2Linear => g_genotype::ChunkStatisticsPolicy {
                 retain_imputed_dosage_square_sum: true,
@@ -267,8 +269,7 @@ impl PreparedRun {
             },
             g_plan::AssociationMode::Regenie2Binary => g_genotype::ChunkStatisticsPolicy {
                 retain_imputed_dosage_square_sum: false,
-                collect_sparse_candidate_mask: run_plan.correction.method
-                    == g_plan::BinaryFallbackMethod::FirthApproximate,
+                collect_sparse_candidate_mask: use_firth,
             },
         };
         let delivery_result: Result<Vec<AssociationDeliveryReport>, DeliveryError<Backend::Error, Hooks::Error>> =
@@ -307,6 +308,7 @@ impl PreparedRun {
                                 .nonconvergence_policy,
                             progress,
                             gpu_genotype_format: resolved_gpu_genotype_format,
+                            orient_firth_dosages: use_firth,
                             statistics_policy,
                         },
                     };

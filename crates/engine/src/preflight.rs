@@ -37,10 +37,10 @@ pub(crate) enum PreflightError {
 pub(crate) fn validate_multi_trait_preflight_values(
     phenotype_trait_count: usize,
     phenotype_sample_count: usize,
-    phenotype_values: &[f32],
+    phenotype_values: &[f64],
     covariate_sample_count: usize,
     covariate_count: usize,
-    covariate_values: &[f32],
+    covariate_values: &[f64],
     is_binary_trait: bool,
 ) -> Result<(), PreflightError> {
     if phenotype_trait_count == 0 {
@@ -111,20 +111,20 @@ pub(crate) fn validate_jax_index_capacity(
     Ok(())
 }
 
-fn validate_finite_values(label: &str, values: &[f32]) -> Result<(), PreflightError> {
-    if values.iter().copied().all(f32::is_finite) {
+fn validate_finite_values(label: &str, values: &[f64]) -> Result<(), PreflightError> {
+    if values.iter().copied().all(f64::is_finite) {
         return Ok(());
     }
     Err(PreflightError::NonFiniteArray { label: label.to_string() })
 }
 
-fn validate_binary_phenotype(values: &[f32]) -> Result<(), PreflightError> {
+fn validate_binary_phenotype(values: &[f64]) -> Result<(), PreflightError> {
     let mut case_count = 0_usize;
     let mut control_count = 0_usize;
     for value in values {
         if matches!(value.classify(), std::num::FpCategory::Zero) {
             control_count += 1;
-        } else if value.to_bits() == 1.0_f32.to_bits() {
+        } else if value.to_bits() == 1.0_f64.to_bits() {
             case_count += 1;
         } else {
             return Err(PreflightError::BinaryPhenotypeCoding);
@@ -136,13 +136,13 @@ fn validate_binary_phenotype(values: &[f32]) -> Result<(), PreflightError> {
     Ok(())
 }
 
-fn validate_covariate_matrix_rank(row_count: usize, column_count: usize, values: &[f32]) -> Result<(), PreflightError> {
+fn validate_covariate_matrix_rank(row_count: usize, column_count: usize, values: &[f64]) -> Result<(), PreflightError> {
     if column_count == 0 {
         return Ok(());
     }
     i32::try_from(row_count.max(column_count))
         .map_err(|_| PreflightError::JaxIndexCapacityExceeded { label: "covariate matrix dimension" })?;
-    let mut rank_matrix = DMatrix::from_row_iterator(row_count, column_count, values.iter().copied().map(f64::from));
+    let mut rank_matrix = DMatrix::from_row_iterator(row_count, column_count, values.iter().copied());
     normalize_covariate_rank_matrix(&mut rank_matrix)?;
     let singular_values = rank_matrix.svd(false, false).singular_values;
     validate_covariate_singular_values(row_count, column_count, singular_values.as_slice())

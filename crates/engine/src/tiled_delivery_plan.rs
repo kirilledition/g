@@ -57,13 +57,14 @@ pub(crate) fn within_retained_memory_limits(
 }
 
 fn retained_group_bytes(group: &TiledGroupGeometry) -> Option<usize> {
-    let sample_array_bytes = group.covariates.checked_add(group.traits)?.checked_mul(group.samples)?.checked_mul(12)?;
-    let projection_bytes = group.traits.checked_mul(group.covariates)?.checked_mul(4)?;
-    // The group retains float64 phenotype scales alongside the chromosome's
-    // float32 residual sums of squares. Charge both sets of scalar arrays.
-    let trait_summary_bytes = group.traits.checked_mul(12)?;
-    let scalar_bytes = 2 * (size_of::<f32>() + size_of::<bool>());
-    let selection_bytes = group.samples.checked_mul(4)?;
+    // Both the group basis and the chromosome score matrix retain f64
+    // covariate and phenotype rows. Each also has a per-trait summary.
+    let row_count = group.covariates.checked_add(group.traits)?;
+    let sample_array_bytes = row_count.checked_mul(group.samples)?.checked_mul(2 * size_of::<f64>())?;
+    let projection_bytes = group.traits.checked_mul(group.covariates)?.checked_mul(size_of::<f64>())?;
+    let trait_summary_bytes = group.traits.checked_mul(2 * size_of::<f64>())?;
+    let scalar_bytes = 2 * (size_of::<f64>() + size_of::<bool>());
+    let selection_bytes = group.samples.checked_mul(size_of::<u32>())?;
     sample_array_bytes
         .checked_add(projection_bytes)?
         .checked_add(trait_summary_bytes)?
@@ -150,11 +151,14 @@ mod tests {
 
     #[test]
     fn state_budget_accepts_exact_ceiling_and_rejects_next_sample() {
-        // Four traits and two covariates use 76 * samples + 90 bytes per group.
-        let group = TiledGroupGeometry { samples: 441_505, covariates: 2, traits: 4 };
-        let groups = [TiledGroupGeometry { samples: 441_504, ..group }, group];
-        assert!(within_retained_memory_limits(1, 441_505, &groups));
-        assert!(!within_retained_memory_limits(1, 441_505, &[group; 2]));
+        // Four traits and five covariates use 148 * samples + 242 bytes per group.
+        let group = TiledGroupGeometry { samples: 226_718, covariates: 5, traits: 4 };
+        let groups = [TiledGroupGeometry { samples: 226_717, ..group }, group];
+        assert!(within_retained_memory_limits(1, 226_718, &groups));
+        assert!(!within_retained_memory_limits(1, 226_718, &[group; 2]));
+        // The old mixed-width estimate admitted two groups of this size.
+        let oversized = TiledGroupGeometry { samples: 400_000, covariates: 2, traits: 4 };
+        assert!(!within_retained_memory_limits(1, 400_000, &[oversized; 2]));
         // Omitting the scales and intercept flags admitted this over-budget pair.
         assert!(!within_retained_memory_limits(1, 1_198_372, &[geometry(1_198_372); 2]));
     }

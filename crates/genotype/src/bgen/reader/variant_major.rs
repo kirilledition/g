@@ -9,7 +9,9 @@ use crate::bgen::decode::{
 use crate::bgen::error::BgenError;
 use crate::bgen::packed8;
 use crate::bgen::sample_selection::SampleSelection;
-use crate::common::{ChunkStatisticsPolicy, ChunkStats, GenotypeBatch, GenotypeBatchPayload, OwnedGenotypeBuffer};
+use crate::common::{
+    ChunkStatisticsPolicy, ChunkStats, GenotypeBatch, GenotypeBatchPayload, OwnedGenotypeBuffer, VariantMajorFormat,
+};
 use crate::preprocess;
 
 use super::{BgenReadSession, BgenReaderCore, validate_variant_bounds};
@@ -139,6 +141,30 @@ impl BgenReadSession<'_> {
         use_packed8: bool,
         statistics_policy: ChunkStatisticsPolicy,
     ) -> Result<GenotypeBatch, BgenError> {
+        let format = if use_packed8 { VariantMajorFormat::Packed8 } else { VariantMajorFormat::Dosage };
+        self.decode_variant_major_batch_with_format(
+            variant_start,
+            variant_stop,
+            compute_variant_count,
+            format,
+            statistics_policy,
+        )
+    }
+
+    /// Decode a batch for the requested compute representation. All statistics
+    /// remain ALT-oriented, including the mean used to restore effect signs.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid dimensions, unsupported encoding or corrupt BGEN data.
+    pub fn decode_variant_major_batch_with_format(
+        &self,
+        variant_start: usize,
+        variant_stop: usize,
+        compute_variant_count: usize,
+        format: VariantMajorFormat,
+        statistics_policy: ChunkStatisticsPolicy,
+    ) -> Result<GenotypeBatch, BgenError> {
         validate_variant_bounds(variant_start, variant_stop, self.reader.variant_count)?;
         let read_shape = VariantMajorReadShape::from_selection(&self.sample_selection, variant_start, variant_stop);
         if compute_variant_count < read_shape.selected_variant_count {
@@ -147,10 +173,16 @@ impl BgenReadSession<'_> {
                 read_shape.selected_variant_count,
             )));
         }
-        let mut decoded = if use_packed8 {
+        let mut decoded = if format == VariantMajorFormat::Packed8 {
             self.decode_owned_packed8_batch(read_shape, variant_start, compute_variant_count, statistics_policy)?
         } else {
-            self.decode_owned_dosage_batch(read_shape, variant_start, compute_variant_count, statistics_policy)?
+            self.decode_owned_dosage_batch(
+                read_shape,
+                variant_start,
+                compute_variant_count,
+                statistics_policy,
+                format == VariantMajorFormat::OrientedDosage,
+            )?
         };
         pad_compute_statistics(&mut decoded.statistics, compute_variant_count);
 
@@ -169,6 +201,7 @@ impl BgenReadSession<'_> {
         variant_start: usize,
         compute_variant_count: usize,
         statistics_policy: ChunkStatisticsPolicy,
+        orient_dosages: bool,
     ) -> Result<OwnedVariantMajorDecode, BgenError> {
         let logical_output_value_count = read_shape.dosage_value_count()?;
         let compute_output_value_count = compute_variant_count
@@ -184,6 +217,7 @@ impl BgenReadSession<'_> {
                 variant_start + read_shape.selected_variant_count,
                 logical_output,
                 statistics_policy,
+                orient_dosages,
             )?;
             for dosage in compute_tail {
                 dosage.write(0.0_f32);
@@ -195,7 +229,12 @@ impl BgenReadSession<'_> {
             // compute allocation before success is published.
             output_values.set_len(compute_output_value_count);
         }
-        Ok(OwnedVariantMajorDecode { genotypes: OwnedGenotypeBuffer::Dosage(output_values), statistics })
+        let genotypes = if orient_dosages {
+            OwnedGenotypeBuffer::OrientedDosage(output_values)
+        } else {
+            OwnedGenotypeBuffer::Dosage(output_values)
+        };
+        Ok(OwnedVariantMajorDecode { genotypes, statistics })
     }
 
     fn decode_owned_packed8_batch(
@@ -253,6 +292,7 @@ impl BgenReaderCore {
         variant_stop: usize,
         output_values: &mut [MaybeUninit<f32>],
         statistics_policy: ChunkStatisticsPolicy,
+        orient_dosages: bool,
     ) -> Result<ChunkStats, BgenError> {
         validate_variant_bounds(variant_start, variant_stop, self.variant_count)?;
         let read_shape = VariantMajorReadShape::from_selection(sample_selection, variant_start, variant_stop);
@@ -263,7 +303,12 @@ impl BgenReaderCore {
 
         let decode_request = VariantMajorDecodeRequest { sample_selection, variant_start, shape: read_shape };
         let mut stats_buffers = VariantMajorStatsBuffers::new(read_shape.selected_variant_count, statistics_policy);
-        self.decode_preprocessed_variant_major_dosage_tiles(decode_request, output_values, &mut stats_buffers)?;
+        self.decode_preprocessed_variant_major_dosage_tiles(
+            decode_request,
+            output_values,
+            &mut stats_buffers,
+            orient_dosages,
+        )?;
         stats_buffers.into_chunk_stats(read_shape.selected_sample_count, statistics_policy)
     }
 
@@ -298,6 +343,7 @@ impl BgenReaderCore {
         request: VariantMajorDecodeRequest<'_>,
         output_values: &mut [MaybeUninit<f32>],
         stats_buffers: &mut VariantMajorStatsBuffers,
+        orient_dosages: bool,
     ) -> Result<(), BgenError> {
         let output_tile_value_count = request.dosage_tile_value_count()?;
         let selected_variant_records = &self.variant_records[request.variant_start..request.variant_stop()];
@@ -318,6 +364,7 @@ impl BgenReaderCore {
                 output_tile,
                 tile_stats,
                 thread_scratch,
+                orient_dosages,
             )
         };
         decode_variant_major_tiles(

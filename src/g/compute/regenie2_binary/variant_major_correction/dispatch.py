@@ -17,6 +17,17 @@ if typing.TYPE_CHECKING:
     from g.compute.regenie2_binary import state as regenie2_binary_state
 
 
+def chunk_config_from_kernel_config(
+    kernel_config: regenie2_binary_config.BinaryKernelConfig,
+) -> regenie2_binary_config.BinaryChunkConfig:
+    """Retain only the static settings needed by a correction chunk."""
+    return regenie2_binary_config.BinaryChunkConfig(
+        numerical=kernel_config.numerical,
+        firth_candidate=kernel_config.firth_candidate,
+        approximate_firth=kernel_config.approximate_firth,
+    )
+
+
 def apply_static_capacity_corrections_multi_firth_variant_major_donating_result(
     *,
     chromosome_state: regenie2_binary_state.Regenie2MultiBinaryFirthChromosomeState,
@@ -29,18 +40,14 @@ def apply_static_capacity_corrections_multi_firth_variant_major_donating_result(
     native_genotype_mean: jax.Array | None,
 ) -> regenie2_binary_result.CorrectedMultiBinaryScoreChunkResult:
     """Project correction policy before dispatching the donating chunk kernel."""
-    chunk_config = regenie2_binary_config.BinaryChunkConfig(
-        numerical=kernel_config.numerical,
-        firth_candidate=kernel_config.firth_candidate,
-        approximate_firth=kernel_config.approximate_firth,
-    )
     return compute_static_capacity_corrections_multi_firth_variant_major(
         chromosome_state=chromosome_state,
         genotype_values_by_variant=genotype_values_by_variant,
         genotype_is_packed8=genotype_is_packed8,
+        native_oriented_dosage=False,
         result=result,
         firth_se=firth_se,
-        kernel_config=chunk_config,
+        kernel_config=chunk_config_from_kernel_config(kernel_config),
         sparse_candidate_mask=sparse_candidate_mask,
         native_genotype_mean=native_genotype_mean,
     )
@@ -48,7 +55,7 @@ def apply_static_capacity_corrections_multi_firth_variant_major_donating_result(
 
 @functools.partial(
     jax.jit,
-    static_argnames=("firth_se", "kernel_config", "genotype_is_packed8"),
+    static_argnames=("firth_se", "kernel_config", "genotype_is_packed8", "native_oriented_dosage"),
     donate_argnames=("result",),
 )
 def compute_static_capacity_corrections_multi_firth_variant_major(
@@ -56,6 +63,7 @@ def compute_static_capacity_corrections_multi_firth_variant_major(
     chromosome_state: regenie2_binary_state.Regenie2MultiBinaryFirthChromosomeState,
     genotype_values_by_variant: jax.Array,
     genotype_is_packed8: bool,
+    native_oriented_dosage: bool,
     result: regenie2_binary_result.Regenie2MultiBinaryScoreChunkResult,
     firth_se: bool,
     kernel_config: regenie2_binary_config.BinaryChunkConfig,
@@ -74,6 +82,7 @@ def compute_static_capacity_corrections_multi_firth_variant_major(
         chromosome_state=chromosome_state,
         genotype_values_by_variant=genotype_values_by_variant,
         genotype_is_packed8=genotype_is_packed8,
+        native_oriented_dosage=native_oriented_dosage,
         result=result,
         firth_se=firth_se,
         candidate_mask=candidate_mask,

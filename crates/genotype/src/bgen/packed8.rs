@@ -302,6 +302,7 @@ mod tests {
                 &mut output,
                 &mut tile_stats,
                 &mut thread_scratch,
+                false,
             ),
             "trusted variant-major tile should decode",
         );
@@ -345,6 +346,7 @@ mod tests {
                 &mut identity_output,
                 &mut identity_stats,
                 &mut thread_scratch,
+                false,
             ),
             "trusted identity decode should succeed",
         );
@@ -380,6 +382,7 @@ mod tests {
                 &mut noncontiguous_output,
                 &mut noncontiguous_stats,
                 &mut thread_scratch,
+                false,
             ),
             "trusted non-contiguous decode should succeed",
         );

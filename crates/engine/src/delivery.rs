@@ -71,6 +71,7 @@ pub(crate) struct AssociationDeliverySettings {
     pub null_logistic_nonconvergence_policy: NullLogisticNonconvergencePolicy,
     pub progress: Option<DeliveryProgress>,
     pub gpu_genotype_format: GpuGenotypeFormat,
+    pub orient_firth_dosages: bool,
     pub statistics_policy: ChunkStatisticsPolicy,
 }
 

@@ -64,7 +64,7 @@ pub enum PredictionError {
     PredictionCatalogIndexOutOfRange { phenotype_index: usize, catalog_count: usize },
     #[error("Failed to parse LOCO prediction value '{value}' on line {line_number}: {source}")]
     InvalidPredictionValue { line_number: usize, value: String, source: std::num::ParseFloatError },
-    #[error("LOCO prediction value '{value}' on line {line_number} is not finite.")]
+    #[error("LOCO prediction value '{value}' on line {line_number} is not finite in float32.")]
     NonFinitePredictionValue { line_number: usize, value: String },
     #[error(
         "LOCO file changed after indexing: {path}; line {line_number} should contain chromosome '{expected_chromosome}', found '{observed_chromosome}'."

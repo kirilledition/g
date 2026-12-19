@@ -73,13 +73,40 @@ Without `[output].resume = true`, `g` refuses to reuse a non-empty output run di
 Output run directory '<path>' already exists and is not empty. Enable [output].resume or choose a new output path.
 ```
 
-Choose a new `--out` prefix, delete stale local output intentionally, or run
-with `[output].resume = true` when the existing manifest belongs to the same planned run.
+For a fresh scan, choose a new `--out` prefix. If the config specifies
+`[output].output_run_directory`, change that directory or remove the setting
+because it takes precedence over the prefix. Use `[output].resume = true`
+only when every selected phenotype already has a compatible manifest.
 
 Planning a new or resumed run only inspects the selected output paths. `g` does
 not create phenotype run directories until input preparation and validation of
 every selected phenotype output have succeeded. Missing paths are treated as
 absent; other directory or manifest inspection errors stop planning.
+
+## Coordinating Writers
+
+Allow only one process to write each run directory. Serialize overlapping
+jobs and retries in your scheduler, including jobs on different nodes.
+Before resuming, confirm that the previous process has exited. For independent
+concurrent analyses, use separate output directories.
+
+On Linux, each writer requests a nonblocking exclusive advisory lock on every
+selected run directory before inspecting recoverable parts or removing
+staging files. An unavailable lock stops initialization. Locks are released
+when the run ends or its process exits. Other platforms and processes that
+ignore advisory locks are outside this check.
+
+The file system must enforce the same lock across all participating clients.
+In a two-node BeeGFS test, both clients acquired an exclusive lock on the
+same directory at once. Keep scheduler-level serialization across nodes
+even when locking works locally.
+
+In a single-node BeeGFS test before this guard was added, two processes
+resumed the same interrupted run.
+Both reported success and computed the same two pending chunks. The process
+that finished last replaced the other process's Parquet part. The bytes
+matched in this test. A successful exit or a matching digest does not
+establish exclusive access.
 
 ## Enabling Resume
 
@@ -130,15 +157,26 @@ entry and one `g.output.execution_plan_hash` entry matching the phenotype's
 manifest. The same checks apply to parts recovered after a crash, even if
 the manifest never recorded those commits. This prevents accidental reuse
 of a sibling phenotype's part with identical chunk boundaries. The plan hash
-identifies the analysis. It does not verify the contents of individual data
-pages. Every part must use the current production Parquet schema, with unique
+identifies the analysis. A separate SHA-256 digest covers all file bytes,
+including the data pages. The writer hashes the output stream, rereads the
+closed staging file and checks the two hashes before publishing the part.
+It writes a hidden recovery receipt named `.part_….parquet.sha256` first.
+The terminal manifest maps each filename to its digest in `part_sha256`.
+
+Resume verifies committed parts against this map before updating any run.
+For a part published just before a crash, recovery requires its receipt and
+a matching file digest. Preserve the receipts when moving incomplete runs.
+These checks detect corruption. To verify the provenance of a copied result,
+retain an independent copy of the manifest or its checksum.
+
+Every part must use the current production Parquet schema, with unique
 chunk identifiers, exact row counts and ranges matching the BGEN chunk plan.
 Keep the original part filenames. Resume checks each regular file against
 the footer filename and the first and last chunk identifiers in write order.
 An unexpected visible file or directory under `parts/`, including a backup
 copy with a different extension, can change the dataset read by Arrow and
-will block resume. Move backups outside the dataset. Use a single writer per
-run and leave the files unchanged until the process exits.
+will block resume. Move backups outside the dataset and leave the files
+unchanged until the process exits. See [Coordinating Writers](#coordinating-writers).
 
 Part writes use hidden temporary files. Compatible resume removes recognized
 stale temporary part files, including visible temporary files from older
@@ -155,7 +193,7 @@ application has no released legacy output contract.
 
 Start a fresh output directory for any run created before
 `execution_plan.output_writer.parquet_part_binding` was set to
-`execution_plan_hash_v1`. This includes binary score-only runs. Both schema
+`execution_plan_hash_sha256_v2`. This includes binary score-only runs. Both schema
 versions remain `0`, so matching schema versions alone do not imply that
 resume is possible.
 
@@ -190,6 +228,13 @@ projection, and safeguarded binary null fitting. Runs created before these
 policies were recorded require fresh output directories in both quantitative
 and binary modes; their results cannot be mixed with current parts.
 
+The execution plan records `table_input_dtype = "float64"` and `score_dtype = "float64"`.
+Public result columns remain `float32`. QT records
+`centered_scaled_float64_qr_tiled_score_v2` as the linear projection policy.
+Both binary modes record `reject_uniform_dosages_tiled_float64_score_v2` as
+the score validity policy. These changes require fresh runs even when all
+input files are identical.
+
 Quantitative manifests include the linear kernel settings. Older pre-release
 quantitative manifests without those settings cannot be resumed; start a new
 output directory so that every part uses the same numerical policy.
@@ -203,7 +248,7 @@ lacks this field. Strict resume rejects the old parts before writing output.
 Quantitative runs record `linear_score_status_policy` as
 `invalid_score_failed_v1` under `execution_plan.jax_policy`. An invalid
 score receives a failed status. Approximate-Firth runs record
-`approximate_firth_sparsity_policy` as `oriented_dosage_zeros_v1` in the
+`approximate_firth_sparsity_policy` as `orient_before_float32_carriers_v2` in the
 same section. Their sparse eligibility check counts nonzero dosages after
 imputation and allele orientation, separately from the carrier threshold.
 These policies prevent a resume from mixing rows generated under different

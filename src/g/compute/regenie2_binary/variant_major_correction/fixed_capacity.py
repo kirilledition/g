@@ -63,6 +63,7 @@ def apply_selected_firth_candidate_corrections(
     kernel_config: regenie2_binary_config.BinaryKernelConfig | regenie2_binary_config.BinaryChunkConfig,
     sparse_candidate_mask: jax.Array | None,
     native_genotype_mean: jax.Array | None,
+    native_oriented_dosage: bool,
 ) -> regenie2_binary_result.Regenie2MultiBinaryScoreChunkResult:
     """Prepare, compute, and merge one scalar Firth solver payload."""
     candidate_inputs = regenie2_binary_firth_batch_prepare.prepare_scalar_firth_candidate_batch(
@@ -72,6 +73,7 @@ def apply_selected_firth_candidate_corrections(
         order_candidates=order_candidates,
         kernel_config=kernel_config,
         native_genotype_mean=native_genotype_mean,
+        native_oriented_dosage=native_oriented_dosage,
     )
     firth_result = regenie2_binary_firth_batch_compute.compute_scalar_firth_multi_variantwise_fixed_batches(
         candidate_inputs=candidate_inputs,
@@ -103,6 +105,7 @@ def apply_firth_multi_variant_major_fixed_capacity_corrections(
     kernel_config: regenie2_binary_config.BinaryKernelConfig | regenie2_binary_config.BinaryChunkConfig,
     sparse_candidate_mask: jax.Array | None,
     native_genotype_mean: jax.Array | None,
+    native_oriented_dosage: bool,
 ) -> regenie2_binary_result.Regenie2MultiBinaryScoreChunkResult:
     """Apply device-resident multi-trait Firth corrections with a fixed candidate capacity."""
     firth_batch_size = min(kernel_config.firth_candidate.batch_size, candidate_capacity)
@@ -125,4 +128,5 @@ def apply_firth_multi_variant_major_fixed_capacity_corrections(
         kernel_config=kernel_config,
         sparse_candidate_mask=sparse_candidate_mask,
         native_genotype_mean=native_genotype_mean,
+        native_oriented_dosage=native_oriented_dosage,
     )

@@ -73,6 +73,7 @@ pub(crate) struct CompletedAssociationBatch {
     pub(crate) context: AssociationBatchContext,
     pub(crate) statistics: ChunkOutputStatistics,
     pub(crate) result: g_output::Regenie2StatisticBatch,
+    firth_candidate_count: usize,
 }
 
 #[derive(Debug)]
@@ -152,6 +153,7 @@ enum ComputeCommand<ChromosomeState, TransferredInput> {
 struct PipelineSchedulerState {
     submitted_batch_count: usize,
     completed_batch_count: usize,
+    firth_candidate_count: usize,
     chromosome_prepared: bool,
     chromosome_release_pending: bool,
 }
@@ -565,6 +567,10 @@ where
         self.control.take_error().unwrap_or(SchedulerError::ChannelDisconnected { queue })
     }
 
+    pub(crate) fn firth_candidate_count(&self) -> usize {
+        self.state.firth_candidate_count
+    }
+
     fn batch_counts(&self) -> (usize, usize) {
         (self.state.submitted_batch_count, self.state.completed_batch_count)
     }
@@ -578,7 +584,7 @@ where
         event: AssociationSchedulerEvent,
     ) -> SchedulerResult<AssociationSchedulerEvent, Backend::Error> {
         match &event {
-            AssociationSchedulerEvent::Completed(_) => {
+            AssociationSchedulerEvent::Completed(batch) => {
                 if self.state.completed_batch_count >= self.state.submitted_batch_count {
                     return Err(SchedulerError::InvalidBatch {
                         message: "pipeline produced more completed batches than were submitted".to_string(),
@@ -586,6 +592,11 @@ where
                 }
                 self.state.completed_batch_count =
                     self.state.completed_batch_count.checked_add(1).ok_or(SchedulerError::BatchCounterOverflow)?;
+                self.state.firth_candidate_count = self
+                    .state
+                    .firth_candidate_count
+                    .checked_add(batch.firth_candidate_count)
+                    .ok_or(SchedulerError::BatchCounterOverflow)?;
             }
             AssociationSchedulerEvent::ChromosomeReleased => {
                 if !self.state.chromosome_release_pending {
@@ -717,7 +728,7 @@ fn run_materialization_worker<Backend>(
                     break;
                 }
             };
-        let MaterializedAssociationBatch { association, genotype_statistics } = materialized;
+        let MaterializedAssociationBatch { association, genotype_statistics, firth_candidate_count } = materialized;
         let statistics = match genotype_statistics {
             MaterializedGenotypeStatistics::Ready(statistics) => statistics,
             MaterializedGenotypeStatistics::Packed8Raw(raw_statistics) => {
@@ -734,6 +745,7 @@ fn run_materialization_worker<Backend>(
             context: device_batch.context,
             statistics,
             result: association,
+            firth_candidate_count,
         });
         if !send_scheduler_event(event_sender, event, control) {
             return;
@@ -827,7 +839,7 @@ fn validate_decoded_batch<BackendError>(
         SchedulerError::InvalidBatch { message: "variant and sample counts overflow the host index width".to_string() }
     })?;
     let expected_genotype_value_count = match genotypes {
-        OwnedGenotypeBuffer::Dosage(_) => genotype_value_count,
+        OwnedGenotypeBuffer::Dosage(_) | OwnedGenotypeBuffer::OrientedDosage(_) => genotype_value_count,
         OwnedGenotypeBuffer::Packed8(_) => {
             genotype_value_count.checked_mul(2).ok_or_else(|| SchedulerError::InvalidBatch {
                 message: "packed8 genotype dimensions overflow the host index width".to_string(),
@@ -835,7 +847,7 @@ fn validate_decoded_batch<BackendError>(
         }
     };
     let observed_genotype_value_count = match genotypes {
-        OwnedGenotypeBuffer::Dosage(values) => values.len(),
+        OwnedGenotypeBuffer::Dosage(values) | OwnedGenotypeBuffer::OrientedDosage(values) => values.len(),
         OwnedGenotypeBuffer::Packed8(values) => values.len(),
     };
     if observed_genotype_value_count != expected_genotype_value_count {

@@ -1,4 +1,4 @@
-//! Native null-logistic nonconvergence policy.
+//! Native binary null-model nonconvergence policy.
 
 const NULL_LOGISTIC_POLICY_FAIL: &str = "fail";
 const NULL_LOGISTIC_POLICY_WARN: &str = "warn";
@@ -41,7 +41,7 @@ pub(crate) enum NullLogisticPolicyError {
     UnsupportedNullLogisticPolicy { policy: String },
 }
 
-/// Plan how a binary null-logistic nonconvergence observation should be handled.
+/// Plan how a binary null-model nonconvergence observation should be handled.
 ///
 /// # Errors
 ///
@@ -49,6 +49,7 @@ pub(crate) enum NullLogisticPolicyError {
 /// anything other than one flag, phenotype names do not match multi-trait flag
 /// count, or the policy value is unsupported.
 pub(crate) fn plan_null_logistic_nonconvergence(
+    model: g_plan::BinaryNullModel,
     chromosome: &str,
     convergence_flags: &[bool],
     scalar_convergence: bool,
@@ -64,7 +65,13 @@ pub(crate) fn plan_null_logistic_nonconvergence(
         _ => return Err(NullLogisticPolicyError::UnsupportedNullLogisticPolicy { policy: policy.to_string() }),
     };
     let NullLogisticNonconvergenceMessage { failed_trait_indices, message } =
-        build_null_logistic_nonconvergence_message(chromosome, convergence_flags, scalar_convergence, phenotype_names)?;
+        build_null_logistic_nonconvergence_message(
+            model,
+            chromosome,
+            convergence_flags,
+            scalar_convergence,
+            phenotype_names,
+        )?;
     let nonconverged_count = failed_trait_indices.len();
     let total_fit_count = convergence_flags.len();
     if failed_trait_indices.is_empty() {
@@ -92,11 +99,16 @@ pub(crate) fn plan_null_logistic_nonconvergence(
 }
 
 fn build_null_logistic_nonconvergence_message(
+    model: g_plan::BinaryNullModel,
     chromosome: &str,
     convergence_flags: &[bool],
     scalar_convergence: bool,
     phenotype_names: Option<&[String]>,
 ) -> Result<NullLogisticNonconvergenceMessage, NullLogisticPolicyError> {
+    let model_name = match model {
+        g_plan::BinaryNullModel::Logistic => "logistic",
+        g_plan::BinaryNullModel::Firth => "Firth",
+    };
     if scalar_convergence {
         if convergence_flags.len() != 1 {
             return Err(NullLogisticPolicyError::ScalarConvergenceFlagCount {
@@ -108,7 +120,7 @@ fn build_null_logistic_nonconvergence_message(
         }
         return Ok(NullLogisticNonconvergenceMessage {
             failed_trait_indices: vec![0],
-            message: format!("Binary null logistic model did not converge for chromosome {chromosome}."),
+            message: format!("Binary null {model_name} model did not converge for chromosome {chromosome}."),
         });
     }
 
@@ -140,6 +152,8 @@ fn build_null_logistic_nonconvergence_message(
         .join(", ");
     Ok(NullLogisticNonconvergenceMessage {
         failed_trait_indices,
-        message: format!("Binary null logistic model did not converge for chromosome {chromosome}: {failed_traits}."),
+        message: format!(
+            "Binary null {model_name} model did not converge for chromosome {chromosome}: {failed_traits}."
+        ),
     })
 }

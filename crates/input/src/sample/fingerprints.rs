@@ -67,26 +67,26 @@ fn fingerprint_sample_set(
     Ok(hex::encode(fingerprint_hash.finalize()))
 }
 
-fn fingerprint_covariate_design(covariate_names: &[String], sample_count: usize, covariate_values: &[f32]) -> String {
+fn fingerprint_covariate_design(covariate_names: &[String], sample_count: usize, covariate_values: &[f64]) -> String {
     let mut fingerprint_hash = Sha256::new();
-    update_fingerprint(&mut fingerprint_hash, "covariate-design-v1");
+    update_fingerprint(&mut fingerprint_hash, "covariate-design-v2");
     update_string_sequence_fingerprint(&mut fingerprint_hash, covariate_names);
-    update_f32_array_fingerprint(
+    update_f64_array_fingerprint(
         &mut fingerprint_hash,
-        "float32",
+        "float64",
         &[sample_count, covariate_names.len()],
         covariate_values,
     );
     hex::encode(fingerprint_hash.finalize())
 }
 
-fn fingerprint_phenotype_design(phenotype_names: &[String], sample_count: usize, phenotype_values: &[f32]) -> String {
+fn fingerprint_phenotype_design(phenotype_names: &[String], sample_count: usize, phenotype_values: &[f64]) -> String {
     let mut fingerprint_hash = Sha256::new();
-    update_fingerprint(&mut fingerprint_hash, "phenotype-design-v1");
+    update_fingerprint(&mut fingerprint_hash, "phenotype-design-v2");
     update_string_sequence_fingerprint(&mut fingerprint_hash, phenotype_names);
-    update_f32_array_fingerprint(
+    update_f64_array_fingerprint(
         &mut fingerprint_hash,
-        "float32",
+        "float64",
         &[phenotype_names.len(), sample_count],
         phenotype_values,
     );
@@ -99,7 +99,7 @@ fn fingerprint_prediction_alignment(
     phenotype_names: &[String],
 ) -> String {
     let mut fingerprint_hash = Sha256::new();
-    update_fingerprint(&mut fingerprint_hash, "prediction-alignment-v3");
+    update_fingerprint(&mut fingerprint_hash, "prediction-alignment-v4");
     fingerprint_hash.update(prediction_alignment_source_digest);
     update_fingerprint(&mut fingerprint_hash, sample_set_fingerprint);
     update_string_sequence_fingerprint(&mut fingerprint_hash, phenotype_names);
@@ -122,7 +122,7 @@ fn update_usize_as_i64_array_fingerprint(
     Ok(())
 }
 
-fn update_f32_array_fingerprint(fingerprint_hash: &mut Sha256, dtype_name: &str, shape: &[usize], values: &[f32]) {
+fn update_f64_array_fingerprint(fingerprint_hash: &mut Sha256, dtype_name: &str, shape: &[usize], values: &[f64]) {
     update_fingerprint(fingerprint_hash, dtype_name);
     update_fingerprint(fingerprint_hash, &python_shape_repr(shape));
     for value in values {

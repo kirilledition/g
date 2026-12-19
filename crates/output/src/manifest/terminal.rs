@@ -46,6 +46,7 @@ fn finalize_run_manifest_with_writer(
             .ok_or_else(|| OutputError::InvalidInput("Run manifest must contain a JSON object.".to_string()))?;
         merge_chunk_commits(manifest_object, chunk_commits, terminal_state)?;
         let previous_lifecycle = apply_terminal_state(manifest_object, terminal_state);
+        super::parts::add_receipts(run_directory, manifest)?;
         let Err(terminal_error) = write_manifest(manifest_path, manifest) else {
             return Ok(());
         };

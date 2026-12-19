@@ -59,6 +59,7 @@ class StubAssociation:
 class StubMaterializedBatch:
     association: StubAssociation
     raw_packed8_statistics: None
+    firth_candidate_count: None
 
 
 class StubLinearBackend:
@@ -81,16 +82,19 @@ class StubLinearBackend:
 
     def prepare_group(
         self,
-        phenotypes: npt.NDArray[np.float32],
-        covariates: npt.NDArray[np.float32],
+        phenotypes: npt.NDArray[np.float64],
+        covariates: npt.NDArray[np.float64],
         source_sample_count: None,
         selected_sample_count: None,
         selection_start: None,
         selected_sample_indices: None,
     ) -> None:
+        assert phenotypes.dtype == np.float64
+        assert covariates.dtype == np.float64
         self.checkpoint(CallbackStage.PREPARE_GROUP)
 
-    def prepare_chromosome(self, group: None, predictions: npt.NDArray[np.float32]) -> None:
+    def prepare_chromosome(self, group: None, predictions: npt.NDArray[np.float64]) -> None:
+        assert predictions.dtype == np.float64
         self.checkpoint(CallbackStage.PREPARE_CHROMOSOME)
 
     def transfer_batch(
@@ -124,6 +128,7 @@ class StubLinearBackend:
                 correction_code=None,
             ),
             raw_packed8_statistics=None,
+            firth_candidate_count=None,
         )
 
 
@@ -135,6 +140,11 @@ class StubJaxConfig:
 class StubJaxModule(types.ModuleType):
     __version__ = "0.11.0"
     config = StubJaxConfig()
+
+    @staticmethod
+    def default_backend() -> str:
+        """Report the simulated platform without initializing JAX."""
+        return "cpu"
 
 
 class StubJaxlibModule(types.ModuleType):

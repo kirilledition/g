@@ -51,6 +51,12 @@ pub(crate) fn write_regenie_step2_chunk_job(
     record_batch_build_timing.add(stream_write_result.record_batch_build_timing);
     let record_batch_build_seconds = stream_write_result.record_batch_build_seconds;
     let parquet_file_write_timing = stream_write_result.parquet_file_write_timing;
+    crate::manifest::parts::verify_and_record_part(
+        parts_directory,
+        &job.chunk_file_name,
+        &temporary_chunk_file_path,
+        &stream_write_result.part_sha256,
+    )?;
     let parquet_file_rename_start_time = start_optional_timing(collect_stage_timings);
     std::fs::rename(&temporary_chunk_file_path, &chunk_file_path).map_err(OutputError::runtime)?;
     let parquet_file_rename_seconds =

@@ -3,7 +3,7 @@
 /// Owned trait-major values with shape `traits x samples`.
 #[derive(Debug, PartialEq)]
 pub struct TraitMajorMatrix {
-    pub values: Vec<f32>,
+    pub values: Vec<f64>,
     pub trait_count: usize,
     pub sample_count: usize,
 }
@@ -11,7 +11,7 @@ pub struct TraitMajorMatrix {
 /// Owned sample-major covariate values with shape `samples x covariates`.
 #[derive(Debug, PartialEq)]
 pub struct SampleMajorCovariateMatrix {
-    pub values: Vec<f32>,
+    pub values: Vec<f64>,
     pub sample_count: usize,
     pub covariate_count: usize,
 }
@@ -23,6 +23,18 @@ pub enum GenotypeDeliveryCapability {
     HostOnly,
     /// Accept host-decoded values and zlib members stripped to raw DEFLATE.
     RawDeflatePacked8,
+}
+
+/// Component implementation selected when constructing the association backend.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FirthComponents {
+    NotApplicable,
+    Jax,
+    Cuda,
+    /// Optional CUDA registration failed. Retain a stable, non-sensitive reason.
+    JaxFallback {
+        reason: &'static str,
+    },
 }
 
 /// Per-group genotype transfer state prepared before chromosome execution.
@@ -42,11 +54,12 @@ pub struct GroupPreparationInput {
     pub genotype_transfer: GenotypeTransferPreparation,
 }
 
-/// Prepared chromosome state and null-logistic convergence policy input.
+/// Prepared chromosome state and per-trait flags for each fitted null model.
 #[derive(Debug, PartialEq)]
 pub struct PreparedChromosome<State> {
     pub state: State,
     pub null_logistic_converged: Option<Vec<bool>>,
+    pub null_firth_converged: Option<Vec<bool>>,
 }
 
 /// Association values and optional device-produced packed8 summaries.
@@ -54,6 +67,8 @@ pub struct PreparedChromosome<State> {
 pub struct MaterializedAssociationBatch {
     pub association: g_output::Regenie2StatisticBatch,
     pub genotype_statistics: MaterializedGenotypeStatistics,
+    /// Candidate lanes computed across the whole group before resumed output selection.
+    pub firth_candidate_count: usize,
 }
 
 /// Exactly one source of output-facing genotype statistics.
@@ -76,6 +91,16 @@ pub trait AssociationBackend: Send + Sync {
 
     /// Return the genotype delivery modes supported by this backend instance.
     fn genotype_delivery_capability(&self) -> GenotypeDeliveryCapability;
+
+    /// Platform observed by the initialized backend.
+    fn platform(&self) -> Option<&str> {
+        None
+    }
+
+    /// Implementation available to the approximate-Firth solver.
+    fn firth_components(&self) -> FirthComponents {
+        FirthComponents::NotApplicable
+    }
 
     /// Promise support for immutable compressed source batches for this backend's lifetime.
     fn supports_shared_source_batches(&self) -> bool {

@@ -54,7 +54,7 @@ pub(crate) fn remove_stale_chunk_staging_files(staging_paths: &[PathBuf]) -> Res
 
 fn is_chunk_staging_file_name(file_name: &str) -> bool {
     let file_name = file_name.strip_prefix('.').unwrap_or(file_name);
-    let Some(part_file_name) = file_name.strip_suffix(".tmp") else {
+    let Some(part_file_name) = file_name.strip_suffix(".sha256.tmp").or_else(|| file_name.strip_suffix(".tmp")) else {
         return false;
     };
     let Some(chunk_identifiers) = part_file_name.strip_prefix("part_").and_then(|name| name.strip_suffix(".parquet"))
@@ -151,9 +151,11 @@ fn scan_committed_chunk_commits(
                 )));
             }
             part_paths.push(part_path);
-        } else if !directory_entry.file_name().to_str().is_some_and(|name| {
-            name.starts_with(['.', '_']) || is_chunk_staging_file_name(name)
-        }) {
+        } else if !directory_entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(['.', '_']) || is_chunk_staging_file_name(name))
+        {
             // Arrow dataset discovery can read visible files regardless of
             // extension, including a second copy named *.parquet.bak.
             return Err(OutputError::InvalidInput(format!(
@@ -451,13 +453,9 @@ mod tests {
                 {"chunk_identifier": 0, "variant_start_index": 0, "variant_stop_index": 3, "row_count": 3, "chunk_file_name": "second.parquet"}
             ]
         }"#;
-        let error = repair_strict_manifest_chunk_commits(
-            Path::new("unused"),
-            manifest,
-            &BTreeMap::from([(0, 3)]),
-            "test-plan",
-        )
-        .expect_err("duplicate identifier is rejected");
+        let error =
+            repair_strict_manifest_chunk_commits(Path::new("unused"), manifest, &BTreeMap::from([(0, 3)]), "test-plan")
+                .expect_err("duplicate identifier is rejected");
         assert!(error.to_string().contains("duplicate chunk identifiers"));
     }
 

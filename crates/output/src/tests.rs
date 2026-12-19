@@ -928,7 +928,7 @@ fn score_only_resume_fingerprints_null_logistic_policy_without_firth_policy() {
             "approximate_firth_pseudo_inner_policy": null,
             "binary_null_logistic_policy": "float64_centered_loco_safeguarded_newton_v1",
             "binary_covariate_policy": "centered_scaled_float64_qr_to_float32_v1",
-            "binary_score_validity_policy": "reject_uniform_dosages_v1",
+            "binary_score_validity_policy": "reject_uniform_dosages_tiled_float64_score_v2",
         })
     );
     let mut resume_plan = run_plan(&directory, &inputs, &phenotype_names, true, 1);

@@ -1,4 +1,3 @@
-use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -32,12 +31,12 @@ pub(super) fn write_regenie_step2_chunks_to_parquet_file(
     collect_stage_timings: bool,
 ) -> OutputResult<RegenieStep2ChunkStreamWriteResult> {
     let file_create_start_time = start_optional_timing(collect_stage_timings);
-    let output_file = File::create(chunk_file_path).map_err(OutputError::runtime)?;
+    let mut output_file = manifest::parts::PartWriter::create(chunk_file_path)?;
     let file_create = file_create_start_time.map_or(0.0, |start_time| start_time.elapsed().as_secs_f64());
 
     let writer_init_start_time = start_optional_timing(collect_stage_timings);
     let writer_properties = build_regenie_step2_parquet_writer_properties();
-    let mut writer = ArrowWriter::try_new(output_file, Arc::clone(chunk_schema), Some(writer_properties))
+    let mut writer = ArrowWriter::try_new(&mut output_file, Arc::clone(chunk_schema), Some(writer_properties))
         .map_err(OutputError::runtime)?;
     writer.append_key_value_metadata(KeyValue {
         key: schema::CHUNK_COMMITS_METADATA_KEY.to_string(),
@@ -73,6 +72,7 @@ pub(super) fn write_regenie_step2_chunks_to_parquet_file(
     writer.close().map_err(OutputError::runtime)?;
     let writer_finish = writer_finish_start_time.map_or(0.0, |start_time| start_time.elapsed().as_secs_f64());
     Ok(RegenieStep2ChunkStreamWriteResult {
+        part_sha256: output_file.finish(),
         record_batch_build_timing,
         record_batch_build_seconds,
         parquet_file_write_timing: RegenieStep2ParquetFileWriteTiming {

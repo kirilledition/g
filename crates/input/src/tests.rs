@@ -92,10 +92,14 @@ fn path_text(path: &Path) -> &str {
     path.to_str().expect("temporary paths should be UTF-8")
 }
 
-fn assert_f32_values(actual_values: &[f32], expected_values: &[f32]) {
+fn assert_f64_values(actual_values: &[f64], expected_values: &[f64]) {
     assert_eq!(actual_values.len(), expected_values.len());
     for (actual_value, expected_value) in actual_values.iter().zip(expected_values) {
-        assert!((actual_value - expected_value).abs() < 1.0e-6, "expected {expected_value}, observed {actual_value}");
+        assert_eq!(
+            actual_value.to_bits(),
+            expected_value.to_bits(),
+            "expected {expected_value}, observed {actual_value}"
+        );
     }
 }
 
@@ -142,10 +146,10 @@ fn per_phenotype_and_complete_case_modes_build_expected_groups() {
     assert_eq!(per_phenotype_groups.len(), 2);
     assert_eq!(per_phenotype_groups[0].phenotype_group.phenotype_names, ["trait-a"]);
     assert_eq!(per_phenotype_groups[0].sample_indices, [0, 1, 2]);
-    assert_f32_values(&per_phenotype_groups[0].phenotype_values, &[1.0, 2.0, 3.0]);
+    assert_f64_values(&per_phenotype_groups[0].phenotype_values, &[1.0, 2.0, 3.0]);
     assert_eq!(per_phenotype_groups[1].phenotype_group.phenotype_names, ["trait-b"]);
     assert_eq!(per_phenotype_groups[1].sample_indices, [1, 2, 3]);
-    assert_f32_values(&per_phenotype_groups[1].phenotype_values, &[20.0, 30.0, 40.0]);
+    assert_f64_values(&per_phenotype_groups[1].phenotype_values, &[20.0, 30.0, 40.0]);
 
     let complete_case_groups = load_aligned_phenotype_groups(&fixture.request(
         &sample_identifiers,
@@ -158,25 +162,92 @@ fn per_phenotype_and_complete_case_modes_build_expected_groups() {
     let complete_case_group = &complete_case_groups[0];
     assert_eq!(complete_case_group.phenotype_group.phenotype_names, TRAIT_NAMES);
     assert_eq!(complete_case_group.sample_indices, [1, 2]);
-    assert_f32_values(&complete_case_group.phenotype_values, &[2.0, 3.0, 20.0, 30.0]);
+    assert_f64_values(&complete_case_group.phenotype_values, &[2.0, 3.0, 20.0, 30.0]);
     assert_eq!(complete_case_group.covariate_names, ["intercept", "age"]);
-    assert_f32_values(&complete_case_group.covariate_values, &[1.0, 20.0, 1.0, 30.0]);
+    assert_f64_values(&complete_case_group.covariate_values, &[1.0, 20.0, 1.0, 30.0]);
     assert_eq!(
         complete_case_group.phenotype_group.sample_set_fingerprint,
         "8ae279492f58b7edacc94e71cba156e754fe4efcd14e52be7ee8353cb6aa4181"
     );
     assert_eq!(
         complete_case_group.phenotype_group.covariate_design_fingerprint,
-        "66181d307c281b198a49378fdcf6cfb8af54dfb98ad501c7671eadaa04cd87d0"
+        "b366be8340a9c9a409a7f0ecdf4a3a5bb68726eb91a786e0395c9872b581b0d8"
     );
     assert_eq!(
         complete_case_group.phenotype_group.phenotype_design_fingerprint,
-        "89c4cc005378904feb8b5a6f10c24fd7b5d22f89cc576601121a9098335e57fd"
+        "d7ee7d2a6c402a73a11ef76096092b01b14e9df14859bedf5ab47a7f0a878546"
     );
     assert_eq!(
         complete_case_group.phenotype_group.prediction_alignment_fingerprint,
-        "9510e3414e68f6f1f8aa3fb8fb755f96f2bcc16d7d123704876ed36c365eaa48"
+        "f5ca840701e28b2574e40ee3a41fba46f0958f744b70d0c6a6adbd84dcc84ad9"
     );
+}
+
+#[test]
+fn aligned_tables_preserve_variation_below_float32_resolution() {
+    let fixture = InputFixture::new("table-precision");
+    fixture.directory.write(
+        "phenotypes.tsv",
+        "FID\tIID\ttrait-a\nfamily-2\tindividual-2\t100000001\nfamily-1\tindividual-1\t99999999\n",
+    );
+    fixture.directory.write(
+        "covariates.tsv",
+        "FID\tIID\tage\nfamily-1\tindividual-1\t100000001\nfamily-2\tindividual-2\t99999999\n",
+    );
+    fixture
+        .directory
+        .write("trait-a.loco", "FID_IID family-2_individual-2 family-1_individual-1\n1 1.00000001 0.99999999\n");
+    let sample_identifiers = fixture.sample_identifiers();
+    let phenotype_names = vec!["trait-a".to_string()];
+    let prediction_loco_paths = fixture.prediction_loco_paths(&phenotype_names);
+    let mut groups = load_aligned_phenotype_groups(&fixture.request(
+        &sample_identifiers,
+        &prediction_loco_paths,
+        &phenotype_names,
+        g_plan::MultiPhenotypeSampleMode::PerPhenotype,
+    ))
+    .expect("full-precision inputs should align");
+    let group = &mut groups[0];
+    assert_f64_values(&group.phenotype_values, &[99_999_999.0, 100_000_001.0]);
+    assert_f64_values(&group.covariate_values, &[1.0, 100_000_001.0, 1.0, 99_999_999.0]);
+    group.plan_prediction_uses(&[Arc::from("1")]).expect("chromosome should plan");
+    let predictions = group.take_chromosome_prediction_matrix("1").expect("selected values should load");
+    assert_f64_values(&predictions.prediction_values, &[0.999_999_99, 1.000_000_01]);
+}
+
+#[test]
+fn missing_covariates_never_hide_invalid_values_in_other_selected_columns() {
+    let fixture = InputFixture::new("covariate-order");
+    let sample_identifiers = fixture.sample_identifiers();
+    let phenotype_names = vec!["trait-a".to_string()];
+    let prediction_loco_paths = fixture.prediction_loco_paths(&phenotype_names);
+    for covariate_names in [["age", "sex"], ["sex", "age"]] {
+        let covariate_names = covariate_names.map(str::to_string);
+        let request = PhenotypeGroupLoadRequest {
+            covariate_names: Some(&covariate_names),
+            ..fixture.request(
+                &sample_identifiers,
+                &prediction_loco_paths,
+                &phenotype_names,
+                g_plan::MultiPhenotypeSampleMode::PerPhenotype,
+            )
+        };
+        fixture.directory.write(
+            "covariates.tsv",
+            "FID\tIID\tage\tsex\nfamily-1\tindividual-1\tNA\tinf\nfamily-2\tindividual-2\t20\t1\n",
+        );
+        assert!(matches!(
+            load_aligned_phenotype_groups(&request),
+            Err(InputError::NonFiniteCovariateValue { covariate_name, value })
+                if covariate_name == "sex" && value == "inf"
+        ));
+        fixture.directory.write(
+            "covariates.tsv",
+            "FID\tIID\tage\tsex\nfamily-1\tindividual-1\tNA\t1\nfamily-2\tindividual-2\t20\t1\n",
+        );
+        let groups = load_aligned_phenotype_groups(&request).expect("a missing covariate should exclude the row");
+        assert_eq!(groups[0].sample_indices, [1]);
+    }
 }
 
 #[test]
@@ -348,11 +419,11 @@ fn deferred_prediction_lifecycle_aligns_and_counts_repeated_chromosomes() {
         .expect("available repeated chromosomes should plan");
     let first = group.take_chromosome_prediction_matrix("1").expect("first chromosome use should materialize");
     assert_eq!((first.trait_count, first.sample_count), (1, 3));
-    assert_f32_values(&first.prediction_values, &[2.0, 3.0, 4.0]);
+    assert_f64_values(&first.prediction_values, &[2.0, 3.0, 4.0]);
     let second = group.take_chromosome_prediction_matrix("chr2").expect("second chromosome should materialize");
-    assert_f32_values(&second.prediction_values, &[12.0, 13.0, 14.0]);
+    assert_f64_values(&second.prediction_values, &[12.0, 13.0, 14.0]);
     let final_first = group.take_chromosome_prediction_matrix("chr1").expect("final repeated use should transfer");
-    assert_f32_values(&final_first.prediction_values, &[2.0, 3.0, 4.0]);
+    assert_f64_values(&final_first.prediction_values, &[2.0, 3.0, 4.0]);
     assert!(matches!(group.take_chromosome_prediction_matrix("1"), Err(PredictionError::MissingChromosome { .. })));
 }
 
@@ -399,7 +470,7 @@ fn predictions_preserve_identity_and_reordered_full_sample_alignments() {
     let predictions = groups[0].take_chromosome_prediction_matrix("1").expect("all samples should materialize");
     assert_eq!(predictions.trait_count, 2);
     assert_eq!(predictions.sample_count, 4);
-    assert_f32_values(&predictions.prediction_values, &[0.1, 0.2, 0.3, 0.4, 1.0, 2.0, 3.0, 4.0]);
+    assert_f64_values(&predictions.prediction_values, &[0.1, 0.2, 0.3, 0.4, 1.0, 2.0, 3.0, 4.0]);
 }
 
 #[test]
@@ -437,7 +508,7 @@ fn excluded_prediction_values_follow_each_phenotype_sample_mask() {
             assert_eq!(predictions.trait_count, 1);
             assert_eq!(predictions.sample_count, 3);
             let expected_values = if group_index == 0 { [0.1, 0.2, 0.3] } else { [2.0, 3.0, 4.0] };
-            assert_f32_values(&predictions.prediction_values, &expected_values);
+            assert_f64_values(&predictions.prediction_values, &expected_values);
         }
 
         let mut complete_case_groups = load_aligned_phenotype_groups(&fixture.request(
@@ -454,7 +525,7 @@ fn excluded_prediction_values_follow_each_phenotype_sample_mask() {
             .expect("only complete-case predictions should be parsed");
         assert_eq!(predictions.trait_count, 2);
         assert_eq!(predictions.sample_count, 2);
-        assert_f32_values(&predictions.prediction_values, &[0.2, 0.3, 2.0, 3.0]);
+        assert_f64_values(&predictions.prediction_values, &[0.2, 0.3, 2.0, 3.0]);
     }
 }
 
@@ -549,7 +620,7 @@ fn prediction_fingerprints_include_excluded_sample_values() {
         .expect("excluded prediction values should index");
         groups[0].plan_prediction_uses(&[Arc::from("1")]).expect("chromosome should plan");
         let predictions = groups[0].take_chromosome_prediction_matrix("1").expect("selected values should load");
-        assert_f32_values(&predictions.prediction_values, &[0.1, 0.2, 0.3]);
+        assert_f64_values(&predictions.prediction_values, &[0.1, 0.2, 0.3]);
         fingerprints.push(groups[0].phenotype_group.prediction_alignment_fingerprint.clone());
     }
     assert_ne!(fingerprints[0], fingerprints[1]);
@@ -585,7 +656,7 @@ fn underscore_sample_identifiers_align_by_the_complete_serialized_key() {
     assert_eq!(groups[0].sample_indices, [0, 1, 2]);
     groups[0].plan_prediction_uses(&[Arc::from("1")]).expect("chromosome should plan");
     let predictions = groups[0].take_chromosome_prediction_matrix("1").expect("underscore identifiers should load");
-    assert_f32_values(&predictions.prediction_values, &[0.1, 0.2, 0.3]);
+    assert_f64_values(&predictions.prediction_values, &[0.1, 0.2, 0.3]);
 }
 
 #[test]
@@ -670,7 +741,7 @@ fn chromosome_x_predictions_align_with_regenie_chromosome_23_in_both_directions(
         let predictions = groups[0]
             .take_chromosome_prediction_matrix(requested_chromosome)
             .expect("chromosome X alias should materialize");
-        assert_f32_values(&predictions.prediction_values, &[0.1, 0.2, 0.3]);
+        assert_f64_values(&predictions.prediction_values, &[0.1, 0.2, 0.3]);
     }
 }
 
@@ -799,6 +870,6 @@ fn duplicate_unselected_columns_do_not_change_sample_alignment() {
     };
     let groups = load_aligned_phenotype_groups(&request).expect("unselected duplicate columns should be ignored");
     assert_eq!(groups[0].sample_indices, [0, 1, 2]);
-    assert_f32_values(&groups[0].phenotype_values, &[1.0, 2.0, 3.0]);
-    assert_f32_values(&groups[0].covariate_values, &[1.0, 10.0, 1.0, 20.0, 1.0, 30.0]);
+    assert_f64_values(&groups[0].phenotype_values, &[1.0, 2.0, 3.0]);
+    assert_f64_values(&groups[0].covariate_values, &[1.0, 10.0, 1.0, 20.0, 1.0, 30.0]);
 }

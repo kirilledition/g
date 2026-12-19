@@ -191,7 +191,7 @@ pub(crate) fn manifest_file_fingerprint_to_value(file_fingerprint: &ManifestFile
     })
 }
 
-fn build_file_content_sha256(path: &Path) -> Result<String, OutputError> {
+pub(super) fn build_file_content_sha256(path: &Path) -> Result<String, OutputError> {
     let mut file = File::open(path).map_err(OutputError::runtime)?;
     let mut digest = Sha256::new();
     let mut buffer = vec![0_u8; 1024 * 1024];

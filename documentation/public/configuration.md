@@ -49,13 +49,14 @@ uv run g batch \
   --config chromosome_22.toml
 ```
 
-Every frontend config is resolved and validated before execution. Output run
-roots must be disjoint after existing symlink ancestors are resolved, and
-process-global device, JAX, logging, and native-thread policy must match.
-Configs may otherwise select different inputs, traits, chromosomes, and kernel
-shapes. Engine checks for input availability, sample and prediction
-compatibility, existing output state, and resume manifests remain per entry; a
-later entry can therefore fail after earlier outputs have completed.
+Before the first scan, the frontend resolves every config and checks that
+the BGEN, sample, phenotype, prediction list and optional covariate paths exist.
+Output roots must be disjoint after resolving existing symlink ancestors.
+Process-global device, JAX, logging and native-thread policies must match.
+The engine checks file contents, sample and prediction compatibility, existing
+output state and resume manifests when each entry starts. A missing sample file
+in the second config prevents both scans. A malformed sample file there can
+fail after the first scan has completed.
 
 ## Layering Patterns
 
@@ -72,7 +73,7 @@ cpu_threads = 8
 
 [output]
 writer_threads = 2
-resume = true
+resume = false
 
 [diagnostics]
 telemetry = "progress"
@@ -94,8 +95,14 @@ uv run g regenie \
   --out /path/to/output/g_quantitative_regenie2
 ```
 
-For reproducible run scripts, put input/output fields in TOML too and override
-only the changing phenotype or output prefix:
+For a repeat that reuses committed parts, set `resume = true` in the same
+file and repeat the command with the same inputs and output path. Each
+selected phenotype must already have a compatible `run_manifest.json`.
+See [Resume and Manifest](resume-and-manifest.md) for details.
+
+You can also put input and output fields in TOML and override only the
+changing phenotype or output prefix. Omit `[output].output_run_directory`
+when you want `--out` to select a new location.
 
 ```bash
 uv run g regenie \
@@ -288,11 +295,9 @@ Config construction rejects:
 - incompatible trait flags such as simultaneous quantitative and binary mode;
 - binary-only options explicitly supplied for a quantitative run.
 
-Run preflight then checks file availability, sample and column contracts,
-prediction-list compatibility, output directory state, and resume manifest
-compatibility. In batch mode these engine checks run when each entry starts;
-only frontend config construction, disjoint output roots, and process-global
-policy compatibility are checked across the complete batch before execution.
+The frontend checks that each configured input path exists. The engine
+validates contents and output state for each scan as described under
+[batch execution](#run-compatible-configs-in-one-process).
 
 ## Defaults Policy
 

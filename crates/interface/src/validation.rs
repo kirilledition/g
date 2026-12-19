@@ -30,7 +30,8 @@ fn validate_required_input_config(config: &RegenieConfigData) -> ConfigResult<()
     if config.input.pheno_columns.is_empty() {
         return Err(ConfigError::new("At least one --phenoCol entry is required."));
     }
-    validate_unique_phenotype_names(&config.input.pheno_columns)?;
+    validate_data_column_names(&config.input.pheno_columns, "phenotype")?;
+    validate_data_column_names(&config.input.covar_columns, "covariate")?;
     if config.input.covar_file.is_some() && config.input.covar_columns.is_empty() {
         return Err(ConfigError::new(
             "--covarFile requires at least one --covarCol (input.covar_columns). Omit both for intercept-only runs.",
@@ -63,19 +64,22 @@ fn validate_binary_config(config: &RegenieConfigData) -> ConfigResult<()> {
     Ok(())
 }
 
-fn validate_unique_phenotype_names(phenotype_names: &[String]) -> ConfigResult<()> {
-    let mut seen_phenotype_names = BTreeSet::new();
-    let mut duplicate_phenotype_names = BTreeSet::new();
-    for phenotype_name in phenotype_names {
-        if !seen_phenotype_names.insert(phenotype_name.clone()) {
-            duplicate_phenotype_names.insert(phenotype_name.clone());
+fn validate_data_column_names(names: &[String], kind: &str) -> ConfigResult<()> {
+    let mut seen_names = BTreeSet::new();
+    let mut duplicate_names = BTreeSet::new();
+    for name in names {
+        if matches!(name.as_str(), "FID" | "IID") {
+            return Err(ConfigError::new(format!("Sample identifier '{name}' cannot be selected as a {kind}.")));
+        }
+        if !seen_names.insert(name) {
+            duplicate_names.insert(name.as_str());
         }
     }
-    if duplicate_phenotype_names.is_empty() {
+    if duplicate_names.is_empty() {
         return Ok(());
     }
-    let duplicate_summary = duplicate_phenotype_names.into_iter().collect::<Vec<_>>().join(", ");
-    Err(ConfigError::new(format!("Duplicate phenotype names are not allowed: {duplicate_summary}.")))
+    let duplicate_summary = duplicate_names.into_iter().collect::<Vec<_>>().join(", ");
+    Err(ConfigError::new(format!("Duplicate {kind} names are not allowed: {duplicate_summary}.")))
 }
 
 fn validate_quantitative_binary_config(config: &RegenieConfigData) -> ConfigResult<()> {

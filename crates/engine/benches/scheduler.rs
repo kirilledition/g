@@ -54,7 +54,7 @@ impl AssociationBackend for MockBackend {
         _group: &Self::GroupState,
         _predictions: g_input::ChromosomePredictionMatrix,
     ) -> Result<PreparedChromosome<Self::ChromosomeState>, Self::Error> {
-        Ok(PreparedChromosome { state: (), null_logistic_converged: None })
+        Ok(PreparedChromosome { state: (), null_logistic_converged: None, null_firth_converged: None })
     }
 
     fn transfer_batch(
@@ -86,6 +86,7 @@ impl AssociationBackend for MockBackend {
     ) -> Result<MaterializedAssociationBatch, Self::Error> {
         std::hint::black_box(&result);
         Ok(MaterializedAssociationBatch {
+            firth_candidate_count: 0,
             association: Regenie2StatisticBatch {
                 trait_count: 1,
                 variant_count: logical_variant_count,

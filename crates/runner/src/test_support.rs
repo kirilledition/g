@@ -178,7 +178,7 @@ impl AssociationBackend for TestAssociationBackend {
         _group: &Self::GroupState,
         _predictions: g_input::ChromosomePredictionMatrix,
     ) -> Result<PreparedChromosome<Self::ChromosomeState>, Self::Error> {
-        Ok(PreparedChromosome { state: (), null_logistic_converged: None })
+        Ok(PreparedChromosome { state: (), null_logistic_converged: None, null_firth_converged: None })
     }
 
     fn transfer_batch(

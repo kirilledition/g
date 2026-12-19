@@ -15,6 +15,8 @@ use g_input as native_input;
 /// Private adapter implementing the Python-free engine contract.
 pub(crate) struct PyJaxBackend {
     backend: Py<PyAny>,
+    platform: String,
+    firth_components: native_engine::FirthComponents,
     genotype_delivery_capability: native_engine::GenotypeDeliveryCapability,
     kind: BackendKind,
 }
@@ -65,26 +67,54 @@ pub(crate) fn create_jax_backend(
         g_plan::Device::Gpu => native_engine::GenotypeDeliveryCapability::RawDeflatePacked8,
     };
     let backend_module = PyModule::import(py, "g.jax_backend")?;
+    let observed_platform = PyModule::import(py, "jax")?.call_method0("default_backend")?.extract::<String>()?;
+    let platform = if observed_platform == "gpu" && device == g_plan::Device::Gpu {
+        // The runner configures and validates the CUDA GPU backend before construction.
+        "cuda".to_owned()
+    } else {
+        observed_platform
+    };
     match plan {
         g_runner::JaxAssociationBackendPlan::Linear(kernel) => {
             let keyword_arguments = PyDict::new(py);
             keyword_arguments.set_item("minimum_variance", kernel.minimum_variance.get())?;
             keyword_arguments.set_item("relative_variance_tolerance", kernel.relative_variance_tolerance.get())?;
             let backend = backend_module.getattr("LinearJaxBackend")?.call((), Some(&keyword_arguments))?.unbind();
-            Ok(PyJaxBackend { backend, genotype_delivery_capability, kind: BackendKind::Linear })
+            Ok(PyJaxBackend {
+                backend,
+                platform,
+                firth_components: native_engine::FirthComponents::NotApplicable,
+                genotype_delivery_capability,
+                kind: BackendKind::Linear,
+            })
         }
         g_runner::JaxAssociationBackendPlan::BinaryScore(kernels) => {
             let keyword_arguments = binary_score_backend_keyword_arguments(py, kernels)?;
             let backend = backend_module.getattr("BinaryScoreJaxBackend")?.call((), Some(&keyword_arguments))?.unbind();
-            Ok(PyJaxBackend { backend, genotype_delivery_capability, kind: BackendKind::BinaryScore })
+            Ok(PyJaxBackend {
+                backend,
+                platform,
+                firth_components: native_engine::FirthComponents::NotApplicable,
+                genotype_delivery_capability,
+                kind: BackendKind::BinaryScore,
+            })
         }
         g_runner::JaxAssociationBackendPlan::BinaryFirth { correction, kernels } => {
-            let use_cuda_firth_components =
-                device == g_plan::Device::Gpu && ffi_registration::register_firth_components_ffi_target(py)?;
+            let firth_components = match device {
+                g_plan::Device::Cpu => native_engine::FirthComponents::Jax,
+                g_plan::Device::Gpu => ffi_registration::register_firth_components_ffi_target(py)?,
+            };
+            let use_cuda_firth_components = firth_components == native_engine::FirthComponents::Cuda;
             let keyword_arguments =
                 binary_firth_backend_keyword_arguments(py, kernels, *correction, use_cuda_firth_components)?;
             let backend = backend_module.getattr("BinaryFirthJaxBackend")?.call((), Some(&keyword_arguments))?.unbind();
-            Ok(PyJaxBackend { backend, genotype_delivery_capability, kind: BackendKind::BinaryFirth })
+            Ok(PyJaxBackend {
+                backend,
+                platform,
+                firth_components,
+                genotype_delivery_capability,
+                kind: BackendKind::BinaryFirth,
+            })
         }
     }
 }
@@ -146,6 +176,14 @@ impl native_engine::AssociationBackend for PyJaxBackend {
 
     fn genotype_delivery_capability(&self) -> native_engine::GenotypeDeliveryCapability {
         self.genotype_delivery_capability
+    }
+
+    fn platform(&self) -> Option<&str> {
+        Some(&self.platform)
+    }
+
+    fn firth_components(&self) -> native_engine::FirthComponents {
+        self.firth_components
     }
 
     fn supports_shared_source_batches(&self) -> bool {
@@ -247,22 +285,18 @@ impl native_engine::AssociationBackend for PyJaxBackend {
             }
             .transpose()
             .map_err(PyJaxBackendError::Python)?;
-            let null_logistic_converged = if let Some(convergence_values) = null_logistic_convergence {
-                let host_values = convergence_values.call_method0("__array__").map_err(PyJaxBackendError::Python)?;
-                let readonly_values = host_values
-                    .cast::<PyArray1<bool>>()
-                    .map_err(|error| PyJaxBackendError::InvalidInput(error.to_string()))?
-                    .readonly();
-                Some(
-                    readonly_values
-                        .as_slice()
-                        .map_err(|error| PyJaxBackendError::InvalidInput(error.to_string()))?
-                        .to_vec(),
-                )
+            let null_logistic_converged = null_logistic_convergence.as_ref().map(read_convergence_flags).transpose()?;
+            let null_firth_converged = if matches!(self.kind, BackendKind::BinaryFirth) {
+                let flags = state.getattr("null_firth_converged").map_err(PyJaxBackendError::Python)?;
+                Some(read_convergence_flags(&flags)?)
             } else {
                 None
             };
-            Ok(native_engine::PreparedChromosome { state: state.unbind(), null_logistic_converged })
+            Ok(native_engine::PreparedChromosome {
+                state: state.unbind(),
+                null_logistic_converged,
+                null_firth_converged,
+            })
         })
     }
 
@@ -331,11 +365,20 @@ impl native_engine::AssociationBackend for PyJaxBackend {
     }
 }
 
+fn read_convergence_flags(values: &Bound<'_, PyAny>) -> Result<Vec<bool>, PyJaxBackendError> {
+    let host_values = values.call_method0("__array__").map_err(PyJaxBackendError::Python)?;
+    let readonly_values = host_values
+        .cast::<PyArray1<bool>>()
+        .map_err(|error| PyJaxBackendError::InvalidInput(error.to_string()))?
+        .readonly();
+    Ok(readonly_values.as_slice().map_err(|error| PyJaxBackendError::InvalidInput(error.to_string()))?.to_vec())
+}
+
 fn prepare_python_group<'py>(
     py: Python<'py>,
     backend: &Bound<'py, PyAny>,
-    phenotype_matrix: &Bound<'py, PyArray2<f32>>,
-    covariate_matrix: &Bound<'py, PyArray2<f32>>,
+    phenotype_matrix: &Bound<'py, PyArray2<f64>>,
+    covariate_matrix: &Bound<'py, PyArray2<f64>>,
     genotype_transfer: native_engine::GenotypeTransferPreparation,
 ) -> PyResult<Bound<'py, PyAny>> {
     match genotype_transfer {
@@ -400,12 +443,16 @@ fn transfer_genotype_batch(
                 imputed_dosage_square_sum,
                 sparse_candidate_mask,
             } = statistics.compute;
+            let transfer_method = match &genotypes {
+                native_genotype::OwnedGenotypeBuffer::OrientedDosage(_) => "transfer_oriented_dosage",
+                _ => "transfer_batch",
+            };
             let genotype_values =
                 array_conversion::into_python_genotype_batch(py, genotypes, compute_variant_count, sample_count)
                     .map_err(PyJaxBackendError::Python)?;
             backend
                 .call_method1(
-                    "transfer_batch",
+                    transfer_method,
                     (
                         genotype_values,
                         genotype_mean.into_pyarray(py),

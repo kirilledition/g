@@ -132,7 +132,7 @@ where
             request,
             chunks,
             current_chromosome: None,
-            report: AssociationDeliveryReport { processed_chunk_count: 0, warnings: Vec::new() },
+            report: AssociationDeliveryReport::default(),
         });
     }
     if !has_shared_pending_chunk(&deliveries[0].chunks, &deliveries[1].chunks) {
@@ -307,8 +307,9 @@ where
         drain_tile_batches(&mut pipelines, deliveries, &active_groups, check_interruption)?;
         source.release();
     }
-    for (pipeline, delivery) in pipelines.iter_mut().zip(deliveries.iter()) {
+    for (pipeline, delivery) in pipelines.iter_mut().zip(deliveries.iter_mut()) {
         finish_and_drain_pipeline(pipeline, &delivery.request.settings)?;
+        delivery.report.firth_candidate_count = pipeline.firth_candidate_count();
     }
     check_interruption().map_err(DeliveryError::Interrupted)?;
     Ok(())
@@ -324,6 +325,7 @@ where
     Backend: AssociationBackend + 'static,
     CheckInterruption: FnMut() -> Result<(), InterruptionError>,
 {
+    let shared = active_groups.iter().all(|active| *active);
     let mut drained_active_group = false;
     for (group_index, delivery) in deliveries.iter_mut().enumerate() {
         if !active_groups[group_index] {
@@ -336,6 +338,12 @@ where
         }
         drain_pending_batches(&mut pipelines[group_index], &delivery.request.settings)?;
         delivery.report.processed_chunk_count += 1;
+        // Charge each shared decode once, independently of its two consumers.
+        if !shared {
+            delivery.report.nvcomp_decode_count += 1;
+        } else if !drained_active_group {
+            delivery.report.shared_source_decode_count += 1;
+        }
         drained_active_group = true;
     }
     Ok(())

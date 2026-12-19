@@ -77,6 +77,11 @@ string_enum!(BinaryFallbackMethod {
     FirthApproximate => "firth_approximate",
 });
 
+string_enum!(BinaryNullModel {
+    Logistic => "logistic",
+    Firth => "firth",
+});
+
 string_enum!(NullLogisticNonconvergencePolicy {
     Fail => "fail",
     Warn => "warn",

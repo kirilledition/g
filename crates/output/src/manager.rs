@@ -104,7 +104,34 @@ pub struct OutputManager {
     runs: Vec<ManagedOutputRun>,
     run_indices_by_phenotype: BTreeMap<String, usize>,
     writer_sessions: Option<Vec<Arc<OutputWriterSession>>>,
+    // Drop only after the writers are finished or aborted, including on error.
+    #[cfg(target_os = "linux")]
+    directory_locks: Vec<std::fs::File>,
     terminal: bool,
+}
+
+#[cfg(target_os = "linux")]
+fn lock_run_directories(runs: &[ManagedOutputRun], resume: bool) -> OutputResult<Vec<std::fs::File>> {
+    let mut locks = Vec::with_capacity(runs.len());
+    for run in runs {
+        let directory = &run.paths.run_directory;
+        if !resume {
+            std::fs::create_dir_all(directory).map_err(OutputError::runtime)?;
+        }
+        // The manifest is replaced by rename. Lock the stable directory inode.
+        let handle = std::fs::File::open(directory).map_err(OutputError::runtime)?;
+        handle.try_lock().map_err(|error| match error {
+            std::fs::TryLockError::WouldBlock => OutputError::InvalidInput(format!(
+                "Another writer holds the output run directory '{}'. Wait for it to exit before retrying.",
+                directory.display()
+            )),
+            std::fs::TryLockError::Error(source) => {
+                OutputError::Runtime(format!("Cannot lock output run directory '{}': {source}", directory.display()))
+            }
+        })?;
+        locks.push(handle);
+    }
+    Ok(locks)
 }
 
 impl OutputManager {
@@ -153,6 +180,8 @@ impl OutputManager {
             runs,
             run_indices_by_phenotype,
             writer_sessions: None,
+            #[cfg(target_os = "linux")]
+            directory_locks: Vec::new(),
             terminal: false,
         })
     }
@@ -194,6 +223,14 @@ impl OutputManager {
         let planned_variant_count = planned_stops.values().next_back().copied().unwrap_or_default();
         let mut headers_by_phenotype = self.build_run_headers(current_header_inputs, planned_variant_count)?;
         self.validate_run_manifest_header_coverage(&headers_by_phenotype)?;
+        #[cfg(target_os = "linux")]
+        let directory_locks = {
+            if !self.run_plan.output.resume {
+                // Reject newly occupied paths before creating any empty directories.
+                self.refresh_run_manifest_hints()?;
+            }
+            lock_run_directories(&self.runs, self.run_plan.output.resume)?
+        };
         self.refresh_run_manifest_hints()?;
         let resumed_chunk_commits = if self.run_plan.output.resume {
             self.runs
@@ -211,8 +248,7 @@ impl OutputManager {
                             run.phenotype_name
                         ))
                     })?;
-                    reconcile_output_run_resume(&run.paths.parts_directory, manifest, header, &planned_stops)
-                        .map(Some)
+                    reconcile_output_run_resume(&run.paths.parts_directory, manifest, header, &planned_stops).map(Some)
                 })
                 .collect::<OutputResult<Vec<_>>>()?
         } else {
@@ -263,6 +299,10 @@ impl OutputManager {
         }
         let writer_sessions = create_output_writer_sessions(writer_configs, &self.run_plan.output)?;
         self.writer_sessions = Some(writer_sessions.into_iter().map(Arc::new).collect());
+        #[cfg(target_os = "linux")]
+        {
+            self.directory_locks = directory_locks;
+        }
         Ok(())
     }
 

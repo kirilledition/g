@@ -183,7 +183,7 @@ pub(super) fn read_loco_chromosome_predictions_into(
     loco_file_index: &LocoFileIndex,
     chromosome: &str,
     sample_alignment: &LocoSampleAlignment,
-    prediction_values: &mut Vec<f32>,
+    prediction_values: &mut Vec<f64>,
 ) -> Result<(), PredictionError> {
     let row_index = loco_file_index
         .chromosome_rows
@@ -267,13 +267,13 @@ pub(super) fn read_loco_chromosome_predictions_into(
     Ok(())
 }
 
-fn parse_prediction_value(value: &str, line_number: usize) -> Result<f32, PredictionError> {
-    let prediction_value = value.parse::<f32>().map_err(|source| PredictionError::InvalidPredictionValue {
+fn parse_prediction_value(value: &str, line_number: usize) -> Result<f64, PredictionError> {
+    let prediction_value = value.parse::<f64>().map_err(|source| PredictionError::InvalidPredictionValue {
         line_number,
         value: value.to_string(),
         source,
     })?;
-    if !prediction_value.is_finite() {
+    if !crate::fits_finite_float32(prediction_value) {
         return Err(PredictionError::NonFinitePredictionValue { line_number, value: value.to_string() });
     }
     Ok(prediction_value)

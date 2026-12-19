@@ -61,29 +61,28 @@ fn assert_legacy_policy_rejected_before_mutation(
 }
 
 #[test]
-fn every_association_mode_rejects_legacy_genotype_summary_policy() {
+fn every_association_mode_rejects_legacy_input_and_genotype_policies() {
     for association_mode in [g_plan::AssociationMode::Regenie2Linear, g_plan::AssociationMode::Regenie2Binary] {
         for correction_method in
             [g_plan::BinaryFallbackMethod::ScoreOnly, g_plan::BinaryFallbackMethod::FirthApproximate]
         {
-            assert_legacy_policy_rejected_before_mutation(
-                association_mode,
-                correction_method,
-                "/execution_plan",
-                "genotype_summary_policy",
-            );
+            for policy_name in ["genotype_summary_policy", "table_input_dtype", "score_dtype"] {
+                assert_legacy_policy_rejected_before_mutation(
+                    association_mode,
+                    correction_method,
+                    "/execution_plan",
+                    policy_name,
+                );
+            }
         }
     }
 }
 
 #[test]
 fn linear_resume_rejects_legacy_projection_loco_and_score_status_policies() {
-    for policy_name in [
-        "linear_projection_policy",
-        "linear_residual_resolution",
-        "linear_loco_policy",
-        "linear_score_status_policy",
-    ] {
+    for policy_name in
+        ["linear_projection_policy", "linear_residual_resolution", "linear_loco_policy", "linear_score_status_policy"]
+    {
         assert_legacy_policy_rejected_before_mutation(
             g_plan::AssociationMode::Regenie2Linear,
             g_plan::BinaryFallbackMethod::ScoreOnly,

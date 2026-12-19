@@ -6,6 +6,6 @@ pub use crate::bgen::{
 };
 pub use crate::common::{
     ChunkComputeStatistics, ChunkSpec, ChunkStatisticsPolicy, ChunkStats, GenotypeBatch, GenotypeBatchPayload,
-    OwnedGenotypeBuffer, Packed8Compatibility, Packed8RawStatistics, PooledPacked8Buffer,
+    OwnedGenotypeBuffer, Packed8Compatibility, Packed8RawStatistics, PooledPacked8Buffer, VariantMajorFormat,
 };
 pub use crate::error::{GenotypeError, GenotypeResult};

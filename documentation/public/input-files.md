@@ -91,6 +91,8 @@ Column selection rules:
 
 - Repeat `--phenoCol` for each phenotype.
 - Repeat `--covarCol` for each covariate.
+- Select each column only once per table. `FID` and `IID` are reserved for
+  sample matching and cannot be selected as phenotypes or covariates.
 - Multiple phenotypes write one output run per phenotype.
 
 For an intercept-only design, omit both the covariate file and the column
@@ -119,6 +121,17 @@ After trimming whitespace, the missing tokens in phenotype and covariate
 tables are the empty string, `NA`, `NaN`, `nan`, and the exact text `-9`.
 For quantitative traits and covariates, `-9.0` and `-999` are observed values.
 These rules do not apply to identifiers or LOCO predictions.
+
+For each sample considered for analysis, a missing selected covariate excludes
+the row. The engine still checks the other selected covariates in that row.
+For example, `age=NA` and `sex=inf` cause an error in either column order.
+
+The engine reads quantitative phenotypes, covariates, and selected LOCO
+predictions in `float64` and keeps that precision through sample alignment
+and transfer to the compute backend. Values that would become infinite in
+`float32` remain invalid. This input precision change affects the run
+fingerprints. Start a new run for results produced with the older table
+reader.
 
 For comparisons with upstream REGENIE v4.1, use `NA` for missing table
 values. The paper benchmark rejects empty fields, `NaN`, and literal `-9`

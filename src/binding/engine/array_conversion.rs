@@ -84,7 +84,8 @@ pub(super) fn into_python_genotype_batch(
     sample_count: usize,
 ) -> PyResult<Py<PyAny>> {
     match genotypes {
-        native_genotype::OwnedGenotypeBuffer::Dosage(values) => {
+        native_genotype::OwnedGenotypeBuffer::Dosage(values)
+        | native_genotype::OwnedGenotypeBuffer::OrientedDosage(values) => {
             Ok(Array2::from_shape_vec((variant_count, sample_count), values)
                 .expect("engine-validated dosage matrix shape")
                 .into_pyarray(py)
@@ -134,7 +135,9 @@ pub(super) fn parse_host_materialized_batch(
             logical_variant_count,
         )?),
     };
-    Ok(native_engine::MaterializedAssociationBatch { association, genotype_statistics })
+    // This scalar was already transferred and checked with the result by materialize_batch.
+    let firth_candidate_count = payload.getattr("firth_candidate_count")?.extract::<Option<usize>>()?.unwrap_or(0);
+    Ok(native_engine::MaterializedAssociationBatch { association, genotype_statistics, firth_candidate_count })
 }
 
 fn parse_packed8_raw_statistics(

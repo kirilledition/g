@@ -1,7 +1,7 @@
 //! Public facade for deterministic run-planning contracts.
 
 pub use crate::enums::{
-    AssociationMode, BinaryFallbackMethod, Device, GpuGenotypeFormat, MultiPhenotypeSampleMode,
+    AssociationMode, BinaryFallbackMethod, BinaryNullModel, Device, GpuGenotypeFormat, MultiPhenotypeSampleMode,
     NullLogisticNonconvergencePolicy, PhenotypeComputeGroupMode, RegenieTraitType, TelemetryMode,
 };
 pub use crate::host_policy::{build_phenotype_compute_group_id, build_phenotype_output_directory_name};

@@ -88,10 +88,10 @@ def test_large_binary_design_matches_independent_float64_reference(
     assert bool(trait_state.null_logistic_converged)
     assert shared_state.covariate_matrix.dtype == jnp.float32
     assert trait_state.null_logistic_coefficients.dtype == jnp.float64
-    assert trait_state.score_residual.dtype == jnp.float32
-    assert trait_state.score_projection_matrix.dtype == jnp.float32
-    assert chromosome_state.score_right_hand_matrix.dtype == jnp.float32
-    assert chromosome_state.bernoulli_weight.dtype == jnp.float32
+    assert trait_state.score_residual.dtype == jnp.float64
+    assert trait_state.score_projection_matrix.dtype == jnp.float64
+    assert chromosome_state.score_right_hand_matrix.dtype == jnp.float64
+    assert chromosome_state.bernoulli_weight.dtype == jnp.float64
     np.testing.assert_array_equal(shared_state.covariate_matrix[:, 0], np.ones(sample_count))
     tests.numerical.assert_absolute_difference_less_than(
         np.asarray(trait_state.score_residual),
@@ -103,8 +103,7 @@ def test_large_binary_design_matches_independent_float64_reference(
         null_reference.weight,
         5.0e-7,
     )
-    # Sample reductions and final statistics remain float32; allow their
-    # measured accumulation error without masking the original basis failure.
+    # The conditioned design and final statistics remain float32.
     tests.numerical.assert_absolute_difference_less_than(observed.beta, score_reference.beta, 2.0e-6)
     tests.numerical.assert_absolute_difference_less_than(
         observed.standard_error,
@@ -113,6 +112,40 @@ def test_large_binary_design_matches_independent_float64_reference(
     )
     tests.numerical.assert_absolute_difference_less_than(observed.chi_squared, score_reference.chi_squared, 2.0e-4)
     tests.numerical.assert_absolute_difference_less_than(observed.log10_p_value, score_reference.log10_p_value, 1.0e-4)
+
+
+def test_binary_score_preserves_small_variance_after_projection() -> None:
+    """Check near-collinear dyadic dosages against the regularized null projection."""
+    sample_count = 98_304
+    covariate = np.tile([-1.0, 1.0], sample_count // 2)
+    contrast = np.tile([1.0, 1.0, -1.0, -1.0], sample_count // 4)
+    amplitudes = np.asarray([17 / 16_384, 1 / 256, 1 / 128, 1 / 16])
+    dosages = 7 / 8 + 3 / 8 * covariate + amplitudes[:, None] * contrast
+    kernel_config = binary_reference.build_binary_score_config()
+    shared_state = regenie2_binary_state.build_multi_binary_state(
+        covariate_matrix=jnp.asarray(np.column_stack([np.ones(sample_count), covariate])),
+        phenotype_matrix=jnp.asarray((contrast[None, :] + 1) / 2),
+    )
+    chromosome_state = regenie2_binary_state.build_multi_binary_score_chromosome_state(
+        shared_state,
+        jnp.zeros((1, sample_count), dtype=jnp.float64),
+        kernel_config,
+    )
+    observed = regenie2_binary_score.compute_multi_binary_score_test_variant_major(
+        chromosome_state=chromosome_state,
+        genotype_matrix_by_variant=jnp.asarray(dosages, dtype=jnp.float32),
+        firth_candidate_p_threshold=None,
+        minimum_variance=kernel_config.numerical.minimum_variance,
+        relative_variance_tolerance=kernel_config.numerical.relative_variance_tolerance,
+        native_genotype_mean=None,
+    )
+    # The three balanced, orthogonal columns have norm squared N. The null
+    # probability is 1/2. A ridge on the two covariate diagonals leaves
+    # ridge / (N/4 + ridge) of the projected dosage energy in the variance.
+    ridge = kernel_config.numerical.minimum_variance
+    remaining_energy = ((7 / 8) ** 2 + (3 / 8) ** 2) * ridge / (sample_count / 4 + ridge)
+    expected = sample_count * amplitudes**2 / (amplitudes**2 + remaining_energy)
+    tests.numerical.assert_absolute_difference_less_than(observed.chi_squared[0], expected, 0.02)
 
 
 def test_binary_conditioning_preserves_firth_predictor_and_likelihood_ratio() -> None:
@@ -210,20 +243,33 @@ def test_binary_score_and_firth_preserve_large_constant_offset_invariance() -> N
     np.testing.assert_array_equal(shifted_result.association.chi_squared, baseline_result.association.chi_squared)
 
 
-def test_binary_conditioning_preserves_intercept_only_design() -> None:
+@pytest.mark.parametrize("offset", [0.0, 2.5])
+def test_binary_conditioning_preserves_intercept_only_design(offset: float) -> None:
     """Keep the analytical intercept-only null probability unchanged."""
     phenotype_matrix = jnp.asarray([[1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0]])
     shared_state = regenie2_binary_state.build_multi_binary_state(jnp.ones((8, 1)), phenotype_matrix)
     trait_state = regenie2_binary_state.prepare_binary_trait_state(
         shared_state.covariate_matrix,
         shared_state.phenotype_matrix[0],
-        jnp.zeros(8),
+        jnp.full(8, offset),
         binary_reference.build_binary_score_config(),
     )
 
     np.testing.assert_array_equal(shared_state.covariate_matrix, np.ones((8, 1)))
     assert bool(trait_state.null_logistic_converged)
     np.testing.assert_array_equal(trait_state.score_residual, np.asarray(phenotype_matrix[0]) - 0.375)
+
+
+def test_binary_intercept_only_preserves_variable_predictions() -> None:
+    """With two opposite offsets the fitted intercept is zero, but the fitted risks differ."""
+    phenotype = jnp.asarray([1.0, 0.0, 1.0, 0.0])
+    offsets = jnp.asarray([-1.0, -1.0, 1.0, 1.0])
+    trait_state = regenie2_binary_state.prepare_binary_trait_state(
+        jnp.ones((4, 1)), phenotype, offsets, binary_reference.build_binary_score_config()
+    )
+    assert bool(trait_state.null_logistic_converged)
+    expected = np.asarray(phenotype) - 1.0 / (1.0 + np.exp(-np.asarray(offsets)))
+    tests.numerical.assert_absolute_difference_less_than(trait_state.score_residual, expected, 1.0e-14)
 
 
 @pytest.mark.parametrize(

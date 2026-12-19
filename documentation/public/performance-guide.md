@@ -42,19 +42,27 @@ memory cost; those operations are exclusive to approximate-Firth runs.
 Quantitative kernels reduce squared shifted dosages on the selected device to
 preserve rare-allele variance in large cohorts. This adds reduction work to the
 native-summary path; raw moments alone cannot safely reconstruct that variance.
-Unshifted variants continue to use the supplied native sums of squares.
+Unshifted variants also compute their norm on the device if the host summary
+has lower precision than the projection.
 
 Covariate preparation uses `float64` conditioning and QR once per aligned
 sample group. Quantitative preparation keeps its covariate basis and phenotype
-residuals in `float64` until chromosome residual projection; genotype chunks
-and score operands remain `float32`. Compared with storing those shared arrays
+residuals in `float64` through score projection. Packed or `float32` genotypes
+are widened inside variant tiles, with a budget of 4,194,304 dosages per tile
+or one full variant for a larger cohort. Compared with storing those shared arrays
 in `float32`, persistent storage grows by approximately
 `4 × samples × (covariate parameters + phenotypes)` bytes: about 60 MB for
 500,000 samples, 20 parameters, and 10 phenotypes. Setup also needs temporary
 conditioning arrays. Binary preparation stores its final conditioned design
 in `float32` and pays the QR cost during group preparation.
-Its chromosome-level null fit uses `float64` safeguarded Newton arithmetic;
-per-variant score computation remains `float32`.
+Its chromosome-level null fit uses `float64` safeguarded Newton arithmetic.
+The score projection, residuals and weights remain in `float64`. Compared with
+`float32`, their additional storage is approximately
+`4 × samples × active traits × (covariate parameters + 2)` bytes.
+Binary scoring uses `float64` accumulation in tiles of 256 samples. The cost
+of the extra precision depends on the FP64 throughput of the device.
+Output publication also includes a sequential read of each staged Parquet
+file to compare its SHA-256 digest with the hash of the writer's stream.
 Group conditioning, QR, rank evaluation, and quantitative residual preparation
 run as compiled programs. Groups with matching sample, covariate, and phenotype
 counts can reuse those programs. A new shape still pays preparation compilation;
@@ -214,7 +222,10 @@ order and resume coverage, and the output writer-pool size is unchanged.
 
 This internal strategy admits at most 128 MiB of retained source pairs and
 statuses, and 64 MiB of combined linear group, chromosome, and sample-selection
-array payloads. The two groups' selected inputs and association results can
+array payloads. The retained-state check includes both the group basis and
+the chromosome score matrix at eight bytes per element, plus projection
+coordinates, trait summaries, degrees of freedom, intercept flags and
+four-byte sample indices. The two groups' selected inputs and association results can
 overlap beyond these limits. Preparation temporaries, compiled workspaces, and
 allocator reserves are also excluded; these are not total GPU-memory limits.
 Singleton groups, unsupported modes or input, disjoint pending plans, and
@@ -228,6 +239,19 @@ Those allocator counters exclude native allocations outside JAX and do not
 measure total GPU memory. See the
 [profiling review](../development/performance-review-2026-09-25.md) for the
 workloads, controls, and measurement limits.
+
+## Choosing a chunk width
+
+For a group of N samples and a fixed width B, allow at least `4 × N × B`
+bytes per decoded dosage matrix or `2 × N × B` per packed8 pair matrix.
+For example, N = 100,000 and B = 16,384 require 6.10 GiB or 3.05 GiB for
+one matrix. Allow additional space for the other live buffers, compiled
+kernels, the retained state and the allocator. A switch to dosage delivery
+can double the size of the input matrix. If one matrix alone exceeds available
+memory, lower `[trait] bsize` before launching the scan. Verify the route
+and peak memory again after a change in sample count or missingness.
+Widths 128 and 400 are useful starting points for a small validation subset.
+These sizes cannot guarantee a fit for all models or devices.
 
 ## Runtime Knobs
 

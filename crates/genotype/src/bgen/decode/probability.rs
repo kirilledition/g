@@ -56,6 +56,13 @@ pub(in crate::bgen) fn parse_layout_two_probability_block(
     })
 }
 
+pub(super) fn validate_unphased_eight_bit_pairs(probability_bytes: &[u8]) -> Result<(), BgenError> {
+    if simd::all_unphased_eight_bit_probability_pairs_valid_simd_or_scalar(probability_bytes) {
+        return Ok(());
+    }
+    Err(BgenError::InvalidFormat("contains an 8-bit probability pair whose values sum above 255.".to_string()))
+}
+
 pub(in crate::bgen) fn validate_layout_two_probability_values(
     probability_block: &ParsedLayoutTwoProbabilityBlock<'_>,
     sample_count: usize,
@@ -91,12 +98,8 @@ pub(in crate::bgen) fn validate_layout_two_probability_values(
     let all_samples_present =
         simd::all_samples_present_diploid_simd_or_scalar(probability_block.sample_ploidy_and_missingness);
     if all_samples_present && probability_block.phased_flag == 0 && probability_block.probability_bit_count == 8 {
-        if simd::all_unphased_eight_bit_probability_pairs_valid_simd_or_scalar(probability_block.probability_bytes) {
-            return Ok(false);
-        }
-        return Err(BgenError::InvalidFormat(
-            "contains an 8-bit probability pair whose values sum above 255.".to_string(),
-        ));
+        validate_unphased_eight_bit_pairs(probability_block.probability_bytes)?;
+        return Ok(false);
     }
 
     let maximum_probability_value = if probability_block.probability_bit_count == 32 {

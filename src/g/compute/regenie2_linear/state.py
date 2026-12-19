@@ -36,7 +36,7 @@ class Regenie2MultiLinearChromosomeState:
 
     Attributes:
         adjusted_residual_projection_coordinate_matrix: Per-trait projection onto whitened covariates.
-        score_left_hand_matrix: Stacked left-hand matrix multiplied by genotype chunks.
+        score_left_hand_matrix: Float64 covariate basis and projected residuals for genotype tiles.
         adjusted_residual_sum_squares: Per-trait null sums of squares after subtracting scaled LOCO.
         degrees_of_freedom: Null-model residual degrees of freedom.
         has_leading_intercept: Whether the first covariate spans constant vectors.
@@ -158,7 +158,9 @@ def prepare_multi_linear_state(
             phenotype_residual_scales=jnp.sqrt(
                 jnp.sum(jnp.square(phenotype_residual_matrix), axis=1) / (sample_count - covariate_parameter_count)
             ),
-            degrees_of_freedom=jnp.asarray(sample_count - covariate_parameter_count, dtype=jnp.float32),
+            degrees_of_freedom=jnp.asarray(
+                sample_count - covariate_parameter_count, dtype=covariate_matrix_compute.dtype
+            ),
             has_leading_intercept=has_leading_intercept,
         ),
         has_full_column_rank=has_full_column_rank,
@@ -189,20 +191,14 @@ def build_multi_linear_chromosome_state(
         jnp.where(resolved[:, None], adjusted_residual_matrix, 0.0),
         state.whitened_covariate_transpose,
     )
-    score_covariate_transpose = jnp.asarray(state.whitened_covariate_transpose, dtype=jnp.float32)
-    score_adjusted_residual_matrix = jnp.asarray(projected_adjusted_residual_matrix, dtype=jnp.float32)
-    adjusted_residual_projection_coordinate_matrix = score_adjusted_residual_matrix @ score_covariate_transpose.T
-    score_left_hand_matrix = jnp.concatenate(
-        [
-            score_covariate_transpose,
-            score_adjusted_residual_matrix,
-        ],
-        axis=0,
+    adjusted_residual_projection_coordinate_matrix = (
+        projected_adjusted_residual_matrix @ state.whitened_covariate_transpose.T
     )
+    score_left_hand_matrix = jnp.concatenate([state.whitened_covariate_transpose, projected_adjusted_residual_matrix])
     return Regenie2MultiLinearChromosomeState(
         adjusted_residual_projection_coordinate_matrix=adjusted_residual_projection_coordinate_matrix,
         score_left_hand_matrix=score_left_hand_matrix,
-        adjusted_residual_sum_squares=jnp.asarray(adjusted_residual_sum_squares, dtype=jnp.float32),
+        adjusted_residual_sum_squares=adjusted_residual_sum_squares,
         degrees_of_freedom=state.degrees_of_freedom,
         has_leading_intercept=state.has_leading_intercept,
     )
