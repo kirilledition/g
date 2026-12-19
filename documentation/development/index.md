@@ -90,6 +90,7 @@ configuration, GitHub Pages settings, and documentation workflow behavior.
 | JAX quantitative, binary, and Firth kernels | [Compute Kernels](compute-kernels.md) |
 | Testing, correctness, and parity expectations | [Testing and Parity](testing-and-parity.md) |
 | Pre-release REGENIE Step 2 parity gate | [REGENIE Parity Suite](regenie-parity-suite.md) |
+| Study scope, required evidence and timing | [Step 2 Study Protocol](step2-study-protocol.md) |
 | Benchmark taxonomy and protocols | [Benchmarking](benchmarking.md) |
 | Telemetry and logging architecture | [Telemetry](telemetry.md) |
 | Development tooling | [Tooling](tooling.md) |
