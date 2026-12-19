@@ -169,9 +169,9 @@ def validate_inputs(
             digests[str(source)] = storage.file_digest(source).sha256
         key = f"{label}_sha256"
         prepared_loco = label == f"{prefix}_loco" and "step1_executable_sha256" in document
-        if has_receipt or prepared_loco or key in document:
-            if manifest.text(document.get(key), key) != digests[str(source)]:
-                raise ValueError(f"{key} mismatch against the preparation manifest.")
+        verify_digest = has_receipt or prepared_loco or key in document
+        if verify_digest and manifest.text(document.get(key), key) != digests[str(source)]:
+            raise ValueError(f"{key} mismatch against the preparation manifest.")
     if has_receipt:
         verify_step1_receipt(sources["step1_receipt"], document, prefix)
     counts = {"source_samples": header.sample_count, "analysis_samples": len(selected)}

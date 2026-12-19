@@ -181,20 +181,18 @@ def prepare(directory: Path, regenie: str) -> Path:
             }
         )
         entry["trait"] = trait
+        shared_inputs = {
+            "source_sha256",
+            "step1_executable_sha256",
+            "bgen_sha256",
+            "sample_sha256",
+            "covariates_sha256",
+            "covariate_columns",
+            "sample_count",
+            "chromosomes",
+        }
         entry["inputs"] = {
-            key: value
-            for key, value in data.items()
-            if key.startswith(f"{trait}_")
-            or key in {
-                "source_sha256",
-                "step1_executable_sha256",
-                "bgen_sha256",
-                "sample_sha256",
-                "covariates_sha256",
-                "covariate_columns",
-                "sample_count",
-                "chromosomes",
-            }
+            key: value for key, value in data.items() if key.startswith(f"{trait}_") or key in shared_inputs
         }
         receipt.write_text(json.dumps(history, indent=2) + "\n")
     data["step1_receipt_sha256"] = storage.file_digest(receipt).sha256

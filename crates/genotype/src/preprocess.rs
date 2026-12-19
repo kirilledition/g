@@ -13,7 +13,7 @@ const MAXIMUM_PACKED8_RAW_DOSAGE_SQUARE: u64 = MAXIMUM_PACKED8_RAW_DOSAGE * MAXI
 pub(crate) struct SparseCandidateCounts {
     pub(crate) zero_count: i32,
     pub(crate) homozygous_alternate_count: i32,
-    pub(crate) low_minor_allele_count: bool,
+    pub(crate) below_minor_allele_limit: bool,
 }
 
 impl From<DosageSummary> for SparseCandidateCounts {
@@ -21,7 +21,7 @@ impl From<DosageSummary> for SparseCandidateCounts {
         Self {
             zero_count: summary.zero_count,
             homozygous_alternate_count: summary.homozygous_alternate_count,
-            low_minor_allele_count: summary.low_minor_allele_count,
+            below_minor_allele_limit: summary.low_minor_allele_count,
         }
     }
 }
@@ -148,7 +148,7 @@ pub(crate) fn build_chunk_stats_from_summaries(
             // Packed8 alternate counts are an upper bound, refined on the
             // selected candidate rows before applying the carrier threshold.
             let sparse = 2 * i64::from(regenie_flipped_zero_count) >= i64::from(selected_sample_count_i32);
-            sparse_candidate_mask.push(sparse && candidate.low_minor_allele_count);
+            sparse_candidate_mask.push(sparse && candidate.below_minor_allele_limit);
         }
         dosage_sum[variant_index] = dosage_mean;
     }
@@ -306,8 +306,8 @@ mod tests {
             vec![1.0, 8.0],
             vec![3, 3],
             Some(vec![
-                SparseCandidateCounts { zero_count: 2, homozygous_alternate_count: 0, low_minor_allele_count: true },
-                SparseCandidateCounts { zero_count: 1, homozygous_alternate_count: 2, low_minor_allele_count: true },
+                SparseCandidateCounts { zero_count: 2, homozygous_alternate_count: 0, below_minor_allele_limit: true },
+                SparseCandidateCounts { zero_count: 1, homozygous_alternate_count: 2, below_minor_allele_limit: true },
             ]),
             3,
             COMPLETE_STATISTICS_POLICY,

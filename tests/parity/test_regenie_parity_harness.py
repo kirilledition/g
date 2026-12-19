@@ -231,9 +231,7 @@ def test_golden_comparison_rejects_shared_nonfinite_and_reports_unavailable_maxi
     results = variant_frame(beta_values=[np.nan, -np.inf], log10p_values=[2.0, 8.0])
     tolerance = tests.parity.harness.StatisticTolerance("BETA", "BETA", 0.001)
     with pytest.raises(AssertionError):
-        tests.parity.harness.assert_statistic_columns_match(
-            results, results, tolerance=tolerance, expected_row_count=2
-        )
+        tests.parity.harness.assert_statistic_columns_match(results, results, tolerance=tolerance, expected_row_count=2)
     comparison = tests.parity.harness.measure_statistic_columns(
         results, results, tolerance=tolerance, expected_row_count=2
     )

@@ -207,12 +207,8 @@ def test_failure_locations_checked_by_key_even_if_log_totals_match(tmp_path: Pat
     matched = compare(tmp_path, upstream, observed.reverse(), "bt_firth", log)
     assert matched["status"] == "passed"
     coverage = typing.cast("dict[str, dict[str, int]]", matched["coverage"])
-    assert coverage["native"] == coverage["upstream"] == {
-        "tested": 3,
-        "success": 2,
-        "failed": 1,
-        "excluded_from_comparison": 0,
-    }
+    assert coverage["native"] == coverage["upstream"]
+    assert coverage["native"] == {"tested": 3, "success": 2, "failed": 1, "excluded_from_comparison": 0}
     assert matched["failure_status"] == {"upstream": 1, "native": 1, "mismatched": 0}
     assert typing.cast("dict[str, str]", matched["firth_candidates"])["status"] == "not_checked"
     retained = upstream.with_columns(table.get_column("BETA"), table.get_column("SE"))
