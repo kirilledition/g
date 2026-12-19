@@ -218,8 +218,11 @@ def build_campaign_budget(
         if finalist_count > 0 and arguments.tuning_trials > 0 and arguments.finalist_trials > 0
     )
     regenie_baseline_trait_count = 0
+    score_reference_count = 0
     if arguments.include_regenie_baseline:
-        regenie_baseline_trait_count = len(selected_regenie_baseline_trait_types(arguments))
+        baseline_traits = selected_regenie_baseline_trait_types(arguments)
+        regenie_baseline_trait_count = len(baseline_traits)
+        score_reference_count = int("binary" in baseline_traits and arguments.regenie_baseline_variant_limit is None)
     g_headline_run_count = expected_winner_count * (arguments.headline_warmups + arguments.headline_trials)
     regenie_headline_run_count = regenie_baseline_trait_count * (
         arguments.regenie_baseline_warmups + arguments.regenie_baseline_trials
@@ -264,10 +267,11 @@ def build_campaign_budget(
         build_campaign_budget_section(
             section_name=profile_deep_models.CampaignBudgetSectionName.HEADLINE_TRIALS,
             candidate_count=expected_winner_count + regenie_baseline_trait_count,
-            subprocess_run_count=g_headline_run_count + regenie_headline_run_count,
+            subprocess_run_count=g_headline_run_count + regenie_headline_run_count + score_reference_count,
             notes=(
                 f"{expected_winner_count} expected g winner(s) and "
-                f"{regenie_baseline_trait_count} selected REGENIE baseline trait(s)."
+                f"{regenie_baseline_trait_count} selected REGENIE baseline trait(s), "
+                f"{score_reference_count} separate score reference(s)."
             ),
         ),
         build_campaign_budget_section(

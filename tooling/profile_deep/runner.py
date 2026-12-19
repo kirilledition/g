@@ -162,6 +162,11 @@ def run_tool(arguments: profile_deep_models.ProfileArguments, hydra_config: omeg
         output_directory=output_directory,
         cache_directory=cache_directory,
     )
+    comparison_notes = profile_deep_models.RuntimeComparisonNotes(unsupported=[], failed=[])
+    parity_checks: dict[str, dict[str, object]] = {}
+    comparisons = profile_deep_reports.build_runtime_comparisons(
+        headline_results, notes=comparison_notes, parity_checks=parity_checks, smoke=arguments.smoke
+    )
     deep_profile_results: dict[str, typing.Any] = {}
     if not arguments.skip_deep_profiles:
         logger.info("Running full profiler bundle")
@@ -182,8 +187,6 @@ def run_tool(arguments: profile_deep_models.ProfileArguments, hydra_config: omeg
         output_directory=output_directory,
         cache_directory=cache_directory,
     )
-    comparisons = profile_deep_reports.build_runtime_comparisons(headline_results)
-    comparison_notes = profile_deep_reports.build_runtime_comparison_notes(headline_results)
     jax_cache_diagnostics = profile_deep_jax_cache.collect_jax_cache_diagnostics(headline_results)
     stage_totals = profile_deep_diagnostics.collect_stage_totals(headline_results)
     binary_correction_diagnostics = profile_deep_diagnostics.build_binary_correction_diagnostics(
@@ -200,6 +203,8 @@ def run_tool(arguments: profile_deep_models.ProfileArguments, hydra_config: omeg
         "winners": {key: dataclasses.asdict(value) for key, value in winners.items()},
         "headline_results": [dataclasses.asdict(result) for result in headline_results],
         "regenie_baseline_scope": profile_deep_artifacts.serialize_regenie_baseline_scope(regenie_baseline_scope),
+        "headline_timing_scope": "fresh_cli_launch_through_exit",
+        "headline_parity_checks": parity_checks,
         "comparisons": comparisons,
         "runtime_comparison_notes": dataclasses.asdict(comparison_notes),
         "jax_cache_diagnostics": jax_cache_diagnostics,

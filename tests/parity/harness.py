@@ -147,7 +147,7 @@ def read_regenie_table(table_path: Path) -> pl.DataFrame:
             "ALLELE0": pl.String,
             "ALLELE1": pl.String,
             "N": pl.Int64,
-            **dict.fromkeys(("A1FREQ", "BETA", "SE", "CHISQ", "LOG10P"), pl.Float64),
+            **dict.fromkeys(("A1FREQ", "INFO", "BETA", "SE", "CHISQ", "LOG10P"), pl.Float64),
         },
     )
 

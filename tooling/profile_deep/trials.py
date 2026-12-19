@@ -11,6 +11,7 @@ from tooling.profile_deep import application as profile_deep_application
 from tooling.profile_deep import baseline as profile_deep_baseline
 from tooling.profile_deep import budget as profile_deep_budget
 from tooling.profile_deep import candidates as profile_deep_candidates
+from tooling.profile_deep import commands as profile_deep_commands
 from tooling.profile_deep import config as profile_deep_config
 from tooling.profile_deep import environment as profile_deep_environment
 from tooling.profile_deep import execution as profile_deep_execution
@@ -34,21 +35,32 @@ def run_g_trial(
     memory_profile_path: Path | None = None,
     diagnostic_options: dict[str, object] | None = None,
 ) -> profile_deep_models.TrialResult:
-    """Run one g trial in a fresh Python process."""
+    """Time the production CLI through exit and isolate instrumented child runs."""
     output_prefix = output_directory / name
     stage_timing_path = output_directory / f"{name}.stage_timings.json" if emit_stage_timings else None
     resolved_cache_directory = profile_deep_jax_cache.resolve_profile_jax_cache_directory(candidate, cache_directory)
     before_cache_snapshot = profile_deep_jax_cache.collect_jax_cache_snapshot(resolved_cache_directory)
-    command_arguments = profile_deep_application.build_g_step2_child_command(
-        baseline_paths=baseline_paths,
-        candidate=candidate,
-        output_prefix=output_prefix,
-        cache_directory=cache_directory,
-        stage_timing_path=stage_timing_path,
-        trace_directory=trace_directory,
-        memory_profile_path=memory_profile_path,
-        diagnostic_options=diagnostic_options,
+    direct_cli = (
+        not emit_stage_timings and trace_directory is None and memory_profile_path is None and not diagnostic_options
     )
+    if direct_cli:
+        command_arguments = profile_deep_commands.build_measured_command(
+            baseline_paths=baseline_paths,
+            candidate=candidate,
+            output_prefix=output_prefix,
+            cache_directory=resolved_cache_directory,
+        )
+    else:
+        command_arguments = profile_deep_application.build_g_step2_child_command(
+            baseline_paths=baseline_paths,
+            candidate=candidate,
+            output_prefix=output_prefix,
+            cache_directory=cache_directory,
+            stage_timing_path=stage_timing_path,
+            trace_directory=trace_directory,
+            memory_profile_path=memory_profile_path,
+            diagnostic_options=diagnostic_options,
+        )
     telemetry_mode = str((diagnostic_options or {}).get("telemetry", "off"))
     environment_overrides = profile_deep_environment.build_g_trial_environment(
         enable_jax_debug_logging=(
@@ -65,11 +77,15 @@ def run_g_trial(
         log_directory=log_directory,
     )
     after_cache_snapshot = profile_deep_jax_cache.collect_jax_cache_snapshot(resolved_cache_directory)
-    application_metadata = profile_deep_application.collect_g_trial_application_metadata(
-        stdout_log_path=result.stdout_log_path,
-        expected_output_root=output_prefix.with_name(f"{output_prefix.name}.g"),
-        require_child_artifacts=result.status == "success",
-    )
+    try:
+        application_metadata = profile_deep_application.collect_g_trial_application_metadata(
+            stdout_log_path=result.stdout_log_path,
+            expected_output_root=output_prefix.with_name(f"{output_prefix.name}.g"),
+            require_child_artifacts=result.status == "success",
+            direct_cli_stderr=result.stderr_log_path if direct_cli else None,
+        )
+    except (OSError, KeyError, ValueError, RuntimeError) as error:
+        return dataclasses.replace(result, status="failed", notes=f"Output validation failed: {error}")
     jax_cache_diagnostics = profile_deep_jax_cache.build_jax_cache_diagnostics(
         cache_directory=resolved_cache_directory,
         child_reported_cache_directory=application_metadata.child_reported_cache_directory,
@@ -80,11 +96,6 @@ def run_g_trial(
     )
     return dataclasses.replace(
         result,
-        wall_time_seconds=(
-            application_metadata.wall_time_seconds
-            if application_metadata.wall_time_seconds is not None
-            else result.wall_time_seconds
-        ),
         output_row_count=application_metadata.output_row_count,
         output_path=application_metadata.output_path,
         stage_timing_path=str(stage_timing_path)
@@ -107,6 +118,7 @@ def run_regenie_trial(
     output_directory: Path,
     log_directory: Path,
     baseline_scope: profile_deep_models.RegenieBaselineScope,
+    score_only: bool = False,
 ) -> profile_deep_models.TrialResult:
     """Run one original REGENIE step 2 trial."""
     output_directory.mkdir(parents=True, exist_ok=True)
@@ -118,6 +130,7 @@ def run_regenie_trial(
         baseline_paths=baseline_paths,
         output_prefix=output_prefix,
         baseline_scope=baseline_scope,
+        score_only=score_only,
     )
     result = profile_deep_execution.run_logged_command(
         name=name,
@@ -125,7 +138,7 @@ def run_regenie_trial(
         trait_type=trait_type,
         device="external_cpu",
         command_arguments=command_arguments,
-        environment_overrides={"REGENIE_PROFILE_JSON": str(regenie_profile_path)},
+        environment_overrides={},
         log_directory=log_directory,
     )
     output_row_count = count_regenie_step2_rows(output_prefix)
@@ -209,7 +222,11 @@ def aggregate_trial_results(
         implementation=implementation,
         trait_type=trait_type,
         device=device,
-        status="success" if len(successful_trials) == len(trial_results) else "partial",
+        status="success"
+        if len(successful_trials) == len(trial_results)
+        and len(observed_warmup_trials) == warmup_count
+        and all(trial.status == "success" for trial in observed_warmup_trials)
+        else "partial",
         trial_count=len(trial_results),
         warmup_count=warmup_count,
         median_wall_time_seconds=median_wall_time,
@@ -332,6 +349,20 @@ def run_repeated_regenie_trials(
         )
         for trial_index in range(trial_count)
     ]
+    score_trials: list[profile_deep_models.TrialResult] = []
+    if trait_type == "binary" and baseline_scope.status == profile_deep_models.RegenieBaselineScopeStatus.FULL:
+        score_trials.append(
+            run_regenie_trial(
+                name=f"{name}_score",
+                trait_type=trait_type,
+                regenie_executable=regenie_executable,
+                baseline_paths=baseline_paths,
+                output_directory=output_directory,
+                log_directory=log_directory,
+                baseline_scope=baseline_scope,
+                score_only=True,
+            )
+        )
     return aggregate_trial_results(
         name=name,
         implementation="regenie",
@@ -340,6 +371,7 @@ def run_repeated_regenie_trials(
         warmup_count=warmup_count,
         trial_results=trial_results,
         warmup_trials=warmup_results,
+        diagnostic_trials=score_trials,
     )
 
 
@@ -383,9 +415,7 @@ def run_candidate_tuning(
             )
             for candidate in candidates
         ]
-        successful_initial_results = [
-            result for result in initial_results if result.median_wall_time_seconds is not None
-        ]
+        successful_initial_results = [result for result in initial_results if result.status == "success"]
         finalists = sorted(
             successful_initial_results,
             key=lambda result: typing.cast("float", result.median_wall_time_seconds),
@@ -406,11 +436,12 @@ def run_candidate_tuning(
                     emit_stage_timings=emit_stage_timings,
                 )
             )
-        if finalist_results:
-            winner = sorted(
-                finalist_results,
+        successful_finalists = [result for result in finalist_results if result.status == "success"]
+        if successful_finalists:
+            winner = min(
+                successful_finalists,
                 key=lambda result: typing.cast("float", result.median_wall_time_seconds),
-            )[0]
+            )
             winners[workload_key.value] = winner
             finalist_results_by_key[workload_key.value] = finalist_results
         tuning_path = output_directory / f"tuning_{workload_key.value}.json"

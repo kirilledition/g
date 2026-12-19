@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import typing
 
+from tooling.profile_deep import comparison as profile_deep_comparison
 from tooling.profile_deep import diagnostics as profile_deep_diagnostics
 from tooling.profile_deep import jax_cache as profile_deep_jax_cache
 from tooling.profile_deep import models as profile_deep_models
@@ -11,57 +12,38 @@ from tooling.profile_deep import models as profile_deep_models
 
 def build_runtime_comparisons(
     aggregate_results: list[profile_deep_models.AggregateResult],
+    *,
+    notes: profile_deep_models.RuntimeComparisonNotes | None = None,
+    parity_checks: dict[str, dict[str, object]] | None = None,
+    smoke: bool = False,
 ) -> dict[str, dict[str, float]]:
-    """Build speedup/slowdown comparisons against original REGENIE."""
-    by_name = {result.name: result for result in aggregate_results}
+    """Report descriptive ratios only for fully verified fresh-process measurements."""
+    details = notes or profile_deep_models.RuntimeComparisonNotes(unsupported=[], failed=[])
+    checks = parity_checks if parity_checks is not None else {}
     comparisons: dict[str, dict[str, float]] = {}
-    for trait_type in ("quantitative", "binary"):
-        baseline = by_name.get(f"headline_regenie_{trait_type}")
-        if baseline is None or baseline.median_wall_time_seconds is None:
+    baselines = {result.name: result for result in aggregate_results if result.implementation == "regenie"}
+    for result in aggregate_results:
+        if result.implementation != "g" or not result.name.startswith("headline_g_"):
             continue
-        for result in aggregate_results:
-            if (
-                result.implementation != "g"
-                or result.trait_type != trait_type
-                or result.median_wall_time_seconds is None
-            ):
-                continue
-            comparison_name = f"{result.name}_vs_regenie_{trait_type}"
-            comparisons[comparison_name] = {
-                "speedup_ratio": baseline.median_wall_time_seconds / result.median_wall_time_seconds,
-                "absolute_delta_seconds": result.median_wall_time_seconds - baseline.median_wall_time_seconds,
+        name = f"{result.name}_vs_regenie_{result.trait_type}"
+        baseline = baselines.get(f"headline_regenie_{result.trait_type}")
+        if smoke or baseline is None or baseline.status == "unsupported":
+            reason = "smoke run" if smoke else "no supported original REGENIE baseline"
+            details.unsupported.append(f"{name}: {reason}.")
+            continue
+        try:
+            profile_deep_comparison.check_equivalent_work(baseline, result, checks)
+        except (OSError, ValueError, IndexError, KeyError) as error:
+            details.failed.append(f"{name}: {error}.")
+            continue
+        reference_seconds = baseline.median_wall_time_seconds
+        native_seconds = result.median_wall_time_seconds
+        if reference_seconds is not None and native_seconds is not None:
+            comparisons[name] = {
+                "speedup_ratio": reference_seconds / native_seconds,
+                "absolute_delta_seconds": native_seconds - reference_seconds,
             }
     return comparisons
-
-
-def build_runtime_comparison_notes(
-    aggregate_results: list[profile_deep_models.AggregateResult],
-) -> profile_deep_models.RuntimeComparisonNotes:
-    """Build explicit non-success direct comparison notes."""
-    unsupported: list[str] = []
-    failed: list[str] = []
-    regenie_results = {result.trait_type: result for result in aggregate_results if result.implementation == "regenie"}
-    for g_result in aggregate_results:
-        if g_result.implementation != "g":
-            continue
-        comparison_name = f"{g_result.name}_vs_regenie_{g_result.trait_type}"
-        regenie_result = regenie_results.get(g_result.trait_type)
-        if regenie_result is None:
-            unsupported.append(f"{comparison_name}: no original REGENIE baseline was scheduled for this trait.")
-            continue
-        if regenie_result.status == "unsupported":
-            notes = next((trial.notes for trial in regenie_result.trials if trial.notes), None)
-            suffix = f" {notes}" if notes is not None else ""
-            unsupported.append(f"{comparison_name}: original REGENIE baseline is unsupported.{suffix}")
-            continue
-        if regenie_result.median_wall_time_seconds is None:
-            notes = next((trial.notes for trial in regenie_result.trials if trial.notes), None)
-            suffix = f" {notes}" if notes is not None else ""
-            failed.append(f"{comparison_name}: original REGENIE baseline did not produce a measured runtime.{suffix}")
-            continue
-        if g_result.median_wall_time_seconds is None:
-            failed.append(f"{comparison_name}: g result did not produce a measured runtime.")
-    return profile_deep_models.RuntimeComparisonNotes(unsupported=unsupported, failed=failed)
 
 
 def build_summary_markdown(
@@ -78,12 +60,15 @@ def build_summary_markdown(
     lines = ["# Landau Deep REGENIE Step 2 Profile", ""]
     lines.append("## Headline Runtimes")
     lines.append("")
-    lines.append("| name | trait | device | median s | mean s | min s | max s | std s | rows/s |")
-    lines.append("| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |")
+    lines.append("Each time covers a fresh CLI launch through exit. Input and output checks are separate.")
+    lines.append("Partial series summarize successful trials for diagnostics only.")
+    lines.append("")
+    lines.append("| name | trait | device | status | median s | mean s | min s | max s | std s | rows/s |")
+    lines.append("| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |")
     for result in aggregate_results:
         lines.append(
             "| "
-            f"{result.name} | {result.trait_type} | {result.device} | "
+            f"{result.name} | {result.trait_type} | {result.device} | {result.status} | "
             f"{format_optional_float(result.median_wall_time_seconds)} | "
             f"{format_optional_float(result.mean_wall_time_seconds)} | "
             f"{format_optional_float(result.min_wall_time_seconds)} | "
@@ -127,7 +112,7 @@ def build_summary_markdown(
     else:
         lines.append("- No JAX cache diagnostics were available.")
     lines.extend(["", "## Runtime Comparisons", ""])
-    lines.append("### Successful")
+    lines.append("### Verified ratios of medians for this profiling campaign")
     lines.append("")
     if comparisons:
         for comparison_name, comparison in comparisons.items():

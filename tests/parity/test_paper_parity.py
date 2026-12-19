@@ -38,6 +38,8 @@ def compare(
     mode: str = "qt",
     log: str = "",
     scores: pl.DataFrame | None = None,
+    *,
+    strict: bool = False,
 ) -> dict[str, object]:
     upstream.write_csv(tmp_path / "upstream.regenie", separator=" ", null_value="NA")
     (tmp_path / "upstream.log").write_text(log)
@@ -56,6 +58,7 @@ def compare(
         native_output_root=tmp_path / "native",
         mode=mode,
         upstream_score_table=tmp_path / "scores.regenie" if scores is not None else None,
+        strict=strict,
     )
 
 
@@ -260,3 +263,45 @@ def test_invalid_candidate_evidence_cannot_pass(tmp_path: Path, table: pl.DataFr
     report = compare(tmp_path, table, observed, "bt_firth", log, scores)
     assert report["status"] == "failed"
     assert typing.cast("dict[str, str]", report["firth_candidates"])["status"] == "failed"
+
+
+def test_strict_firth_requires_unambiguous_matched_scores(tmp_path: Path, table: pl.DataFrame) -> None:
+    log = "Number of tests with Firth correction : 1\nNumber of failed tests : (0/1)\n"
+    observed = table.with_columns(CORRECTION_METHOD=pl.Series(["score", "firth_approximate", "score"]))
+    missing = compare(tmp_path, table, observed, "bt_firth", log, strict=True)
+    assert missing["status"] == "failed"
+    assert typing.cast("dict[str, str]", missing["gates"])["decisions"] == "failed"
+    rounded = table.with_columns(LOG10P=pl.Series([1.30103, 7.2, 1.0]))
+    ambiguous = compare(tmp_path, table, observed, "bt_firth", log, rounded, strict=True)
+    assert ambiguous["status"] == "failed"
+    assert typing.cast("dict[str, str]", ambiguous["firth_candidates"])["status"] == "failed"
+    decisions = pl.read_csv(str(ambiguous["decision_table"]), separator="\t")
+    assert decisions.get_column("ambiguous_candidate").to_list() == [True, False, False]
+    assert decisions.get_column("upstream_candidate").to_list() == [None, True, False]
+    complete = compare(tmp_path, table, observed.reverse(), "bt_firth", log, table, strict=True)
+    assert complete["status"] == "passed"
+    assert len(typing.cast("dict[str, str]", complete["output_sha256"])) == 4
+
+
+def test_strict_decisions_retain_both_sides_and_separate_information(tmp_path: Path, table: pl.DataFrame) -> None:
+    reference = table.with_columns(INFO=pl.lit(1.0))
+    observed = reference.with_columns(INFO=pl.Series([1.0, 0.8, 0.9]))
+    report = compare(tmp_path, reference, observed.reverse(), strict=True)
+    assert report["status"] == "passed"
+    assert typing.cast("dict[str, object]", report["info"])["above_1e-6"] == 2
+    decisions = pl.read_csv(str(report["decision_table"]), separator="\t", schema_overrides={"ID": pl.String})
+    assert decisions.get_column("ID").to_list() == ["001", "002", "002"]
+    assert decisions.get_column("INFO_native").to_list() == [1.0, 0.8, 0.9]
+    assert decisions.get_column("N_native").to_list() == [100, 99, 100]
+    assert decisions.get_column("native_sign").to_list() == [1, -1, 1]
+    assert decisions.get_column("upstream_significant_0.05").to_list() == [False, True, False]
+    changed = observed.with_columns(LOG10P=pl.Series([1.30103, 7.31, 1.0]))
+    failed = compare(tmp_path, reference, changed, strict=True)
+    assert failed["status"] == "failed"
+    assert typing.cast("dict[str, object]", failed["significance_decisions"])["5e-08"] == {
+        "upstream": 0,
+        "native": 1,
+        "ambiguous_upstream": 0,
+        "mismatched": 1,
+    }
+    assert pl.read_csv(str(failed["decision_table"]), separator="\t").height == 3

@@ -94,6 +94,22 @@ def build_profile_plan(
                         command_arguments=command_arguments,
                     )
                 )
+                if trait_type == "binary" and scope.status == profile_deep_models.RegenieBaselineScopeStatus.FULL:
+                    score_name = "headline_regenie_binary_score"
+                    regenie_baseline_commands.append(
+                        profile_deep_artifacts.build_command_manifest(
+                            command_name=score_name,
+                            status="planned",
+                            command_arguments=profile_deep_baseline.build_regenie_step2_command(
+                                trait_type=trait_type,
+                                regenie_executable=regenie_executable,
+                                baseline_paths=baseline_paths,
+                                output_prefix=output_directory / "headline_runs" / score_name,
+                                baseline_scope=scope,
+                                score_only=True,
+                            ),
+                        )
+                    )
     notes = [
         "Dry run only: no workloads, profilers, or setup commands were executed.",
         "Real runs generate summary.json, summary.md, preflight.json, subprocess logs, stage timings, "

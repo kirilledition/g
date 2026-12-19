@@ -102,6 +102,29 @@ def build_cli_arguments(
     return arguments
 
 
+def build_measured_command(
+    *,
+    baseline_paths: typing.Any,
+    candidate: profile_deep_models.Step2Candidate,
+    output_prefix: Path,
+    cache_directory: Path | None,
+) -> list[str]:
+    """Run the installed CLI directly so audits and hashes stay outside the timed child."""
+    config_path = write_trial_config(
+        candidate=candidate,
+        output_prefix=output_prefix,
+        jax_cache_directory=cache_directory,
+        diagnostic_options=None,
+    )
+    arguments = build_cli_arguments(
+        baseline_paths=baseline_paths,
+        candidate=candidate,
+        output_prefix=output_prefix,
+        config_path=config_path,
+    )
+    return [str(Path(sys.executable).with_name("g")), *arguments]
+
+
 def build_g_step2_child_command(
     *,
     baseline_paths: typing.Any,

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import re
 import sys
+import tomllib
 import typing
 from pathlib import Path
 
@@ -142,20 +144,48 @@ def read_g_trial_child_payload(stdout_log_path: str) -> dict[str, typing.Any] | 
     return None
 
 
+def read_execution_summary(stderr_log_path: str) -> dict[str, object] | None:
+    """Accept one structured execution event from the CLI, including ANSI-formatted logs."""
+    summaries: list[dict[str, object]] = []
+    with Path(stderr_log_path).open(encoding="utf-8") as stream:
+        for line in stream:
+            if "association_execution_summary" not in line:
+                continue
+            cleaned = re.sub(r"\x1b\[[\d;]*m", "", line)
+            if 'g_event="association_execution_summary"' not in cleaned:
+                continue
+            try:
+                event, _ = json.JSONDecoder().raw_decode(cleaned.partition("g_fields=")[2].lstrip())
+            except json.JSONDecodeError:
+                return None
+            if isinstance(event, dict):
+                summaries.append(event)
+    return summaries[0] if len(summaries) == 1 else None
+
+
 def collect_g_trial_application_metadata(
     *,
     stdout_log_path: str,
     expected_output_root: Path,
     require_child_artifacts: bool,
+    direct_cli_stderr: str | None = None,
 ) -> GTrialApplicationMetadata:
     """Recover application metadata from child stdout and its run manifest."""
-    child_payload = read_g_trial_child_payload(stdout_log_path)
-    if child_payload is None and require_child_artifacts:
+    direct_cli = direct_cli_stderr is not None
+    child_payload = None if direct_cli else read_g_trial_child_payload(stdout_log_path)
+    if child_payload is None and require_child_artifacts and not direct_cli:
         message = f"Successful g trial did not emit an application payload in {stdout_log_path}."
         raise RuntimeError(message)
     child_payload = child_payload or {}
     raw_run_directory = child_payload.get("application_output_run_directory")
     application_run_directory = Path(raw_run_directory) if isinstance(raw_run_directory, str) else expected_output_root
+    if direct_cli and require_child_artifacts:
+        application_run_directory = native_lifecycle.discover_completed_run_directory(
+            expected_run_directory=None,
+            output_root=expected_output_root,
+            glob_pattern="*.run",
+            run_label="measured g CLI",
+        )
 
     completed_output: native_lifecycle.CompletedOutputEvidence | None = None
     if (application_run_directory / "run_manifest.json").is_file():
@@ -193,6 +223,14 @@ def collect_g_trial_application_metadata(
             "association_backend": association_backend_payload.get("kind"),
             "gpu_genotype_format": association_backend_payload.get("genotype_format"),
         }
+        if direct_cli_stderr is not None:
+            effective = tomllib.loads((application_run_directory / "effective_config.toml").read_text(encoding="utf-8"))
+            device_diagnostics["configured_device"] = effective["compute"]["device"]
+            device_diagnostics["committed_chunk_count"] = completed_output.committed_chunk_count
+            device_diagnostics["execution"] = read_execution_summary(direct_cli_stderr)
+            device_diagnostics["resume"] = effective["output"]["resume"]
+            device_diagnostics["telemetry"] = effective["diagnostics"]["telemetry"]
+            child_payload["jax_cache_directory"] = effective["compute"].get("jax_cache_dir")
 
     raw_wall_time_seconds = child_payload.get("wall_time_seconds")
     wall_time_seconds = (

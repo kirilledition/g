@@ -18,7 +18,7 @@ import time
 import typing
 from pathlib import Path
 
-from tooling.benchmark import regenie_step2
+from tooling.benchmark import prepare_open, regenie_step2
 from tooling.common import g_regenie
 from tooling.workbench import manifest, preflight, profile, storage
 
@@ -82,13 +82,73 @@ def read_spec(
     )
 
 
-def verify_step1_receipt(path: Path, document: dict[str, manifest.JsonValue], prefix: str) -> None:
+def step1_option_values(command: list[str], option: str) -> list[str]:
+    """Collect every recorded occurrence, including inline assignments."""
+    values: list[str] = []
+    for index, argument in enumerate(command):
+        name, separator, value = argument.partition("=")
+        if name != option:
+            continue
+        if not separator:
+            value = command[index + 1] if index + 1 < len(command) else ""
+        if not value or value.startswith("--"):
+            raise ValueError(f"Missing Step 1 value for {option}.")
+        values.append(value)
+    return values
+
+
+def verify_step1_command(
+    command: manifest.JsonValue, document: dict[str, manifest.JsonValue], prefix: str, directory: Path
+) -> None:
+    """Check the recorded model and training inputs against the frozen analysis."""
+    if not isinstance(command, list) or not command:
+        raise ValueError(f"Missing Step 1 command for {prefix}.")
+    arguments = [manifest.text(value, "Step 1 argument") for value in command]
+    if arguments[0].startswith("-"):
+        raise ValueError(f"Missing Step 1 command executable for {prefix}.")
+    flags = [value for value in arguments if value.partition("=")[0] in {"--qt", "--bt", "--cc12"}]
+    expected_flags = ["--qt"] if prefix == "qt" else ["--bt", "--cc12"]
+    if step1_option_values(arguments, "--step") != ["1"] or sorted(flags) != expected_flags:
+        raise ValueError(f"Missing Step 1 command or inconsistent trait coding for {prefix}.")
+
+    phenotype = manifest.safe_name(document.get(f"{prefix}_column"), f"{prefix}_column")
+    covariates = manifest.names(document.get("covariate_columns"), "covariate_columns", allow_empty=False)
+    for option, key, expected in (
+        ("--pheno", f"{prefix}_phenotypes", (phenotype,)),
+        ("--covar", "covariates", covariates),
+    ):
+        paths = step1_option_values(arguments, f"{option}File")
+        expected_path = (directory / manifest.text(document.get(key), key)).resolve()
+        if len(paths) != 1 or (directory / paths[0]).resolve() != expected_path:
+            raise ValueError(f"Step 1 {option}File does not match the {prefix} analysis.")
+        columns = step1_option_values(arguments, f"{option}Col")
+        lists = step1_option_values(arguments, f"{option}ColList")
+        if not ((tuple(columns) == expected and not lists) or (not columns and lists == [",".join(expected)])):
+            raise ValueError(f"Step 1 {option} column selection does not match the {prefix} analysis.")
+
+    beds = step1_option_values(arguments, "--bed")
+    pgens = step1_option_values(arguments, "--pgen")
+    bgens = step1_option_values(arguments, "--bgen")
+    if len(beds) + len(pgens) + len(bgens) != 1:
+        raise ValueError("Step 1 requires one training panel.")
+    sources = manifest.mapping(document.get("source_sha256"), "source_sha256")
+    if beds and any(f"{Path(beds[0]).name}.{suffix}" not in sources for suffix in ("bed", "bim", "fam")):
+        raise ValueError("Step 1 BED panel lacks matching BED, BIM and FAM source hashes.")
+    if pgens and f"{Path(pgens[0]).name}.pgen" not in sources:
+        raise ValueError("Step 1 PGEN panel lacks a matching source hash.")
+    if bgens and Path(bgens[0]).name not in sources:
+        raise ValueError("Step 1 BGEN panel lacks a matching source hash.")
+
+
+def verify_step1_receipt(
+    path: Path, document: dict[str, manifest.JsonValue], prefix: str, *, strict: bool = False
+) -> None:
     """Match the declared analysis to one successful preparation of the same trait."""
     history = json.loads(path.read_text(), object_pairs_hook=manifest.reject_duplicate_keys)
     if not isinstance(history, list):
         raise ValueError("Step 1 history must contain a list of invocations.")
     matching = [entry for entry in history if isinstance(entry, dict) and entry.get("trait") == prefix]
-    if len(matching) != 1 or matching[0].get("return_code") != 0:
+    if len(matching) != 1 or type(matching[0].get("return_code")) is not int or matching[0]["return_code"] != 0:
         raise ValueError(f"Missing unique successful Step 1 invocation for {prefix}.")
     frozen = manifest.mapping(matching[0].get("inputs"), "Step 1 inputs")
     required = {
@@ -105,6 +165,15 @@ def verify_step1_receipt(path: Path, document: dict[str, manifest.JsonValue], pr
         "sample_count",
         "chromosomes",
     }
+    if strict:
+        required.update(("sample_order_source", "sample_order_sha256"))
+        verify_step1_command(matching[0].get("command"), document, prefix, path.parent)
+        executable = manifest.text(frozen.get("step1_executable_sha256"), "step1_executable_sha256")
+        sources = manifest.mapping(frozen.get("source_sha256"), "source_sha256")
+        if not manifest.SHA256_PATTERN.fullmatch(executable) or not all(
+            isinstance(digest, str) and manifest.SHA256_PATTERN.fullmatch(digest) for digest in sources.values()
+        ):
+            raise ValueError("Invalid source or executable SHA-256 in Step 1 receipt.")
     if not required.issubset(frozen) or any(document.get(key) != value for key, value in frozen.items()):
         raise ValueError(f"Step 1 receipt does not match the {prefix} analysis.")
 
@@ -118,14 +187,25 @@ def validate_inputs(
     expected: int,
     chromosomes: set[str],
     digests: dict[str, str],
+    strict: bool = False,
 ) -> dict[str, int]:
     """Check the cohort, coding, upstream LOCO IDs and variant count before either engine runs."""
     if spec.covariate_path is None:
         raise ValueError("A covariate table is required.")
+    if strict and "step1_receipt_sha256" not in document:
+        raise ValueError("Strict comparison requires step1_receipt_sha256 and step1-commands.json.")
     header = profile.read_header(spec.bgen_path)
     if header.variant_count != expected:
         raise ValueError(f"Manifest declares {expected} variants; BGEN declares {header.variant_count}.")
     samples = preflight.read_sample_identifiers(spec.sample_path, header.sample_count)
+    if strict or "sample_order_sha256" in document or "sample_order_source" in document:
+        family_file = (directory / manifest.text(document.get("sample_order_source"), "sample_order_source")).resolve()
+        source_hashes = manifest.mapping(document.get("source_sha256"), "source_sha256")
+        digests[str(family_file)] = storage.file_digest(family_file).sha256
+        if digests[str(family_file)] != source_hashes.get(family_file.name):
+            raise ValueError("FAM digest mismatch against the preparation manifest.")
+        if prepare_open.verified_sample_order(samples, family_file) != document.get("sample_order_sha256"):
+            raise ValueError("Ordered FID/IID digest mismatch against the preparation manifest.")
     traits = preflight.read_selected_table(
         spec.phenotype_path, spec.phenotype_columns, binary=binary, compare_with_regenie=True
     )
@@ -173,7 +253,7 @@ def validate_inputs(
         if verify_digest and manifest.text(document.get(key), key) != digests[str(source)]:
             raise ValueError(f"{key} mismatch against the preparation manifest.")
     if has_receipt:
-        verify_step1_receipt(sources["step1_receipt"], document, prefix)
+        verify_step1_receipt(sources["step1_receipt"], document, prefix, strict=strict)
     counts = {"source_samples": header.sample_count, "analysis_samples": len(selected)}
     if binary:
         cases = sum(traits[sample][0] == 2.0 for sample in selected)
@@ -305,7 +385,12 @@ def environment(regenie: str, native: str) -> dict[str, object]:
     return {
         "source_sha": capture(["git", "-C", str(REPOSITORY), "rev-parse", "HEAD"]),
         "tracked_changes": capture(["git", "-C", str(REPOSITORY), "status", "--porcelain", "--untracked-files=no"]),
-        "g": {"executable": native, "version": package_version("g"), "native_extension_sha256": native_library},
+        "g": {
+            "executable": native,
+            "executable_sha256": storage.file_digest(Path(native)).sha256 if Path(native).is_file() else None,
+            "version": package_version("g"),
+            "native_extension_sha256": native_library,
+        },
         "regenie": {
             "executable": resolved,
             "version": capture([regenie, "--version"]),
@@ -320,6 +405,21 @@ def environment(regenie: str, native: str) -> dict[str, object]:
             ["nvidia-smi", "--query-gpu=name,driver_version,memory.total", "--format=csv,noheader"]
         ),
     }
+
+
+def verify_execution_evidence(cells: list[Cell], hashes: dict[str, str], provenance: dict[str, object]) -> None:
+    """Block scientific comparison of partial runs or inputs changed since preflight."""
+    if not cells or any(cell.status != Status.PASSED or cell.return_code != 0 for cell in cells):
+        raise ValueError("Strict comparison requires successful execution and inspection of every planned cell.")
+    for name, fields in (("regenie", ("executable_sha256",)), ("g", ("executable_sha256", "native_extension_sha256"))):
+        evidence = typing.cast("dict[str, object]", provenance[name])
+        for field in fields:
+            digest = evidence.get(field)
+            if not isinstance(digest, str) or not manifest.SHA256_PATTERN.fullmatch(digest):
+                raise ValueError(f"Missing {name} {field} for strict comparison.")
+    for path, digest in hashes.items():
+        if storage.file_digest(Path(path)).sha256 != digest:
+            raise ValueError(f"Input changed after preflight: {path}.")
 
 
 def inspect_output(cell: Cell, trait: str, expected: int) -> None:
@@ -341,7 +441,9 @@ def inspect_output(cell: Cell, trait: str, expected: int) -> None:
         raise ValueError(f"Expected {expected} variant rows, read {cell.variant_rows}.")
 
 
-def compare(cell: Cell, reference: Cell, phenotype: str, *, upstream_score_table: Path | None = None) -> None:
+def compare(
+    cell: Cell, reference: Cell, phenotype: str, *, upstream_score_table: Path | None = None, strict: bool = False
+) -> None:
     """Keep failed comparisons, including name-level evidence for mismatched row counts."""
     if cell.return_code != 0 or reference.return_code != 0:
         cell.comparison["reason"] = "Both processes must finish before numerical comparison."
@@ -355,6 +457,7 @@ def compare(cell: Cell, reference: Cell, phenotype: str, *, upstream_score_table
             upstream_log=reference.output_root.with_suffix(".log"),
             native_output_root=cell.output_root,
             upstream_score_table=upstream_score_table,
+            strict=strict,
         )
         if cell.status != Status.PASSED or reference.status != Status.PASSED:
             cell.comparison["status"] = Status.FAILED
@@ -364,7 +467,7 @@ def compare(cell: Cell, reference: Cell, phenotype: str, *, upstream_score_table
         cell.comparison = {"status": Status.FAILED, "issues": [str(error)]}
 
 
-def render_report(dataset: str, cells: list[Cell]) -> str:
+def render_report(dataset: str, cells: list[Cell], *, strict: bool = False, evidence_error: str = "") -> str:
     """Render one line per planned cell and quantitative accuracy details when available."""
     lines = [
         "# Step 2 comparison",
@@ -380,6 +483,10 @@ def render_report(dataset: str, cells: list[Cell]) -> str:
         rows = cell.variant_rows if cell.variant_rows is not None else "—"
         lines.append(f"| {cell.mode} | {cell.implementation} | {cell.status} | {rows} | {seconds} | {agreement} |")
     lines.extend(["", "Each timed cell is one fresh process. The filesystem cache is uncontrolled.", ""])
+    if strict:
+        lines.append("Strict comparison requires verified inputs and all requested CPU and GPU executions.")
+    if evidence_error:
+        lines.append(f"Comparison blocked. {evidence_error}")
     for cell in cells:
         if cell.reason:
             lines.append(f"- {cell.mode}/{cell.implementation}: {cell.reason}")
@@ -432,6 +539,9 @@ def main() -> int:
     parser.add_argument("--skip-gpu", action="store_true")
     parser.add_argument("--plan-only", action="store_true")
     parser.add_argument(
+        "--strict", action="store_true", help="Require pinned Step 1, ordered samples and all CPU/GPU results."
+    )
+    parser.add_argument(
         "--modes",
         nargs="+",
         type=regenie_step2.AssociationMode,
@@ -441,6 +551,12 @@ def main() -> int:
     args = parser.parse_args()
     if args.threads < 1 or len(args.modes) != len(set(args.modes)):
         parser.error("Use a positive thread count and unique model names.")
+    if args.strict and (args.plan_only or args.skip_gpu):
+        parser.error("--strict requires all implementations. Omit --skip-gpu and --plan-only.")
+    score_mode = regenie_step2.AssociationMode.BINARY_SCORE
+    firth_mode = regenie_step2.AssociationMode.BINARY_FIRTH
+    if args.strict and firth_mode in args.modes and score_mode not in args.modes:
+        parser.error("--strict requires bt_score alongside bt_firth.")
     inputs = args.inputs.resolve()
     directory = args.out.resolve()
     document = manifest.mapping(
@@ -462,8 +578,6 @@ def main() -> int:
     cohorts: dict[str, dict[str, int]] = {}
     cells: list[Cell] = []
     modes: list[regenie_step2.AssociationMode] = list(args.modes)
-    score_mode = regenie_step2.AssociationMode.BINARY_SCORE
-    firth_mode = regenie_step2.AssociationMode.BINARY_FIRTH
     if score_mode in modes and firth_mode in modes and modes.index(firth_mode) < modes.index(score_mode):
         modes.remove(score_mode)
         modes.insert(modes.index(firth_mode), score_mode)
@@ -484,12 +598,13 @@ def main() -> int:
                     expected=expected,
                     chromosomes={str(value) for value in chromosomes},
                     digests=hashes,
+                    strict=args.strict,
                 )
         except (OSError, ValueError) as error:
             input_error = str(error)
             break
     success = not input_error
-    score_table: Path | None = None
+    references: dict[regenie_step2.AssociationMode, Cell] = {}
     for mode in modes:
         if input_error:
             for implementation in Implementation:
@@ -505,7 +620,6 @@ def main() -> int:
             continue
         spec = specifications[mode]
         trait = spec.phenotype_columns[0]
-        reference = None
         for implementation in Implementation:
             cell = build_cell(
                 mode,
@@ -530,14 +644,32 @@ def main() -> int:
                         cell.status, cell.reason = Status.FAILED, str(error)
                 success &= cell.status == Status.PASSED
             if implementation == Implementation.UPSTREAM:
-                reference = cell
-                if mode == score_mode and cell.status == Status.PASSED:
-                    score_table = Path(f"{cell.output_root}_{trait}.regenie")
-            elif reference is not None:
-                compare(cell, reference, trait, upstream_score_table=score_table if mode == firth_mode else None)
-                success &= cell.comparison["status"] != Status.FAILED
+                references[mode] = cell
+
+    evidence_error = input_error
+    if args.strict and not evidence_error:
+        try:
+            verify_execution_evidence(cells, hashes, provenance)
+        except (ValueError, OSError) as error:
+            evidence_error = str(error)
+            success = False
+    if not evidence_error:
+        for cell in cells:
+            if cell.implementation == Implementation.UPSTREAM:
+                continue
+            score_table = None
+            trait = specifications[cell.mode].phenotype_columns[0]
+            score = references.get(score_mode)
+            if cell.mode == firth_mode and score is not None and score.status == Status.PASSED:
+                score_table = Path(f"{score.output_root}_{trait}.regenie")
+            compare(cell, references[cell.mode], trait, upstream_score_table=score_table, strict=args.strict)
+            outcome = cell.comparison["status"]
+            success &= outcome == Status.PASSED if args.strict else outcome != Status.FAILED
     result = {
         "schema_version": 1,
+        "strict": args.strict,
+        "status": Status.FAILED if not success else Status.NOT_RUN if args.plan_only else Status.PASSED,
+        "evidence_error": evidence_error,
         "dataset": dataset,
         "created_at_utc": datetime.datetime.now(datetime.UTC).isoformat(),
         "environment": provenance,
@@ -559,7 +691,7 @@ def main() -> int:
     (directory / "planned-commands.sh").write_text(
         "#!/bin/sh\nset -eu\n" + "\n".join(shlex.join(cell.command) for cell in cells if cell.command) + "\n"
     )
-    markdown = render_report(dataset, cells)
+    markdown = render_report(dataset, cells, strict=args.strict, evidence_error=evidence_error)
     (directory / "report.md").write_text(markdown)
     print(markdown)
     return 0 if success else 1

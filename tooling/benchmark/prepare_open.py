@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import shutil
 import subprocess
 import time
 from pathlib import Path
 
+from tooling.data import all_of_us_inputs
 from tooling.workbench import preflight, profile, storage
 
 SOURCE = Path(__file__).resolve().parents[2] / "reference/regenie-patched/example"
@@ -24,6 +26,19 @@ SOURCE_DIGESTS = {
 }
 CHROMOSOMES = ["1", "2", "3"]
 COVARIATES = ["V1", "V2", "V3"]
+
+
+def verified_sample_order(samples: tuple[profile.SampleIdentifier, ...], family_file: Path) -> str:
+    """Hash ordered Oxford pairs after comparing them with the independent FAM input."""
+    family_samples = all_of_us_inputs.read_family_samples(family_file)
+    if len(family_samples) != len(samples):
+        raise ValueError("Oxford and FAM sample counts differ.")
+    digest = hashlib.sha256()
+    for sample, family_sample in zip(samples, family_samples, strict=True):
+        if sample.family != family_sample.family_id or sample.individual != family_sample.individual_id:
+            raise ValueError("Oxford sample order differs from the FAM export.")
+        digest.update(f"{sample.family}\t{sample.individual}\n".encode())
+    return digest.hexdigest()
 
 
 def write_selected_table(source: Path, destination: Path, columns: list[str], *, binary: bool = False) -> None:
@@ -83,7 +98,10 @@ def prepare(directory: Path, regenie: str) -> Path:
     sample = SOURCE / "example_3chr.sample"
     bgen = SOURCE / "example_3chr.bgen"
     header = profile.read_header(bgen)
-    selected_samples = set(preflight.read_sample_identifiers(sample, header.sample_count))
+    family_file = SOURCE / "example_3chr.fam"
+    ordered_samples = preflight.read_sample_identifiers(sample, header.sample_count)
+    sample_order = verified_sample_order(ordered_samples, family_file)
+    selected_samples = set(ordered_samples)
     minimum_mac = minimum_fixture_mac(bgen)
     if minimum_mac < 0.5:
         raise ValueError("The public example contains a variant below the Step 2 minMAC threshold.")
@@ -103,6 +121,8 @@ def prepare(directory: Path, regenie: str) -> Path:
         "step1_executable_sha256": storage.file_digest(Path(executable)).sha256,
         "bgen_sha256": storage.file_digest(bgen).sha256,
         "sample_sha256": storage.file_digest(sample).sha256,
+        "sample_order_source": str(family_file),
+        "sample_order_sha256": sample_order,
         "covariates_sha256": storage.file_digest(covariates).sha256,
     }
     covariate_values = preflight.read_selected_table(
@@ -186,6 +206,8 @@ def prepare(directory: Path, regenie: str) -> Path:
             "step1_executable_sha256",
             "bgen_sha256",
             "sample_sha256",
+            "sample_order_source",
+            "sample_order_sha256",
             "covariates_sha256",
             "covariate_columns",
             "sample_count",

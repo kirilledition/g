@@ -74,6 +74,44 @@ runs are diagnostics and are never mixed into the headline.
 
 Do not report a speedup without naming the baseline command.
 
+### Deep Step 2 process comparisons
+
+`just profile-deep` times both installed CLIs from process launch through exit.
+This includes imports, JIT, synchronization and writing REGENIE text or native
+Parquet. The parent checks inputs, manifests, rows and statistics outside the
+timer. Separate warmups, profiling runs and the upstream score-only reference
+for binary Firth never enter the measured medians. Step 1 runs separately.
+
+Bind the campaign to the same external CPU set, including all worker pools.
+For example, on a Slurm compute node with the release environment prepared,
+run the following CPU comparison on the configured local dataset.
+
+```bash
+srun --ntasks=1 --cpus-per-task=8 --cpu-bind=cores \
+  .venv/bin/python -m tooling.cli.profile_regenie2_deep --config-name profile_regenie2_deep \
+  'tool.workload_keys=[quantitative_cpu,binary_cpu]' \
+  'tool.regenie_baseline_trait_types=[quantitative,binary]' \
+  tool.regenie_baseline_trials=7 tool.regenie_baseline_warmups=1 \
+  tool.skip_deep_profiles=true
+```
+
+The default profiling schedule uses fewer reference trials. Match the measured
+and warmup counts on both sides to request a comparison. Every repetition must
+succeed with matching CPU affinity, input hashes including LOCO, nonempty
+outputs and a confirmed execution route. This comparison requires nvCOMP
+decoding on GPU and actual candidates for the binary Firth workload.
+A bounded REGENIE extract, resumed
+work, missing Firth score evidence, smoke mode or a failed strict parity check
+suppresses the ratio. Inspect `runtime_comparison_notes`, `headline_parity_checks`
+and individual `headline_results` in `summary.json` for exclusions and raw times.
+
+These ratios describe the profiling campaign. For a publication, separately
+verify Step 1 provenance, balance execution order on held-out inputs, distinguish
+JAX cache states and report uncertainty across independent measurement blocks.
+Each headline invocation reads the inputs for hashing before and after timing.
+Allow for that extra I/O in the job budget and report the file cache as warm
+or uncontrolled.
+
 For competitor comparisons, state the semantic and input-format boundary in the
 artifact. For example, the TorchGWAS chr22 benchmark is a single-trait
 quantitative workflow/runtime comparison: `g` runs REGENIE Step 2 with LOCO

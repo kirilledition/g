@@ -151,30 +151,16 @@ def build_command_manifest(command_name: str, status: str, command_arguments: li
 
 
 def collect_summary_baseline_commands(summary_payload: dict[str, typing.Any] | None) -> list[dict[str, object]]:
-    """Collect actual baseline commands from a run summary payload."""
-    if summary_payload is None:
-        return []
-    command_manifests: list[dict[str, object]] = []
-    result_groups = [
-        typing.cast("list[dict[str, typing.Any]]", summary_payload.get("setup_results", [])),
-        typing.cast("list[dict[str, typing.Any]]", summary_payload.get("headline_results", [])),
+    """Include the setup, warmup, measured and score-only REGENIE commands."""
+    return [
+        build_command_manifest(
+            command_name=str(trial.get("name", "")),
+            status=str(trial.get("status", "")),
+            command_arguments=[str(value) for value in trial.get("command_arguments", [])],
+        )
+        for trial in collect_summary_trial_payloads(summary_payload)
+        if trial.get("implementation") == "regenie"
     ]
-    for result_group in result_groups:
-        for result_payload in result_group:
-            trial_payloads = typing.cast("list[dict[str, typing.Any]]", result_payload.get("trials", []))
-            if not trial_payloads:
-                trial_payloads = [result_payload]
-            for trial_payload in trial_payloads:
-                if trial_payload.get("implementation") != "regenie":
-                    continue
-                command_manifests.append(
-                    build_command_manifest(
-                        command_name=str(trial_payload.get("name", "")),
-                        status=str(trial_payload.get("status", "")),
-                        command_arguments=[str(value) for value in trial_payload.get("command_arguments", [])],
-                    )
-                )
-    return command_manifests
 
 
 def collect_manifest_input_files(

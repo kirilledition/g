@@ -450,6 +450,8 @@ class TrialResult:
     device_diagnostics: dict[str, typing.Any] | None = None
     jax_cache_diagnostics: JaxCacheDiagnostics | None = None
     notes: str | None = None
+    cpu_affinity: tuple[int, ...] = ()
+    input_sha256: dict[str, str] | None = None
 
 
 @dataclasses.dataclass(frozen=True)

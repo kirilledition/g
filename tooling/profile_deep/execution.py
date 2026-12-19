@@ -9,14 +9,37 @@ import shlex
 import signal
 import subprocess
 import time
-import typing
+from pathlib import Path
 
+from tooling.benchmark import native_lifecycle
 from tooling.profile_deep import models as profile_deep_models
 
-if typing.TYPE_CHECKING:
-    from pathlib import Path
-
 logger = logging.getLogger(__name__)
+
+
+def process_cpu_affinity(process_identifier: int) -> tuple[int, ...]:
+    """Read the externally bound CPU set inherited by a CLI and its worker pools."""
+    if not hasattr(os, "sched_getaffinity"):
+        return ()
+    try:
+        return tuple(sorted(os.sched_getaffinity(process_identifier)))
+    except OSError:
+        return ()
+
+
+def headline_input_hashes(command_arguments: list[str]) -> dict[str, str] | None:
+    """Fingerprint shared inputs and every LOCO dependency outside the timer."""
+    try:
+        paths = {
+            flag: Path(command_arguments[command_arguments.index(flag) + 1])
+            for flag in ("--bgen", "--sample", "--phenoFile", "--covarFile", "--pred")
+        }
+        paths.update(native_lifecycle.prediction_dependency_paths(paths["--pred"]))
+        # Same-size edits can retain both mtime and ctime on shared filesystems.
+        return {name: native_lifecycle.sha256_file(path) for name, path in paths.items()}
+    except (ValueError, IndexError, OSError) as error:
+        logger.warning("Cannot verify headline inputs: %s", error)
+        return None
 
 
 def run_logged_command(
@@ -40,12 +63,16 @@ def run_logged_command(
     logger.debug("Command for %s: %s", name, shlex.join(command_arguments))
     if timeout_seconds is not None:
         logger.debug("Timeout for %s set to %.1fs", name, float(timeout_seconds))
-    start_time = time.perf_counter()
+    verify_inputs = (
+        name.startswith("headline_") and "--pred" in command_arguments and "--extract" not in command_arguments
+    )
+    input_hashes = headline_input_hashes(command_arguments) if verify_inputs else None
     command_stdout: str = ""
     command_stderr: str = ""
     status = "success"
     notes: str | None = None
     timeout_reached = False
+    start_time = time.perf_counter()
     process = subprocess.Popen(
         command_arguments,
         stdout=subprocess.PIPE,
@@ -54,6 +81,7 @@ def run_logged_command(
         env=environment,
         start_new_session=True,
     )
+    cpu_affinity = process_cpu_affinity(process.pid)
     try:
         command_stdout, command_stderr = process.communicate(timeout=timeout_seconds)
         status = "success" if process.returncode == 0 else "failed"
@@ -70,6 +98,9 @@ def run_logged_command(
         notes = f"{name} timed out after {float(timeout_seconds or 0):.3f}s; the profiler process group was terminated."
         status = "failed"
     wall_time_seconds = time.perf_counter() - start_time
+    if input_hashes is not None and input_hashes != headline_input_hashes(command_arguments):
+        logger.warning("Inputs changed during %s", name)
+        input_hashes = None
     stdout_log_path.write_text(command_stdout, encoding="utf-8")
     stderr_log_path.write_text(command_stderr, encoding="utf-8")
     permission_block_note = permission_blocked_profiler_note(
@@ -100,6 +131,8 @@ def run_logged_command(
         stderr_log_path=str(stderr_log_path),
         command_arguments=command_arguments,
         environment_overrides=environment_overrides,
+        cpu_affinity=cpu_affinity,
+        input_sha256=input_hashes,
         notes=notes,
     )
 

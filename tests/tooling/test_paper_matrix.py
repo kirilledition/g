@@ -2,17 +2,16 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 import tomllib
-import typing
 from pathlib import Path
 
-from tooling.benchmark import paper_matrix, regenie_step2
-from tooling.workbench import demo, storage
+import pytest
 
-if typing.TYPE_CHECKING:
-    import pytest
+from tooling.benchmark import paper_matrix, regenie_step2
+from tooling.workbench import demo, manifest, storage
 
 
 def synthetic_inputs(root: Path) -> Path:
@@ -190,3 +189,226 @@ def test_frozen_receipt_detects_changed_model_on_identical_files(
     monkeypatch.setattr(sys, "argv", [*arguments, str(tmp_path / "changed")])
     assert paper_matrix.main() == 1
     assert "Step 1 receipt does not match" in (tmp_path / "changed/report.md").read_text()
+
+
+def strict_inputs(root: Path) -> Path:
+    """Create a pinned fixture with ordered FAM identities and a synthetic Step 1 receipt."""
+    path = synthetic_inputs(root)
+    family = root / "synthetic.fam"
+    ordered = [f"family{index:04d}\tsample{index:04d}" for index in range(demo.SAMPLE_COUNT)]
+    family.write_text("".join(f"{pair}\t0\t0\t0\t-9\n" for pair in ordered))
+    document = json.loads(path.read_text())
+    document.update(
+        source_sha256={
+            family.name: storage.file_digest(family).sha256,
+            "synthetic.bed": "a" * 64,
+            "synthetic.bim": "b" * 64,
+        },
+        sample_order_source=family.name,
+        sample_order_sha256=hashlib.sha256("".join(f"{pair}\n" for pair in ordered).encode()).hexdigest(),
+        step1_executable_sha256="b" * 64,
+        sample_count=demo.SAMPLE_COUNT,
+        qt_loco_sha256=storage.file_digest(root / "synthetic.loco").sha256,
+    )
+    for name in ("qt_phenotypes", "qt_predictions", "covariates", "sample", "bgen"):
+        document[f"{name}_sha256"] = storage.file_digest(root / document[name]).sha256
+    receipt = root / "step1-commands.json"
+    receipt.write_text(
+        json.dumps(
+            [
+                {
+                    "trait": "qt",
+                    "return_code": 0,
+                    "command": [
+                        "regenie",
+                        "--step",
+                        "1",
+                        "--qt",
+                        "--bed",
+                        "synthetic",
+                        "--phenoFile",
+                        "phenotypes.tsv",
+                        "--phenoCol",
+                        "quantitative",
+                        "--covarFile",
+                        "covariates.tsv",
+                        "--covarColList",
+                        "age",
+                    ],
+                    "inputs": document,
+                }
+            ]
+        )
+    )
+    document["step1_receipt_sha256"] = storage.file_digest(receipt).sha256
+    path.write_text(json.dumps(document))
+    return path
+
+
+@pytest.mark.parametrize(
+    ("alteration", "reason"),
+    [
+        ("sample", "Oxford sample order"),
+        ("family", "FAM digest"),
+        ("loco", "qt_loco_sha256 mismatch"),
+        ("receipt", "step1_receipt_sha256"),
+        ("order_hash", "Ordered FID/IID digest"),
+        ("bgen_hash", "bgen_sha256"),
+        ("command", "Missing Step 1 command"),
+    ],
+)
+def test_strict_inputs_block_all_execution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, alteration: str, reason: str
+) -> None:
+    root = tmp_path / "fixture"
+    path = strict_inputs(root)
+    document = json.loads(path.read_text())
+    if alteration == "sample":
+        sample = root / "synthetic.sample"
+        rows = sample.read_text().splitlines()
+        rows[2], rows[3] = rows[3], rows[2]
+        sample.write_text("\n".join(rows) + "\n")
+        document["sample_sha256"] = storage.file_digest(sample).sha256
+    elif alteration == "family":
+        family = root / "synthetic.fam"
+        family.write_text(family.read_text().replace("family0000", "newfamily"))
+    elif alteration == "loco":
+        predictions = root / "synthetic.loco"
+        predictions.write_text(predictions.read_text().replace("22 0 ", "22 1 "))
+    elif alteration == "receipt":
+        del document["step1_receipt_sha256"]
+    elif alteration == "order_hash":
+        document["sample_order_sha256"] = "d" * 64
+    elif alteration == "bgen_hash":
+        del document["bgen_sha256"]
+    else:
+        receipt = root / "step1-commands.json"
+        receipt.write_text(receipt.read_text().replace('"--step", "1"', '"--step", "2"'))
+        document["step1_receipt_sha256"] = storage.file_digest(receipt).sha256
+    path.write_text(json.dumps(document))
+    output = tmp_path / "results"
+    monkeypatch.setattr(
+        sys, "argv", ["matrix", "--strict", "--inputs", str(path), "--out", str(output), "--modes", "qt"]
+    )
+    monkeypatch.setattr(paper_matrix, "environment", lambda *args: {})
+    monkeypatch.setattr(paper_matrix, "run_cell", lambda cell: pytest.fail("Preflight must block every process"))
+    assert paper_matrix.main() == 1
+    report = json.loads((output / "report.json").read_text())
+    assert report["strict"] and report["status"] == "failed"
+    assert reason in report["evidence_error"]
+    assert all(cell["status"] == "not_run" for cell in report["cells"])
+
+
+@pytest.mark.parametrize(
+    ("original", "replacement", "reason"),
+    [
+        ("--qt", ["--qt", "--bt"], "trait coding"),
+        ("--qt", ["--qt", "--cc12"], "trait coding"),
+        ("--qt", ["--qt", "--step=2"], "Step 1 command"),
+        ("quantitative", ["binary"], "column selection"),
+        ("quantitative", ["quantitative", "--phenoColList=quantitative"], "column selection"),
+        ("age", ["age,sex"], "column selection"),
+        ("age", [], "Missing Step 1 value"),
+        ("phenotypes.tsv", ["other.tsv"], "--phenoFile"),
+        ("covariates.tsv", ["other.tsv"], "--covarFile"),
+        ("synthetic", ["another_panel"], "BED panel"),
+        ("--bed", ["--pgen"], "PGEN panel"),
+        ("--bed", ["--bgen"], "BGEN panel"),
+        ("synthetic", ["synthetic", "--pgen", "panel"], "one training panel"),
+    ],
+)
+def test_strict_receipt_rejects_inconsistent_command_even_with_updated_digest(
+    tmp_path: Path, original: str, replacement: list[str], reason: str
+) -> None:
+    path = strict_inputs(tmp_path / "fixture")
+    document = json.loads(path.read_text())
+    receipt = path.parent / "step1-commands.json"
+    entries = json.loads(receipt.read_text())
+    command = entries[0]["command"]
+    index = command.index(original)
+    command[index : index + 1] = replacement
+    receipt.write_text(json.dumps(entries))
+    document["step1_receipt_sha256"] = storage.file_digest(receipt).sha256
+    spec = paper_matrix.read_spec(document, path.parent, regenie_step2.AssociationMode.QUANTITATIVE, tmp_path)
+    with pytest.raises(ValueError, match=reason):
+        paper_matrix.validate_inputs(
+            spec,
+            document=document,
+            directory=path.parent,
+            binary=False,
+            expected=32,
+            chromosomes={"22"},
+            digests={},
+            strict=True,
+        )
+
+
+def test_step1_binary_command_requires_cc12_and_accepts_singleton_column_lists(tmp_path: Path) -> None:
+    path = strict_inputs(tmp_path / "fixture")
+    document = json.loads(path.read_text())
+    manifest.mapping(document["source_sha256"], "source_sha256")["panel.pgen"] = "b" * 64
+    command: list[manifest.JsonValue] = [
+        "regenie",
+        "--step=1",
+        "--bt",
+        "--pgen",
+        "panel",
+        "--phenoFile",
+        str(path.parent / "phenotypes.tsv"),
+        "--phenoColList=binary",
+        "--covarFile=covariates.tsv",
+        "--covarCol",
+        "age",
+    ]
+    with pytest.raises(ValueError, match="trait coding"):
+        paper_matrix.verify_step1_command(command, document, "bt", path.parent)
+    paper_matrix.verify_step1_command([*command, "--cc12"], document, "bt", path.parent)
+
+
+@pytest.mark.parametrize("options", [["--modes", "bt_firth"], ["--plan-only"], ["--skip-gpu"]])
+def test_strict_rejects_partial_requests(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, options: list[str]) -> None:
+    arguments = ["matrix", "--strict", "--inputs", str(tmp_path / "inputs"), "--out", str(tmp_path / "results")]
+    monkeypatch.setattr(sys, "argv", [*arguments, *options])
+    with pytest.raises(SystemExit) as error:
+        paper_matrix.main()
+    assert error.value.code == 2
+
+
+@pytest.mark.parametrize(
+    "scenario", ["ok", "missing_gpu", "input_changed", "missing_binary_hash", "comparison_skipped"]
+)
+def test_strict_comparison_requires_complete_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str
+) -> None:
+    path = strict_inputs(tmp_path / "fixture")
+    output = tmp_path / "results"
+    monkeypatch.setattr(
+        sys, "argv", ["matrix", "--strict", "--inputs", str(path), "--out", str(output), "--modes", "qt"]
+    )
+    provenance = {
+        "g": {"executable_sha256": "a" * 64, "native_extension_sha256": "b" * 64},
+        "regenie": {"executable_sha256": None if scenario == "missing_binary_hash" else "c" * 64},
+    }
+    comparisons: list[object] = []
+
+    def run(cell: paper_matrix.Cell) -> None:
+        if cell.implementation == paper_matrix.Implementation.GPU:
+            if scenario == "missing_gpu":
+                return
+            if scenario == "input_changed":
+                (path.parent / "synthetic.loco").write_text("changed")
+        cell.status = paper_matrix.Status.PASSED
+        cell.return_code = 0
+
+    def record(**arguments: object) -> dict[str, str]:
+        comparisons.append(arguments["strict"])
+        return {"status": "not_run" if scenario == "comparison_skipped" else "passed"}
+
+    monkeypatch.setattr(paper_matrix, "environment", lambda *args: provenance)
+    monkeypatch.setattr(paper_matrix, "run_cell", run)
+    monkeypatch.setattr(paper_matrix, "inspect_output", lambda *args: None)
+    monkeypatch.setattr("tooling.benchmark.paper_parity.compare_outputs", record)
+    assert paper_matrix.main() == (0 if scenario == "ok" else 1)
+    assert comparisons == ([True, True] if scenario in ("ok", "comparison_skipped") else [])
+    report = json.loads((output / "report.json").read_text())
+    assert report["status"] == ("passed" if scenario == "ok" else "failed")

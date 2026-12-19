@@ -5,6 +5,7 @@ from __future__ import annotations
 import typing
 
 from tooling.benchmark import benchmark as baseline_benchmark
+from tooling.benchmark import regenie_step2
 from tooling.profile_deep import execution as profile_deep_execution
 from tooling.profile_deep import models as profile_deep_models
 
@@ -219,12 +220,16 @@ def build_regenie_step2_command(
     baseline_paths: typing.Any,
     output_prefix: Path,
     baseline_scope: profile_deep_models.RegenieBaselineScope,
+    score_only: bool = False,
 ) -> list[str]:
     """Build one original REGENIE step 2 command with an isolated output prefix."""
     if trait_type == "binary":
-        base_command = baseline_benchmark.build_regenie_step2_command(regenie_executable, baseline_paths)
+        mode = regenie_step2.AssociationMode.BINARY_SCORE if score_only else regenie_step2.AssociationMode.BINARY_FIRTH
+        base_command = baseline_benchmark.build_regenie_step2_command(regenie_executable, baseline_paths, mode=mode)
     else:
         base_command = baseline_benchmark.build_regenie_step2_continuous_command(regenie_executable, baseline_paths)
+    phenotype_column = "phenotype_binary" if trait_type == "binary" else "phenotype_continuous"
+    base_command.extend(["--phenoCol", phenotype_column, "--covarColList", "age,sex"])
     return apply_regenie_baseline_scope(
         replace_command_output_prefix(base_command, output_prefix),
         baseline_scope,

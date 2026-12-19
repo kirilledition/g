@@ -95,6 +95,7 @@ def compare_frames(
     upstream_log: Path,
     native_output_root: Path,
     upstream_scores: pl.DataFrame | None = None,
+    strict: bool = False,
 ) -> dict[str, object]:
     """Audit identity and sample counts, then measure statistics on a single full-key join."""
     workflow = parity.load_golden_metadata().workflow_by_identifier(WORKFLOWS[mode])
@@ -121,6 +122,7 @@ def compare_frames(
     upstream_failure = parity.upstream_failure_mask(reference)
     status = observed.get_column("CORRECTION_STATUS")
     checks: dict[str, object] = {
+        "strict": strict,
         "rows": counts,
         "issues": issues,
         "statistics": {},
@@ -164,6 +166,9 @@ def compare_frames(
 
     statistics = [tolerance.baseline_column for tolerance in workflow.tolerances]
     columns = ["N", *statistics]
+    has_information = "INFO" in reference.columns and "INFO" in observed.columns
+    if has_information:
+        columns.append("INFO")
     extra = pl.col("EXTRA") if "EXTRA" in reference.columns else pl.lit(None, dtype=pl.String).alias("EXTRA")
     aligned = reference.select(*keys, *columns, upstream_failure, extra).join(
         observed.select(*keys, *columns, "CORRECTION_METHOD", "CORRECTION_STATUS"),
@@ -189,6 +194,9 @@ def compare_frames(
     if mode == "bt_firth":
         if upstream_scores is None:
             checks["firth_candidates"] = {"status": "not_checked", "reason": "No upstream score-only table"}
+            if strict:
+                issues.append("Strict Firth comparison requires the paired upstream score-only table")
+                gates["decisions"] = "failed"
         else:
             try:
                 aligned = parity.compare_firth_candidates(aligned, upstream_scores)
@@ -203,14 +211,24 @@ def compare_frames(
                 if not checked:
                     gates["decisions"] = "failed"
                     issues.append("No unambiguous score-only Firth candidates to compare")
+                unresolved = strict and ambiguous > 0
                 checks["firth_candidates"] = {
-                    "status": "failed" if mismatches.any() or not checked else "consistent",
+                    "status": "failed" if mismatches.any() or not checked or unresolved else "consistent",
                     "p_threshold": parity.FIRTH_P_VALUE_THRESHOLD,
                     "checked": checked,
                     "ambiguous": ambiguous,
                     "mismatched": int(mismatches.sum()),
                 }
                 flag("decisions", "firth_candidate", mismatches)
+                if unresolved:
+                    gates["decisions"] = "failed"
+                    issues.append(f"Unresolved Firth membership from rounded score: {ambiguous} rows")
+                if strict:
+                    aligned = aligned.with_columns(
+                        pl.when(~pl.col("ambiguous_candidate"))
+                        .then(pl.col("score_log10p") > -math.log10(parity.FIRTH_P_VALUE_THRESHOLD))
+                        .alias("upstream_candidate")
+                    )
 
     reference_failed = aligned.get_column("upstream_failed").to_numpy()
     observed_failed = (aligned.get_column("CORRECTION_STATUS") == "failed").fill_null(value=False).to_numpy()
@@ -254,18 +272,58 @@ def compare_frames(
         flag("agreement", column, different)
         summaries[column] = measure_column(actual, expected, tolerance)
     checks["statistics"] = summaries
+    if has_information:
+        info = values("INFO")
+        native_info = values("INFO_native")
+        finite_info = np.isfinite(info) & np.isfinite(native_info)
+        info_errors = np.abs(native_info[finite_info] - info[finite_info])
+        checks["info"] = {
+            "status": "diagnostic",
+            "finite_pairs": int(info_errors.size),
+            "nonfinite_masks": parity.nonfinite_counts(native_info, info),
+            "above_1e-6": int(np.count_nonzero(info_errors > 1.0e-6)),
+            "max_abs_error": float(info_errors.max()) if info_errors.size else None,
+        }
+    else:
+        checks["info"] = {"status": "unavailable"}
     actual_beta, expected_beta = values("BETA_native"), values("BETA")
     sign_mask = np.isfinite(actual_beta) & np.isfinite(expected_beta) & (np.sign(actual_beta) != np.sign(expected_beta))
     checks["sign_mismatches"] = int(sign_mask.sum())
     flag("decisions", "effect_sign", sign_mask)
     classifications: dict[str, int] = {}
+    decisions: dict[str, dict[str, int]] = {}
+    decision_columns = [
+        pl.col("BETA").sign().alias("upstream_sign"),
+        pl.col("BETA_native").sign().alias("native_sign"),
+    ]
     actual_significance, expected_significance = values("LOG10P_native"), values("LOG10P")
     for threshold in parity.SIGNIFICANCE_P_VALUE_THRESHOLDS:
         boundary = -math.log10(threshold)
         mask = (actual_significance > boundary) != (expected_significance > boundary)
         classifications[str(threshold)] = int(mask.sum())
+        # Both thresholds are between 1 and 10 on the LOG10P scale. REGENIE v4.1
+        # prints six significant digits, leaving up to half a unit in the last place.
+        ambiguous_significance = np.abs(expected_significance - boundary) <= parity.SCORE_LOG10P_ROUNDING_RADIUS
+        decisions[str(threshold)] = {
+            "upstream": int(np.count_nonzero(expected_significance > boundary)),
+            "native": int(np.count_nonzero(actual_significance > boundary)),
+            "ambiguous_upstream": int(ambiguous_significance.sum()),
+            "mismatched": int(mask.sum()),
+        }
+        for column, source in (("LOG10P", "upstream"), ("LOG10P_native", "native")):
+            decision_columns.append(
+                pl.when(pl.col(column).is_finite())
+                .then(pl.col(column) > boundary)
+                .alias(f"{source}_significant_{threshold}")
+            )
+        decision_columns.append(pl.lit(pl.Series(ambiguous_significance)).alias(f"ambiguous_upstream_{threshold}"))
         flag("decisions", f"significance_{threshold}", mask)
     checks["significance_mismatches"] = classifications
+    checks["significance_decisions"] = decisions
+    if strict:
+        evidence_path = native_output_root / "parity-decisions.tsv"
+        aligned.with_columns(decision_columns).sort(keys).write_csv(evidence_path, separator="\t")
+        checks["decision_table"] = str(evidence_path)
     if discrepancy_flags:
         path = native_output_root / "parity-statistic-differences.tsv"
         # N, frequency and signal strength are retained for pre-specified discrepancy review.
@@ -290,6 +348,7 @@ def compare_outputs(
     upstream_log: Path,
     native_output_root: Path,
     upstream_score_table: Path | None = None,
+    strict: bool = False,
 ) -> dict[str, object]:
     """Compare a standard upstream table and log with one native phenotype directory.
 
@@ -299,6 +358,7 @@ def compare_outputs(
         upstream_log: Log from the same upstream invocation.
         native_output_root: Directory containing exactly one native phenotype run.
         upstream_score_table: Matched upstream score-only table for the Firth candidate check.
+        strict: Require complete Firth evidence and retain decisions for every key.
 
     Returns:
         JSON-serializable report with a passed or failed status. Discrepancy tables
@@ -315,13 +375,20 @@ def compare_outputs(
     try:
         reference = parity.read_regenie_table(upstream_table)
         observed = parity.read_direct_parquet_dataset(native_output_root)
-        return compare_frames(
+        report = compare_frames(
             reference,
             observed,
             mode=mode,
             upstream_log=upstream_log,
             native_output_root=native_output_root,
             upstream_scores=parity.read_regenie_table(upstream_score_table) if upstream_score_table else None,
+            strict=strict,
         )
+        if strict:
+            sources = [upstream_table, upstream_log, *parity.direct_parquet_paths(native_output_root)]
+            if upstream_score_table is not None:
+                sources.append(upstream_score_table)
+            report["output_sha256"] = {str(path): parity.sha256_file(path) for path in sources}
+        return report
     except (pl.exceptions.PolarsError, AssertionError, OSError) as error:
         raise ValueError(f"Could not compare {mode} results: {error}") from error

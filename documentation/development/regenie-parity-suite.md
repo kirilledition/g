@@ -42,6 +42,22 @@ ignored `data/` directory. `G_REGENIE_PARITY_DEVICE` may override the recorded
 skips workflows with missing data. Do not run it on a login node merely because
 the fixture happens to be mounted there.
 
+## Synthetic carrier regression
+
+The 80,140-sample imputation control is generated locally. It needs no
+external fixtures. The fast suite covers the smaller allele reversals. CI
+runs the larger 8-bit control separately on CPU because the fast selection
+excludes `phase1_parity`. Run both tests on a CPU allocation with
+
+```bash
+JAX_PLATFORMS=cpu G_REGENIE_PARITY_DEVICE=cpu uv run pytest tests/test_firth_carrier_precision.py
+```
+
+For a GPU repeat on `landau`, use `JAX_PLATFORMS=cuda` and
+`G_REGENIE_PARITY_DEVICE=gpu`. These tests use the same statistic-specific
+bounds as the external comparisons. They target the carrier selection
+boundary and do not estimate its prevalence.
+
 ## Golden Workflows
 
 The quantitative oracle was generated with:
@@ -210,6 +226,9 @@ correction count is zero. When both binary modes run, the Firth candidate
 check uses the upstream score-only output from the same matrix invocation.
 A standalone Firth comparison reports `firth_candidates.status=not_checked`
 without score-only evidence. Such a run cannot establish candidate agreement.
+Strict comparisons fail if the paired score table is absent or if its rounded
+output leaves any Firth membership unresolved. The count of ambiguous rows
+is separate from the count of demonstrably different decisions.
 
 Duplicate or one-sided composite keys are written to `parity-key-differences.tsv`
 inside the native output directory, with the row multiplicity on each side.
@@ -240,7 +259,70 @@ fits upstream Step 1 on the public three-chromosome simulated dataset and runs
 all three association modes on CPU. On a CUDA node omit `--skip-gpu` to run all nine
 cells. Choose a new output directory for each run.
 
-For an analysis-ready cohort:
+### Strict publication comparison
+
+Use the current preparation step and a GPU allocation for a complete comparison.
+
+```bash
+just paper-open results/open-strict --threads 2 --strict
+```
+
+`--strict` requires official REGENIE, g CPU and g GPU for each requested mode.
+It rejects `--skip-gpu`, `--plan-only` and a request for `bt_firth` without
+`bt_score`. The process still records evidence when individual executions
+fail. Comparison starts once all processes have exited successfully, their
+row counts have passed inspection, executable and native extension hashes are
+available, and the input digests still match preflight. A successful strict
+run has `strict=true` and `status=passed` in `report.json`. Record the official
+Step 2 binary hash separately from Step 1 when testing multiple versions.
+
+The public preparation checks every ordered Oxford FID/IID pair against
+`example_3chr.fam` from the pinned Step 1 panel. The manifest records that
+file as `sample_order_source` and its file digest under the basename in
+`source_sha256`. The `sample_order_sha256` digest covers each pair serialized
+as UTF-8 FID, tab, IID, newline, in physical order. This cross-check detects
+permutations between the files. It cannot establish the original pairing if
+both exports contain the same error.
+
+Strict input manifests also require `step1_receipt_sha256` for the adjacent
+`step1-commands.json`. For each requested trait type the receipt must contain
+a single successful Step 1 invocation with its command, trait and frozen
+inputs. These include the selected columns, sample count, test chromosomes,
+source and executable hashes, ordered sample evidence and SHA-256 digests
+of the BGEN, sample, covariates, phenotypes, prediction list and LOCO.
+
+In strict mode the recorded command must specify Step 1 and exactly one
+training panel. Use `--qt` for quantitative traits or `--bt --cc12` for
+binary traits. Record `--phenoFile` and `--covarFile` with the paths used
+by the analysis. Relative paths resolve from the receipt directory. Select
+the same single phenotype and ordered covariates with `--phenoCol` and
+`--covarCol` or their comma-separated `ColList` forms. For `--bed`, include
+the BED, BIM and FAM basenames in `source_sha256`. For `--pgen` or `--bgen`,
+include the corresponding genotype filename. The verifier checks the
+recorded command against this evidence. It does not rerun Step 1 or reopen
+the historical training panel.
+
+Regenerate older public preparations before using strict mode. For externally
+prepared cohorts, preserve an independent, ordered six-column FAM export and
+record the same evidence at preparation time. A hand-written manifest with
+paths alone remains useful for exploration.
+
+Each strict one-to-one join saves `parity-decisions.tsv` beside the native
+results, with full keys, both sample counts, signed effects, failure flags,
+correction method and status, and significance decisions at both thresholds.
+Rounded upstream values within half a printed unit of each significance
+boundary are flagged in the table and in `significance_decisions`. The
+exact threshold comparisons still apply. The separate `info` diagnostic
+reports finite-pair errors above 10⁻⁶ and the maximum difference when both
+outputs include `INFO`. The [two INFO definitions](../public/compatibility.md)
+differ. This diagnostic does not enter the five numerical acceptance gates.
+The report also records hashes of both output tables, the upstream log
+and the paired score table when used. Keep all per-variant evidence inside
+the approved workspace for restricted data.
+
+### Running on prepared cohorts
+
+Run an exploratory comparison on an analysis-ready cohort.
 
 ```bash
 uv run --no-sync python -m tooling.benchmark.paper_matrix \
