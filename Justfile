@@ -174,6 +174,11 @@ dev-install:
 dev-install-release:
     {{ server_env }} && gwas_engine_configure_rust_build_environment && gwas_engine_log_rust_build_environment && uv run --no-sync maturin develop --profile release --uv
 
+# Prepare an unsigned g wheel in a separate directory before signing
+[positional-arguments]
+dev-prepare-wheel source directory:
+    {{ server_env }} && uv run --no-sync python -m tooling.release.prepare -- "$1" "$2"
+
 # Install optional user-local profiler CLIs used by deep app profiling
 dev-install-profiling-tools:
     {{ server_env }} && uv tool install py-spy

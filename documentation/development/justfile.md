@@ -90,6 +90,32 @@ and vendored sources. Static analysis runs on Linux x86-64 without a GPU and
 does not compile or regenerate PTX. The aggregate `format`, `lint`, `check`,
 and `check-local` recipes include the corresponding native checks.
 
+### Prepare an unsigned wheel
+
+Use a trusted local build of `g`. Before signing it, normalize workspace
+identifiers in its CycloneDX 1.5 inventory. Use a separate, private directory
+on a filesystem supporting hard links. For example, with one wheel in
+`dist/` and the development environment already set up, run
+
+```bash
+mkdir -m 700 prepared
+just dev-prepare-wheel dist/g-*.whl prepared
+```
+
+The command keeps the original wheel, checks its recorded sizes and SHA-256
+hashes, then writes a copy with the same filename. The output must be new.
+The only payload changes are the inventory's local identifiers, their
+references in the dependency graph and the inventory entry in `RECORD`.
+The command prints the SHA-256 of the checked copy. Archive signatures or
+unrecognized input can stop preparation.
+
+Inspect binary paths and build flags separately. Test the prepared file in a
+fresh environment on each supported platform. Confirm licensing, provenance
+and compatibility before signing the final bytes. This command neither
+signs nor uploads files. Ordinary builds do not run it automatically.
+
+### Validation on compute nodes
+
 Use SLURM for CPU-heavy validation:
 
 ```bash
