@@ -154,6 +154,14 @@ PY
   --out "$PILOT/ldlc-comparison-01" --regenie "$REGENIE" --threads 4 --modes qt
 ```
 
+This minimal manifest is for exploration. It leaves `verified_loco.qt=false`.
+For a publication run, set `tool.hash_genotype_inputs=true` during preparation,
+preserve an independently verified ordered FAM export for the final chr22 BGEN,
+and freeze the 2,000-sample count, hashes and Step 1 receipt as described in the
+[strict comparison protocol](regenie-parity-suite.md#strict-publication-comparison).
+Run the matrix with `--strict` in a new output directory. A changed prediction
+list after relocation requires a new documented preparation record.
+
 Check three process outcomes and both comparisons against REGENIE. Expect equal variant keys, alleles, N and nonfinite masks. Pre-register the paper matrix tolerances. Inspect any sign or significance discordance and summarize discrepancies against MAC, missingness and signal strength. Save per-cell wall time, peak RAM/VRAM, CPU threads, chunk size, source and exported BGEN routes, GPU/driver, compile and file-cache state, bytes localized, durable outputs and actual billed hours. For GPU memory, sample `nvidia-smi` during the run; the process-level `time` summary does not measure VRAM. With a single run, report engineering comparability and observed timing only. All three cells here run on the GPU VM for a common technical environment; price-isolated CPU-vs-GPU comparisons need separate machines.
 
 ## Conditional extension: type 2 diabetes

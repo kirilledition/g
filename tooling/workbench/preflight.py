@@ -73,8 +73,8 @@ def read_sample_identifiers(path: Path, expected_sample_count: int) -> tuple[pro
     return result
 
 
-def finite_float32(value: str, *, binary: bool = False, compare_with_regenie: bool = False) -> float:
-    """Validate discrete labels and upstream missing codes before float32 rounding."""
+def parse_table_value(value: str, *, binary: bool = False, compare_with_regenie: bool = False) -> float:
+    """Preserve float64 input precision while checking the finite float32 range."""
     if not value.isascii() or "_" in value:
         raise ValueError("Selected values must use ASCII numeric notation without underscores.")
     numeric = float(value)
@@ -93,7 +93,7 @@ def finite_float32(value: str, *, binary: bool = False, compare_with_regenie: bo
         raise ValueError("Selected numeric value exceeds the finite float32 range.") from error
     if not math.isfinite(result):
         raise ValueError("Selected numeric values must be finite float32 values.")
-    return result
+    return numeric
 
 
 def read_selected_table(
@@ -109,6 +109,8 @@ def read_selected_table(
             if any(header):
                 break
         selected = ("FID", "IID", *columns)
+        if len(set(selected)) != len(selected):
+            raise ValueError("Selected data columns must be unique and exclude FID and IID.")
         if any(header.count(column) != 1 for column in selected):
             raise ValueError("Tab-separated table must contain exactly one FID, IID and each selected column.")
         indexes = [header.index(column) for column in selected]
@@ -133,7 +135,7 @@ def read_selected_table(
                         )
                     values.append(None)
                     continue
-                values.append(finite_float32(value, binary=binary, compare_with_regenie=compare_with_regenie))
+                values.append(parse_table_value(value, binary=binary, compare_with_regenie=compare_with_regenie))
             result[identifier] = tuple(values)
     return result
 
@@ -178,7 +180,7 @@ def validate_loco(
                 raise ValueError("LOCO prediction file contains duplicate chromosome rows.")
             chromosomes.add(chromosome)
             for index in selected_indexes:
-                finite_float32(fields[index], compare_with_regenie=compare_with_regenie)
+                parse_table_value(fields[index], compare_with_regenie=compare_with_regenie)
     if not chromosomes:
         raise ValueError("LOCO prediction file has no chromosome rows.")
     return tuple(sorted(chromosomes))

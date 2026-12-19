@@ -119,13 +119,24 @@ for phenotype in configuration["input"]["pheno_columns"]:
     parts.mkdir(parents=True)
     commits = [{"chunk_identifier": 0, "variant_start_index": 0, "variant_stop_index": 2,
                 "row_count": 2, "chunk_file_name": "part.parquet"}]
-    plan = {"phenotype_name": phenotype, "variant_count": 2,
-            "output_writer": {"parquet_part_binding": "execution_plan_hash_v1"}}
+    plan = {"phenotype_name": phenotype, "variant_count": 2, "sample_count": 8,
+            "association_mode": "regenie2_linear", "binary_correction_plan": {"method": "score_only"},
+            "output_writer": {"parquet_part_binding": "execution_plan_hash_sha256_v2"}}
     plan_hash = hashlib.sha256(json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    table = pyarrow.table({"GENPOS": [1, 2]}).replace_schema_metadata(
+    fields = {"CHROM": "22", "GENPOS": 1, "ID": "variant", "ALLELE0": "A", "ALLELE1": "G",
+              "A1FREQ": 0.5, "INFO": 1.0, "N": 8, "BETA": 0.0, "SE": 1.0, "CHISQ": 0.0, "LOG10P": 0.0,
+              "CORRECTION_METHOD": "score", "CORRECTION_STATUS": "success"}
+    column_types = {str: pyarrow.string(), float: pyarrow.float32(), int: pyarrow.int32()}
+    schema = pyarrow.schema([pyarrow.field(name, pyarrow.int64() if name == "GENPOS" else column_types[type(value)],
+                                           nullable=name == "INFO") for name, value in fields.items()])
+    table = pyarrow.Table.from_pylist([fields, dict(fields, GENPOS=2)], schema=schema).replace_schema_metadata(
         {b"g.output.chunk_commits": json.dumps(commits).encode(), b"g.output.execution_plan_hash": plan_hash.encode()})
+    if mode == "genpos_only":
+        table = table.select(["GENPOS"])
     pyarrow.parquet.write_table(table, parts / "part.parquet")
+    part_sha256 = {"part.parquet": hashlib.sha256((parts / "part.parquet").read_bytes()).hexdigest()}
     (run / "run_manifest.json").write_text(json.dumps({"status": "completed",
+        "part_sha256": part_sha256,
         "execution_plan": plan, "execution_plan_hash": plan_hash, "committed_chunks": commits}))
 """
     )
@@ -274,7 +285,7 @@ def test_local_success_publishes_atomic_complete_bundle(tmp_path: Path) -> None:
     assert prediction_line == "trait inputs/prediction-trait.loco\n"
 
 
-@pytest.mark.parametrize("mode", ["exit_failure", "no_outputs", "mutate_input"])
+@pytest.mark.parametrize("mode", ["exit_failure", "no_outputs", "mutate_input", "genpos_only"])
 def test_failed_process_never_publishes_and_retry_is_new(tmp_path: Path, mode: str) -> None:
     payload = job_payload(tmp_path)
     arguments = job_arguments(tmp_path, payload, fake_engine(tmp_path, mode))
@@ -557,7 +568,7 @@ def test_firth_default_batch_adapts_to_large_cohort_without_discarding_samples(t
 @pytest.mark.parametrize("value", ["1e100", "-1e100", "inf"])
 def test_preflight_rejects_float32_overflow(value: str) -> None:
     with pytest.raises(ValueError, match="float32"):
-        preflight.finite_float32(value)
+        preflight.parse_table_value(value)
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Workbench native deployment uses Linux process sessions.")
@@ -580,7 +591,8 @@ def interrupted(signum, frame):
     if not ignore:
         raise SystemExit(0)
 signal.signal(signal.SIGINT, interrupted)
-(root / "grandchild.pid").write_text(str(os.getpid()))
+(root / "grandchild.pid.tmp").write_text(str(os.getpid()))
+(root / "grandchild.pid.tmp").replace(root / "grandchild.pid")
 while True:
     time.sleep(0.1)
 """
@@ -593,7 +605,8 @@ import subprocess
 import sys
 
 root = pathlib.Path(sys.argv[1])
-(root / "wrapper.pid").write_text(str(os.getpid()))
+(root / "wrapper.pid.tmp").write_text(str(os.getpid()))
+(root / "wrapper.pid.tmp").replace(root / "wrapper.pid")
 child = subprocess.Popen([sys.executable, str(root / "grandchild.py"), str(root), sys.argv[2]])
 try:
     child.wait()
@@ -621,14 +634,17 @@ except KeyboardInterrupt:
         [sys.executable, str(controller), str(tmp_path), mode],
         env={**os.environ, "PYTHONPATH": str(Path.cwd()) + os.pathsep + os.environ.get("PYTHONPATH", "")},
     )
-    wrapper_identifier: int | None = None
+    wrapper_path = tmp_path / "wrapper.pid"
+    grandchild_path = tmp_path / "grandchild.pid"
     try:
-        deadline = time.monotonic() + 10
-        while not (tmp_path / "grandchild.pid").exists() and time.monotonic() < deadline:
-            time.sleep(0.02)
-        assert (tmp_path / "grandchild.pid").exists()
-        grandchild_identifier = int((tmp_path / "grandchild.pid").read_text())
-        wrapper_identifier = int((tmp_path / "wrapper.pid").read_text())
+        # Three interpreters can take over ten seconds to load on a shared filesystem.
+        # Wait for the installed signal handler separately from the cancellation deadline.
+        startup_deadline = time.monotonic() + 60
+        while not grandchild_path.exists():
+            assert process.poll() is None, "Controller exited before its grandchild installed the signal handler."
+            assert time.monotonic() < startup_deadline, "Grandchild did not report readiness."
+            time.sleep(0.05)
+        grandchild_identifier = int(grandchild_path.read_text())
         process.send_signal(signal.SIGINT)
         if repeat_interrupt:
             deadline = time.monotonic() + 5
@@ -646,9 +662,9 @@ except KeyboardInterrupt:
         if process.poll() is None:
             process.kill()
             process.wait()
-        if wrapper_identifier is not None:
+        if wrapper_path.exists():
             with contextlib.suppress(ProcessLookupError):
-                os.killpg(wrapper_identifier, signal.SIGKILL)
+                os.killpg(int(wrapper_path.read_text()), signal.SIGKILL)
 
 
 @pytest.mark.parametrize("method", list(manifest.FallbackMethod))

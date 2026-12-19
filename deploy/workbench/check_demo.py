@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pyarrow.parquet
 
-from tooling.workbench import demo, outputs
+from tooling.workbench import demo, manifest, outputs
 
 
 def validate_demo(directory: Path) -> None:
@@ -20,10 +20,16 @@ def validate_demo(directory: Path) -> None:
         markers = list((directory / "published" / phenotype).glob("*/COMMITTED.json"))
         if len(markers) != 1:
             raise ValueError(f"Expected exactly one committed {phenotype} attempt.")
-        if outputs.read_json_object(markers[0]).get("status") != "completed":
+        marker = markers[0]
+        if outputs.read_output_manifest(marker).contents.get("status") != "completed":
             raise ValueError(f"The {phenotype} attempt is not complete.")
+        job = manifest.load_manifest(marker.parent / "job.json")
+        if job.analysis.trait_type != phenotype or job.analysis.phenotype_columns != (phenotype,):
+            raise ValueError(f"The {phenotype} attempt contains the wrong synthetic analysis.")
+        output_root = marker.parent / "outputs"
+        outputs.validate_completed_outputs(output_root, (phenotype,), demo.VARIANT_COUNT, analysis=job.analysis)
         observed_counts: dict[str, int] = {}
-        for part in sorted((markers[0].parent / "outputs").rglob("*.parquet")):
+        for part in sorted(output_root.rglob("*.parquet")):
             table = pyarrow.parquet.ParquetFile(part).read(columns=["ID", "N"])
             identifiers = table.column("ID").to_pylist()
             sample_counts = table.column("N").to_pylist()

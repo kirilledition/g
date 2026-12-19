@@ -419,7 +419,7 @@ def run_attempt(arguments: RunnerArguments) -> AttemptResult:
         execute_engine(command, attempt, environment)
         verify_localized_inputs(localized)
         validated_files = outputs.validate_completed_outputs(
-            attempt / "engine", job.analysis.phenotype_columns, header.variant_count
+            attempt / "engine", job.analysis.phenotype_columns, header.variant_count, analysis=job.analysis
         )
         bundle = create_bundle(attempt, job, validated_files)
         publishing_started = True

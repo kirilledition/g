@@ -441,13 +441,29 @@ def test_regenie_comparisons_reject_ambiguous_missing_values(tmp_path: Path, enc
         preflight.read_selected_table(path, ("trait",), binary=False, compare_with_regenie=True)
 
 
-def test_regenie_sentinel_check_precedes_float32_rounding(tmp_path: Path) -> None:
+def test_regenie_sentinel_check_uses_full_table_precision(tmp_path: Path) -> None:
     path = tmp_path / "table.tsv"
     path.write_text("FID\tIID\tfirst\tsecond\tthird\n-9\t-999\tNA\t-9.0\t-999.00001\n")
     result = preflight.read_selected_table(path, ("first", "second", "third"), binary=False, compare_with_regenie=True)
     observed = result[profile.SampleIdentifier("-9", "-999")]
     assert observed[0] is None
-    assert observed[1:] == pytest.approx((-9.0, -999.0))
+    assert observed[1:] == pytest.approx((-9.0, -999.00001), abs=0.0, rel=0.0)
+
+
+@pytest.mark.parametrize("columns", [("age", "sex"), ("sex", "age")])
+def test_preflight_missing_covariate_never_hides_invalid_values(tmp_path: Path, columns: tuple[str, ...]) -> None:
+    path = tmp_path / "covariates.tsv"
+    path.write_text("FID\tIID\tage\tsex\nfamily\tperson\tNA\tinf\n")
+    with pytest.raises(ValueError, match="finite"):
+        preflight.read_selected_table(path, columns, binary=False)
+
+
+@pytest.mark.parametrize("columns", [("FID",), ("IID",), ("age", "age")])
+def test_preflight_rejects_invalid_column_selection(tmp_path: Path, columns: tuple[str, ...]) -> None:
+    path = tmp_path / "covariates.tsv"
+    path.write_text("FID\tIID\tage\n1\t2\t40\n")
+    with pytest.raises(ValueError, match="unique and exclude FID and IID"):
+        preflight.read_selected_table(path, columns, binary=False)
 
 
 def test_regenie_comparisons_reject_missing_prediction_sentinel(tmp_path: Path) -> None:

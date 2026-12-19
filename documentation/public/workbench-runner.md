@@ -271,13 +271,24 @@ before killing any remaining group members. A second interrupt skips the
 remaining grace period and forces group shutdown immediately. Failed attempts
 remain intact.
 
-A successful exit code alone is insufficient. Publication additionally requires
-exactly the expected completed phenotype manifests, contiguous chunk coverage of
-all input variants, referenced Parquet parts with matching actual footer row
-counts and chunk commit metadata, safe paths, and SHA-256 identities. Each part
-must carry the phenotype manifest's execution plan hash. Outputs predating
-the `execution_plan_hash_v1` binding require a fresh run. This check
-does not compare association values against REGENIE or inspect every data page.
+Publication requires exactly the expected completed phenotype manifests,
+the requested analysis and correction mode, contiguous chunk coverage, safe
+paths and the `execution_plan_hash_sha256_v2` binding. Older outputs require
+a fresh run. The runner recomputes each plan digest, checks each footer
+against the plan and committed chunks, and compares the complete file with
+the native writer's `part_sha256` entry. Any retained per-part recovery
+receipt must agree with the same entry.
+
+The runner decodes all columns in batches of at most 65,536 rows. It checks
+the ordered [Step 2 schema](output-files.md), decoded row counts, frequency
+and observation ranges, and consistency between correction labels and
+statistics. Failed tests are valid output rows when their statistics follow
+the documented missing-value convention. A damaged page, a missing column
+or an inconsistent result prevents publication. These checks establish
+structural integrity. Numerical agreement with REGENIE needs a separate run.
+Budget for a full read of the results during validation and another read for
+the file inventory.
+
 The successful bundle contains outputs, logs and provenance, excludes localized
 source inputs and cache, and carries a hashed file inventory in `COMMITTED.json`.
 

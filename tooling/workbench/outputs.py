@@ -4,11 +4,32 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
 import stat
 import typing
 from dataclasses import dataclass
 from pathlib import Path
+
+from tooling.workbench import manifest as job_manifest
+
+
+@dataclass(frozen=True)
+class ManifestFloat:
+    """Keep the exact native JSON number spelling for the execution-plan digest."""
+
+    text: str
+
+
+def compact_plan_json(value: object) -> str:
+    """Reproduce compact serde_json without rounding or reformatting floating-point tokens."""
+    if isinstance(value, ManifestFloat):
+        return value.text
+    if isinstance(value, dict):
+        fields = require_json_object(value, "execution_plan")
+        entries = [f"{compact_plan_json(key)}:{compact_plan_json(fields[key])}" for key in sorted(fields)]
+        return "{" + ",".join(entries) + "}"
+    if isinstance(value, list):
+        return "[" + ",".join(compact_plan_json(item) for item in typing.cast("list[object]", value)) + "]"
+    return json.dumps(value, ensure_ascii=False, allow_nan=False)
 
 
 @dataclass(frozen=True)
@@ -54,13 +75,26 @@ def require_json_object(value: object, context: str) -> dict[str, object]:
     return typing.cast("dict[str, object]", value)
 
 
-def read_json_object(path: Path) -> dict[str, object]:
-    """Load a native manifest as a strictly structured JSON object."""
+@dataclass(frozen=True)
+class OutputManifest:
+    """Parsed native manifest and the digest of the exact bytes used for validation."""
+
+    contents: dict[str, object]
+    sha256: str
+
+
+def read_output_manifest(path: Path) -> OutputManifest:
+    """Load one snapshot so a change before packaging cannot bypass manifest checks."""
     try:
-        value: object = json.loads(path.read_text(encoding="utf-8"))
+        snapshot = path.read_bytes()
+        value: object = json.loads(
+            snapshot.decode("utf-8"),
+            parse_float=ManifestFloat,
+            object_pairs_hook=job_manifest.reject_duplicate_keys,
+        )
     except (OSError, UnicodeError, json.JSONDecodeError) as error:
         raise ValueError(f"Cannot read output manifest {path}: {error}") from error
-    return require_json_object(value, str(path))
+    return OutputManifest(require_json_object(value, str(path)), hashlib.sha256(snapshot).hexdigest())
 
 
 def require_integer(value: object, context: str) -> int:
@@ -130,8 +164,15 @@ def collect_output_files(output_root: Path) -> tuple[Path, ...]:
     return tuple(sorted(files))
 
 
-def validate_parquet_part(path: Path, expected_commits: tuple[ChunkCommit, ...], execution_plan_hash: str) -> None:
-    """Check framing, rows, chunk metadata and the phenotype's execution plan hash.
+def validate_parquet_part(
+    path: Path,
+    expected_commits: tuple[ChunkCommit, ...],
+    execution_plan_hash: str,
+    sample_count: int,
+    *,
+    allow_firth: bool,
+) -> None:
+    """Check framing, chunk metadata, the execution plan hash, schema and every data page.
 
     PyArrow is imported only at the output-validation boundary. Planning and
     input preflight therefore remain usable without loading native libraries.
@@ -150,22 +191,37 @@ def validate_parquet_part(path: Path, expected_commits: tuple[ChunkCommit, ...],
     try:
         import pyarrow as pa
         import pyarrow.parquet
+
+        from tooling.workbench import association_rows
     except ImportError as error:
         raise RuntimeError("Output validation requires pyarrow; install the Workbench tooling dependencies.") from error
 
     try:
-        metadata = pyarrow.parquet.read_metadata(path)
+        with pyarrow.parquet.ParquetFile(path, page_checksum_verification=True) as reader:
+            metadata = reader.metadata
+            validate_part_metadata(path, expected_commits, execution_plan_hash, metadata.num_rows, metadata.metadata)
+            association_rows.validate_association_rows(reader, path, sample_count, allow_firth=allow_firth)
     except (OSError, pa.ArrowException) as error:
-        raise ValueError(f"Cannot read Parquet footer {path}: {error}") from error
+        raise ValueError(f"Cannot decode Parquet part {path}: {error}") from error
+
+
+def validate_part_metadata(
+    path: Path,
+    expected_commits: tuple[ChunkCommit, ...],
+    execution_plan_hash: str,
+    row_count: int,
+    metadata: dict[bytes, bytes] | None,
+) -> None:
+    """Check the footer against its native phenotype manifest before reading the first batch."""
     expected_rows = sum(commit.row_count for commit in expected_commits)
-    if metadata.num_rows != expected_rows:
+    if row_count != expected_rows:
         raise ValueError(f"Parquet footer row count differs from committed rows: {path}")
-    footer_metadata = metadata.metadata or {}
+    footer_metadata = metadata or {}
     commit_text = footer_metadata.get(b"g.output.chunk_commits")
     if commit_text is None:
         raise ValueError(f"Parquet footer is missing g.output.chunk_commits: {path}")
     try:
-        footer_value: object = json.loads(commit_text)
+        footer_value: object = json.loads(commit_text, object_pairs_hook=job_manifest.reject_duplicate_keys)
     except (UnicodeError, json.JSONDecodeError) as error:
         raise ValueError(f"Parquet footer has malformed chunk commits: {path}") from error
     footer_commits = read_chunk_commits(footer_value, str(path))
@@ -194,10 +250,36 @@ def hash_output_file(path: Path, output_root: Path) -> OutputFile:
     return OutputFile(relative_path=path.relative_to(output_root).as_posix(), sha256=digest, size_bytes=after.st_size)
 
 
+def validate_correction_plan(
+    execution_plan: dict[str, object], analysis: job_manifest.Analysis | None, path: Path
+) -> bool:
+    """Check the association family and return whether approximate Firth labels are allowed."""
+    mode = execution_plan.get("association_mode")
+    binary = mode == "regenie2_binary"
+    if not binary and mode != "regenie2_linear":
+        raise ValueError(f"Invalid native association_mode: {path}")
+    correction = require_json_object(execution_plan.get("binary_correction_plan"), "binary_correction_plan")
+    method = correction.get("method")
+    allow_firth = binary and method == job_manifest.FallbackMethod.FIRTH_APPROXIMATE
+    if not allow_firth and method != job_manifest.FallbackMethod.SCORE_ONLY:
+        raise ValueError(f"Invalid native correction method: {path}")
+    if analysis is not None:
+        if binary != (analysis.trait_type == job_manifest.TraitType.BINARY) or (
+            binary and method != analysis.fallback_method
+        ):
+            raise ValueError(f"Native association or correction method differs from requested analysis: {path}")
+        threshold = correction.get("p_threshold")
+        if allow_firth and (not isinstance(threshold, ManifestFloat) or float(threshold.text) != analysis.p_threshold):
+            raise ValueError(f"Native Firth threshold differs from requested analysis: {path}")
+    return allow_firth
+
+
 def validate_completed_outputs(
     output_root: Path,
     phenotype_columns: tuple[str, ...],
     variant_count: int,
+    *,
+    analysis: job_manifest.Analysis | None = None,
 ) -> tuple[OutputFile, ...]:
     """Require complete native results and return content identities for upload.
 
@@ -205,6 +287,7 @@ def validate_completed_outputs(
         output_root: Attempt directory containing the native trait run directories.
         phenotype_columns: Exact phenotype names expected from this attempt.
         variant_count: Number of source variants expected in every phenotype output.
+        analysis: Requested model and correction policy when checking a Workbench job.
 
     Returns:
         Content identities for every ordinary output file, sorted by relative path.
@@ -223,9 +306,11 @@ def validate_completed_outputs(
     if len(manifests) != len(phenotype_columns):
         raise ValueError("Output manifest count differs from the expected phenotype count.")
     observed_phenotypes: set[str] = set()
-    referenced_parts: set[Path] = set()
+    expected_digests: dict[Path, str] = {}
     for manifest_path in manifests:
-        manifest = read_json_object(manifest_path)
+        snapshot = read_output_manifest(manifest_path)
+        expected_digests[manifest_path] = snapshot.sha256
+        manifest = snapshot.contents
         if manifest.get("status") != "completed":
             raise ValueError(f"Output manifest is not completed: {manifest_path}")
         execution_plan = require_json_object(manifest.get("execution_plan"), f"{manifest_path} execution_plan")
@@ -239,11 +324,16 @@ def validate_completed_outputs(
         if require_integer(execution_plan.get("variant_count"), f"{manifest_path} variant_count") != variant_count:
             raise ValueError(f"Output manifest variant_count differs from the expected input: {manifest_path}")
         writer = require_json_object(execution_plan.get("output_writer"), f"{manifest_path} output_writer")
-        if writer.get("parquet_part_binding") != "execution_plan_hash_v1":
+        if writer.get("parquet_part_binding") != "execution_plan_hash_sha256_v2":
             raise ValueError(f"Output manifest has a missing or unsupported parquet_part_binding: {manifest_path}")
         execution_plan_hash = manifest.get("execution_plan_hash")
-        if not isinstance(execution_plan_hash, str) or re.fullmatch(r"[0-9a-f]{64}", execution_plan_hash) is None:
+        plan_bytes = compact_plan_json(execution_plan).encode("utf-8")
+        if not isinstance(execution_plan_hash, str) or execution_plan_hash != hashlib.sha256(plan_bytes).hexdigest():
             raise ValueError(f"Output manifest has a missing or invalid execution_plan_hash: {manifest_path}")
+        sample_count = require_integer(execution_plan.get("sample_count"), "sample_count")
+        if sample_count <= 0:
+            raise ValueError(f"Invalid native sample_count: {manifest_path}")
+        allow_firth = validate_correction_plan(execution_plan, analysis, manifest_path)
         observed_phenotypes.add(phenotype_name)
         commits = read_chunk_commits(manifest.get("committed_chunks"), str(manifest_path))
         next_variant_index = 0
@@ -260,16 +350,33 @@ def validate_completed_outputs(
             raise ValueError(f"Output parts directory is missing: {parts_directory}")
         observed_parts = {path for path in files if path.parent == parts_directory}
         expected_parts = {parts_directory / file_name for file_name in commits_by_part}
-        if observed_parts != expected_parts:
+        receipts = {parts_directory / f".{file_name}.sha256" for file_name in commits_by_part}
+        if observed_parts - receipts != expected_parts:
             raise ValueError(f"Output parts are missing or unexplained: {parts_directory}")
+        digests = require_json_object(manifest.get("part_sha256"), f"{manifest_path} part_sha256")
+        if digests.keys() != commits_by_part.keys():
+            raise ValueError(f"Output part_sha256 keys differ from committed part names: {manifest_path}")
         for file_name, part_commits in commits_by_part.items():
             part_path = parts_directory / file_name
-            validate_parquet_part(part_path, tuple(part_commits), execution_plan_hash)
-            referenced_parts.add(part_path)
+            digest = digests[file_name]
+            if not isinstance(digest, str) or not job_manifest.SHA256_PATTERN.fullmatch(digest):
+                raise ValueError(f"Invalid part_sha256 digest for Parquet part: {part_path}")
+            receipt = parts_directory / f".{file_name}.sha256"
+            if receipt in observed_parts:
+                expected_digests[receipt] = hashlib.sha256(digest.encode("ascii")).hexdigest()
+            validate_parquet_part(
+                part_path, tuple(part_commits), execution_plan_hash, sample_count, allow_firth=allow_firth
+            )
+            expected_digests[part_path] = digest
     observed_parquet = {path for path in files if path.suffix.lower() == ".parquet"}
-    if observed_parquet != referenced_parts:
+    if observed_parquet != {path for path in expected_digests if path.suffix == ".parquet"}:
         raise ValueError("Output contains unexplained Parquet files.")
     identities = tuple(hash_output_file(path, output_root) for path in files)
+    for path, identity in zip(files, identities, strict=True):
+        if path in expected_digests and identity.sha256 != expected_digests[path]:
+            if path.name == "run_manifest.json":
+                raise ValueError(f"Output manifest changed during validation: {path}")
+            raise ValueError(f"Parquet part or receipt differs from the native part_sha256 digest: {path}")
     if collect_output_files(output_root) != files:
         raise ValueError("Output file set changed during validation.")
     return identities
