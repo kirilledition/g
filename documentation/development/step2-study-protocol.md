@@ -111,6 +111,20 @@ budget. Report ungrouped upstream batches separately. Exclude any batch that
 fails the matched comparison from speed ratios. Keep the common-sample run as
 a distinct control. Do not substitute its timing for the three-mask target.
 
+## Checks added after the pilot
+
+- Check the CPU affinity of helper threads during each arm. A startup check
+  on the main process missed XLA threads with a wider allowed CPU set on a
+  Linux GPU node. Retain that attempt in the run inventory. Repeat the full
+  comparison under the same enforced affinity for all arms.
+- Retain the original chromosome labels and a count of unmatched keys.
+  Document any changes to the input separately. See
+  [comparisons across tools](../public/output-files.md#comparing-results-across-tools).
+- Compare allele reversal within one encoding. For a precision experiment,
+  freeze the list of variants before association testing, then record the
+  effect of exporting the same dosages at each bit depth. Report candidate
+  transitions and final decisions separately for each program.
+
 ## Release and review record
 
 The maintainer records the candidate SHA, lockfile and binary hashes, build

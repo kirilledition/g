@@ -131,7 +131,21 @@ recognized stale temporary part files are removed before writing resumes.
 The schema applies to both association modes: `regenie2_linear` and
 `regenie2_binary`.
 
-Current correction method/status pairs are:
+### Comparing results across tools
+
+Read `CHROM` as text. For example, a BGEN label of `01` can appear as
+`01` in g and `1` in REGENIE. A literal key comparison will fail. Inspect
+the input labels and resolve any aliases before generating a shared input.
+Check for collisions on the full variant key and keep the original labels
+in your audit record.
+
+`INFO` measures observed dosage variation in g. A program using posterior
+genotype probabilities can report a different value even when the association
+results agree. Applying the same `INFO` cutoff independently can select
+different variants. For comparisons, select a common variant list once and
+verify the keys and allele order in both outputs.
+
+### Correction methods and status
 
 | `CORRECTION_METHOD` | `CORRECTION_STATUS` | Meaning |
 | --- | --- | --- |

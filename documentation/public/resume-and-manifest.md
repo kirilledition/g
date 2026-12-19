@@ -101,6 +101,14 @@ In a two-node BeeGFS test, both clients acquired an exclusive lock on the
 same directory at once. Keep scheduler-level serialization across nodes
 even when locking works locally.
 
+Serialization prevents overlapping writes. Resume also checks the identity
+of the input files. On a shared filesystem, two clients can report different
+file-system device numbers for the same BGEN path and inode. A mismatch in
+`execution_plan.bgen.device` stops resume even if the file contents agree.
+Retry on the original node with the original mount and unchanged inputs.
+If that identity is unavailable, start a new run in a fresh directory. Keep
+the old manifest and committed parts intact.
+
 In a single-node BeeGFS test before this guard was added, two processes
 resumed the same interrupted run.
 Both reported success and computed the same two pending chunks. The process

@@ -98,6 +98,13 @@ Do not compare timing modes as if they measured the same thing:
 Use cold-process timing for batch-job wall-clock expectations. Use warm-cache
 or hot same-process timing only when that is the workflow being measured.
 
+For comparisons with a fixed CPU budget, check the allowed CPU set of
+worker threads after GPU initialization and during the scan. A process can
+start on the intended cores while a runtime later widens the affinity of
+its helper threads. Use a scheduler-enforced CPU set where available. If a
+worker can leave the assigned set, record the run separately and repeat it
+with a common enforced limit before comparing wall times.
+
 Fresh GPU compilation can choose different vendor matrix kernels, changing low
 float32 bits as well as runtime even with identical source and inputs. Record
 software versions, device details, and compilation-cache provenance when
