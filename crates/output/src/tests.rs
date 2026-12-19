@@ -20,6 +20,9 @@ use crate::{
 
 const PRIMARY_PHENOTYPE: &str = "trait_alpha";
 
+#[path = "tests/coverage.rs"]
+mod coverage;
+
 #[path = "tests/paths.rs"]
 mod paths;
 
@@ -382,6 +385,11 @@ fn writer_persists_nullable_info_labels_and_pre_release_contract_versions() {
     assert!(builder.schema().field_with_name("INFO").expect("INFO field exists").is_nullable());
     let footer_metadata = builder.metadata().file_metadata().key_value_metadata().expect("footer metadata exists");
     assert!(footer_metadata.iter().any(|entry| entry.key == crate::schema::CHUNK_COMMITS_METADATA_KEY));
+    let plan_hash = footer_metadata
+        .iter()
+        .find(|entry| entry.key == crate::schema::EXECUTION_PLAN_HASH_METADATA_KEY)
+        .expect("footer binds the part to the execution plan");
+    assert_eq!(plan_hash.value.as_deref(), manifest["execution_plan_hash"].as_str());
     let batches = builder.build().expect("part reader builds").collect::<Result<Vec<_>, _>>().expect("part reads");
     assert_eq!(batches.len(), 1);
     let batch = &batches[0];
@@ -515,7 +523,7 @@ fn reordered_partial_traits_preserve_trait_major_values_across_resume() {
     write_regenie2_multi_trait_chunk_f32(&sessions, Some(&[2, 0]), &chunk.handle, statistics)
         .expect("reordered subset writes");
     drop(sessions);
-    manager.finish().expect("initial manager finishes");
+    manager.finish_interrupted("SIGTERM").expect("partial trait output is resumable");
 
     let resume_plan = run_plan(&directory, &inputs, &phenotype_names, true, 2);
     let resume_manager = initialize_manager(resume_plan, &inputs, &phenotype_names, &planned_ranges);

@@ -77,8 +77,13 @@ fn every_association_mode_rejects_legacy_genotype_summary_policy() {
 }
 
 #[test]
-fn linear_resume_rejects_legacy_projection_and_loco_policies() {
-    for policy_name in ["linear_projection_policy", "linear_residual_resolution", "linear_loco_policy"] {
+fn linear_resume_rejects_legacy_projection_loco_and_score_status_policies() {
+    for policy_name in [
+        "linear_projection_policy",
+        "linear_residual_resolution",
+        "linear_loco_policy",
+        "linear_score_status_policy",
+    ] {
         assert_legacy_policy_rejected_before_mutation(
             g_plan::AssociationMode::Regenie2Linear,
             g_plan::BinaryFallbackMethod::ScoreOnly,
@@ -86,6 +91,26 @@ fn linear_resume_rejects_legacy_projection_and_loco_policies() {
             policy_name,
         );
     }
+}
+
+#[test]
+fn approximate_firth_rejects_legacy_sparsity_policy() {
+    assert_legacy_policy_rejected_before_mutation(
+        g_plan::AssociationMode::Regenie2Binary,
+        g_plan::BinaryFallbackMethod::FirthApproximate,
+        "/execution_plan/jax_policy",
+        "approximate_firth_sparsity_policy",
+    );
+}
+
+#[test]
+fn score_only_rejects_unbound_parquet_part_policy() {
+    assert_legacy_policy_rejected_before_mutation(
+        g_plan::AssociationMode::Regenie2Binary,
+        g_plan::BinaryFallbackMethod::ScoreOnly,
+        "/execution_plan/output_writer",
+        "parquet_part_binding",
+    );
 }
 
 #[test]

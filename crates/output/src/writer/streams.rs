@@ -28,6 +28,7 @@ pub(super) fn write_regenie_step2_chunks_to_parquet_file(
     parquet_record_batch_schema: &Arc<Schema>,
     chunk_file_path: &Path,
     chunk_commits: &[manifest::RunManifestChunkCommit],
+    execution_plan_hash: &str,
     collect_stage_timings: bool,
 ) -> OutputResult<RegenieStep2ChunkStreamWriteResult> {
     let file_create_start_time = start_optional_timing(collect_stage_timings);
@@ -41,6 +42,10 @@ pub(super) fn write_regenie_step2_chunks_to_parquet_file(
     writer.append_key_value_metadata(KeyValue {
         key: schema::CHUNK_COMMITS_METADATA_KEY.to_string(),
         value: Some(chunk_manifest::build_chunk_commit_metadata_text(chunk_commits)?),
+    });
+    writer.append_key_value_metadata(KeyValue {
+        key: schema::EXECUTION_PLAN_HASH_METADATA_KEY.to_string(),
+        value: Some(execution_plan_hash.to_string()),
     });
     let writer_init = writer_init_start_time.map_or(0.0, |start_time| start_time.elapsed().as_secs_f64());
 

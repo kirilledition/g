@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -50,7 +51,9 @@ fn chunk_commit(file_name: &str) -> RunManifestChunkCommit {
 
 #[test]
 fn successful_finalization_persists_commits_and_state_in_one_write() {
-    for terminal_state in [TerminalRunState::Completed, TerminalRunState::Interrupted { signal_name: "SIGTERM" }] {
+    let planned_stops = BTreeMap::from([(0, 2)]);
+    let complete = TerminalRunState::Completed { planned_chunk_stops_by_start: &planned_stops };
+    for terminal_state in [complete, TerminalRunState::Interrupted { signal_name: "SIGTERM" }] {
         let fixture = ManifestFixture::new(
             &json!({"committed_chunks": [], "status": "interrupted", "interrupted_signal": "SIGINT"}),
         );
@@ -68,7 +71,7 @@ fn successful_finalization_persists_commits_and_state_in_one_write() {
         assert_eq!(write_count, 1);
         let manifest = fixture.manifest();
         match terminal_state {
-            TerminalRunState::Completed => {
+            TerminalRunState::Completed { .. } => {
                 assert_eq!(manifest["status"], "completed");
                 assert!(manifest.get("interrupted_signal").is_none());
             }
@@ -93,7 +96,12 @@ fn failed_terminal_write_preserves_commits_and_exact_previous_lifecycle() {
         json!({"committed_chunks": [], "status": null, "interrupted_signal": null}),
         json!({"committed_chunks": [existing_commit_value], "status": "interrupted", "interrupted_signal": "SIGINT"}),
     ] {
-        for terminal_state in [TerminalRunState::Completed, TerminalRunState::Interrupted { signal_name: "SIGTERM" }] {
+        let mut planned_stops = BTreeMap::from([(0, 2)]);
+        if previous_manifest["committed_chunks"][0].is_object() {
+            planned_stops.insert(2, 4);
+        }
+        let complete = TerminalRunState::Completed { planned_chunk_stops_by_start: &planned_stops };
+        for terminal_state in [complete, TerminalRunState::Interrupted { signal_name: "SIGTERM" }] {
             let fixture = ManifestFixture::new(&previous_manifest);
             let mut write_count = 0;
             let error = finalize_run_manifest_with_writer(
@@ -134,7 +142,7 @@ fn validation_failure_does_not_attempt_terminal_or_fallback_persistence() {
         let result = finalize_run_manifest_with_writer(
             &fixture.directory,
             vec![chunk_commit("conflict.parquet")],
-            TerminalRunState::Completed,
+            TerminalRunState::Completed { planned_chunk_stops_by_start: &BTreeMap::from([(0, 2)]) },
             |_path, _manifest| {
                 write_count += 1;
                 Ok(())
@@ -154,7 +162,7 @@ fn failed_fallback_reports_both_errors_and_preserves_existing_manifest() {
     let error = finalize_run_manifest_with_writer(
         &fixture.directory,
         vec![chunk_commit("part.parquet")],
-        TerminalRunState::Completed,
+        TerminalRunState::Completed { planned_chunk_stops_by_start: &BTreeMap::from([(0, 2)]) },
         |_path: &Path, _manifest| {
             write_count += 1;
             Err(OutputError::Runtime(format!("write attempt {write_count} failed")))
@@ -174,7 +182,7 @@ fn failed_terminal_write_without_new_commits_does_not_retry() {
     let error = finalize_run_manifest_with_writer(
         &fixture.directory,
         Vec::new(),
-        TerminalRunState::Completed,
+        TerminalRunState::Completed { planned_chunk_stops_by_start: &BTreeMap::new() },
         |_path, _manifest| {
             write_count += 1;
             Err(OutputError::Runtime("terminal publication failed".to_string()))
@@ -188,10 +196,14 @@ fn failed_terminal_write_without_new_commits_does_not_retry() {
 
 #[test]
 fn terminal_write_without_new_commits_preserves_existing_commit_metadata() {
-    let previous_manifest = json!({"committed_chunks": [{"preserved": "status-only update"}], "status": "running"});
+    let mut existing = chunk_commit_to_value(&chunk_commit("existing.parquet"));
+    existing["preserved"] = json!("status-only update");
+    let previous_manifest = json!({"committed_chunks": [existing], "status": "running"});
     let fixture = ManifestFixture::new(&previous_manifest);
     let mut write_count = 0;
-    finalize_run_manifest_with_writer(&fixture.directory, Vec::new(), TerminalRunState::Completed, |path, manifest| {
+    let planned_stops = BTreeMap::from([(0, 2)]);
+    let complete = TerminalRunState::Completed { planned_chunk_stops_by_start: &planned_stops };
+    finalize_run_manifest_with_writer(&fixture.directory, Vec::new(), complete, |path, manifest| {
         write_count += 1;
         write_run_manifest_value_atomic(path, manifest)
     })

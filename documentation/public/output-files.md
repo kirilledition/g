@@ -86,8 +86,10 @@ results = dataset.dataset(
 table = results.to_table()
 ```
 
-Part files are committed atomically and carry chunk-commit metadata in their
-Parquet footer. The run manifest records the same commits for resume.
+Part files are committed atomically. Each Parquet footer carries
+`g.output.chunk_commits` and `g.output.execution_plan_hash`. The latter must
+match the execution plan hash in the corresponding phenotype manifest.
+Keep filenames unchanged and store backups outside `parts/`.
 In-progress part files use hidden temporary names, so the directory reader
 above excludes them. After every selected run passes resume compatibility,
 recognized stale temporary part files are removed before writing resumes.
@@ -121,9 +123,17 @@ Current correction method/status pairs are:
 | `CORRECTION_METHOD` | `CORRECTION_STATUS` | Meaning |
 | --- | --- | --- |
 | `score` | `success` | Score-test row with no fallback correction applied. |
-| `score` | `failed` | Score test did not produce a valid statistic, so no fallback candidate was selected. |
+| `score` | `failed` | Score test did not produce a valid statistic. |
 | `firth_approximate` | `success` | Successful approximate-Firth fallback row. |
 | `firth_approximate` | `failed` | Approximate-Firth fallback failed. |
+
+Quantitative runs report `score` for every trait and variant. A constant dosage
+with an intercept, insufficient residual genotype variance, zero residual
+phenotype variance after LOCO adjustment, or numerical overflow gives
+`failed`. These rows retain their variant metadata and have `NaN` in `SE`,
+`CHISQ` and `LOG10P`. A finite `BETA` alone does not establish a valid test.
+Filter on `CORRECTION_STATUS = 'success'` before interpreting associations.
+A valid zero score has `CHISQ = 0`, `LOG10P = 0` and status `success`.
 
 The `firth_approximate` label describes the current experimental correction
 diagnostic path. It does not imply exact Firth support. SPA correction labels

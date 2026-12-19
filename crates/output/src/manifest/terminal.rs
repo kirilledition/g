@@ -10,9 +10,9 @@ use super::run;
 use crate::error::{OutputError, OutputResult};
 
 #[derive(Clone, Copy)]
-pub(crate) enum TerminalRunState<'signal> {
-    Completed,
-    Interrupted { signal_name: &'signal str },
+pub(crate) enum TerminalRunState<'run> {
+    Completed { planned_chunk_stops_by_start: &'run BTreeMap<usize, usize> },
+    Interrupted { signal_name: &'run str },
 }
 
 struct PreviousLifecycleValues {
@@ -44,7 +44,7 @@ fn finalize_run_manifest_with_writer(
         let manifest_object = manifest
             .as_object_mut()
             .ok_or_else(|| OutputError::InvalidInput("Run manifest must contain a JSON object.".to_string()))?;
-        merge_chunk_commits(manifest_object, chunk_commits)?;
+        merge_chunk_commits(manifest_object, chunk_commits, terminal_state)?;
         let previous_lifecycle = apply_terminal_state(manifest_object, terminal_state);
         let Err(terminal_error) = write_manifest(manifest_path, manifest) else {
             return Ok(());
@@ -68,10 +68,9 @@ fn finalize_run_manifest_with_writer(
 fn merge_chunk_commits(
     manifest_object: &mut Map<String, Value>,
     chunk_commits: Vec<RunManifestChunkCommit>,
+    terminal_state: TerminalRunState<'_>,
 ) -> OutputResult<()> {
-    if chunk_commits.is_empty() {
-        return Ok(());
-    }
+    let has_new_commits = !chunk_commits.is_empty();
     let committed_chunks = manifest_object
         .entry("committed_chunks".to_string())
         .or_insert_with(|| Value::Array(Vec::new()))
@@ -80,12 +79,30 @@ fn merge_chunk_commits(
     let mut committed_chunks_by_identifier = BTreeMap::new();
     for committed_chunk in committed_chunks.iter() {
         let existing_commit = chunks::read_run_manifest_chunk_commit(committed_chunk)?;
-        chunks::insert_or_validate_chunk_commit(&mut committed_chunks_by_identifier, existing_commit)?;
+        if committed_chunks_by_identifier.insert(existing_commit.chunk_identifier, existing_commit).is_some() {
+            return Err(OutputError::InvalidInput("Run manifest contains duplicate chunk identifiers.".to_string()));
+        }
     }
     for chunk_commit in chunk_commits {
         chunks::insert_or_validate_chunk_commit(&mut committed_chunks_by_identifier, chunk_commit)?;
     }
-    *committed_chunks = committed_chunks_by_identifier.values().map(chunks::chunk_commit_to_value).collect();
+    if let TerminalRunState::Completed { planned_chunk_stops_by_start } = terminal_state {
+        // All keys are distinct. Matching both cardinality and geometry proves
+        // exact coverage, including commits recovered by a previous resume.
+        if committed_chunks_by_identifier.len() != planned_chunk_stops_by_start.len() {
+            return Err(OutputError::InvalidInput(format!(
+                "Cannot complete output with {} committed chunks for {} planned chunks.",
+                committed_chunks_by_identifier.len(),
+                planned_chunk_stops_by_start.len()
+            )));
+        }
+        for commit in committed_chunks_by_identifier.values() {
+            crate::resume::validate_chunk_commit_geometry(commit, planned_chunk_stops_by_start)?;
+        }
+    }
+    if has_new_commits {
+        *committed_chunks = committed_chunks_by_identifier.values().map(chunks::chunk_commit_to_value).collect();
+    }
     Ok(())
 }
 
@@ -98,7 +115,7 @@ fn apply_terminal_state(
         interrupted_signal: manifest.remove("interrupted_signal"),
     };
     let status = match terminal_state {
-        TerminalRunState::Completed => "completed",
+        TerminalRunState::Completed { .. } => "completed",
         TerminalRunState::Interrupted { signal_name } => {
             manifest.insert("interrupted_signal".to_string(), Value::String(signal_name.to_string()));
             "interrupted"

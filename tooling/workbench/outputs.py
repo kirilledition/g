@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import stat
 import typing
 from dataclasses import dataclass
@@ -129,8 +130,8 @@ def collect_output_files(output_root: Path) -> tuple[Path, ...]:
     return tuple(sorted(files))
 
 
-def validate_parquet_part(path: Path, expected_commits: tuple[ChunkCommit, ...]) -> None:
-    """Check Parquet framing, footer rows and native chunk commit metadata.
+def validate_parquet_part(path: Path, expected_commits: tuple[ChunkCommit, ...], execution_plan_hash: str) -> None:
+    """Check framing, rows, chunk metadata and the phenotype's execution plan hash.
 
     PyArrow is imported only at the output-validation boundary. Planning and
     input preflight therefore remain usable without loading native libraries.
@@ -170,6 +171,8 @@ def validate_parquet_part(path: Path, expected_commits: tuple[ChunkCommit, ...])
     footer_commits = read_chunk_commits(footer_value, str(path))
     if footer_commits != expected_commits:
         raise ValueError(f"Parquet footer chunk commits differ from the manifest: {path}")
+    if footer_metadata.get(b"g.output.execution_plan_hash") != execution_plan_hash.encode("ascii"):
+        raise ValueError(f"Parquet footer has a missing or mismatched execution_plan_hash: {path}")
 
 
 def hash_output_file(path: Path, output_root: Path) -> OutputFile:
@@ -235,6 +238,12 @@ def validate_completed_outputs(
             raise ValueError(f"Output manifest has an unexpected or duplicate phenotype: {manifest_path}")
         if require_integer(execution_plan.get("variant_count"), f"{manifest_path} variant_count") != variant_count:
             raise ValueError(f"Output manifest variant_count differs from the expected input: {manifest_path}")
+        writer = require_json_object(execution_plan.get("output_writer"), f"{manifest_path} output_writer")
+        if writer.get("parquet_part_binding") != "execution_plan_hash_v1":
+            raise ValueError(f"Output manifest has a missing or unsupported parquet_part_binding: {manifest_path}")
+        execution_plan_hash = manifest.get("execution_plan_hash")
+        if not isinstance(execution_plan_hash, str) or re.fullmatch(r"[0-9a-f]{64}", execution_plan_hash) is None:
+            raise ValueError(f"Output manifest has a missing or invalid execution_plan_hash: {manifest_path}")
         observed_phenotypes.add(phenotype_name)
         commits = read_chunk_commits(manifest.get("committed_chunks"), str(manifest_path))
         next_variant_index = 0
@@ -255,7 +264,7 @@ def validate_completed_outputs(
             raise ValueError(f"Output parts are missing or unexplained: {parts_directory}")
         for file_name, part_commits in commits_by_part.items():
             part_path = parts_directory / file_name
-            validate_parquet_part(part_path, tuple(part_commits))
+            validate_parquet_part(part_path, tuple(part_commits), execution_plan_hash)
             referenced_parts.add(part_path)
     observed_parquet = {path for path in files if path.suffix.lower() == ".parquet"}
     if observed_parquet != referenced_parts:

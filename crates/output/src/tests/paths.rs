@@ -225,6 +225,13 @@ fn fresh_output_uses_resolved_paths_without_creating_cancelled_components() {
     Arc::get_mut(&mut plan).expect("test plan has one owner").output.output_run_root =
         directory.path.join("missing/../results").display().to_string();
     let manager = initialize_manager(plan, &inputs, &phenotype_names, &single_chunk_plan(0..1));
+    let delivery = manager
+        .delivery_state_for_phenotypes(&[PRIMARY_PHENOTYPE.to_string()])
+        .expect("resolved delivery is available");
+    let chunk = test_chunk(&metadata_store(1), 0..1, 1);
+    write_regenie2_multi_trait_chunk_f32(&delivery.writer_sessions, None, &chunk.handle, chunk.statistics)
+        .expect("resolved output accepts its planned chunk");
+    drop(delivery);
     let completed = manager.finish().expect("fresh resolved output completes");
     let expected_directory = directory
         .path

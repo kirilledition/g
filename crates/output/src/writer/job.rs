@@ -13,6 +13,7 @@ use super::{chunk_manifest, streams};
 
 pub(crate) fn write_regenie_step2_chunk_job(
     parts_directory: &Path,
+    execution_plan_hash: &str,
     job: RegenieStep2ChunkWriteBatch,
     collect_stage_timings: bool,
 ) -> OutputResult<RegenieStep2ChunkWriteResult> {
@@ -44,6 +45,7 @@ pub(crate) fn write_regenie_step2_chunk_job(
         &parquet_record_batch_schema,
         &temporary_chunk_file_path,
         &chunk_commits,
+        execution_plan_hash,
         collect_stage_timings,
     )?;
     record_batch_build_timing.add(stream_write_result.record_batch_build_timing);
