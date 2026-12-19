@@ -112,9 +112,10 @@ impl native_runner::NativeRunHost for PythonRunHost {
     fn failed_event(&mut self, error: &Self::Error) -> native_runner::NativeRunFailure {
         Python::attach(|py| {
             let event_payload = || -> PyResult<native_runner::NativeRunFailure> {
-                let error = error.value(py);
-                let error_type = error.get_type().name()?.to_string_lossy().into_owned();
-                let error_message = error.str()?.to_string_lossy().into_owned();
+                let exception = error.value(py);
+                let error_type = exception.get_type().name()?.to_string_lossy().into_owned();
+                let mut error_message = exception.str()?.to_string_lossy().into_owned();
+                crate::binding::engine::add_allocation_context(py, error, &mut error_message);
                 Ok(native_runner::NativeRunFailure { error_type, error_message })
             };
             event_payload().unwrap_or_else(|event_error| native_runner::NativeRunFailure {

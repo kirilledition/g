@@ -36,6 +36,20 @@ class FailureKind(enum.StrEnum):
     KEYBOARD_INTERRUPT = "keyboard-interrupt"
     SIGINT = "sigint"
     RUNTIME_ERROR = "runtime-error"
+    MEMORY_ERROR = "memory-error"
+    XLA_OUT_OF_MEMORY = "xla-out-of-memory"
+    XLA_ALLOCATION = "xla-allocation"
+    XLA_THREADS = "xla-threads"
+    QUOTED_FAILURE = "quoted-failure"
+
+
+SIMULATED_ERRORS = {
+    FailureKind.MEMORY_ERROR: "host allocation sentinel",
+    FailureKind.XLA_OUT_OF_MEMORY: "RESOURCE_EXHAUSTED: Out of memory while trying to allocate 4096 bytes.",
+    FailureKind.XLA_ALLOCATION: "RESOURCE_EXHAUSTED: Failed to allocate 8192 bytes on device 0.",
+    FailureKind.XLA_THREADS: "RESOURCE_EXHAUSTED: Failed to allocate 8 worker threads.",
+    FailureKind.QUOTED_FAILURE: "MemoryError is only text. Example: RESOURCE_EXHAUSTED: Out of memory.",
+}
 
 
 @dataclass(frozen=True)
@@ -79,6 +93,10 @@ class StubLinearBackend:
             signal.raise_signal(signal.SIGINT)
         elif self.scenario.failure == FailureKind.RUNTIME_ERROR:
             raise RuntimeError("KeyboardInterrupt is only text in this ordinary backend failure")
+        elif self.scenario.failure == FailureKind.MEMORY_ERROR:
+            raise MemoryError(SIMULATED_ERRORS[self.scenario.failure])
+        elif self.scenario.failure in SIMULATED_ERRORS:
+            raise RuntimeError(SIMULATED_ERRORS[self.scenario.failure])
 
     def prepare_group(
         self,
@@ -283,6 +301,7 @@ def test_backend_keyboard_interrupt_preserves_signal_status(tmp_path: Path, stag
 
     assert observed["exit_code"] == 130, observed
     assert "Interrupted by SIGINT" in typing.cast("str", observed["stderr"])
+    assert "--bsize" not in typing.cast("str", observed["stderr"])
     manifest = read_manifest(tmp_path)
     assert manifest["status"] == "interrupted"
     assert manifest["interrupted_signal"] == "SIGINT"
@@ -324,6 +343,42 @@ def test_runtime_error_text_does_not_become_an_interruption(tmp_path: Path) -> N
     assert "ordinary backend failure" in typing.cast("str", observed["stderr"])
     assert "Interrupted by SIGINT" not in typing.cast("str", observed["stderr"])
     assert read_manifest(tmp_path)["status"] != "interrupted"
+
+
+@pytest.mark.parametrize(
+    ("stage", "failure"),
+    [
+        (CallbackStage.PREPARE_GROUP, FailureKind.MEMORY_ERROR),
+        (CallbackStage.COMPUTE_BATCH, FailureKind.XLA_OUT_OF_MEMORY),
+        (CallbackStage.MATERIALIZE_BATCH, FailureKind.XLA_ALLOCATION),
+    ],
+)
+def test_allocation_failure_preserves_detail_and_gives_one_fresh_run_hint(
+    tmp_path: Path, stage: CallbackStage, failure: FailureKind
+) -> None:
+    """Exercise synchronous and deferred failures without allocating large buffers."""
+    observed = observe_scenario(CallbackScenario(tmp_path, stage, failure, 1))
+
+    assert observed["exit_code"] == 1, observed
+    stderr = typing.cast("str", observed["stderr"])
+    assert SIMULATED_ERRORS[failure] in stderr
+    assert stderr.count("Check the host and GPU memory limits") == 1
+    assert stderr.count("--bsize") == 1
+    assert "fresh output directory" in stderr
+    assert "[output] resume = false" in stderr
+    assert typing.cast("list[str]", observed["visited_stages"]).count(stage) == 1
+    assert read_manifest(tmp_path)["status"] not in {"completed", "interrupted"}
+
+
+@pytest.mark.parametrize("failure", [FailureKind.XLA_THREADS, FailureKind.QUOTED_FAILURE])
+def test_non_memory_failure_preserves_error_without_allocation_advice(tmp_path: Path, failure: FailureKind) -> None:
+    """Resource exhaustion alone and quoted messages do not establish a failed allocation."""
+    observed = observe_scenario(CallbackScenario(tmp_path, CallbackStage.TRANSFER_BATCH, failure, 1))
+
+    assert observed["exit_code"] == 1, observed
+    stderr = typing.cast("str", observed["stderr"])
+    assert SIMULATED_ERRORS[failure] in stderr
+    assert "--bsize" not in stderr
 
 
 def test_callback_fixture_completes_without_an_injected_failure(tmp_path: Path) -> None:

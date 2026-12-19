@@ -253,6 +253,15 @@ and peak memory again after a change in sample count or missingness.
 Widths 128 and 400 are useful starting points for a small validation subset.
 These sizes cannot guarantee a fit for all models or devices.
 
+If JAX raises a Python `MemoryError` or reports an XLA `RESOURCE_EXHAUSTED`
+status that identifies a memory allocation failure, the CLI keeps the
+original error and suggests a smaller block. It does not retry automatically.
+Check the job's host memory limit and available GPU memory. Try reducing
+`--bsize` or `[trait] bsize`. Earlier output parts may exist. A changed
+block size changes the execution plan, so choose a new, empty output
+directory and set `[output] resume = false` for the next attempt. A process
+killed directly by the operating system may exit before it can print this advice.
+
 ## Runtime Knobs
 
 Use the current packaged defaults first. Override only with measurements.

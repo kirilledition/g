@@ -5,6 +5,7 @@ mod ffi_registration;
 
 use numpy::ndarray::Array2;
 use numpy::{IntoPyArray, PyArray1, PyArray2, PyArrayMethods};
+use pyo3::exceptions::PyMemoryError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyModule};
 
@@ -49,12 +50,50 @@ impl std::fmt::Display for PyJaxBackendError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::InvalidInput(message) => write!(formatter, "invalid JAX backend input: {message}"),
-            Self::Python(error) => write!(formatter, "Python JAX backend failed: {error}"),
+            Self::Python(error) => {
+                // The engine erases backend errors to strings. Check the actual Python type first.
+                let mut message = error.to_string();
+                Python::attach(|py| add_allocation_context(py, error, &mut message));
+                write!(formatter, "Python JAX backend failed: {message}")
+            }
         }
     }
 }
 
 impl std::error::Error for PyJaxBackendError {}
+
+pub(super) fn add_allocation_context(py: Python<'_>, error: &PyErr, message: &mut String) {
+    if !error.is_instance_of::<PyMemoryError>(py) && !xla_memory_exhausted(py, error) {
+        return;
+    }
+    if message.is_empty() {
+        message.push_str("MemoryError");
+    }
+    message.push_str(
+        "\nCheck the host and GPU memory limits. Try a smaller --bsize ([trait] bsize). \
+         After changing the block size, use a fresh output directory and set [output] resume = false.",
+    );
+}
+
+fn xla_memory_exhausted(py: Python<'_>, error: &PyErr) -> bool {
+    // Only the original XLA status qualifies, not a traceback or an error quoting another exception.
+    let Ok(message) = error.value(py).str() else { return false };
+    let message = message.to_string_lossy();
+    let Some(detail) = message.strip_prefix("RESOURCE_EXHAUSTED:") else { return false };
+    let reason = detail.lines().next().unwrap_or_default().trim().to_ascii_lowercase();
+    reason.starts_with("out of memory")
+        || reason.starts_with("ran out of memory")
+        || reason.starts_with("memory allocation failed")
+        || reason.starts_with("cuda_error_out_of_memory")
+        || reason.strip_prefix("failed to allocate ").is_some_and(|request| {
+            let request = request.strip_prefix("request for ").unwrap_or(request);
+            request.starts_with("memory")
+                || request.starts_with("device memory")
+                || request
+                    .split_once(' ')
+                    .is_some_and(|(count, unit)| count.parse::<u64>().is_ok() && unit.starts_with("bytes"))
+        })
+}
 
 pub(crate) fn create_jax_backend(
     py: Python<'_>,

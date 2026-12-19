@@ -78,6 +78,8 @@ class StartupProbe:
             return
         if self.scenario.failure == interruption_tests.FailureKind.KEYBOARD_INTERRUPT:
             raise KeyboardInterrupt
+        if self.scenario.failure == interruption_tests.FailureKind.MEMORY_ERROR:
+            raise MemoryError
         if self.scenario.failure == interruption_tests.FailureKind.RUNTIME_ERROR:
             raise RuntimeError(f"Startup sentinel rejected {stage}; KeyboardInterrupt is only text")
 
@@ -441,6 +443,20 @@ def test_partial_resume_initializes_backend_and_computes_only_pending_chromosome
     part_paths = sorted((interruption_tests.native_run_directory(tmp_path) / "parts").glob("*.parquet"))
     chromosomes = [chromosome for path in part_paths for chromosome in pq.read_table(path).column("CHROM").to_pylist()]
     assert chromosomes == ["22", "23"]
+
+
+def test_empty_startup_memory_error_keeps_type_and_gives_one_hint(tmp_path: Path) -> None:
+    """An allocation failure can precede backend delivery and carry no exception text."""
+    interruption_tests.write_native_inputs(tmp_path)
+    observed = observe_startup(
+        StartupScenario(tmp_path, StartupStage.BACKEND, interruption_tests.FailureKind.MEMORY_ERROR)
+    )
+
+    assert observed.exit_code == 1, observed
+    assert "MemoryError" in observed.stderr
+    assert observed.stderr.count("--bsize") == 1
+    assert observed.visited_stages == []
+    assert not (tmp_path / "output.g").exists()
 
 
 @pytest.mark.parametrize("stage", [StartupStage.CONFIGURATION, StartupStage.BACKEND])
