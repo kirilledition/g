@@ -874,7 +874,11 @@ def test_linear_backend_runs_decoded_batch_against_independent_oracle() -> None:
         reference.log10_p_value,
         tests.test_regenie2_linear.LINEAR_LOG10_P_VALUE_ABSOLUTE_TOLERANCE,
     )
-    assert observed.association.correction_code is None
+    np.testing.assert_array_equal(
+        np.asarray(observed.association.correction_code),
+        np.full(reference.beta.shape, types.BinaryCorrectionCode.SCORE_SUCCESS.value, dtype=np.uint8),
+        strict=True,
+    )
     assert observed.raw_packed8_statistics is None
 
 
@@ -946,6 +950,11 @@ def test_linear_backend_runs_packed8_batch_equivalent_to_decoded_probabilities()
         observed.association.log10_p_value,
         reference.log10_p_value,
         tests.test_regenie2_linear.LINEAR_LOG10_P_VALUE_ABSOLUTE_TOLERANCE,
+    )
+    np.testing.assert_array_equal(
+        np.asarray(observed.association.correction_code),
+        np.full(reference.beta.shape, types.BinaryCorrectionCode.SCORE_SUCCESS.value, dtype=np.uint8),
+        strict=True,
     )
 
 

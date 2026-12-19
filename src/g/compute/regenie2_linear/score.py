@@ -8,6 +8,7 @@ import typing
 import jax
 import jax.numpy as jnp
 
+from g import types
 from g.compute.common import genotype, linalg, pvalue
 from g.compute.common import result as association_result
 
@@ -15,7 +16,7 @@ if typing.TYPE_CHECKING:
     from g.compute.regenie2_linear import state as regenie2_linear_state
 
 
-type Regenie2MultiLinearChunkResult = association_result.AssociationResult[jax.Array, None]
+type Regenie2MultiLinearChunkResult = association_result.AssociationResult[jax.Array, jax.Array]
 
 
 @functools.partial(
@@ -63,7 +64,10 @@ def compute_regenie2_linear_chunk_trait_major_variant_major_core(
         genotype_matrix_by_variant_compute,
         native_genotype_mean,
     )
-    genotype_offset = jnp.where(genotype_mean > 1.0, genotype.ALLELE_COUNT_MULTIPLIER, 0.0)
+    # A constant shift preserves the residualized genotype only when the
+    # covariate span contains that constant.
+    shift_genotype = chromosome_state.has_leading_intercept & (genotype_mean > 1.0)
+    genotype_offset = jnp.where(shift_genotype, genotype.ALLELE_COUNT_MULTIPLIER, 0.0)
     normalized_genotype_matrix_by_variant = genotype_matrix_by_variant_compute - genotype_offset[:, None]
     # Reconstructing shifted squares from float32 native moments subtracts
     # quantities proportional to the cohort size and can erase rare alleles.
@@ -94,7 +98,11 @@ def compute_regenie2_linear_chunk_trait_major_variant_major_core(
         covariate_projection_coordinates,
     )
     genotype_residual_sum_squares = jnp.maximum(genotype_sum_squares_compute - projection_sum_squares, 0.0)
-    positive_genotype_residual_mask = linalg.compute_positive_residual_variance_mask(
+    # The intercept absorbs every constant dosage exactly. Subtracting two
+    # independently rounded sums can otherwise leave spurious variance.
+    varying_dosage = jnp.any(genotype_matrix_by_variant_compute != genotype_matrix_by_variant_compute[:, :1], axis=1)
+    identifiable_genotype = ~chromosome_state.has_leading_intercept | varying_dosage
+    positive_genotype_residual_mask = identifiable_genotype & linalg.compute_positive_residual_variance_mask(
         genotype_residual_sum_squares,
         genotype_sum_squares_compute,
         minimum_variance=linear_minimum_variance,
@@ -112,29 +120,41 @@ def compute_regenie2_linear_chunk_trait_major_variant_major_core(
         jnp.nan,
     )
     null_mean_squared_error = chromosome_state.adjusted_residual_sum_squares / chromosome_state.degrees_of_freedom
-    positive_null_mean_squared_error_mask = null_mean_squared_error > 0.0
+    positive_null_mean_squared_error_mask = jnp.isfinite(null_mean_squared_error) & (null_mean_squared_error > 0.0)
+    valid_statistic_mask = positive_genotype_residual_mask[None, :] & positive_null_mean_squared_error_mask[:, None]
     standard_error = jnp.where(
-        positive_genotype_residual_mask[None, :] & positive_null_mean_squared_error_mask[:, None],
+        valid_statistic_mask,
         jnp.sqrt(null_mean_squared_error[:, None] * genotype_residual_sum_squares_inverse[None, :]),
         jnp.nan,
     )
-    valid_statistic_mask = positive_genotype_residual_mask[None, :] & positive_null_mean_squared_error_mask[:, None]
     chi_squared = jnp.where(
         valid_statistic_mask,
         covariance_squared * genotype_residual_sum_squares_inverse[None, :] / null_mean_squared_error[:, None],
         jnp.nan,
     )
-    log10_p_value = jnp.where(
-        valid_statistic_mask,
-        pvalue.chi_squared_to_log10_p_value(chi_squared),
-        jnp.nan,
+    log10_p_value = pvalue.chi_squared_to_log10_p_value(chi_squared)
+    # Finite inputs can still overflow float32 score products. The native
+    # writer treats absent codes as success, so classify every trait and variant.
+    score_success = (
+        valid_statistic_mask
+        & jnp.isfinite(beta)
+        & jnp.isfinite(standard_error)
+        & (standard_error > 0.0)
+        & jnp.isfinite(chi_squared)
+        & (chi_squared >= 0.0)
+        & jnp.isfinite(log10_p_value)
+        & (log10_p_value >= 0.0)
     )
     return association_result.AssociationResult(
-        beta=beta,
-        standard_error=standard_error,
-        chi_squared=chi_squared,
-        log10_p_value=log10_p_value,
-        correction_code=None,
+        beta=jnp.where(jnp.isfinite(beta), beta, jnp.nan),
+        standard_error=jnp.where(score_success, standard_error, jnp.nan),
+        chi_squared=jnp.where(score_success, chi_squared, jnp.nan),
+        log10_p_value=jnp.where(score_success, log10_p_value, jnp.nan),
+        correction_code=jnp.where(
+            score_success,
+            types.BinaryCorrectionCode.SCORE_SUCCESS.value,
+            types.BinaryCorrectionCode.SCORE_FAILED.value,
+        ).astype(jnp.uint8),
     )
 
 

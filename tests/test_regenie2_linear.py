@@ -11,6 +11,7 @@ import numpy.typing as npt
 import pytest
 
 import tests.numerical
+from g import types
 from g.compute.common import genotype, linalg, pvalue
 from g.compute.regenie2_linear import score as regenie2_linear_score
 from g.compute.regenie2_linear import state as regenie2_linear_state
@@ -115,7 +116,8 @@ def compute_linear_reference_with_genotype_statistics(
     covariates = fixture.covariate_matrix
     phenotypes = fixture.phenotype_matrix
     conditioned_covariates = covariates.copy()
-    if np.all(covariates[:, 0] == covariates[0, 0]) and covariates[0, 0] != 0.0:
+    has_leading_intercept = np.all(covariates[:, 0] == covariates[0, 0]) and covariates[0, 0] != 0.0
+    if has_leading_intercept:
         conditioned_covariates[:, 1:] -= np.mean(conditioned_covariates[:, 1:], axis=0)
     conditioned_covariates /= np.linalg.norm(conditioned_covariates, axis=0)
     orthonormal_covariates, _, _ = np.linalg.svd(conditioned_covariates, full_matrices=False)
@@ -133,7 +135,7 @@ def compute_linear_reference_with_genotype_statistics(
     )
     adjusted_residual_sum_squares = np.sum(adjusted_residual_matrix**2, axis=1)
 
-    genotype_offsets = np.where(genotype_means > 1.0, 2.0, 0.0)
+    genotype_offsets = np.where(has_leading_intercept & (genotype_means > 1.0), 2.0, 0.0)
     normalized_genotypes = fixture.genotype_matrix_by_variant - genotype_offsets[:, None]
     genotype_sum_squares = np.sum(normalized_genotypes**2, axis=1)
     if imputed_dosage_square_sum is not None:
@@ -534,8 +536,9 @@ def test_linear_phenotype_in_covariate_span_has_invalid_statistics(covariate_coe
         linear_relative_variance_tolerance=1.0e-7,
     )
 
-    np.testing.assert_array_equal(np.asarray(chromosome_state.adjusted_residual_sum_squares), np.zeros(1))
-    np.testing.assert_array_equal(np.asarray(observed.beta), np.zeros((1, fixture.genotype_matrix_by_variant.shape[0])))
+    np.testing.assert_allclose(np.asarray(chromosome_state.adjusted_residual_sum_squares), np.zeros(1))
+    np.testing.assert_allclose(np.asarray(observed.beta), np.zeros((1, fixture.genotype_matrix_by_variant.shape[0])))
+    np.testing.assert_array_equal(np.asarray(observed.correction_code), types.BinaryCorrectionCode.SCORE_FAILED.value)
     for values in (observed.standard_error, observed.chi_squared, observed.log10_p_value):
         assert bool(np.all(np.isnan(np.asarray(values))))
 
@@ -561,8 +564,9 @@ def test_linear_loco_explaining_residual_has_invalid_statistics() -> None:
         linear_relative_variance_tolerance=1.0e-7,
     )
 
-    np.testing.assert_array_equal(np.asarray(chromosome_state.adjusted_residual_sum_squares), np.zeros(1))
+    np.testing.assert_allclose(np.asarray(chromosome_state.adjusted_residual_sum_squares), np.zeros(1))
     assert bool(np.all(np.isnan(np.asarray(observed.chi_squared))))
+    np.testing.assert_array_equal(np.asarray(observed.correction_code), types.BinaryCorrectionCode.SCORE_FAILED.value)
 
 
 @pytest.mark.parametrize(
@@ -634,7 +638,7 @@ def test_linear_chunk_matches_independent_numpy_reference() -> None:
         reference.log10_p_value,
         LINEAR_LOG10_P_VALUE_ABSOLUTE_TOLERANCE,
     )
-    assert observed.correction_code is None
+    np.testing.assert_array_equal(np.asarray(observed.correction_code), types.BinaryCorrectionCode.SCORE_SUCCESS.value)
 
 
 def test_linear_scaled_traits_share_their_standardized_loco_predictions() -> None:
@@ -784,6 +788,10 @@ def test_linear_large_cohort_rare_alleles_match_float64_reference() -> None:
             linear_relative_variance_tolerance=1.0e-7,
         )
         for observed in (decoded_result, packed_result):
+            np.testing.assert_array_equal(
+                np.asarray(observed.correction_code),
+                types.BinaryCorrectionCode.SCORE_SUCCESS.value,
+            )
             tests.numerical.assert_absolute_difference_less_than(observed.beta, reference.beta, 2.0e-5)
             tests.numerical.assert_absolute_difference_less_than(
                 observed.standard_error,
@@ -798,23 +806,151 @@ def test_linear_large_cohort_rare_alleles_match_float64_reference() -> None:
             )
 
 
-def test_linear_monomorphic_variant_produces_invalid_statistics() -> None:
-    """Reject a variant with no residual variance after covariate projection."""
+@pytest.mark.parametrize("constant_dosage", [0.5, 1.0])
+def test_linear_monomorphic_variant_produces_invalid_statistics(constant_dosage: float) -> None:
+    """Reject an intercept multiple even below the float32 roundoff scale."""
     fixture = build_linear_fixture()
     chromosome_state = build_linear_chromosome_state(fixture)
+    # For eight dosages of 0.5 the true sum of squares is 2, while squaring
+    # the float32 projection coordinate sqrt(2) gives 1.9999998807907104.
     observed = regenie2_linear_score.compute_regenie2_linear_chunk_trait_major_variant_major_core(
         chromosome_state=chromosome_state,
-        genotype_matrix_by_variant=jnp.ones((1, fixture.covariate_matrix.shape[0]), dtype=jnp.float32),
+        genotype_matrix_by_variant=jnp.full((1, fixture.covariate_matrix.shape[0]), constant_dosage, dtype=jnp.float32),
+        native_genotype_mean=None,
+        genotype_imputed_dosage_square_sum=None,
+        linear_minimum_variance=1.0e-8,
+        linear_relative_variance_tolerance=1.0e-8,
+    )
+
+    np.testing.assert_array_equal(np.asarray(observed.correction_code), types.BinaryCorrectionCode.SCORE_FAILED.value)
+    for values in (observed.beta, observed.standard_error, observed.chi_squared, observed.log10_p_value):
+        assert bool(np.all(np.isnan(np.asarray(values))))
+
+
+def test_linear_constant_dosages_fail_without_losing_singletons() -> None:
+    """Compare dosage values even when distinct packed pairs encode the same fraction."""
+    fixture = build_linear_fixture()
+    chromosome_state = build_linear_chromosome_state(fixture)
+    packed_probabilities = jnp.asarray(
+        [
+            [[192, 0], [176, 32]] * 4,
+            [[63, 0], [47, 32]] * 4,
+            [[127, 1], [126, 3]] * 4,
+            [[255, 0]] * 7 + [[0, 255]],
+            [[0, 0]] * 7 + [[0, 255]],
+        ],
+        dtype=jnp.uint8,
+    )
+    decoded_genotypes = genotype.decode_packed8_probability_pairs_to_variant_major_dosage(packed_probabilities)
+    decoded_result = regenie2_linear_score.compute_regenie2_linear_chunk_trait_major_variant_major_core(
+        chromosome_state=chromosome_state,
+        genotype_matrix_by_variant=decoded_genotypes,
+        native_genotype_mean=jnp.mean(decoded_genotypes, axis=1),
+        genotype_imputed_dosage_square_sum=jnp.sum(jnp.square(decoded_genotypes), axis=1),
+        linear_minimum_variance=1.0e-8,
+        linear_relative_variance_tolerance=1.0e-7,
+    )
+    packed_result = regenie2_linear_score.compute_multi_linear_chunk_packed8_donating_inputs(
+        chromosome_state=chromosome_state,
+        packed_probability_pairs_by_variant=packed_probabilities,
         native_genotype_mean=None,
         genotype_imputed_dosage_square_sum=None,
         linear_minimum_variance=1.0e-8,
         linear_relative_variance_tolerance=1.0e-7,
     )
 
-    assert bool(np.all(np.isnan(np.asarray(observed.beta))))
-    assert bool(np.all(np.isnan(np.asarray(observed.standard_error))))
-    assert bool(np.all(np.isnan(np.asarray(observed.chi_squared))))
-    assert bool(np.all(np.isnan(np.asarray(observed.log10_p_value))))
+    success = types.BinaryCorrectionCode.SCORE_SUCCESS.value
+    failed = types.BinaryCorrectionCode.SCORE_FAILED.value
+    expected = np.asarray([[failed] * 3 + [success] * 2] * 2, dtype=np.uint8)
+    for observed in (decoded_result, packed_result):
+        np.testing.assert_array_equal(np.asarray(observed.correction_code), expected, strict=True)
+        for values in (observed.beta, observed.standard_error, observed.chi_squared, observed.log10_p_value):
+            np.testing.assert_array_equal(np.isnan(np.asarray(values)), expected == failed)
+
+
+def test_linear_rejects_nonconstant_dosages_in_covariate_span() -> None:
+    """Reject an affine covariate and a linear combination without losing a valid neighbor."""
+    first_covariate = np.tile([-1.0, 1.0], 8)
+    second_covariate = np.tile([-1.0, -1.0, 1.0, 1.0], 4)
+    phenotype = first_covariate * second_covariate
+    fixture = LinearFixture(
+        covariate_matrix=np.column_stack([np.ones(16), first_covariate, second_covariate]),
+        phenotype_matrix=phenotype[None, :],
+        loco_prediction_matrix=np.zeros((1, 16), dtype=np.float64),
+        genotype_matrix_by_variant=np.stack(
+            [1.0 + first_covariate, 1.0 + 0.5 * (first_covariate + second_covariate), 1.0 + phenotype],
+        ),
+    )
+    observed = regenie2_linear_score.compute_regenie2_linear_chunk_trait_major_variant_major_core(
+        chromosome_state=build_linear_chromosome_state(fixture),
+        genotype_matrix_by_variant=jnp.asarray(fixture.genotype_matrix_by_variant, dtype=jnp.float32),
+        native_genotype_mean=None,
+        genotype_imputed_dosage_square_sum=None,
+        linear_minimum_variance=1.0e-8,
+        linear_relative_variance_tolerance=1.0e-6,
+    )
+
+    # The three covariates are orthogonal with norm 4. The final genotype
+    # residual equals the phenotype and has 16 - 3 null degrees of freedom.
+    failed = types.BinaryCorrectionCode.SCORE_FAILED.value
+    success = types.BinaryCorrectionCode.SCORE_SUCCESS.value
+    np.testing.assert_array_equal(np.asarray(observed.correction_code), [[failed, failed, success]])
+    np.testing.assert_allclose(np.asarray(observed.beta), [[np.nan, np.nan, 1.0]], equal_nan=True, atol=1.0e-6)
+    np.testing.assert_allclose(np.asarray(observed.chi_squared), [[np.nan, np.nan, 13.0]], equal_nan=True, atol=1.0e-6)
+
+
+@pytest.mark.parametrize("constant_dosage", [0.5, 1.5, 2.0])
+def test_linear_constant_dosage_without_intercept_remains_estimable(constant_dosage: float) -> None:
+    """A constant vector is orthogonal to a centered, intercept-free design."""
+    fixture = LinearFixture(
+        covariate_matrix=np.asarray([[-1.0], [1.0], [-1.0], [1.0]]),
+        phenotype_matrix=np.asarray([[1.0, 1.0, 3.0, 3.0]]),
+        loco_prediction_matrix=np.zeros((1, 4), dtype=np.float64),
+        genotype_matrix_by_variant=np.full((1, 4), constant_dosage),
+    )
+    observed = regenie2_linear_score.compute_regenie2_linear_chunk_trait_major_variant_major_core(
+        chromosome_state=build_linear_chromosome_state(fixture),
+        genotype_matrix_by_variant=jnp.asarray(fixture.genotype_matrix_by_variant, dtype=jnp.float32),
+        native_genotype_mean=None,
+        genotype_imputed_dosage_square_sum=None,
+        linear_minimum_variance=1.0e-8,
+        linear_relative_variance_tolerance=1.0e-7,
+    )
+
+    assert_linear_statistics_match_reference(observed, compute_linear_reference(fixture))
+    np.testing.assert_allclose(np.asarray(observed.beta), [[2.0 / constant_dosage]], atol=1.0e-6)
+    np.testing.assert_allclose(np.asarray(observed.chi_squared), [[2.4]], atol=1.0e-6)
+    np.testing.assert_array_equal(np.asarray(observed.correction_code), types.BinaryCorrectionCode.SCORE_SUCCESS.value)
+
+
+def test_linear_status_is_local_to_each_trait_and_variant() -> None:
+    """Distinguish zero score, absent variance and float32 overflow in one chunk."""
+    phenotype = np.asarray([-1.0, 1.0] * 4)
+    phenotype_matrix = np.stack([phenotype, np.zeros_like(phenotype), 3.0e18 * phenotype])
+    fixture = LinearFixture(
+        covariate_matrix=np.ones((8, 1), dtype=np.float64),
+        phenotype_matrix=phenotype_matrix,
+        loco_prediction_matrix=np.zeros_like(phenotype_matrix),
+        genotype_matrix_by_variant=np.asarray([[0.0, 0.0, 2.0, 2.0] * 2, [0.0] * 8, [0.0, 2.0] * 4]),
+    )
+    observed = regenie2_linear_score.compute_regenie2_linear_chunk_trait_major_variant_major_core(
+        chromosome_state=build_linear_chromosome_state(fixture),
+        genotype_matrix_by_variant=jnp.asarray(fixture.genotype_matrix_by_variant, dtype=jnp.float32),
+        native_genotype_mean=None,
+        genotype_imputed_dosage_square_sum=None,
+        linear_minimum_variance=1.0e-8,
+        linear_relative_variance_tolerance=1.0e-7,
+    )
+
+    # The first genotype is orthogonal to the first trait. For the final
+    # pair the covariance is 2.4e19 and its square exceeds float32 range.
+    success = types.BinaryCorrectionCode.SCORE_SUCCESS.value
+    failed = types.BinaryCorrectionCode.SCORE_FAILED.value
+    expected = np.asarray([[success, failed, success], [failed] * 3, [success, failed, failed]], dtype=np.uint8)
+    np.testing.assert_array_equal(np.asarray(observed.correction_code), expected, strict=True)
+    np.testing.assert_allclose(np.asarray(observed.chi_squared)[0, [0, 2]], [0.0, 7.0], atol=1.0e-6)
+    for values in (observed.standard_error, observed.chi_squared, observed.log10_p_value):
+        np.testing.assert_array_equal(np.isnan(np.asarray(values)), expected == failed)
 
 
 def test_linear_packed8_path_matches_explicit_decode() -> None:
@@ -854,6 +990,11 @@ def test_linear_packed8_path_matches_explicit_decode() -> None:
         linear_relative_variance_tolerance=1.0e-6,
     )
 
+    for result in (packed_result, decoded_result):
+        np.testing.assert_array_equal(
+            np.asarray(result.correction_code),
+            types.BinaryCorrectionCode.SCORE_SUCCESS.value,
+        )
     result_fields = (
         (packed_result.beta, decoded_result.beta, reference.beta, LINEAR_BETA_ABSOLUTE_TOLERANCE),
         (
