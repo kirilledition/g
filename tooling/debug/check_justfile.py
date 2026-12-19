@@ -52,7 +52,7 @@ ALLOWED_RECIPE_PREFIXES = {
     "upgrade",
     "workspace",
 }
-EXACT_RECIPE_NAMES = {"default"}
+EXACT_RECIPE_NAMES = {"default", "paper-open"}
 LEGACY_RECIPE_NAMES = {
     "benchmark-baselines",
     "benchmark-baselines-full",

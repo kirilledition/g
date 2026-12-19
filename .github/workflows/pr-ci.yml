@@ -94,10 +94,11 @@ jobs:
       - name: Run Ruff lint
         run: uv run --no-sync ruff check .
 
-      - name: Check Python architecture and module reachability
+      - name: Check Python architecture, module reachability and Justfile
         run: |
           PYTHONPATH=src:. uv run --no-sync python -m tooling.cli.debug --config-name debug_check_python_architecture
           PYTHONPATH=src:. uv run --no-sync python -m tooling.cli.debug --config-name debug_check_dead_code
+          PYTHONPATH=src:. uv run --no-sync python -m tooling.cli.debug --config-name debug_check_justfile
 
   cuda-lint:
     name: cuda-lint
@@ -176,14 +177,8 @@ jobs:
         if: github.event_name == 'pull_request'
         shell: bash
         run: |
-          set -euo pipefail
           # The PR checkout is GitHub's test merge. Its first parent is the base.
-          changed=$(git diff --name-only HEAD^1 HEAD -- \
-            .github/workflows/pr-ci.yml Justfile pyproject.toml uv.lock \
-            src/g crates tooling/benchmark tests/parity reference/regenie-patched/example)
-          if [[ -n "$changed" ]]; then
-            echo "run=true" >> "$GITHUB_OUTPUT"
-          fi
+          bash .github/paper-open-changes.sh HEAD^1 HEAD >> "$GITHUB_OUTPUT"
 
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
         with:
@@ -219,6 +214,14 @@ jobs:
             -m "not phase0_data and not phase1_parity" \
             -v \
             --junitxml=artifacts/python-tests/junit.xml
+
+      - name: Check the 8-bit Firth imputation boundary on CPU
+        env:
+          JAX_PLATFORMS: cpu
+          G_REGENIE_PARITY_DEVICE: cpu
+        run: |
+          uv run --no-sync pytest tests/test_firth_carrier_precision.py \
+            -m phase1_parity --junitxml=artifacts/python-tests/carrier-precision.xml
 
       - name: Upload Python test artifacts
         if: always()
@@ -300,8 +303,24 @@ jobs:
 
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
 
-      - name: Build wheel and source distribution
-        run: uv build --sdist --wheel --out-dir dist --clear
+      - name: Build the wheel from the source distribution
+        id: package
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv build --sdist --out-dir dist --clear
+          contents="$RUNNER_TEMP/sdist-files"
+          tar -tzf dist/*.tar.gz | cut -d/ -f2- > "$contents"
+          for path in CITATION.cff Cargo.lock uv.lock src/g/_core.pyi \
+            vendor/openxla/LICENSE vendor/openxla/README-provenance.md; do
+            grep -Fx "$path" "$contents"
+          done
+          if grep -Eq '^(\.cargo|data|reference|results)/|\.(so|pyc)$' "$contents"; then
+            echo "Unexpected files in source distribution" >&2
+            exit 1
+          fi
+          uv build --wheel --out-dir dist dist/*.tar.gz
+          echo 'archives=dist/**' >> "$GITHUB_OUTPUT"
 
       - name: Install built wheel into a clean environment
         shell: bash
@@ -310,13 +329,19 @@ jobs:
           uv venv "${RUNNER_TEMP}/g-package-install" --python "${{ env.PYTHON_VERSION }}"
           uv pip install --python "${RUNNER_TEMP}/g-package-install/bin/python" dist/*.whl
 
-      - name: Run installed console script help
+      - name: Check the installed version and help outside the checkout
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p package-install-artifacts
-          "${RUNNER_TEMP}/g-package-install/bin/g" --help | tee package-install-artifacts/g-help.txt
-          "${RUNNER_TEMP}/g-package-install/bin/g" regenie --help | tee package-install-artifacts/g-regenie-help.txt
+          artifacts="$PWD/package-install-artifacts"
+          mkdir -p "$artifacts"
+          cd "${RUNNER_TEMP}/g-package-install/bin"
+          ./python -I -c 'import importlib.resources; assert importlib.resources.files("g").joinpath("_core.pyi").is_file()'
+          version=$(./python -I -c 'import importlib.metadata; print(importlib.metadata.version("g"))')
+          ./g --version | tee "$artifacts/g-version.txt"
+          test "$(cat "$artifacts/g-version.txt")" = "g $version"
+          ./g --help | tee "$artifacts/g-help.txt"
+          ./g regenie --help | tee "$artifacts/g-regenie-help.txt"
 
       - name: Upload package-install artifacts
         if: always()
@@ -324,7 +349,7 @@ jobs:
         with:
           name: package-install
           path: |
-            dist/**
+            ${{ steps.package.outputs.archives }}
             package-install-artifacts/**
           if-no-files-found: ignore
           retention-days: 14

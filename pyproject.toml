@@ -70,6 +70,7 @@ python-source = "src"
 [tool.uv]
 cache-keys = [
     { file = ".cargo/config.toml" },
+    { file = "rust-toolchain.toml" },
     { file = "pyproject.toml" },
     { file = "src/**/*.rs" },
     { file = "crates/**/*.rs" },
@@ -78,6 +79,7 @@ cache-keys = [
     { file = "crates/**/*.cu" },
     { file = "crates/**/*.h" },
     { file = "native/**/*.h" },
+    { file = "native/**/*.rs" },
     { file = "crates/**/*.ptx" },
     { file = "vendor/openxla/**/*.h" },
     { file = "vendor/openxla/*.md" },

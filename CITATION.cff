@@ -1,0 +1,14 @@
+cff-version: 1.2.0
+message: "Please cite the version of g used in your analysis and record the exact commit in your methods."
+type: software
+title: "g"
+authors:
+  - family-names: "Denisov"
+    given-names: "Kirill"
+version: "0.1.0"
+repository-code: "https://github.com/kirilledition/g"
+abstract: "g implements quantitative and binary single-variant REGENIE Step 2 association scans on CPU and GPU."
+keywords:
+  - GWAS
+  - REGENIE
+  - BGEN

@@ -4,6 +4,22 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.97.1"
 publish = false
+# Maturin packages workspace crates separately. Keep checkout-only files and
+# host-specific Cargo flags out of the source distribution.
+include = [
+    "/CITATION.cff",
+    "/Cargo.lock",
+    "/LICENSE*",
+    "/README.md",
+    "/native/**",
+    "/pyproject.toml",
+    "/rust-toolchain.toml",
+    "/src/**/*.rs",
+    "/src/g/**/*.py",
+    "/src/g/**/*.pyi",
+    "/uv.lock",
+    "/vendor/openxla/**",
+]
 
 [workspace]
 members = [

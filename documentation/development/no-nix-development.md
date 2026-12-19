@@ -64,6 +64,31 @@ Cargo 1.97 or newer reads the repository's `build.warnings = "deny"` policy,
 so local workspace warnings are errors without repeating `-D warnings` on each
 command.
 
+## Package checks
+
+The `package-install` CI job builds the wheel from the source archive. The
+root `Cargo.toml` lists files for that archive, and Maturin packages dependent
+workspace crates separately. Keep native build inputs, Python type stubs,
+the citation file and vendored notices in the archive. Local build flags in
+`.cargo/config.toml`, reference software, run data and results stay outside it.
+
+On an allocated CPU node, use an empty directory for the package checks.
+
+```bash
+package_directory=$(mktemp -d)
+uv build --sdist --out-dir "$package_directory"
+uv build --wheel --out-dir "$package_directory" "$package_directory"/*.tar.gz
+uv venv --python 3.14 "$package_directory/env"
+uv pip install --python "$package_directory/env/bin/python" "$package_directory"/*.whl
+(cd "$package_directory" && env/bin/g --version && env/bin/g regenie --help)
+```
+
+CI also checks the installed stub and compares `g --version` with the installed
+Python package metadata outside the checkout. Run the public comparisons
+before using a release for scientific results.
+
+## Coverage
+
 Rust coverage also requires `cargo-llvm-cov`:
 
 ```bash

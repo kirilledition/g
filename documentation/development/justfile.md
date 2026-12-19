@@ -152,9 +152,12 @@ absolute LOCO paths require regeneration when moving to a different machine.
 On a configured GPU node omit `--skip-gpu` to request all nine cells.
 The output directory contains the prepared inputs and Step 1 logs under
 `inputs/`, and the table, commands and per-cell records under `matrix/`.
-Pull requests changing the benchmark or parity code also run the CPU example
-in the `python-tests` job. The job summary displays the table, and the
-`open-paper-cpu` artifact retains the raw records for 14 days.
+The `python-tests` job runs the CPU example when a pull request changes
+the engine, native bindings, CUDA or vendored sources, build inputs,
+comparison tooling, parity harness or example. The path list lives in
+`.github/paper-open-changes.sh`.
+The job summary displays the table, and the `open-paper-cpu` artifact
+retains the raw records for 14 days.
 
 ```bash
 just matrix-chr10-dry
@@ -325,7 +328,8 @@ maintained Cargo checks. An unfamiliar dynamic import needs an explicit,
 reviewable root or recognized edge rather than a blanket exclusion.
 
 `just check-justfile` verifies that the command surface stays config-backed and
-that maintained docs do not reference removed recipe names. These guardrails
-are included in `just check` and `just check-local`; `just rust-check` and
+that maintained docs do not reference removed recipe names. PR CI runs the
+same check in the Python lint lane. These guardrails are included in
+`just check` and `just check-local`. Both `just rust-check` and
 `just workspace-check` keep a Rust-focused validation lane for multicrate
 migration phases.
