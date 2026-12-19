@@ -11,12 +11,12 @@ use serde::Serialize;
 use crate::error::{OutputError, OutputResult};
 use crate::manifest::{
     CurrentRunManifestHeaderInput, ManifestFileFingerprintCache, OutputRunPaths,
-    build_current_run_manifest_header_value_with_cache, extend_run_manifest_metadata, initialize_output_run,
-    inspect_output_run, read_run_manifest_gpu_genotype_format_from_text, reconcile_output_run_resume,
-    resolve_output_run_paths,
+    build_current_run_manifest_header_value_with_cache, execution_plan_hash, extend_run_manifest_metadata,
+    initialize_output_run, inspect_output_run, read_run_manifest_gpu_genotype_format_from_text,
+    reconcile_output_run_resume, resolve_output_run_paths,
 };
 use crate::session::{
-    OutputWriterSession, create_output_writer_sessions, finish_interrupted_output_writer_sessions,
+    OutputWriterConfig, OutputWriterSession, create_output_writer_sessions, finish_interrupted_output_writer_sessions,
     finish_output_writer_sessions, validate_output_writer_settings,
 };
 const COMMAND_INTERFACE: &str = "g regenie";
@@ -190,27 +190,9 @@ impl OutputManager {
         }
         validate_output_directory_ownership(&self.runs)?;
         validate_output_writer_settings(&self.run_plan.output, self.runs.len())?;
-        let mut headers_by_phenotype = BTreeMap::new();
-        let mut fingerprint_cache = ManifestFileFingerprintCache::default();
-        for current_header_input in current_header_inputs {
-            let phenotype_name = current_header_input.phenotype_name.clone();
-            let current_header = build_current_run_manifest_header_value_with_cache(
-                &self.run_plan,
-                &current_header_input,
-                &mut fingerprint_cache,
-            )?;
-            match headers_by_phenotype.entry(phenotype_name) {
-                Entry::Vacant(entry) => {
-                    entry.insert(current_header);
-                }
-                Entry::Occupied(entry) => {
-                    return Err(OutputError::InvalidInput(format!(
-                        "Duplicate output initialization for phenotype '{}'.",
-                        entry.key()
-                    )));
-                }
-            }
-        }
+        let planned_stops = Arc::new(crate::resume::build_planned_chunk_stops_by_start(planned_chunk_ranges)?);
+        let planned_variant_count = planned_stops.values().next_back().copied().unwrap_or_default();
+        let mut headers_by_phenotype = self.build_run_headers(current_header_inputs, planned_variant_count)?;
         self.validate_run_manifest_header_coverage(&headers_by_phenotype)?;
         self.refresh_run_manifest_hints()?;
         let resumed_chunk_commits = if self.run_plan.output.resume {
@@ -229,7 +211,7 @@ impl OutputManager {
                             run.phenotype_name
                         ))
                     })?;
-                    reconcile_output_run_resume(&run.paths.parts_directory, manifest, header, planned_chunk_ranges)
+                    reconcile_output_run_resume(&run.paths.parts_directory, manifest, header, &planned_stops)
                         .map(Some)
                 })
                 .collect::<OutputResult<Vec<_>>>()?
@@ -242,6 +224,7 @@ impl OutputManager {
         for run in &self.runs {
             std::fs::create_dir_all(&run.paths.parts_directory).map_err(OutputError::runtime)?;
         }
+        let mut writer_configs = Vec::with_capacity(self.runs.len());
         for (run, resumed_chunk_commits) in self.runs.iter_mut().zip(resumed_chunk_commits) {
             let current_header = headers_by_phenotype.remove(&run.phenotype_name).ok_or_else(|| {
                 OutputError::InvalidInput(format!(
@@ -269,13 +252,16 @@ impl OutputManager {
             );
             std::fs::write(&run.effective_config_path, &self.effective_config_toml).map_err(OutputError::runtime)?;
             extend_manifest_from_plan(&self.run_plan, run)?;
+            writer_configs.push(OutputWriterConfig {
+                run_directory: run.paths.run_directory.clone(),
+                parts_directory: run.paths.parts_directory.clone(),
+                execution_plan_hash: execution_plan_hash(&current_header)?.to_string(),
+                planned_chunk_stops_by_start: Arc::clone(&planned_stops),
+                resumed_chunk_identifiers: Arc::clone(&run.committed_chunk_identifiers),
+                collect_stage_timings,
+            });
         }
-        let writer_sessions = create_output_writer_sessions(
-            self.runs.iter().map(|run| run.paths.run_directory.clone()).collect(),
-            self.runs.iter().map(|run| run.paths.parts_directory.clone()).collect(),
-            &self.run_plan.output,
-            collect_stage_timings,
-        )?;
+        let writer_sessions = create_output_writer_sessions(writer_configs, &self.run_plan.output)?;
         self.writer_sessions = Some(writer_sessions.into_iter().map(Arc::new).collect());
         Ok(())
     }
@@ -369,6 +355,39 @@ impl OutputManager {
             run.existing_manifest_json = existing_manifest_json;
         }
         Ok(())
+    }
+
+    fn build_run_headers(
+        &self,
+        current_header_inputs: Vec<CurrentRunManifestHeaderInput>,
+        planned_variant_count: usize,
+    ) -> OutputResult<BTreeMap<String, serde_json::Value>> {
+        let mut headers_by_phenotype = BTreeMap::new();
+        let mut fingerprint_cache = ManifestFileFingerprintCache::default();
+        for input in current_header_inputs {
+            if input.variant_count != planned_variant_count {
+                return Err(OutputError::InvalidInput(format!(
+                    "Planned output covers {planned_variant_count} variants but phenotype '{}' requires {}.",
+                    input.phenotype_name, input.variant_count
+                )));
+            }
+            match headers_by_phenotype.entry(input.phenotype_name.clone()) {
+                Entry::Vacant(entry) => {
+                    entry.insert(build_current_run_manifest_header_value_with_cache(
+                        &self.run_plan,
+                        &input,
+                        &mut fingerprint_cache,
+                    )?);
+                }
+                Entry::Occupied(entry) => {
+                    return Err(OutputError::InvalidInput(format!(
+                        "Duplicate output initialization for phenotype '{}'.",
+                        entry.key()
+                    )));
+                }
+            }
+        }
+        Ok(headers_by_phenotype)
     }
 
     fn validate_run_manifest_header_coverage(

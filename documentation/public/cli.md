@@ -92,7 +92,7 @@ requires these run-specific inputs:
 | `--bsize` | `[trait]` | Variants per processing block. |
 | `--out` | `[output]` | Output prefix. |
 | `--binary-fallback` | `[binary]` | `score_only` or `firth_approximate`. |
-| `--pThresh` | `[binary]` | Score-test p-value threshold for binary fallback candidates. |
+| `--pThresh` | `[binary]` | Score-test p-value threshold for approximate Firth candidates. Requires `--binary-fallback firth_approximate`. |
 | `--firth-se` | `[binary]` | Firth-derived standard error reporting for corrected rows. |
 
 ## Supported Modes
@@ -167,7 +167,9 @@ Trait flags have additional rules:
 - If neither mode is explicitly set by the user, the packaged default applies.
 
 Binary-only options (`--binary-fallback`, `--pThresh`, `--firth-se`) are rejected
-for quantitative runs. Exact Firth is not part of the option surface.
+for quantitative runs. For binary score-only runs, omit `--pThresh` and
+`--firth-se`. An explicit threshold cannot enable approximate Firth on its own.
+Exact Firth is not part of the option surface.
 
 ## Runtime Options
 

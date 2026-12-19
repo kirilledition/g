@@ -73,6 +73,11 @@ impl EightBitRawIntegerSummary {
             observation_count: self.selected_observation_count,
             zero_count: self.zero_count,
             homozygous_alternate_count: self.homozygous_alternate_count,
+            low_minor_allele_count: crate::preprocess::has_low_minor_allele_count(
+                u64::try_from(self.raw_dosage_total).expect("validated 8-bit dosages are nonnegative"),
+                self.selected_observation_count,
+                255,
+            ),
         }
     }
 }
@@ -684,6 +689,10 @@ mod tests {
             observation_count: i32::try_from(probability_pairs.len()).expect("test sample count should fit i32"),
             zero_count,
             homozygous_alternate_count,
+            low_minor_allele_count: raw_dosage_sum.min(
+                510.0 * f64::from(u32::try_from(probability_pairs.len()).expect("sample count fits u32"))
+                    - raw_dosage_sum,
+            ) < 50.0 * 255.0,
         }
     }
 
@@ -720,6 +729,7 @@ mod tests {
         assert_eq!(left.observation_count, right.observation_count);
         assert_eq!(left.zero_count, right.zero_count);
         assert_eq!(left.homozygous_alternate_count, right.homozygous_alternate_count);
+        assert_eq!(left.low_minor_allele_count, right.low_minor_allele_count);
     }
 
     fn probability_patterns(sample_count: usize) -> [Vec<u8>; 5] {

@@ -140,6 +140,32 @@ def test_binary_spec_renders_current_fallback_contract() -> None:
     }
 
 
+def test_score_only_omits_shared_firth_threshold() -> None:
+    """Shared benchmark defaults must not enable a threshold for score-only jobs."""
+    score_spec = dataclasses.replace(
+        quantitative_spec(),
+        trait_kind=tooling_g_regenie.RegenieTraitKind.BINARY,
+        binary=tooling_g_regenie.RegenieBinaryOptions(
+            fallback_method=tooling_g_regenie.RegenieBinaryFallback.SCORE_ONLY,
+            p_threshold=0.01,
+        ),
+    )
+    parsed = tomllib.loads(tooling_g_regenie.render_regenie_toml(score_spec))
+    assert parsed["binary"] == {"fallback_method": "score_only"}
+
+
+def test_covariate_file_requires_explicit_columns() -> None:
+    """Require an explicit design while preserving intercept-only runs."""
+    spec = quantitative_spec()
+    file_only = dataclasses.replace(spec.inputs, covariate_columns=())
+    with pytest.raises(ValueError, match="explicit covariate columns"):
+        tooling_g_regenie.render_regenie_toml(dataclasses.replace(spec, inputs=file_only))
+    intercept_only = dataclasses.replace(spec, inputs=dataclasses.replace(file_only, covariate_path=None))
+    parsed = tomllib.loads(tooling_g_regenie.render_regenie_toml(intercept_only))
+    assert "covar_file" not in parsed["input"]
+    assert "covar_columns" not in parsed["input"]
+
+
 def test_score_only_rejects_firth_standard_errors() -> None:
     """Score-only runs cannot request a Firth-derived standard error."""
     base_spec = quantitative_spec()

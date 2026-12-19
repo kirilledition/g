@@ -81,7 +81,7 @@ fn failed_part_publication_leaves_hidden_staging_outside_dataset_discovery() {
     let legacy_path = directory.path.join(format!("{}.tmp", batch.chunk_file_name));
     std::fs::create_dir(&final_path).expect("directory prevents atomic publication");
 
-    writer::write_regenie_step2_chunk_job(&directory.path, batch, false)
+    writer::write_regenie_step2_chunk_job(&directory.path, "test-plan", batch, false)
         .err()
         .expect("publication fails after staging file closes");
 
@@ -112,7 +112,8 @@ fn resume_removes_crashed_tail_before_regrouping_chunks() {
             let part_path = parts_directory.join(&batch.chunk_file_name);
             let prefix = if hidden_staging { "." } else { "" };
             let staging_path = parts_directory.join(format!("{prefix}{}.tmp", batch.chunk_file_name));
-            writer::write_regenie_step2_chunk_job(&parts_directory, batch, false).expect("tail fixture writes");
+            writer::write_regenie_step2_chunk_job(&parts_directory, "test-plan", batch, false)
+                .expect("tail fixture writes");
             std::fs::rename(&part_path, &staging_path).expect("crash leaves only unpublished tail staging");
             if !complete_staging {
                 std::fs::write(&staging_path, b"PAR1 interrupted before footer").expect("tail fixture is truncated");

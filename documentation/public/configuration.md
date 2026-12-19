@@ -249,6 +249,13 @@ Trait mode is resolved from `trait_type`, `qt`, and `bt`:
 - Otherwise the merged `trait_type` applies, defaulting to quantitative.
 - Binary-only options are rejected when the final trait type is quantitative and
   those options were explicitly provided.
+- An explicit `[binary].p_threshold` or `--pThresh` requires the final
+  `fallback_method` to be `firth_approximate`. For a score-only run, omit the
+  threshold even when its value is the packaged default. A current
+  `effective_config.toml` retains its metadata so the default threshold can
+  be replayed without counting as an explicit request.
+- Supply a covariate file and at least one selected column together. Omit both
+  for an intercept-only model.
 
 ## Effective Config And Manifest
 

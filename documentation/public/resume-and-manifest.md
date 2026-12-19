@@ -2,7 +2,7 @@
 
 | Status | Applies to | Owner |
 | --- | --- | --- |
-| Pre-release draft | Step 2 resume and manifest behavior as of 2026-09-24 | Public user docs |
+| Pre-release draft | Step 2 resume and manifest behavior as of 2026-12-19 | Public user docs |
 
 This page is the canonical user-facing reference for resumable output runs.
 
@@ -113,18 +113,32 @@ committed output; an interruption flushes writers and records its signal.
 
 After the writers finish successfully, completion or interruption records new
 chunk commits and the terminal status together in one atomic manifest update.
-If that update fails, the run reports an error. When new commits exist, it also
-attempts to record those commits while retaining the previous status and signal;
-this fallback does not count as successful completion. Finalized Parquet parts
-remain available for strict resume reconciliation if manifest persistence fails.
-The manifest format and compatibility checks are unchanged.
+For each phenotype, `completed` requires exactly one commit for every planned
+chunk. The plan covers every variant once, from zero to the declared variant
+count. Recovered commits count toward this check. The writer rejects repeated
+or off-plan deliveries before writing them. A missing chunk or a worker
+failure prevents completion. An interrupted run may contain a subset of the
+planned chunks.
 
-Resume requires current chunk commit metadata in every Parquet part.
-Parts without the native writer's `g.output.chunk_commits` footer metadata are
-rejected instead of being reconstructed from data columns. Every part must use
-the current production Parquet schema, and its footer commits must have unique
-chunk identifiers, exact row counts, and ranges matching the current BGEN
-chunk plan.
+If that update fails, the run reports an error. When new commits exist, it also
+attempts to record those commits while retaining the previous status and signal.
+This fallback does not count as successful completion. Finalized Parquet parts
+remain available for strict resume reconciliation if manifest persistence fails.
+
+Every Parquet part must contain exactly one `g.output.chunk_commits` footer
+entry and one `g.output.execution_plan_hash` entry matching the phenotype's
+manifest. The same checks apply to parts recovered after a crash, even if
+the manifest never recorded those commits. This prevents accidental reuse
+of a sibling phenotype's part with identical chunk boundaries. The plan hash
+identifies the analysis. It does not verify the contents of individual data
+pages. Every part must use the current production Parquet schema, with unique
+chunk identifiers, exact row counts and ranges matching the BGEN chunk plan.
+Keep the original part filenames. Resume checks each regular file against
+the footer filename and the first and last chunk identifiers in write order.
+An unexpected visible file or directory under `parts/`, including a backup
+copy with a different extension, can change the dataset read by Arrow and
+will block resume. Move backups outside the dataset. Use a single writer per
+run and leave the files unchanged until the process exits.
 
 Part writes use hidden temporary files. Compatible resume removes recognized
 stale temporary part files, including visible temporary files from older
@@ -138,6 +152,12 @@ compares the current requested run against the canonical `execution_plan` and
 its hash. A mismatch fails with a message naming the first incompatible
 manifest field. Earlier manifest layouts are not adapted because the
 application has no released legacy output contract.
+
+Start a fresh output directory for any run created before
+`execution_plan.output_writer.parquet_part_binding` was set to
+`execution_plan_hash_v1`. This includes binary score-only runs. Both schema
+versions remain `0`, so matching schema versions alone do not imply that
+resume is possible.
 
 Incompatible resume attempts are non-mutating: `run_manifest.json` remains
 unchanged and `effective_config.toml` is not newly created or overwritten until
@@ -173,6 +193,21 @@ and binary modes; their results cannot be mixed with current parts.
 Quantitative manifests include the linear kernel settings. Older pre-release
 quantitative manifests without those settings cannot be resumed; start a new
 output directory so that every part uses the same numerical policy.
+
+For quantitative traits, `execution_plan.jax_policy.linear_loco_policy` records
+how the scan applies upstream Step 1 predictions and computes the chromosome
+residual sum of squares. Its value is `upstream_standardized_residual_full_norm_v1`.
+Start a fresh QT output directory after upgrading from a build whose manifest
+lacks this field. Strict resume rejects the old parts before writing output.
+
+Quantitative runs record `linear_score_status_policy` as
+`invalid_score_failed_v1` under `execution_plan.jax_policy`. An invalid
+score receives a failed status. Approximate-Firth runs record
+`approximate_firth_sparsity_policy` as `oriented_dosage_zeros_v1` in the
+same section. Their sparse eligibility check counts nonzero dosages after
+imputation and allele orientation, separately from the carrier threshold.
+These policies prevent a resume from mixing rows generated under different
+rules.
 
 Approximate-Firth manifests also identify the null solver's initial-convergence
 policy. Runs created before valid initial convergence was accepted require a

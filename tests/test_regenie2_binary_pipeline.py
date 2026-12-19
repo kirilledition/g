@@ -221,25 +221,17 @@ def build_reordered_multi_trait_fixture() -> FirthPipelineFixture:
 
 def build_over_capacity_sparse_fixture() -> FirthPipelineFixture:
     """Build a legitimate sparse lane with 65 carriers, above compact capacity."""
-    sample_count = 72
-    carrier_start_index = 7
-    sample_indices = np.arange(sample_count, dtype=np.float64)
+    sample_count = 130
+    carrier_start_index = 65
     phenotype_vector = np.zeros(sample_count, dtype=np.float64)
-    phenotype_vector[:carrier_start_index] = 1.0
-    phenotype_vector[carrier_start_index:] = (np.arange(sample_count - carrier_start_index, dtype=np.int64) % 2).astype(
-        np.float64
-    )
+    phenotype_vector[:36] = 1.0
+    phenotype_vector[carrier_start_index : carrier_start_index + 29] = 1.0
     genotype_vector = np.zeros(sample_count, dtype=np.float64)
     genotype_vector[carrier_start_index:] = 0.75
     return FirthPipelineFixture(
-        covariate_matrix=np.column_stack(
-            [
-                np.ones(sample_count, dtype=np.float64),
-                np.linspace(-1.0, 1.0, sample_count, dtype=np.float64),
-            ]
-        ),
+        covariate_matrix=np.ones((sample_count, 1), dtype=np.float64),
         phenotype_matrix=phenotype_vector[None, :],
-        loco_offset_matrix=(0.02 * np.sin(sample_indices))[None, :],
+        loco_offset_matrix=np.zeros((1, sample_count), dtype=np.float64),
         genotype_matrix_by_variant=genotype_vector[None, :],
         sparse_candidate_mask=np.asarray([True], dtype=np.bool_),
         native_genotype_mean=None,
@@ -942,6 +934,26 @@ def test_zero_candidate_pipeline_retains_score_results(*, include_untestable_var
     np.testing.assert_array_equal(observed.association.chi_squared, score_result.chi_squared)
     np.testing.assert_array_equal(observed.association.log10_p_value, score_result.log10_p_value)
     np.testing.assert_array_equal(observed.association.correction_code, score_result.correction_code)
+
+
+def test_sparse_screen_distinguishes_nonzeros_from_carriers() -> None:
+    """Check the inclusive half boundary, empty carriers, reordered lanes and padding."""
+    dosages = np.zeros((7, 100), dtype=np.float32)
+    dosages[0, :49] = 0.2
+    dosages[1, :50] = 0.2
+    dosages[2, :51] = 0.2
+    dosages[3, :50] = 0.2
+    dosages[3, 50] = 0.00005
+    dosages[4, :50] = 0.00005
+    dosages[5:, :50] = 0.2
+    observed = regenie2_binary_firth_prepare.build_flat_sparse_candidate_mask(
+        sparse_candidate_mask=jnp.asarray([False, True, True, True, True]),
+        flat_variant_indices=jnp.asarray([1, 2, 3, 4, 3, 0, 2]),
+        flat_active_mask=jnp.asarray([True, True, True, True, True, True, False]),
+        oriented_genotypes=jnp.asarray(dosages),
+        carrier_sample_mask=jnp.asarray(dosages > 0.0001),
+    )
+    np.testing.assert_array_equal(np.asarray(observed), [True, True, False, False, False, False, False])
 
 
 def test_sparse_lane_above_compact_capacity_uses_carrier_only_dense_storage() -> None:

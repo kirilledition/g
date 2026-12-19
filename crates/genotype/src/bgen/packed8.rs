@@ -124,9 +124,7 @@ pub(super) fn decode_variant_major_probability_pair_tile(
         tile_stats.dosage_square_sum[tile_variant_index] = variant_decode_result.dosage_square_sum;
         tile_stats.observation_count[tile_variant_index] = variant_decode_result.observation_count;
         if let Some(sparse_candidate_counts) = tile_stats.sparse_candidate_counts.as_mut() {
-            sparse_candidate_counts.zero_count[tile_variant_index] = variant_decode_result.zero_count;
-            sparse_candidate_counts.homozygous_alternate_count[tile_variant_index] =
-                variant_decode_result.homozygous_alternate_count;
+            sparse_candidate_counts[tile_variant_index] = variant_decode_result.into();
         }
     }
     Ok(())
@@ -193,9 +191,7 @@ fn decode_unphased_eight_bit_variant_into_variant_major_probability_pairs(
 
 #[cfg(test)]
 mod tests {
-    use super::super::decode::{
-        VariantMajorSparseCandidateCountsMut, VariantMajorTileDecodeRequest, decode_variant_major_dosage_tile,
-    };
+    use super::super::decode::{VariantMajorTileDecodeRequest, decode_variant_major_dosage_tile};
     use super::super::metadata::VariantRecord;
     use super::super::sample_selection::build_sample_selection;
     use super::*;
@@ -285,17 +281,13 @@ mod tests {
         let mut dosage_sum = vec![0.0_f64; 2];
         let mut dosage_square_sum = vec![0.0_f64; 2];
         let mut observation_count = vec![0_i32; 2];
-        let mut zero_count = vec![0_i32; 2];
-        let mut homozygous_alternate_count = vec![0_i32; 2];
+        let mut counts = [crate::preprocess::SparseCandidateCounts::default(); 2];
 
         let mut tile_stats = VariantMajorTileStatsMut {
             dosage_sum: &mut dosage_sum,
             dosage_square_sum: &mut dosage_square_sum,
             observation_count: &mut observation_count,
-            sparse_candidate_counts: Some(VariantMajorSparseCandidateCountsMut {
-                zero_count: &mut zero_count,
-                homozygous_alternate_count: &mut homozygous_alternate_count,
-            }),
+            sparse_candidate_counts: Some(&mut counts),
         };
         expect_decode_success(
             decode_variant_major_dosage_tile(
@@ -317,8 +309,8 @@ mod tests {
 
         assert_eq!(observation_count, vec![2, 2]);
         assert_eq!(output, vec![0.0, 1.0, 0.0, 2.0]);
-        assert_eq!(zero_count, vec![1, 1]);
-        assert_eq!(homozygous_alternate_count, vec![0, 1]);
+        assert_eq!(counts.map(|row| row.zero_count), [1, 1]);
+        assert_eq!(counts.map(|row| row.homozygous_alternate_count), [0, 1]);
     }
 
     #[test]
@@ -333,16 +325,12 @@ mod tests {
         let mut dosage_sum = vec![0.0_f64; 1];
         let mut dosage_square_sum = vec![0.0_f64; 1];
         let mut observation_count = vec![0_i32; 1];
-        let mut zero_count = vec![0_i32; 1];
-        let mut homozygous_alternate_count = vec![0_i32; 1];
+        let mut counts = [crate::preprocess::SparseCandidateCounts::default(); 1];
         let mut identity_stats = VariantMajorTileStatsMut {
             dosage_sum: &mut dosage_sum,
             dosage_square_sum: &mut dosage_square_sum,
             observation_count: &mut observation_count,
-            sparse_candidate_counts: Some(VariantMajorSparseCandidateCountsMut {
-                zero_count: &mut zero_count,
-                homozygous_alternate_count: &mut homozygous_alternate_count,
-            }),
+            sparse_candidate_counts: Some(&mut counts),
         };
         expect_decode_success(
             decode_variant_major_dosage_tile(
@@ -372,16 +360,12 @@ mod tests {
         let mut dosage_sum = vec![0.0_f64; 1];
         let mut dosage_square_sum = vec![0.0_f64; 1];
         let mut observation_count = vec![0_i32; 1];
-        let mut zero_count = vec![0_i32; 1];
-        let mut homozygous_alternate_count = vec![0_i32; 1];
+        let mut counts = [crate::preprocess::SparseCandidateCounts::default(); 1];
         let mut noncontiguous_stats = VariantMajorTileStatsMut {
             dosage_sum: &mut dosage_sum,
             dosage_square_sum: &mut dosage_square_sum,
             observation_count: &mut observation_count,
-            sparse_candidate_counts: Some(VariantMajorSparseCandidateCountsMut {
-                zero_count: &mut zero_count,
-                homozygous_alternate_count: &mut homozygous_alternate_count,
-            }),
+            sparse_candidate_counts: Some(&mut counts),
         };
         expect_decode_success(
             decode_variant_major_dosage_tile(
@@ -474,16 +458,12 @@ mod tests {
         let mut dosage_sum = vec![0.0_f64; 1];
         let mut dosage_square_sum = vec![0.0_f64; 1];
         let mut observation_count = vec![0_i32; 1];
-        let mut zero_count = vec![0_i32; 1];
-        let mut homozygous_alternate_count = vec![0_i32; 1];
+        let mut counts = [crate::preprocess::SparseCandidateCounts::default(); 1];
         let mut identity_stats = VariantMajorTileStatsMut {
             dosage_sum: &mut dosage_sum,
             dosage_square_sum: &mut dosage_square_sum,
             observation_count: &mut observation_count,
-            sparse_candidate_counts: Some(VariantMajorSparseCandidateCountsMut {
-                zero_count: &mut zero_count,
-                homozygous_alternate_count: &mut homozygous_alternate_count,
-            }),
+            sparse_candidate_counts: Some(&mut counts),
         };
         expect_decode_success(
             decode_variant_major_probability_pair_tile(
@@ -503,24 +483,20 @@ mod tests {
 
         assert_eq!(identity_output, probability_bytes);
         assert_eq!(observation_count, vec![4]);
-        assert_eq!(zero_count, vec![1]);
-        assert_eq!(homozygous_alternate_count, vec![1]);
+        assert_eq!(counts[0].zero_count, 1);
+        assert_eq!(counts[0].homozygous_alternate_count, 1);
 
         let contiguous_selection = build_sample_selection(4, &[1, 2]).expect("contiguous selection should build");
         let mut contiguous_output = probability_output_with_sentinels(4);
         let mut dosage_sum = vec![0.0_f64; 1];
         let mut dosage_square_sum = vec![0.0_f64; 1];
         let mut observation_count = vec![0_i32; 1];
-        let mut zero_count = vec![0_i32; 1];
-        let mut homozygous_alternate_count = vec![0_i32; 1];
+        let mut counts = [crate::preprocess::SparseCandidateCounts::default(); 1];
         let mut contiguous_stats = VariantMajorTileStatsMut {
             dosage_sum: &mut dosage_sum,
             dosage_square_sum: &mut dosage_square_sum,
             observation_count: &mut observation_count,
-            sparse_candidate_counts: Some(VariantMajorSparseCandidateCountsMut {
-                zero_count: &mut zero_count,
-                homozygous_alternate_count: &mut homozygous_alternate_count,
-            }),
+            sparse_candidate_counts: Some(&mut counts),
         };
         expect_decode_success(
             decode_variant_major_probability_pair_tile(
@@ -540,8 +516,8 @@ mod tests {
 
         assert_eq!(contiguous_output, vec![255, 0, 0, 255]);
         assert_eq!(observation_count, vec![2]);
-        assert_eq!(zero_count, vec![1]);
-        assert_eq!(homozygous_alternate_count, vec![0]);
+        assert_eq!(counts[0].zero_count, 1);
+        assert_eq!(counts[0].homozygous_alternate_count, 0);
         assert!((dosage_sum[0] - 1.0).abs() < f64::EPSILON);
         assert!((dosage_square_sum[0] - 1.0).abs() < f64::EPSILON);
     }
@@ -557,16 +533,12 @@ mod tests {
         let mut dosage_sum = vec![0.0_f64; 1];
         let mut dosage_square_sum = vec![0.0_f64; 1];
         let mut observation_count = vec![0_i32; 1];
-        let mut zero_count = vec![0_i32; 1];
-        let mut homozygous_alternate_count = vec![0_i32; 1];
+        let mut counts = [crate::preprocess::SparseCandidateCounts::default(); 1];
         let mut indexed_stats = VariantMajorTileStatsMut {
             dosage_sum: &mut dosage_sum,
             dosage_square_sum: &mut dosage_square_sum,
             observation_count: &mut observation_count,
-            sparse_candidate_counts: Some(VariantMajorSparseCandidateCountsMut {
-                zero_count: &mut zero_count,
-                homozygous_alternate_count: &mut homozygous_alternate_count,
-            }),
+            sparse_candidate_counts: Some(&mut counts),
         };
         expect_decode_success(
             decode_variant_major_probability_pair_tile(
@@ -586,8 +558,8 @@ mod tests {
 
         assert_eq!(indexed_output, vec![128, 0, 0, 0, 0, 255]);
         assert_eq!(observation_count, vec![3]);
-        assert_eq!(zero_count, vec![0]);
-        assert_eq!(homozygous_alternate_count, vec![1]);
+        assert_eq!(counts[0].zero_count, 0);
+        assert_eq!(counts[0].homozygous_alternate_count, 1);
         assert!((dosage_sum[0] - (1019.0 / 255.0)).abs() < 1.0e-6);
         assert!(
             (dosage_square_sum[0] - ((254.0_f64.powi(2) + 510.0_f64.powi(2) + 255.0_f64.powi(2)) / 65_025.0)).abs()

@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{ErrorKind, Write};
-use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -101,10 +100,21 @@ pub(crate) fn reconcile_output_run_resume(
     parts_directory: &Path,
     manifest_json: &str,
     current_header: &Value,
-    planned_chunk_ranges: &[Range<usize>],
+    planned_chunk_stops_by_start: &BTreeMap<usize, usize>,
 ) -> Result<Vec<RunManifestChunkCommit>, OutputError> {
     validate_run_manifest_compatibility(manifest_json, current_header)?;
-    resume::repair_strict_manifest_chunk_commits(parts_directory, manifest_json, planned_chunk_ranges)
+    resume::repair_strict_manifest_chunk_commits(
+        parts_directory,
+        manifest_json,
+        planned_chunk_stops_by_start,
+        execution_plan_hash(current_header)?,
+    )
+}
+
+pub(crate) fn execution_plan_hash(current_header: &Value) -> OutputResult<&str> {
+    current_header["execution_plan_hash"]
+        .as_str()
+        .ok_or_else(|| OutputError::InvalidInput("Missing output execution_plan_hash.".to_string()))
 }
 
 pub(crate) fn initialize_output_run(
@@ -295,6 +305,7 @@ fn get_run_manifest_update_lock() -> &'static Mutex<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -468,6 +479,8 @@ mod tests {
     #[test]
     fn manifest_lifecycle_is_atomic_sorted_and_idempotent() {
         let directory = TestDirectory::new("lifecycle");
+        let planned_stops = BTreeMap::from([(0, 2), (4, 6)]);
+        let complete = TerminalRunState::Completed { planned_chunk_stops_by_start: &planned_stops };
         let header = json!({"schema_version": 0, "output_schema_version": 0, "execution_plan": {"name": "test"}});
         let identifiers =
             initialize_output_run(&directory.path, None, &header, None).expect("new manifest initializes");
@@ -477,10 +490,10 @@ mod tests {
         finalize_run_manifest(
             &directory.path,
             vec![chunk_commit(4, "part-4.parquet"), chunk_commit(0, "part-0.parquet")],
-            TerminalRunState::Completed,
+            complete,
         )
         .expect("commits record");
-        finalize_run_manifest(&directory.path, vec![chunk_commit(0, "part-0.parquet")], TerminalRunState::Completed)
+        finalize_run_manifest(&directory.path, vec![chunk_commit(0, "part-0.parquet")], complete)
             .expect("identical commit replay is idempotent");
         let manifest = read_manifest(&directory.path);
         let identifiers = manifest["committed_chunks"]
@@ -491,12 +504,8 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(identifiers, [0, 4]);
 
-        let error = finalize_run_manifest(
-            &directory.path,
-            vec![chunk_commit(0, "conflict.parquet")],
-            TerminalRunState::Completed,
-        )
-        .expect_err("conflicting replay is rejected");
+        let error = finalize_run_manifest(&directory.path, vec![chunk_commit(0, "conflict.parquet")], complete)
+            .expect_err("conflicting replay is rejected");
         assert!(error.to_string().contains("conflicting commit metadata"));
 
         finalize_run_manifest(&directory.path, Vec::new(), TerminalRunState::Interrupted { signal_name: "SIGTERM" })
@@ -504,8 +513,7 @@ mod tests {
         let interrupted = read_manifest(&directory.path);
         assert_eq!(interrupted["status"], "interrupted");
         assert_eq!(interrupted["interrupted_signal"], "SIGTERM");
-        finalize_run_manifest(&directory.path, Vec::new(), TerminalRunState::Completed)
-            .expect("manifest marks complete");
+        finalize_run_manifest(&directory.path, Vec::new(), complete).expect("manifest marks complete");
         let completed = read_manifest(&directory.path);
         assert_eq!(completed["status"], "completed");
         assert!(completed.get("interrupted_signal").is_none());
@@ -520,18 +528,15 @@ mod tests {
     #[test]
     fn lifecycle_updates_reject_a_missing_manifest_without_recreating_it() {
         let directory = TestDirectory::new("missing-manifest");
+        let planned_stops = BTreeMap::from([(0, 2)]);
+        let complete = TerminalRunState::Completed { planned_chunk_stops_by_start: &planned_stops };
         let manifest_path = directory.path.join(RUN_MANIFEST_FILE_NAME);
         let update_errors = [
-            finalize_run_manifest(&directory.path, Vec::new(), TerminalRunState::Completed)
-                .expect_err("completion requires a manifest"),
+            finalize_run_manifest(&directory.path, Vec::new(), complete).expect_err("completion requires a manifest"),
             finalize_run_manifest(&directory.path, Vec::new(), TerminalRunState::Interrupted { signal_name: "SIGINT" })
                 .expect_err("interruption requires a manifest"),
-            finalize_run_manifest(
-                &directory.path,
-                vec![chunk_commit(0, "part-0.parquet")],
-                TerminalRunState::Completed,
-            )
-            .expect_err("chunk commits require a manifest"),
+            finalize_run_manifest(&directory.path, vec![chunk_commit(0, "part-0.parquet")], complete)
+                .expect_err("chunk commits require a manifest"),
             extend_run_manifest_metadata(&directory.path, json!(["g", "run"]), json!({"device": "gpu"}))
                 .expect_err("metadata extension requires a manifest"),
         ];

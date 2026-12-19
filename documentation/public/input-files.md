@@ -18,7 +18,7 @@ CLI names and TOML mapping, see [CLI](cli.md) and [Configuration](configuration.
 | Phenotype table | `--phenoFile` | `[input].pheno_file` | Yes. |
 | Phenotype columns | Repeated `--phenoCol` | `[input].pheno_columns` | Yes. |
 | Covariate table | `--covarFile` | `[input].covar_file` | Required when covariates are selected. |
-| Covariate columns | Repeated `--covarCol` | `[input].covar_columns` | Required when covariates are selected. |
+| Covariate columns | Repeated `--covarCol` | `[input].covar_columns` | Select at least one when supplying a covariate table. |
 | Step 1 prediction list | `--pred` | `[input].pred` | Yes. |
 
 ## Genotypes
@@ -93,8 +93,13 @@ Column selection rules:
 - Repeat `--covarCol` for each covariate.
 - Multiple phenotypes write one output run per phenotype.
 
-Omitting the covariate file and covariate selections uses an intercept-only
-design. Selected phenotype, covariate, and identity column names must occur
+For an intercept-only design, omit both the covariate file and the column
+selection. After merging TOML and CLI options, `g` rejects a file without
+selected columns or selected columns without a file. For example,
+`--covarFile covariates.tsv --covarCol age --covarCol sex` includes the
+intercept, age, and sex.
+
+Selected phenotype, covariate, and identity column names must occur
 exactly once in their table header; ambiguous selected columns are rejected.
 Duplicate unselected columns do not affect the analysis. Oxford sample headers
 must likewise contain unambiguous `ID_1` and `ID_2` columns.
@@ -106,7 +111,22 @@ Binary phenotypes use REGENIE-style coding:
 | `1` | Control, recoded to `0`. |
 | `2` | Case, recoded to `1`. |
 
-Missing tokens include empty string, `NA`, `NaN`, `nan`, and `-9`.
+The decimal value must be exactly `1` or `2`. For example, `1.00` and `20e-1`
+are valid. Values such as `1.00000001` and `1.99999999` are rejected even
+when rounding to float32 would produce an allowed code.
+
+After trimming whitespace, the missing tokens in phenotype and covariate
+tables are the empty string, `NA`, `NaN`, `nan`, and the exact text `-9`.
+For quantitative traits and covariates, `-9.0` and `-999` are observed values.
+These rules do not apply to identifiers or LOCO predictions.
+
+For comparisons with upstream REGENIE v4.1, use `NA` for missing table
+values. The paper benchmark rejects empty fields, `NaN`, and literal `-9`
+in selected data columns. It also rejects any selected table value or LOCO
+prediction that parses as `-999` in double precision, since upstream uses
+that number to mark missing data. Confirm the source encoding before
+recoding any observations. LOCO predictions must be present and finite.
+
 Rows must still physically contain each selected field: `FID`, `IID`, selected
 phenotype columns, and selected covariate columns. A structurally short row that
 ends before one of those columns fails instead of being treated as missing. Use

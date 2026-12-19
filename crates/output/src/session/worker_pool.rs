@@ -16,11 +16,15 @@ struct OutputWriteTask {
     worker_error: Arc<Mutex<Option<String>>>,
     worker_commits: Arc<Mutex<Vec<manifest::RunManifestChunkCommit>>>,
     stage_timings: Arc<Mutex<OutputStageTimingAccumulator>>,
+}
+
+struct QueuedOutputWrite {
+    task: OutputWriteTask,
     completion_guard: OutputWriteCompletionGuard,
 }
 
 pub(super) struct OutputWriterPool {
-    sender: Option<Sender<OutputWriteTask>>,
+    sender: Option<Sender<QueuedOutputWrite>>,
     worker_handles: Vec<JoinHandle<()>>,
 }
 
@@ -68,12 +72,15 @@ impl OutputWriterPool {
             return Err(OutputError::Runtime("Rust output writer pool is closed.".to_string()));
         };
         completion_tracker.increment()?;
-        let write_task = OutputWriteTask {
+        let task = OutputWriteTask {
             write_batch,
             config: Arc::clone(config),
             worker_error: Arc::clone(worker_error),
             worker_commits: Arc::clone(worker_commits),
             stage_timings: Arc::clone(stage_timings),
+        };
+        let write_task = QueuedOutputWrite {
+            task,
             completion_guard: OutputWriteCompletionGuard { completion_tracker: completion_tracker.clone() },
         };
         sender.send(write_task).map_err(OutputError::runtime)
@@ -136,6 +143,17 @@ impl Drop for OutputWriteCompletionGuard {
     }
 }
 
+impl OutputWriteCompletionGuard {
+    fn run(self, worker_error: &Arc<Mutex<Option<String>>>, write: impl FnOnce()) {
+        // Keep the counter positive through unwinding and error publication.
+        // Otherwise finish() can observe zero pending writes and no failure.
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(write)).is_err() {
+            record_worker_error(worker_error, "Rust output writer panicked.".to_string());
+        }
+        drop(self);
+    }
+}
+
 pub(super) fn record_worker_error(worker_error: &Arc<Mutex<Option<String>>>, error: String) {
     if let Ok(mut worker_error_guard) = worker_error.lock()
         && worker_error_guard.is_none()
@@ -146,20 +164,17 @@ pub(super) fn record_worker_error(worker_error: &Arc<Mutex<Option<String>>>, err
 
 // The spawned worker owns its receiver for the full thread lifetime.
 #[allow(clippy::needless_pass_by_value)]
-fn run_output_writer_worker(receiver: Receiver<OutputWriteTask>) {
-    while let Ok(output_write_task) = receiver.recv() {
-        let worker_error = Arc::clone(&output_write_task.worker_error);
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_output_write_task(output_write_task))).is_err()
-        {
-            record_worker_error(&worker_error, "Rust output writer panicked.".to_string());
-        }
+fn run_output_writer_worker(receiver: Receiver<QueuedOutputWrite>) {
+    while let Ok(QueuedOutputWrite { task, completion_guard }) = receiver.recv() {
+        let worker_error = Arc::clone(&task.worker_error);
+        completion_guard.run(&worker_error, || run_output_write_task(task));
     }
 }
 
 fn run_output_write_task(output_write_task: OutputWriteTask) {
-    let _completion_guard = output_write_task.completion_guard;
     let write_result = write_regenie_step2_chunk_job(
         &output_write_task.config.parts_directory,
+        &output_write_task.config.execution_plan_hash,
         output_write_task.write_batch,
         output_write_task.config.collect_stage_timings,
     );
@@ -197,7 +212,7 @@ mod tests {
     use crossbeam_channel::bounded;
 
     use super::{
-        OutputWriteCompletionGuard, OutputWriteCompletionTracker, OutputWriteTask, OutputWriterPool,
+        OutputWriteCompletionGuard, OutputWriteCompletionTracker, OutputWriterPool, QueuedOutputWrite,
         record_worker_error, run_output_writer_worker,
     };
 
@@ -221,6 +236,22 @@ mod tests {
     }
 
     #[test]
+    fn panic_is_published_before_completion_wakes_the_waiter() {
+        let tracker = OutputWriteCompletionTracker::new();
+        tracker.increment().expect("pending count increments");
+        let guard = OutputWriteCompletionGuard { completion_tracker: tracker.clone() };
+        let worker_error = Arc::new(Mutex::new(None));
+        let error_for_writer = Arc::clone(&worker_error);
+        let writer = std::thread::spawn(move || guard.run(&error_for_writer, || panic!("simulated writer failure")));
+        tracker.wait().expect("panicked writer releases its pending count");
+        assert_eq!(
+            worker_error.lock().expect("error lock is available").as_deref(),
+            Some("Rust output writer panicked.")
+        );
+        writer.join().expect("worker catches the panic");
+    }
+
+    #[test]
     fn worker_error_records_only_the_first_failure() {
         let worker_error = Arc::new(Mutex::new(None));
         record_worker_error(&worker_error, "first".to_string());
@@ -231,7 +262,7 @@ mod tests {
 
     #[test]
     fn worker_exits_cleanly_when_task_channel_disconnects() {
-        let (sender, receiver) = bounded::<OutputWriteTask>(1);
+        let (sender, receiver) = bounded::<QueuedOutputWrite>(1);
         drop(sender);
 
         run_output_writer_worker(receiver);

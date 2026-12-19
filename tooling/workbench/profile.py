@@ -163,6 +163,33 @@ def read_unsigned(stream: typing.BinaryIO, byte_count: int) -> int:
     return int.from_bytes(read_exact(stream, byte_count), "little")
 
 
+def validate_embedded_sample_block(
+    stream: typing.BinaryIO, header_stop: int, first_variant_offset: int, sample_count: int
+) -> None:
+    """Check embedded sample lengths without retaining or decoding identifiers."""
+    if header_stop + 8 > first_variant_offset:
+        raise BgenProfileError("Embedded BGEN sample block overlaps variants or has an invalid length.")
+    stream.seek(header_stop)
+    sample_block_length = read_unsigned(stream, 4)
+    if sample_block_length < 8 or header_stop + sample_block_length > first_variant_offset:
+        raise BgenProfileError("Embedded BGEN sample block overlaps variants or has an invalid length.")
+    if read_unsigned(stream, 4) != sample_count:
+        raise BgenProfileError("Embedded BGEN sample count differs from the header.")
+
+    # Reserve all two-byte length fields before skipping any identifier bytes.
+    remaining_identifier_bytes = sample_block_length - 8 - 2 * sample_count
+    if remaining_identifier_bytes < 0:
+        raise BgenProfileError("Embedded BGEN sample block cannot fit all identifier length fields.")
+    for _ in range(sample_count):
+        identifier_length = read_unsigned(stream, 2)
+        if identifier_length > remaining_identifier_bytes:
+            raise BgenProfileError("Embedded BGEN sample identifier exceeds the available block length.")
+        stream.seek(identifier_length, os.SEEK_CUR)
+        remaining_identifier_bytes -= identifier_length
+    if remaining_identifier_bytes:
+        raise BgenProfileError("Embedded BGEN sample block has trailing bytes after its identifiers.")
+
+
 def parse_header(stream: typing.BinaryIO, file_size_bytes: int) -> BgenHeader:
     """Read one header and validate its offset arithmetic without variant scans."""
     stream.seek(0)
@@ -176,6 +203,8 @@ def parse_header(stream: typing.BinaryIO, file_size_bytes: int) -> BgenHeader:
     header_stop = header_length + 4
     if not header_stop <= first_variant_offset <= file_size_bytes:
         raise BgenProfileError("BGEN header or first-variant offset lies outside the file or overlaps the header.")
+    if variant_count == 0 and first_variant_offset != file_size_bytes:
+        raise BgenProfileError("BGEN has trailing bytes after zero declared records.")
     stream.seek(header_stop - 4)
     flags = read_unsigned(stream, 4)
     if flags & 0x7FFFFFC0:
@@ -189,13 +218,7 @@ def parse_header(stream: typing.BinaryIO, file_size_bytes: int) -> BgenHeader:
         raise BgenProfileError("This bounded profiler supports BGEN Layout 2 only.")
     embedded_samples = bool(flags >> 31)
     if embedded_samples:
-        stream.seek(header_stop)
-        sample_block_length = read_unsigned(stream, 4)
-        stored_sample_count = read_unsigned(stream, 4)
-        if sample_block_length < 8 or header_stop + sample_block_length > first_variant_offset:
-            raise BgenProfileError("Embedded BGEN sample block overlaps variants or has an invalid length.")
-        if stored_sample_count != sample_count:
-            raise BgenProfileError("Embedded BGEN sample count differs from the header.")
+        validate_embedded_sample_block(stream, header_stop, first_variant_offset, sample_count)
     return BgenHeader(
         sample_count=sample_count,
         variant_count=variant_count,
@@ -209,7 +232,7 @@ def parse_header(stream: typing.BinaryIO, file_size_bytes: int) -> BgenHeader:
 
 
 def read_header(path: Path) -> BgenHeader:
-    """Read BGEN declarations cheaply without loading sample identifiers or JAX.
+    """Read declarations and embedded identifier lengths without scanning variants.
 
     Args:
         path: Local BGEN file.

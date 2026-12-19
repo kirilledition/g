@@ -31,6 +31,14 @@ fn validate_required_input_config(config: &RegenieConfigData) -> ConfigResult<()
         return Err(ConfigError::new("At least one --phenoCol entry is required."));
     }
     validate_unique_phenotype_names(&config.input.pheno_columns)?;
+    if config.input.covar_file.is_some() && config.input.covar_columns.is_empty() {
+        return Err(ConfigError::new(
+            "--covarFile requires at least one --covarCol (input.covar_columns). Omit both for intercept-only runs.",
+        ));
+    }
+    if config.input.covar_file.is_none() && !config.input.covar_columns.is_empty() {
+        return Err(ConfigError::new("--covarCol requires --covarFile (input.covar_file)."));
+    }
     if config.input.pred.is_none() {
         return Err(ConfigError::new("--pred is required for REGENIE Step 2."));
     }
@@ -46,6 +54,9 @@ fn validate_compute_config(config: &RegenieConfigData) -> ConfigResult<()> {
 }
 
 fn validate_binary_config(config: &RegenieConfigData) -> ConfigResult<()> {
+    if config.provenance.p_threshold && config.binary.fallback_method == plan::BinaryFallbackMethod::ScoreOnly {
+        return Err(ConfigError::new("--pThresh (binary.p_threshold) requires --binary-fallback=firth_approximate."));
+    }
     if config.binary.firth_se && config.binary.fallback_method != plan::BinaryFallbackMethod::FirthApproximate {
         return Err(ConfigError::new("--firth-se requires --binary-fallback=firth_approximate."));
     }

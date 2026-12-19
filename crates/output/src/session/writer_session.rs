@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -12,14 +13,22 @@ use crate::writer::{RegenieStep2ChunkJob, RegenieStep2ChunkWriteBatch, build_par
 
 use super::worker_pool::{OutputWriteCompletionTracker, OutputWriterPool};
 
-pub(super) struct OutputWriterConfig {
-    pub(super) run_directory: PathBuf,
-    pub(super) parts_directory: PathBuf,
-    pub(super) collect_stage_timings: bool,
+pub(crate) struct OutputWriterConfig {
+    pub(crate) run_directory: PathBuf,
+    pub(crate) parts_directory: PathBuf,
+    pub(crate) execution_plan_hash: String,
+    pub(crate) planned_chunk_stops_by_start: Arc<BTreeMap<usize, usize>>,
+    pub(crate) resumed_chunk_identifiers: Arc<BTreeSet<usize>>,
+    pub(crate) collect_stage_timings: bool,
+}
+
+struct PendingOutput {
+    chunks: Vec<RegenieStep2ChunkJob>,
+    submitted_chunk_identifiers: BTreeSet<usize>,
 }
 
 pub struct OutputWriterSession {
-    pending_chunks: Mutex<Option<Vec<RegenieStep2ChunkJob>>>,
+    pending_chunks: Mutex<Option<PendingOutput>>,
     writer_pool: Arc<OutputWriterPool>,
     worker_error: Arc<Mutex<Option<String>>>,
     worker_commits: Arc<Mutex<Vec<manifest::RunManifestChunkCommit>>>,
@@ -35,7 +44,10 @@ impl OutputWriterSession {
         let stage_timings = Arc::new(Mutex::new(OutputStageTimingAccumulator::default()));
         let completion_tracker = OutputWriteCompletionTracker::new();
         Self {
-            pending_chunks: Mutex::new(Some(Vec::with_capacity(crate::CHUNKS_PER_PARQUET_FILE))),
+            pending_chunks: Mutex::new(Some(PendingOutput {
+                chunks: Vec::with_capacity(crate::CHUNKS_PER_PARQUET_FILE),
+                submitted_chunk_identifiers: BTreeSet::new(),
+            })),
             writer_pool,
             worker_error,
             worker_commits,
@@ -47,7 +59,9 @@ impl OutputWriterSession {
 
     pub(crate) fn finish(&self) -> Result<(), OutputError> {
         let finish_start_time = start_optional_timing(self.config.collect_stage_timings);
-        self.flush_and_finalize(manifest::TerminalRunState::Completed)?;
+        self.flush_and_finalize(manifest::TerminalRunState::Completed {
+            planned_chunk_stops_by_start: &self.config.planned_chunk_stops_by_start,
+        })?;
         self.record_finish_timing(finish_start_time)?;
         self.write_stage_timing_snapshot()
     }
@@ -107,7 +121,7 @@ impl OutputWriterSession {
         };
         self.raise_if_worker_failed()?;
         let enqueue_start_time = start_optional_timing(self.config.collect_stage_timings);
-        let write_batch = {
+        {
             let mut pending_chunks_guard = self
                 .pending_chunks
                 .lock()
@@ -115,14 +129,28 @@ impl OutputWriterSession {
             let pending_chunks = pending_chunks_guard
                 .as_mut()
                 .ok_or_else(|| OutputError::Runtime("Rust output writer session is already closed.".to_string()))?;
-            pending_chunks.push(job);
-            (pending_chunks.len() >= crate::CHUNKS_PER_PARQUET_FILE).then(|| {
-                let chunks = std::mem::replace(pending_chunks, Vec::with_capacity(crate::CHUNKS_PER_PARQUET_FILE));
-                build_chunk_write_batch(chunks)
-            })
-        };
-        if let Some(write_batch) = write_batch {
-            self.enqueue_write_batch(write_batch)?;
+            let start = usize::try_from(job.chunk_handle.chunk_identifier)
+                .map_err(|_| OutputError::InvalidInput("Output chunk identifier is out of bounds.".to_string()))?;
+            let stop = usize::try_from(job.chunk_handle.variant_stop_index()?).map_err(OutputError::runtime)?;
+            if self.config.planned_chunk_stops_by_start.get(&start) != Some(&stop) {
+                return Err(OutputError::InvalidInput(format!(
+                    "Output chunk {start}..{stop} does not match the planned chunk geometry."
+                )));
+            }
+            if self.config.resumed_chunk_identifiers.contains(&start)
+                || !pending_chunks.submitted_chunk_identifiers.insert(start)
+            {
+                return Err(OutputError::InvalidInput(format!("Output chunk {start} was already submitted.")));
+            }
+            pending_chunks.chunks.push(job);
+            if pending_chunks.chunks.len() >= crate::CHUNKS_PER_PARQUET_FILE {
+                let chunks = std::mem::replace(
+                    &mut pending_chunks.chunks,
+                    Vec::with_capacity(crate::CHUNKS_PER_PARQUET_FILE),
+                );
+                // Closing must wait until the writer pool registers this batch.
+                self.enqueue_write_batch(build_chunk_write_batch(chunks))?;
+            }
         }
         if let Some(start_time) = enqueue_start_time {
             self.record_stage_timing(|stage_timings| {
@@ -140,7 +168,7 @@ impl OutputWriterSession {
                 .lock()
                 .map_err(|_| OutputError::Runtime("Rust output writer pending chunk lock was poisoned.".to_string()))?;
             pending_chunks_guard.take().and_then(|pending_chunks| {
-                (!pending_chunks.is_empty()).then(|| build_chunk_write_batch(pending_chunks))
+                (!pending_chunks.chunks.is_empty()).then(|| build_chunk_write_batch(pending_chunks.chunks))
             })
         };
         if let Some(write_batch) = write_batch {
@@ -244,38 +272,24 @@ pub(crate) fn validate_output_writer_settings(
     OutputWriterPool::validate_settings(writer_thread_count, crate::WRITER_QUEUE_DEPTH)
 }
 
-/// Create one native output writer session per run/parts directory pair.
+/// Create one native output writer session per phenotype.
 ///
 /// # Errors
 ///
-/// Returns an error when the directory vector lengths differ, writer settings
-/// are invalid, or a writer pool cannot be created.
+/// Returns an error when writer settings are invalid or a pool cannot be created.
 pub(crate) fn create_output_writer_sessions(
-    run_directories: Vec<PathBuf>,
-    parts_directories: Vec<PathBuf>,
+    configs: Vec<OutputWriterConfig>,
     output_plan: &g_plan::OutputPlan,
-    collect_stage_timings: bool,
 ) -> Result<Vec<OutputWriterSession>, OutputError> {
-    if run_directories.len() != parts_directories.len() {
-        return Err(OutputError::InvalidInput(format!(
-            "Output writer run directory count ({}) does not match parts directory count ({}).",
-            run_directories.len(),
-            parts_directories.len()
-        )));
-    }
-    validate_output_writer_settings(output_plan, run_directories.len())?;
-    if run_directories.is_empty() {
+    validate_output_writer_settings(output_plan, configs.len())?;
+    if configs.is_empty() {
         return Ok(Vec::new());
     }
     let writer_thread_count = usize::try_from(output_plan.writer_thread_count).map_err(OutputError::runtime)?;
     let writer_pool = OutputWriterPool::new(writer_thread_count, crate::WRITER_QUEUE_DEPTH)?;
-    Ok(run_directories
+    Ok(configs
         .into_iter()
-        .zip(parts_directories)
-        .map(|(run_directory, parts_directory)| {
-            let config = OutputWriterConfig { run_directory, parts_directory, collect_stage_timings };
-            OutputWriterSession::new_with_writer_pool(config, Arc::clone(&writer_pool))
-        })
+        .map(|config| OutputWriterSession::new_with_writer_pool(config, Arc::clone(&writer_pool)))
         .collect())
 }
 
@@ -358,11 +372,9 @@ fn finish_interrupted_output_writer_session_batch(
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use super::{
         OutputWriterSession, create_output_writer_sessions, finish_interrupted_output_writer_sessions,
-        finish_output_writer_sessions,
+        finish_output_writer_sessions, validate_output_writer_settings,
     };
 
     fn output_plan(writer_thread_count: u32) -> g_plan::OutputPlan {
@@ -370,24 +382,12 @@ mod tests {
     }
 
     #[test]
-    fn session_creation_validates_directory_geometry_and_writer_count() {
-        let mismatch = create_output_writer_sessions(vec![PathBuf::from("run")], Vec::new(), &output_plan(1), false)
-            .err()
-            .expect("directory count mismatch is rejected");
-        assert!(mismatch.to_string().contains("run directory count (1)"));
-
-        let empty = create_output_writer_sessions(Vec::new(), Vec::new(), &output_plan(0), false)
-            .expect("empty session set needs no workers");
+    fn session_creation_validates_writer_count() {
+        let empty = create_output_writer_sessions(Vec::new(), &output_plan(0)).expect("empty set needs no workers");
         assert!(empty.is_empty());
 
-        let zero_workers = create_output_writer_sessions(
-            vec![PathBuf::from("run")],
-            vec![PathBuf::from("parts")],
-            &output_plan(0),
-            false,
-        )
-        .err()
-        .expect("nonempty session set needs workers");
+        let zero_workers = validate_output_writer_settings(&output_plan(0), 1)
+            .expect_err("nonempty session set needs workers");
         assert!(zero_workers.to_string().contains("Writer thread count must be at least 1"));
     }
 

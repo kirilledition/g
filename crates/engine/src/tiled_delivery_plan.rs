@@ -59,12 +59,15 @@ pub(crate) fn within_retained_memory_limits(
 fn retained_group_bytes(group: &TiledGroupGeometry) -> Option<usize> {
     let sample_array_bytes = group.covariates.checked_add(group.traits)?.checked_mul(group.samples)?.checked_mul(12)?;
     let projection_bytes = group.traits.checked_mul(group.covariates)?.checked_mul(4)?;
-    let trait_summary_bytes = group.traits.checked_mul(4)?;
+    // The group retains float64 phenotype scales alongside the chromosome's
+    // float32 residual sums of squares. Charge both sets of scalar arrays.
+    let trait_summary_bytes = group.traits.checked_mul(12)?;
+    let scalar_bytes = 2 * (size_of::<f32>() + size_of::<bool>());
     let selection_bytes = group.samples.checked_mul(4)?;
     sample_array_bytes
         .checked_add(projection_bytes)?
         .checked_add(trait_summary_bytes)?
-        .checked_add(8)?
+        .checked_add(scalar_bytes)?
         .checked_add(selection_bytes)
 }
 
@@ -147,11 +150,13 @@ mod tests {
 
     #[test]
     fn state_budget_accepts_exact_ceiling_and_rejects_next_sample() {
-        // Each one-trait, one-covariate group retains 28 * samples + 16 bytes.
-        let groups = [geometry(1_198_372); 2];
-        assert!(within_retained_memory_limits(1, 1_198_372, &groups));
-        let larger_groups = [geometry(1_198_372), geometry(1_198_373)];
-        assert!(!within_retained_memory_limits(1, 1_198_373, &larger_groups));
+        // Four traits and two covariates use 76 * samples + 90 bytes per group.
+        let group = TiledGroupGeometry { samples: 441_505, covariates: 2, traits: 4 };
+        let groups = [TiledGroupGeometry { samples: 441_504, ..group }, group];
+        assert!(within_retained_memory_limits(1, 441_505, &groups));
+        assert!(!within_retained_memory_limits(1, 441_505, &[group; 2]));
+        // Omitting the scales and intercept flags admitted this over-budget pair.
+        assert!(!within_retained_memory_limits(1, 1_198_372, &[geometry(1_198_372); 2]));
     }
 
     #[test]

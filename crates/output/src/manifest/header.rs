@@ -100,6 +100,8 @@ pub(crate) fn build_current_run_manifest_header_value_with_cache(
         g_plan::AssociationMode::Regenie2Linear => {
             jax_policy["linear_projection_policy"] = json!("centered_scaled_float64_qr_explicit_residual_v1");
             jax_policy["linear_residual_resolution"] = json!("relative_float64_dimension_epsilon_v1");
+            jax_policy["linear_loco_policy"] = json!("upstream_standardized_residual_full_norm_v1");
+            jax_policy["linear_score_status_policy"] = json!("invalid_score_failed_v1");
         }
         g_plan::AssociationMode::Regenie2Binary => {
             jax_policy["binary_null_logistic_policy"] = json!("float64_centered_loco_safeguarded_newton_v1");
@@ -109,6 +111,7 @@ pub(crate) fn build_current_run_manifest_header_value_with_cache(
     }
     if approximate_firth_pseudo_inner_policy.is_some() {
         jax_policy["null_firth_initial_convergence_policy"] = json!("finite_initial_state_converged_score_v1");
+        jax_policy["approximate_firth_sparsity_policy"] = json!("oriented_dosage_zeros_v1");
     }
     let output_writer = json!({
         "writer_thread_count": run_plan.output.writer_thread_count,
@@ -120,6 +123,7 @@ pub(crate) fn build_current_run_manifest_header_value_with_cache(
         "parquet_max_row_group_size": crate::writer::REGENIE_STEP2_PARQUET_MAX_ROW_GROUP_SIZE,
         "parquet_float_column_encoding": crate::writer::REGENIE_STEP2_PARQUET_FLOAT_ENCODING.to_string(),
         "result_statistic_dtype": "float32",
+        "parquet_part_binding": "execution_plan_hash_v1",
     });
     let sample_count = i64::try_from(input.sample_count)
         .map_err(|_| OutputError::InvalidInput("Sample count does not fit manifest int64.".to_string()))?;

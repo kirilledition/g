@@ -119,9 +119,10 @@ For a binary job use `"trait_type": "binary"` and add this analysis setting:
 }
 ```
 
-The threshold must remain strictly between zero and one after native float32
-rounding; the rounded value is written explicitly to the generated TOML. The other correction
-choice is `score_only`. Optional
+The version-one JSON manifest requires a threshold for both binary modes.
+It must remain strictly between zero and one after float32 rounding.
+The runner writes the rounded value to the generated TOML only for
+`firth_approximate`. A `score_only` run uses no candidate threshold. Optional
 `resources.firth_batch_size` is a positive integer for binary jobs. When
 approximate Firth is selected, the default uses a power-of-two batch no greater than 256 or
 `max_chunk_variants`, reduced further when necessary to fit the declared
@@ -273,7 +274,9 @@ remain intact.
 A successful exit code alone is insufficient. Publication additionally requires
 exactly the expected completed phenotype manifests, contiguous chunk coverage of
 all input variants, referenced Parquet parts with matching actual footer row
-counts and chunk commit metadata, safe paths, and SHA-256 identities. This check
+counts and chunk commit metadata, safe paths, and SHA-256 identities. Each part
+must carry the phenotype manifest's execution plan hash. Outputs predating
+the `execution_plan_hash_v1` binding require a fresh run. This check
 does not compare association values against REGENIE or inspect every data page.
 The successful bundle contains outputs, logs and provenance, excludes localized
 source inputs and cache, and carries a hashed file inventory in `COMMITTED.json`.

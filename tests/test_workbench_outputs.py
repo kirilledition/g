@@ -25,13 +25,17 @@ class OutputFixture:
     manifest_path: Path
     part_path: Path
     manifest: dict[str, object]
+    execution_plan_hash: str
     commits: list[dict[str, object]]
 
 
-def write_part(path: Path, commits: list[dict[str, object]], row_count: int = 4) -> None:
-    table = pa.table({"GENPOS": list(range(row_count))}).replace_schema_metadata(
-        {b"g.output.chunk_commits": json.dumps(commits).encode("utf-8")},
-    )
+def write_part(
+    path: Path, commits: list[dict[str, object]], execution_plan_hash: str | None, row_count: int = 4
+) -> None:
+    metadata = {b"g.output.chunk_commits": json.dumps(commits).encode("utf-8")}
+    if execution_plan_hash is not None:
+        metadata[b"g.output.execution_plan_hash"] = execution_plan_hash.encode("ascii")
+    table = pa.table({"GENPOS": list(range(row_count))}).replace_schema_metadata(metadata)
     pyarrow.parquet.write_table(table, path)
 
 
@@ -59,18 +63,27 @@ def completed_fixture(output_root: Path, phenotype_name: str = "trait_a") -> Out
             "chunk_file_name": "part_000000000_000000002.parquet",
         },
     ]
+    execution_plan = {
+        "phenotype_name": phenotype_name,
+        "variant_count": 4,
+        "output_writer": {"parquet_part_binding": "execution_plan_hash_v1"},
+    }
+    plan_bytes = json.dumps(execution_plan, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    execution_plan_hash = hashlib.sha256(plan_bytes).hexdigest()
     fixture = OutputFixture(
         output_root=output_root,
         manifest_path=run_directory / "run_manifest.json",
         part_path=parts_directory / "part_000000000_000000002.parquet",
         manifest={
             "status": "completed",
-            "execution_plan": {"phenotype_name": phenotype_name, "variant_count": 4},
+            "execution_plan": execution_plan,
+            "execution_plan_hash": execution_plan_hash,
             "committed_chunks": commits,
         },
+        execution_plan_hash=execution_plan_hash,
         commits=commits,
     )
-    write_part(fixture.part_path, fixture.commits)
+    write_part(fixture.part_path, fixture.commits, execution_plan_hash)
     write_manifest(fixture)
     return fixture
 
@@ -217,7 +230,7 @@ def test_manifest_row_count_must_match_chunk_range(tmp_path: Path) -> None:
 
 def test_actual_parquet_rows_must_match_manifest(tmp_path: Path) -> None:
     fixture = completed_fixture(tmp_path)
-    write_part(fixture.part_path, fixture.commits, row_count=3)
+    write_part(fixture.part_path, fixture.commits, fixture.execution_plan_hash, row_count=3)
     with pytest.raises(ValueError, match="footer row count"):
         outputs.validate_completed_outputs(tmp_path, ("trait_a",), 4)
 
@@ -226,8 +239,41 @@ def test_actual_parquet_chunk_commits_must_match_manifest(tmp_path: Path) -> Non
     fixture = completed_fixture(tmp_path)
     changed_commits = [entry.copy() for entry in fixture.commits]
     changed_commits[0]["chunk_file_name"] = "different.parquet"
-    write_part(fixture.part_path, changed_commits)
+    write_part(fixture.part_path, changed_commits, fixture.execution_plan_hash)
     with pytest.raises(ValueError, match="footer chunk commits differ"):
+        outputs.validate_completed_outputs(tmp_path, ("trait_a",), 4)
+
+
+def test_sibling_part_with_identical_commits_is_rejected(tmp_path: Path) -> None:
+    first = completed_fixture(tmp_path)
+    second = completed_fixture(tmp_path, "trait_b")
+    second.part_path.write_bytes(first.part_path.read_bytes())
+    with pytest.raises(ValueError, match="execution_plan_hash"):
+        outputs.validate_completed_outputs(tmp_path, ("trait_a", "trait_b"), 4)
+
+
+def test_missing_footer_plan_hash_is_rejected(tmp_path: Path) -> None:
+    fixture = completed_fixture(tmp_path)
+    write_part(fixture.part_path, fixture.commits, None)
+    with pytest.raises(ValueError, match="execution_plan_hash"):
+        outputs.validate_completed_outputs(tmp_path, ("trait_a",), 4)
+
+
+def test_missing_part_binding_policy_is_rejected(tmp_path: Path) -> None:
+    fixture = completed_fixture(tmp_path)
+    execution_plan = outputs.require_json_object(fixture.manifest["execution_plan"], "fixture")
+    execution_plan["output_writer"] = {}
+    write_manifest(fixture)
+    with pytest.raises(ValueError, match="parquet_part_binding"):
+        outputs.validate_completed_outputs(tmp_path, ("trait_a",), 4)
+
+
+@pytest.mark.parametrize("plan_hash", [None, "bad", "g" * 64, 123])
+def test_malformed_manifest_plan_hash_is_rejected(tmp_path: Path, plan_hash: object) -> None:
+    fixture = completed_fixture(tmp_path)
+    fixture.manifest["execution_plan_hash"] = plan_hash
+    write_manifest(fixture)
+    with pytest.raises(ValueError, match="execution_plan_hash"):
         outputs.validate_completed_outputs(tmp_path, ("trait_a",), 4)
 
 

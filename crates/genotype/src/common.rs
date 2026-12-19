@@ -116,6 +116,7 @@ pub(crate) struct DosageSummary {
     pub(crate) observation_count: i32,
     pub(crate) zero_count: i32,
     pub(crate) homozygous_alternate_count: i32,
+    pub(crate) low_minor_allele_count: bool,
 }
 
 #[derive(Debug, Eq, PartialEq)]

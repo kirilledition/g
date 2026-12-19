@@ -264,6 +264,71 @@ fn current_effective_toml_round_trips_with_schema_version_zero() {
 }
 
 #[test]
+fn covariate_selection_is_validated_after_merging_toml_and_cli() {
+    let fixture = CliFixture::new("covariates");
+    let covariate_path = fixture.directory.write("covariates.tsv", "FID\tIID\tage\tsex\n");
+    let arguments = fixture.valid_cli_arguments(&["trait-a"], "output");
+    let intercept_only = one_compiled_run(&arguments);
+    assert!(intercept_only.run_plan.input.covariate_path.is_none());
+    assert!(intercept_only.run_plan.input.covariate_names.is_empty());
+
+    let covariate_config = format!("[input]\ncovar_file = '{}'\n", covariate_path.display());
+    let config_path = fixture.directory.write("covariates.toml", &covariate_config);
+    for (option, path) in [("--covarFile", &covariate_path), ("--config", &config_path)] {
+        let mut with_file = arguments.clone();
+        with_file.extend([option.to_string(), path_text(path).to_string()]);
+        match dispatch_cli(&with_file) {
+            CliDispatch::Exit { exit_code: 1, stderr, .. } => {
+                assert!(stderr.contains("--covarFile requires at least one --covarCol"));
+            }
+            dispatch => panic!("expected missing covariate selection error, observed {dispatch:?}"),
+        }
+        with_file.extend(["--covarCol", "age", "--covarCol", "sex"].map(str::to_string));
+        let compiled_run = one_compiled_run(&with_file);
+        assert_eq!(compiled_run.run_plan.input.covariate_names, ["age", "sex"]);
+    }
+    let mut without_file = arguments;
+    without_file.extend(["--covarCol", "age"].map(str::to_string));
+    match dispatch_cli(&without_file) {
+        CliDispatch::Exit { exit_code: 1, stderr, .. } => assert!(stderr.contains("--covarCol requires --covarFile")),
+        dispatch => panic!("expected missing covariate table error, observed {dispatch:?}"),
+    }
+}
+
+#[test]
+fn explicit_threshold_requires_firth_after_config_precedence() {
+    let fixture = CliFixture::new("binary-threshold");
+    let mut arguments = fixture.valid_cli_arguments(&["trait-a"], "output");
+    arguments.retain(|argument| argument != "--qt");
+    arguments.push("--bt".to_string());
+    let score_only = one_compiled_run(&arguments);
+    assert_eq!(score_only.run_plan.correction.method, g_plan::BinaryFallbackMethod::ScoreOnly);
+    let effective = fixture.directory.write("score-only.toml", &score_only.effective_config_toml);
+    let replay = ["regenie", "--config", path_text(&effective)].map(str::to_string);
+    assert_eq!(one_compiled_run(&replay).run_plan, score_only.run_plan);
+
+    let threshold_config = fixture.directory.write("threshold.toml", "[binary]\np_threshold = 0.01\n");
+    for (option, value, expected) in [("--pThresh", "0.05", 0.05), ("--config", path_text(&threshold_config), 0.01)] {
+        let mut with_threshold = arguments.clone();
+        with_threshold.extend([option, value].map(str::to_string));
+        match dispatch_cli(&with_threshold) {
+            CliDispatch::Exit { exit_code: 1, stderr, .. } => {
+                assert!(stderr.contains("--pThresh"));
+                assert!(stderr.contains("requires --binary-fallback=firth_approximate"));
+            }
+            dispatch => panic!("expected score-only threshold error, observed {dispatch:?}"),
+        }
+        with_threshold.extend(["--binary-fallback", "firth_approximate"].map(str::to_string));
+        let firth = one_compiled_run(&with_threshold);
+        assert_eq!(firth.run_plan.correction.method, g_plan::BinaryFallbackMethod::FirthApproximate);
+        assert!((firth.run_plan.correction.p_threshold.get() - expected).abs() < f32::EPSILON);
+        let effective = fixture.directory.write("firth.toml", &firth.effective_config_toml);
+        let replay = ["regenie", "--config", path_text(&effective)].map(str::to_string);
+        assert_eq!(one_compiled_run(&replay).run_plan, firth.run_plan);
+    }
+}
+
+#[test]
 fn configuration_validation_rejects_conflicts_duplicates_and_missing_paths() {
     let fixture = CliFixture::new("validation");
     let duplicate_arguments = fixture.valid_cli_arguments(&["trait-a", "trait-a"], "duplicate-output");

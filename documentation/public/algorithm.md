@@ -96,24 +96,23 @@ This sample set is part of the scientific analysis. Changing it changes `N`, cov
 
 ## Quantitative Step 2
 
-For `--qt`, the intended model for one variant is:
+Upstream REGENIE Step 1 fits quantitative predictions in units of the
+covariate-adjusted phenotype's residual standard deviation. Step 2 computes
+that scale in the current analysis sample and converts LOCO back to the
+phenotype's units. With $n$ participants and $k$ covariate columns (including
+the intercept), the calculation for one phenotype and chromosome is:[^quantitative]
 
 ```text
-Trait = Covariates × covariate effects
-      + LOCO
-      + Genotype × β
-      + error
+TraitResidual = Residualize(Trait)
+ResidualDegreesOfFreedom = n - k
+TraitScale = sqrt(sum(TraitResidual²) / ResidualDegreesOfFreedom)
+AdjustedTrait = TraitResidual - TraitScale × LOCO
+ResidualVariance = sum(AdjustedTrait²) / ResidualDegreesOfFreedom
 ```
 
-`g` avoids refitting this full model for every variant. Instead, it removes covariate effects once, then reuses the result across BGEN chunks.[^quantitative]
-
-For each phenotype and chromosome:
-
-```text
-AdjustedTrait = Trait - LOCO
-TraitResidual = Residualize(AdjustedTrait)
-ResidualVariance = sum(TraitResidual²) / residualDegreesOfFreedom
-```
+The null variance includes the entire adjusted trait, including any component
+of LOCO along the covariates. Residualizing each genotype removes those
+components from the score numerator.
 
 For each variant:
 
@@ -122,7 +121,7 @@ GenotypeResidual = Residualize(Genotype)
 
 GenotypeInformation = sum(GenotypeResidual²)
 
-β = dot(GenotypeResidual, TraitResidual) / GenotypeInformation
+β = dot(GenotypeResidual, AdjustedTrait) / GenotypeInformation
 
 SE = sqrt(ResidualVariance / GenotypeInformation)
 
@@ -139,8 +138,9 @@ Numerical policy:
   arithmetic. Large sample counts or a change in a covariate's units should
   not by themselves make a full-rank design invalid.
 - Quantitative preparation uses a `float64` QR basis for the covariate span.
-  Phenotype and LOCO residuals are projected explicitly before their norms are
-  reduced, avoiding subtraction of large, nearly equal sums of squares.
+  The score uses an explicitly projected offset-adjusted phenotype to limit
+  cancellation in the dot product. The null variance uses its full norm
+  before that projection.
   Residuals below the scale-dependent `float64` projection resolution are
   treated as zero variance, so roundoff from a trait in the covariate span
   cannot become an association signal.
@@ -209,7 +209,7 @@ SE_score = 1 / sqrt(Information)
 LOG10P = -log10(Pr[χ² with 1 degree of freedom ≥ observed χ²_score])
 ```
 
-For score-test rows, `BETA` is a score-test effect estimate at the null model. It is not a full per-variant logistic maximum-likelihood estimate unless approximate Firth correction replaces that row.
+For score-test rows, `BETA` is a score-test effect estimate at the null model. Successful approximate Firth rows report a penalized estimate with the covariate effects held in the offset.
 
 Numerical policy:
 
@@ -249,6 +249,13 @@ The determinant term is the Jeffreys-prior penalty used by Firth’s bias-reduct
 4. fall back through configured Newton, warm-start, line-search, and step-halving attempts;
 5. report the penalized likelihood-ratio statistic for successful corrected rows.
 
+For the carrier-only calculation, observed minor allele count must be below 50.
+After mean imputation and orientation to the minor allele, at most half the
+selected dosages may be nonzero. This check precedes covariate projection.
+The carrier mask then uses a separate dosage threshold (default `1e-4`).
+An empty carrier set uses the full likelihood. The compact storage limit
+does not change the group included in the likelihood.
+
 The covariate-only Firth solver accepts a valid initial fit whose modified
 score already satisfies the convergence tolerance. This includes balanced,
 intercept-only cohorts with zero LOCO offsets; an already converged fit does
@@ -264,12 +271,13 @@ validation.
 For corrected rows:
 
 ```text
-χ²_LRT = max(2 × (full Firth objective - null Firth objective), 0)
+χ²_LRT = 2 × (full Firth objective - null Firth objective)
 
 LOG10P = -log10(Pr[χ² with 1 degree of freedom ≥ observed χ²_LRT])
 ```
 
-Successful corrected rows have:
+A negative likelihood ratio fails the fit attempt. If no attempt succeeds,
+the row is reported as failed. Successful corrected rows have:
 
 ```text
 CORRECTION_METHOD = firth_approximate
