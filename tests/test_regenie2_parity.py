@@ -99,11 +99,14 @@ def workflow_prediction_file_paths(workflow: tests.parity.harness.GoldenWorkflow
 
 def required_workflow_paths(workflow: tests.parity.harness.GoldenWorkflow) -> tuple[Path, ...]:
     """Return every local input and oracle artifact required by one workflow."""
-    return (
+    paths = (
         *workflow_input_paths(workflow).values(),
         DATA_DIRECTORY / workflow.expected_output_relative_path,
         DATA_DIRECTORY / workflow.expected_log_relative_path,
     )
+    if workflow.identifier == BINARY_APPROXIMATE_FIRTH_WORKFLOW.identifier:
+        return (*paths, DATA_DIRECTORY / BINARY_SCORE_ONLY_WORKFLOW.expected_output_relative_path)
+    return paths
 
 
 def require_or_skip_workflow_data(workflow: tests.parity.harness.GoldenWorkflow) -> None:
@@ -215,15 +218,11 @@ def write_native_cli_config(
         "",
     ]
     if trait_type == "binary":
-        lines.extend(
-            [
-                "[binary]",
-                f"fallback_method = {toml_string(metadata_string(options, 'binary_fallback_method'))}",
-                "p_threshold = 0.05",
-                "firth_se = false",
-                "",
-            ]
-        )
+        fallback_method = metadata_string(options, "binary_fallback_method")
+        lines.extend(["[binary]", f"fallback_method = {toml_string(fallback_method)}"])
+        if fallback_method == "firth_approximate":
+            lines.append(f"p_threshold = {tests.parity.harness.FIRTH_P_VALUE_THRESHOLD}")
+        lines.extend(["firth_se = false", ""])
     lines.extend(
         [
             "[compute]",
@@ -263,6 +262,13 @@ def run_workflow(
     tests.parity.harness.assert_file_sha256(baseline_path, workflow.expected_output_sha256)
     tests.parity.harness.assert_file_sha256(baseline_log_path, workflow.expected_log_sha256)
     reference_correction_summary = parse_and_validate_reference_corrections(workflow, baseline_log_path)
+    if workflow.identifier == BINARY_APPROXIMATE_FIRTH_WORKFLOW.identifier:
+        assert workflow.input_sha256 == BINARY_SCORE_ONLY_WORKFLOW.input_sha256
+        assert workflow.prediction_file_sha256 == BINARY_SCORE_ONLY_WORKFLOW.prediction_file_sha256
+        tests.parity.harness.assert_file_sha256(
+            DATA_DIRECTORY / BINARY_SCORE_ONLY_WORKFLOW.expected_output_relative_path,
+            BINARY_SCORE_ONLY_WORKFLOW.expected_output_sha256,
+        )
 
     temporary_directory = tmp_path_factory.mktemp(workflow.identifier)
     output_root = temporary_directory / "output"
@@ -297,6 +303,14 @@ def assert_external_result_contract(
         parity_results.baseline_results,
         expected_row_count=workflow.expected_row_count,
     )
+    tests_applied = parity_results.baseline_results.get_column("TEST")
+    assert not tests_applied.null_count() and (tests_applied == "ADD").all(), "Expected only additive tests"
+    reference_failed = tests.parity.harness.upstream_failure_mask(parity_results.baseline_results)
+    observed_failed = parity_results.observed_results.get_column("CORRECTION_STATUS") == "failed"
+    assert not observed_failed.null_count() and (observed_failed == reference_failed).all(), "Failure locations differ"
+    assert not reference_failed.any(), "Pinned references require zero test failures"
+    counts = parity_results.baseline_results.get_column("N")
+    assert not counts.null_count() and (counts > 0).all(), "N must be positive"
     comparisons: list[tests.parity.harness.StatisticComparison] = []
     for tolerance in workflow.tolerances:
         comparisons.append(
@@ -405,6 +419,7 @@ def write_qualification_report(
     *,
     qualification_passed: bool,
     qualification_failure: str | None,
+    firth_candidates: dict[str, object] | None = None,
 ) -> Path:
     """Write ignored provenance and numerical evidence for a completed run."""
     native_library_value = g._core.__file__
@@ -428,7 +443,7 @@ def write_qualification_report(
     git_diff = git_output("diff", "--binary", "HEAD")
     generated_at = datetime.datetime.now(datetime.UTC)
     report_payload: dict[str, object] = {
-        "schema_version": 1,
+        "schema_version": 2,
         "generated_at_utc": generated_at.isoformat(),
         "workflow": {
             "identifier": workflow.identifier,
@@ -480,6 +495,7 @@ def write_qualification_report(
             "log_path": str(DATA_DIRECTORY / workflow.expected_log_relative_path),
             "log_sha256": workflow.expected_log_sha256,
             "corrections": correction_summary_payload(parity_results.reference_correction_summary),
+            "firth_candidates": firth_candidates,
         },
         "output": {
             "root": str(parity_results.output_root),
@@ -513,6 +529,8 @@ def write_qualification_report(
                 "observed_column": comparison.observed_column,
                 "reference_column": comparison.baseline_column,
                 "row_count": comparison.row_count,
+                "finite_pairs": comparison.finite_pairs,
+                "nonfinite_masks": comparison.nonfinite_masks,
                 "maximum_absolute_difference": comparison.maximum_absolute_difference,
                 "absolute_tolerance": configured_tolerances[comparison.observed_column],
             }
@@ -536,12 +554,31 @@ def assert_and_record_workflow_qualification(
 ) -> Path:
     """Apply external contracts and persist evidence from a completed run."""
     comparisons: tuple[tests.parity.harness.StatisticComparison, ...] = ()
+    firth_candidates: dict[str, object] | None = None
     try:
         comparisons = assert_external_result_contract(workflow, parity_results)
         observed_correction_summary = assert_correction_contract(
             parity_results.observed_results,
             parity_results.reference_correction_summary,
         )
+        if workflow.identifier == BINARY_APPROXIMATE_FIRTH_WORKFLOW.identifier:
+            score_path = DATA_DIRECTORY / BINARY_SCORE_ONLY_WORKFLOW.expected_output_relative_path
+            candidates = tests.parity.harness.compare_firth_candidates(
+                parity_results.observed_results,
+                tests.parity.harness.read_regenie_table(score_path),
+            )
+            ambiguous = int(candidates.get_column("ambiguous_candidate").sum())
+            mismatches = int(candidates.get_column("candidate_mismatch").sum())
+            firth_candidates = {
+                "score_output_path": str(score_path),
+                "score_output_sha256": BINARY_SCORE_ONLY_WORKFLOW.expected_output_sha256,
+                "p_threshold": tests.parity.harness.FIRTH_P_VALUE_THRESHOLD,
+                "checked": candidates.height - ambiguous,
+                "ambiguous": ambiguous,
+                "mismatched": mismatches,
+            }
+            assert ambiguous < candidates.height, "No unambiguous score-only Firth candidates to compare"
+            assert not mismatches, f"Firth candidates differ on {mismatches} unambiguous keys"
     except AssertionError as error:
         original_traceback = error.__traceback__
         try:
@@ -567,6 +604,7 @@ def assert_and_record_workflow_qualification(
                 observed_correction_summary,
                 qualification_passed=False,
                 qualification_failure=str(error),
+                firth_candidates=firth_candidates,
             )
         finally:
             raise error.with_traceback(original_traceback) from None
@@ -577,6 +615,7 @@ def assert_and_record_workflow_qualification(
         observed_correction_summary,
         qualification_passed=True,
         qualification_failure=None,
+        firth_candidates=firth_candidates,
     )
 
 

@@ -82,9 +82,38 @@ def read_spec(
     )
 
 
+def verify_step1_receipt(path: Path, document: dict[str, manifest.JsonValue], prefix: str) -> None:
+    """Match the declared analysis to one successful preparation of the same trait."""
+    history = json.loads(path.read_text(), object_pairs_hook=manifest.reject_duplicate_keys)
+    if not isinstance(history, list):
+        raise ValueError("Step 1 history must contain a list of invocations.")
+    matching = [entry for entry in history if isinstance(entry, dict) and entry.get("trait") == prefix]
+    if len(matching) != 1 or matching[0].get("return_code") != 0:
+        raise ValueError(f"Missing unique successful Step 1 invocation for {prefix}.")
+    frozen = manifest.mapping(matching[0].get("inputs"), "Step 1 inputs")
+    required = {
+        f"{prefix}_column",
+        f"{prefix}_loco_sha256",
+        f"{prefix}_phenotypes_sha256",
+        f"{prefix}_predictions_sha256",
+        "source_sha256",
+        "step1_executable_sha256",
+        "bgen_sha256",
+        "sample_sha256",
+        "covariates_sha256",
+        "covariate_columns",
+        "sample_count",
+        "chromosomes",
+    }
+    if not required.issubset(frozen) or any(document.get(key) != value for key, value in frozen.items()):
+        raise ValueError(f"Step 1 receipt does not match the {prefix} analysis.")
+
+
 def validate_inputs(
     spec: g_regenie.RegenieInputSpec,
     *,
+    document: dict[str, manifest.JsonValue],
+    directory: Path,
     binary: bool,
     expected: int,
     chromosomes: set[str],
@@ -97,8 +126,12 @@ def validate_inputs(
     if header.variant_count != expected:
         raise ValueError(f"Manifest declares {expected} variants; BGEN declares {header.variant_count}.")
     samples = preflight.read_sample_identifiers(spec.sample_path, header.sample_count)
-    traits = preflight.read_selected_table(spec.phenotype_path, spec.phenotype_columns, binary=binary)
-    covariates = preflight.read_selected_table(spec.covariate_path, spec.covariate_columns, binary=False)
+    traits = preflight.read_selected_table(
+        spec.phenotype_path, spec.phenotype_columns, binary=binary, compare_with_regenie=True
+    )
+    covariates = preflight.read_selected_table(
+        spec.covariate_path, spec.covariate_columns, binary=False, compare_with_regenie=True
+    )
     selected = {
         sample
         for sample in samples
@@ -115,24 +148,41 @@ def validate_inputs(
     prediction = Path(rows[0][1])
     if not prediction.is_absolute():
         raise ValueError("Use absolute LOCO paths in the prediction list for both executables.")
-    if not chromosomes.issubset(preflight.validate_loco(prediction, selected)):
+    if not chromosomes.issubset(preflight.validate_loco(prediction, selected, compare_with_regenie=True)):
         raise ValueError("LOCO file lacks predictions for a declared test chromosome.")
-    for source in (
-        spec.bgen_path,
-        spec.sample_path,
-        spec.phenotype_path,
-        spec.covariate_path,
-        spec.prediction_list_path,
-        prediction,
-    ):
+    prefix = "bt" if binary else "qt"
+    sources = {
+        f"{prefix}_loco": prediction,
+        f"{prefix}_predictions": spec.prediction_list_path,
+        f"{prefix}_phenotypes": spec.phenotype_path,
+        "covariates": spec.covariate_path,
+        "sample": spec.sample_path,
+        "bgen": spec.bgen_path,
+    }
+    # Older prepared fixtures pin only LOCO. Newly generated fixtures also
+    # pin every input plus the complete history of Step 1 invocations.
+    has_receipt = "step1_receipt_sha256" in document
+    if has_receipt:
+        sources["step1_receipt"] = directory / "step1-commands.json"
+    for label, source in sources.items():
         if str(source) not in digests:
             digests[str(source)] = storage.file_digest(source).sha256
+        key = f"{label}_sha256"
+        prepared_loco = label == f"{prefix}_loco" and "step1_executable_sha256" in document
+        if has_receipt or prepared_loco or key in document:
+            if manifest.text(document.get(key), key) != digests[str(source)]:
+                raise ValueError(f"{key} mismatch against the preparation manifest.")
+    if has_receipt:
+        verify_step1_receipt(sources["step1_receipt"], document, prefix)
     counts = {"source_samples": header.sample_count, "analysis_samples": len(selected)}
     if binary:
         cases = sum(traits[sample][0] == 2.0 for sample in selected)
         if cases in {0, len(selected)}:
             raise ValueError("The complete-case binary sample must contain cases and controls.")
         counts.update(cases=cases, controls=len(selected) - cases)
+    for key, value in (("sample_count", "analysis_samples"), ("case_count", "cases"), ("control_count", "controls")):
+        if value in counts and key in document and manifest.positive_integer(document[key], key) != counts[value]:
+            raise ValueError(f"{key} mismatch against the preparation manifest.")
     return counts
 
 
@@ -291,7 +341,7 @@ def inspect_output(cell: Cell, trait: str, expected: int) -> None:
         raise ValueError(f"Expected {expected} variant rows, read {cell.variant_rows}.")
 
 
-def compare(cell: Cell, reference: Cell, phenotype: str) -> None:
+def compare(cell: Cell, reference: Cell, phenotype: str, *, upstream_score_table: Path | None = None) -> None:
     """Keep failed comparisons, including name-level evidence for mismatched row counts."""
     if cell.return_code != 0 or reference.return_code != 0:
         cell.comparison["reason"] = "Both processes must finish before numerical comparison."
@@ -304,6 +354,7 @@ def compare(cell: Cell, reference: Cell, phenotype: str) -> None:
             upstream_table=Path(f"{reference.output_root}_{phenotype}.regenie"),
             upstream_log=reference.output_root.with_suffix(".log"),
             native_output_root=cell.output_root,
+            upstream_score_table=upstream_score_table,
         )
         if cell.status != Status.PASSED or reference.status != Status.PASSED:
             cell.comparison["status"] = Status.FAILED
@@ -338,6 +389,13 @@ def render_report(dataset: str, cells: list[Cell]) -> str:
     for cell in cells:
         if cell.mode != regenie_step2.AssociationMode.BINARY_FIRTH or "corrections" not in cell.comparison:
             continue
+        if "firth_candidates" in cell.comparison:
+            candidates = typing.cast("dict[str, object]", cell.comparison["firth_candidates"])
+            lines.append(
+                f"- {cell.implementation} candidate membership {candidates['status']}. "
+                f"Checked {candidates.get('checked', '-')}, ambiguous {candidates.get('ambiguous', '-')}, "
+                f"mismatched {candidates.get('mismatched', '-')}."
+            )
         totals = typing.cast("dict[str, dict[str, int] | None]", cell.comparison["corrections"])
         for source, counts in totals.items():
             if counts is not None:
@@ -403,24 +461,50 @@ def main() -> int:
     hashes: dict[str, str] = {str(inputs): storage.file_digest(inputs).sha256}
     cohorts: dict[str, dict[str, int]] = {}
     cells: list[Cell] = []
-    success = True
-    for mode in args.modes:
-        spec = read_spec(document, inputs.parent, mode, directory)
-        trait = spec.phenotype_columns[0]
-        input_error = ""
-        cohort_key = "qt" if mode == regenie_step2.AssociationMode.QUANTITATIVE else "bt"
-        if cohort_key not in cohorts:
-            try:
+    modes: list[regenie_step2.AssociationMode] = list(args.modes)
+    score_mode = regenie_step2.AssociationMode.BINARY_SCORE
+    firth_mode = regenie_step2.AssociationMode.BINARY_FIRTH
+    if score_mode in modes and firth_mode in modes and modes.index(firth_mode) < modes.index(score_mode):
+        modes.remove(score_mode)
+        modes.insert(modes.index(firth_mode), score_mode)
+    # A broken second trait must stop the entire matrix before the first timed run.
+    specifications: dict[regenie_step2.AssociationMode, g_regenie.RegenieInputSpec] = {}
+    input_error = ""
+    for mode in modes:
+        try:
+            spec = read_spec(document, inputs.parent, mode, directory)
+            specifications[mode] = spec
+            cohort_key = "qt" if mode == regenie_step2.AssociationMode.QUANTITATIVE else "bt"
+            if cohort_key not in cohorts:
                 cohorts[cohort_key] = validate_inputs(
                     spec,
+                    document=document,
+                    directory=inputs.parent,
                     binary=mode != regenie_step2.AssociationMode.QUANTITATIVE,
                     expected=expected,
                     chromosomes={str(value) for value in chromosomes},
                     digests=hashes,
                 )
-            except (OSError, ValueError) as error:
-                input_error = str(error)
-                success = False
+        except (OSError, ValueError) as error:
+            input_error = str(error)
+            break
+    success = not input_error
+    score_table: Path | None = None
+    for mode in modes:
+        if input_error:
+            for implementation in Implementation:
+                cells.append(
+                    Cell(
+                        mode,
+                        implementation,
+                        [],
+                        directory / mode / implementation / "association",
+                        reason=f"Input validation failed: {input_error}",
+                    )
+                )
+            continue
+        spec = specifications[mode]
+        trait = spec.phenotype_columns[0]
         reference = None
         for implementation in Implementation:
             cell = build_cell(
@@ -433,9 +517,7 @@ def main() -> int:
                 threads=args.threads,
             )
             cells.append(cell)
-            if input_error:
-                cell.reason = f"Input validation failed: {input_error}"
-            elif args.plan_only:
+            if args.plan_only:
                 cell.reason = "Plan only."
             elif args.skip_gpu and implementation == Implementation.GPU:
                 cell.reason = "GPU deliberately skipped."
@@ -449,8 +531,10 @@ def main() -> int:
                 success &= cell.status == Status.PASSED
             if implementation == Implementation.UPSTREAM:
                 reference = cell
+                if mode == score_mode and cell.status == Status.PASSED:
+                    score_table = Path(f"{cell.output_root}_{trait}.regenie")
             elif reference is not None:
-                compare(cell, reference, trait)
+                compare(cell, reference, trait, upstream_score_table=score_table if mode == firth_mode else None)
                 success &= cell.comparison["status"] != Status.FAILED
     result = {
         "schema_version": 1,
@@ -458,6 +542,7 @@ def main() -> int:
         "created_at_utc": datetime.datetime.now(datetime.UTC).isoformat(),
         "environment": provenance,
         "input_sha256": hashes,
+        "verified_loco": {key: f"{key}_loco_sha256" in document for key in cohorts},
         "sample_counts": cohorts,
         "expected_variant_count": expected,
         "firth_p_threshold": FIRTH_THRESHOLD,
@@ -469,8 +554,10 @@ def main() -> int:
         "cells": [dataclasses.asdict(cell) for cell in cells],
     }
     (directory / "report.json").write_text(json.dumps(result, indent=2, default=str, allow_nan=False) + "\n")
-    (directory / "commands.sh").write_text(
-        "#!/bin/sh\nset -eu\n" + "\n".join(shlex.join(c.command) for c in cells) + "\n"
+    commands = [shlex.join(cell.command) for cell in cells if cell.return_code is not None]
+    (directory / "commands.sh").write_text("#!/bin/sh\nset -eu\n" + "\n".join(commands) + "\n")
+    (directory / "planned-commands.sh").write_text(
+        "#!/bin/sh\nset -eu\n" + "\n".join(shlex.join(cell.command) for cell in cells if cell.command) + "\n"
     )
     markdown = render_report(dataset, cells)
     (directory / "report.md").write_text(markdown)

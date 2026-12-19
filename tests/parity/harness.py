@@ -16,6 +16,9 @@ import polars as pl
 
 import tests.numerical
 
+if typing.TYPE_CHECKING:
+    import numpy.typing as npt
+
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_METADATA_PATH = Path(__file__).with_name("golden_metadata.json")
 VARIANT_KEY_COLUMNS = ("CHROM", "GENPOS", "ID", "ALLELE0", "ALLELE1")
@@ -28,6 +31,9 @@ REQUIRED_WORKFLOW_IDENTIFIERS = frozenset(
     }
 )
 SIGNIFICANCE_P_VALUE_THRESHOLDS = (0.05, 5.0e-8)
+FIRTH_P_VALUE_THRESHOLD = 0.05
+# Six significant digits in v4.1's text output near -log10(0.05).
+SCORE_LOG10P_ROUNDING_RADIUS = 0.5e-5
 REGENIE_CORRECTION_COUNT_PATTERN = re.compile(
     r"^\s*Number of tests with Firth correction\s*:\s*(\d+)\s*$",
     flags=re.MULTILINE,
@@ -62,12 +68,14 @@ class StatisticTolerance:
 
 @dataclass(frozen=True)
 class StatisticComparison:
-    """Summary of one successful statistic comparison."""
+    """Summary of an aligned comparison, including incomplete evidence."""
 
     observed_column: str
     baseline_column: str
     row_count: int
-    maximum_absolute_difference: float
+    finite_pairs: int
+    maximum_absolute_difference: float | None
+    nonfinite_masks: dict[str, dict[str, int]]
 
 
 @dataclass(frozen=True)
@@ -287,6 +295,8 @@ def assert_unique_variant_keys(data_frame: pl.DataFrame, *, label: str) -> None:
     if missing_columns:
         missing_text = ", ".join(sorted(missing_columns))
         raise AssertionError(f"{label} results are missing variant key columns: {missing_text}")
+    if any(data_frame.get_column(column).null_count() for column in VARIANT_KEY_COLUMNS):
+        raise AssertionError(f"{label} results contain null variant keys")
     duplicate_keys = data_frame.group_by(*VARIANT_KEY_COLUMNS).len().filter(pl.col("len") != 1)
     if duplicate_keys.height != 0:
         raise AssertionError(f"{label} results contain {duplicate_keys.height} duplicate composite variant keys")
@@ -346,6 +356,81 @@ def align_result_columns(
     return aligned_results.sort(*VARIANT_KEY_COLUMNS)
 
 
+def upstream_failure_mask(reference: pl.DataFrame) -> pl.Series:
+    """Read the v4.1 single-phenotype failure marker independently of missing statistics."""
+    if "EXTRA" not in reference.columns:
+        return pl.Series("upstream_failed", np.zeros(reference.height, dtype=np.bool_))
+    return (
+        reference.get_column("EXTRA")
+        .cast(pl.String)
+        .str.contains(r"(^|;)TEST_FAIL(;|$)")
+        .fill_null(value=False)
+        .alias("upstream_failed")
+    )
+
+
+def compare_firth_candidates(results: pl.DataFrame, scores: pl.DataFrame) -> pl.DataFrame:
+    """Align additive score-only evidence and flag unambiguous Firth method discrepancies."""
+    keys = list(VARIANT_KEY_COLUMNS)
+    scores = cast_variant_key_columns(scores)
+    assert_unique_variant_keys(scores, label="REGENIE score-only")
+    if scores.height != results.height or not scores.height:
+        raise AssertionError("Score-only and Firth row counts differ or are empty")
+    if scores.get_column("TEST").null_count() or (scores.get_column("TEST") != "ADD").any():
+        raise AssertionError("Score-only evidence must contain only ADD tests")
+    if upstream_failure_mask(scores).any():
+        raise AssertionError("Score-only evidence contains failed tests")
+    aligned = cast_variant_key_columns(results).join(
+        scores.select(*keys, pl.col("LOG10P").alias("score_log10p"), pl.col("N").alias("score_count")),
+        on=keys,
+        how="inner",
+        validate="1:1",
+        maintain_order="left",
+    )
+    if aligned.height != results.height:
+        raise AssertionError("Score-only and Firth variant keys differ")
+    if (aligned.get_column("N") != aligned.get_column("score_count")).fill_null(value=True).any():
+        raise AssertionError("Score-only and Firth sample counts differ")
+    score = aligned.get_column("score_log10p")
+    if (~score.is_finite() | (score < 0)).fill_null(value=True).any():
+        raise AssertionError("Score-only LOG10P must be finite and nonnegative")
+    threshold = -math.log10(FIRTH_P_VALUE_THRESHOLD)
+    ambiguous = (score - threshold).abs() <= SCORE_LOG10P_ROUNDING_RADIUS
+    selected = aligned.get_column("CORRECTION_METHOD") == "firth_approximate"
+    mismatch = ~ambiguous & (selected != (score > threshold))
+    return aligned.with_columns(
+        ambiguous.alias("ambiguous_candidate"),
+        mismatch.fill_null(value=True).alias("candidate_mismatch"),
+    )
+
+
+def invalid_statistic(column: str, values: npt.NDArray[np.float64]) -> npt.NDArray[np.bool_]:
+    """Flag values outside the mathematical domain of a successful test."""
+    invalid = ~np.isfinite(values)
+    if column == "A1FREQ":
+        invalid |= (values < 0) | (values > 1)
+    elif column == "SE":
+        invalid |= values <= 0
+    elif column in {"CHISQ", "LOG10P"}:
+        invalid |= values < 0
+    return invalid
+
+
+def nonfinite_counts(
+    observed: npt.NDArray[np.float64],
+    reference: npt.NDArray[np.float64],
+) -> dict[str, dict[str, int]]:
+    """Count each nonfinite mask and its disagreements before filtering paired values."""
+    return {
+        name: {
+            "upstream": int(predicate(reference).sum()),
+            "native": int(predicate(observed).sum()),
+            "mismatched": int(np.count_nonzero(predicate(reference) != predicate(observed))),
+        }
+        for name, predicate in (("nan", np.isnan), ("posinf", np.isposinf), ("neginf", np.isneginf))
+    }
+
+
 def assert_statistic_columns_match(
     observed_results: pl.DataFrame,
     baseline_results: pl.DataFrame,
@@ -368,15 +453,15 @@ def assert_statistic_columns_match(
         baseline_values,
         tolerance.absolute_tolerance,
     )
-    finite_mask = np.isfinite(observed_values)
-    finite_differences = np.abs(observed_values[finite_mask] - baseline_values[finite_mask])
-    maximum_absolute_difference = float(np.max(finite_differences)) if finite_differences.size else 0.0
-    return StatisticComparison(
-        observed_column=tolerance.observed_column,
-        baseline_column=tolerance.baseline_column,
-        row_count=aligned_results.height,
-        maximum_absolute_difference=maximum_absolute_difference,
-    )
+    # The three pinned workflows all require zero failures.
+    column = tolerance.baseline_column
+    if not observed_values.size:
+        raise AssertionError(f"No finite pairs for {column}")
+    if invalid_statistic(column, observed_values).any() or invalid_statistic(column, baseline_values).any():
+        raise AssertionError(f"Invalid {column} on a successful test")
+    if column == "BETA":
+        np.testing.assert_array_equal(np.sign(observed_values), np.sign(baseline_values), err_msg="Effect signs differ")
+    return summarize_statistic(observed_values, baseline_values, tolerance)
 
 
 def measure_statistic_columns(
@@ -396,14 +481,24 @@ def measure_statistic_columns(
     )
     observed_values = np.asarray(aligned_results.get_column("actual_value").to_numpy(), dtype=np.float64)
     baseline_values = np.asarray(aligned_results.get_column("reference_value").to_numpy(), dtype=np.float64)
+    return summarize_statistic(observed_values, baseline_values, tolerance)
+
+
+def summarize_statistic(
+    observed_values: npt.NDArray[np.float64],
+    baseline_values: npt.NDArray[np.float64],
+    tolerance: StatisticTolerance,
+) -> StatisticComparison:
+    """Measure error on finite pairs only, preserving a missing maximum when none exist."""
     jointly_finite_mask = np.isfinite(observed_values) & np.isfinite(baseline_values)
     finite_differences = np.abs(observed_values[jointly_finite_mask] - baseline_values[jointly_finite_mask])
-    maximum_absolute_difference = float(np.max(finite_differences)) if finite_differences.size else 0.0
     return StatisticComparison(
         observed_column=tolerance.observed_column,
         baseline_column=tolerance.baseline_column,
-        row_count=aligned_results.height,
-        maximum_absolute_difference=maximum_absolute_difference,
+        row_count=int(observed_values.size),
+        finite_pairs=int(finite_differences.size),
+        maximum_absolute_difference=float(np.max(finite_differences)) if finite_differences.size else None,
+        nonfinite_masks=nonfinite_counts(observed_values, baseline_values),
     )
 
 

@@ -101,13 +101,21 @@ def prepare(directory: Path, regenie: str) -> Path:
         "minimum_observed_mac": minimum_mac,
         "source_sha256": SOURCE_DIGESTS,
         "step1_executable_sha256": storage.file_digest(Path(executable)).sha256,
+        "bgen_sha256": storage.file_digest(bgen).sha256,
+        "sample_sha256": storage.file_digest(sample).sha256,
+        "covariates_sha256": storage.file_digest(covariates).sha256,
     }
-    covariate_values = preflight.read_selected_table(covariates, tuple(COVARIATES), binary=False)
+    covariate_values = preflight.read_selected_table(
+        covariates, tuple(COVARIATES), binary=False, compare_with_regenie=True
+    )
     history: list[dict[str, object]] = []
+    receipt = directory / "step1-commands.json"
     for trait, name in (("qt", "phenotype.txt"), ("bt", "phenotype_bin.txt")):
         phenotype = directory / f"{trait}.tsv"
         write_selected_table(SOURCE / name, phenotype, ["Y1"], binary=trait == "bt")
-        observations = preflight.read_selected_table(phenotype, ("Y1",), binary=trait == "bt")
+        observations = preflight.read_selected_table(
+            phenotype, ("Y1",), binary=trait == "bt", compare_with_regenie=True
+        )
         if any(
             set(table) != selected_samples or any(None in row for row in table.values())
             for table in (covariate_values, observations)
@@ -147,7 +155,6 @@ def prepare(directory: Path, regenie: str) -> Path:
         log_path = directory / f"{trait}-step1.stdout.log"
         entry: dict[str, object] = {"command": command, "log": log_path.name}
         history.append(entry)
-        receipt = directory / "step1-commands.json"
         receipt.write_text(json.dumps(history, indent=2) + "\n")
         start = time.monotonic()
         with log_path.open("x") as log:
@@ -161,16 +168,36 @@ def prepare(directory: Path, regenie: str) -> Path:
         if len(fields) != 2 or fields[0] != "Y1" or not Path(fields[1]).is_absolute():
             raise ValueError(f"Upstream Step 1 did not produce one absolute Y1 prediction entry for {trait}.")
         loco = Path(fields[1])
-        if not set(CHROMOSOMES).issubset(preflight.validate_loco(loco, selected_samples)):
+        if not set(CHROMOSOMES).issubset(preflight.validate_loco(loco, selected_samples, compare_with_regenie=True)):
             raise ValueError(f"Missing chromosome in {trait} Step 1 predictions.")
         data.update(
             {
                 f"{trait}_phenotypes": phenotype.name,
                 f"{trait}_column": "Y1",
                 f"{trait}_predictions": prediction_list.name,
+                f"{trait}_phenotypes_sha256": storage.file_digest(phenotype).sha256,
+                f"{trait}_predictions_sha256": storage.file_digest(prediction_list).sha256,
                 f"{trait}_loco_sha256": storage.file_digest(loco).sha256,
             }
         )
+        entry["trait"] = trait
+        entry["inputs"] = {
+            key: value
+            for key, value in data.items()
+            if key.startswith(f"{trait}_")
+            or key in {
+                "source_sha256",
+                "step1_executable_sha256",
+                "bgen_sha256",
+                "sample_sha256",
+                "covariates_sha256",
+                "covariate_columns",
+                "sample_count",
+                "chromosomes",
+            }
+        }
+        receipt.write_text(json.dumps(history, indent=2) + "\n")
+    data["step1_receipt_sha256"] = storage.file_digest(receipt).sha256
     target = directory / "inputs.json"
     target.write_text(json.dumps(data, indent=2) + "\n")
     return target

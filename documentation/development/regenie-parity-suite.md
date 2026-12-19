@@ -127,12 +127,16 @@ For finite values the assertion is strictly:
 abs(g_value - regenie_value) < absolute_tolerance
 ```
 
-`NaN`, positive-infinity, and negative-infinity masks must match exactly. `N`
-must match exactly. The `p < 0.05` and `p < 5e-8` classifications derived from
-`LOG10P` must also match exactly.
+The pinned workflows require zero test failures. A successful row must have
+finite statistics, positive `SE`, nonnegative `CHISQ` and `LOG10P`, and
+`A1FREQ` in [0, 1]. Matching invalid values fail even if the NaN or signed
+infinity masks agree. The sample count `N` must be positive and match exactly.
+The sign of `BETA`, including zero, and the `p < 0.05` and `p < 5e-8`
+classifications derived from `LOG10P` must agree exactly.
 
 | Statistic | Quantitative | Binary score-only | Binary approximate-Firth |
 | --- | ---: | ---: | ---: |
+| `A1FREQ` | `1.0e-6` | `1.0e-6` | `1.0e-6` |
 | `BETA` | `1.0e-3` | `1.0e-3` | `2.0e-3` |
 | `SE` | `1.0e-3` | `1.0e-3` | `1.0e-3` |
 | `CHISQ` | `1.5e-2` | `2.0e-2` | `3.0e-3` |
@@ -141,11 +145,22 @@ must match exactly. The `p < 0.05` and `p < 5e-8` classifications derived from
 These tolerances are exclusive bounds. A difference equal to the tolerance
 fails.
 
-Upstream REGENIE's binary result table labels every row as `TEST=ADD` and does
-not identify successful approximate-Firth rows individually. Consequently, the
-external contract can assert the exact aggregate correction/failure counts from
-the pinned log, but not a per-row upstream correction mask. `g` method/status
-labels are still checked for valid combinations and consistent failure masks.
+The [REGENIE v4.1 single-phenotype writer](https://github.com/rgcgithub/regenie/blob/v4.1/src/Step2_Models.cpp#L2487-L2526)
+marks failed tests with `TEST_FAIL` in `EXTRA`. Failure locations must match
+native status by full key. The upstream `TEST=ADD` label gives no method for
+successful corrections. The suite therefore compares native Firth selections
+against candidates inferred from the hash-pinned binary score-only table
+with identical input and prediction hashes. It compares `LOG10P` to
+`-log10(0.05)` before correction. Six significant digits in the upstream
+text give a half-unit rounding radius of `0.000005` at this threshold.
+The report counts scores within that radius as ambiguous and excludes them
+from the inferred candidate check only. A supplied score table with no
+unambiguous decisions fails validation. The exact aggregate correction
+and failure counts from the pinned log still apply to every row.
+
+The historical qualifications above predate the stronger validity, frequency,
+effect-sign and candidate checks. They require a fresh run to establish
+agreement under this contract.
 
 ## Qualification Reports
 
@@ -161,20 +176,40 @@ hashes, native-library and lockfile hashes, JAX/jaxlib versions, configured
 device and TOML hash, input and reference hashes, individual and aggregate
 Parquet hashes, output schema and column order, run-manifest/metadata hashes,
 row/correction counts, and every observed maximum absolute difference with its
-exclusive tolerance. Failed qualifications retain the assertion message in the
-report before pytest re-raises the failure.
+exclusive tolerance. Schema version 2 includes counts of jointly finite pairs,
+NaN and signed infinity masks for each statistic. With no finite pairs, the
+maximum is `null` and qualification fails. Failed qualifications retain the
+assertion message in the report before pytest re-raises the failure.
 
 ## Agreement in the paper benchmark
 
 The three paper modes use the exclusive tolerances in the table above. The
-benchmark applies an additional exclusive absolute tolerance of `1e-6` to
-`A1FREQ` to allow for upstream text precision and native float32 output.
+`A1FREQ` bound allows for upstream text precision and native float32 output.
 `N`, the sign of finite effects, allele order and both significance decisions
 must agree exactly. The maximum, median and 99th percentile use the jointly
 finite pairs. The JSON report also records upstream, native and differing
 mask counts for NaN and each sign of infinity. An upstream `NA` in a statistic
-participates in the NaN mask. A missing Firth log summary fails a Firth run,
-including when the native correction count is zero.
+participates in the NaN mask. Matching masks cannot validate a successful test
+with invalid values. [Native Firth failures](../../src/g/compute/regenie2_binary/correction.py)
+mask all four statistics. Upstream v4.1 always masks `CHISQ` and `LOG10P`
+on failure and can retain `BETA` and `SE`. In this case the keyed failure
+decisions agree and raw numerical agreement fails. The discrepancy TSV keeps
+`EXTRA`, the normalized upstream failure flag, native method and status,
+and both sets of statistics. Every statistic needs at least one finite pair.
+
+The matrix reports process execution independently of the comparison.
+`gates` separates variant identity and sample counts, validity, numerical
+agreement and decisions. A structural mismatch can leave later checks
+`not_evaluated`. `coverage` counts reported tests, successes, failures and
+rows excluded by the comparator on each side. It applies no row exclusions.
+Upstream filters applied before writing a table require separate input and
+log evidence.
+
+A missing Firth log summary fails a Firth run, including when the native
+correction count is zero. When both binary modes run, the Firth candidate
+check uses the upstream score-only output from the same matrix invocation.
+A standalone Firth comparison reports `firth_candidates.status=not_checked`
+without score-only evidence. Such a run cannot establish candidate agreement.
 
 Duplicate or one-sided composite keys are written to `parity-key-differences.tsv`
 inside the native output directory, with the row multiplicity on each side.
@@ -229,9 +264,19 @@ retains the commands, versions, hashes, hardware, sample counts and numerical
 checks. Each timer covers a fresh process through output writes. Each native
 cell uses its own empty JAX cache. The OS file cache is uncontrolled. A single
 fixed-order run on this small dataset measures startup and does not establish
-steady-state performance. `commands.sh` records the invocations for inspection.
+steady-state performance. `commands.sh` records processes that returned an exit code.
+`planned-commands.sh` includes all requested cells, including skipped devices.
 Reproduce the experiment with the matrix entry point and a fresh output directory.
 `--plan-only` validates the inputs and records commands without running Step 2.
+
+Keep the preparation manifest frozen. The matrix checks all requested traits
+before timing any cell. It verifies the trait-specific LOCO digest even when
+both selected columns are named `Y1`. New public preparations also bind the
+Step 1 command history, prediction lists, input tables, BGEN and sample order
+by file digest. A manual fixture without an expected LOCO hash is marked
+unverified in `report.json`. A digest authenticates the bytes relative to the
+manifest. The original pairing of samples and genotypes still needs an
+independent provenance check.
 
 ### Quantitative discrepancy found by the public example
 
