@@ -209,7 +209,7 @@ SE_score = 1 / sqrt(Information)
 LOG10P = -log10(Pr[χ² with 1 degree of freedom ≥ observed χ²_score])
 ```
 
-For score-test rows, `BETA` is a score-test effect estimate at the null model. It is not a full per-variant logistic maximum-likelihood estimate unless approximate Firth correction replaces that row.
+For score-test rows, `BETA` is a score-test effect estimate at the null model. Successful approximate Firth rows report a penalized estimate with the covariate effects held in the offset.
 
 Numerical policy:
 
@@ -249,6 +249,13 @@ The determinant term is the Jeffreys-prior penalty used by Firth’s bias-reduct
 4. fall back through configured Newton, warm-start, line-search, and step-halving attempts;
 5. report the penalized likelihood-ratio statistic for successful corrected rows.
 
+For the carrier-only calculation, observed minor allele count must be below 50.
+After mean imputation and orientation to the minor allele, at most half the
+selected dosages may be nonzero. This check precedes covariate projection.
+The carrier mask then uses a separate dosage threshold (default `1e-4`).
+An empty carrier set uses the full likelihood. The compact storage limit
+does not change the group included in the likelihood.
+
 The covariate-only Firth solver accepts a valid initial fit whose modified
 score already satisfies the convergence tolerance. This includes balanced,
 intercept-only cohorts with zero LOCO offsets; an already converged fit does
@@ -264,12 +271,13 @@ validation.
 For corrected rows:
 
 ```text
-χ²_LRT = max(2 × (full Firth objective - null Firth objective), 0)
+χ²_LRT = 2 × (full Firth objective - null Firth objective)
 
 LOG10P = -log10(Pr[χ² with 1 degree of freedom ≥ observed χ²_LRT])
 ```
 
-Successful corrected rows have:
+A negative likelihood ratio fails the fit attempt. If no attempt succeeds,
+the row is reported as failed. Successful corrected rows have:
 
 ```text
 CORRECTION_METHOD = firth_approximate

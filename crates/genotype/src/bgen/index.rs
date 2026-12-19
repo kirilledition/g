@@ -11,6 +11,10 @@ use super::metadata::VariantRecord;
 
 const LAYOUT_TWO_FIXED_PROBABILITY_BLOCK_LENGTH: usize = 10;
 const MAXIMUM_SUPPORTED_PROBABILITY_BLOCK_BYTES_PER_SAMPLE: usize = 9;
+// Three string lengths, position, allele count, two allele lengths and block length.
+// This lower bound excludes all string contents and probability data.
+const MINIMUM_BIALLELIC_RECORD_BYTES: usize =
+    3 * VARIANT_IDENTIFIER_LENGTH_SIZE_IN_BYTES + 4 + 2 + 2 * ALLELE_LENGTH_SIZE_IN_BYTES + 4;
 
 #[derive(Clone, Debug)]
 pub(super) struct ParsedVariantIndex {
@@ -77,21 +81,22 @@ pub(super) fn validate_sample_identifier_block(
         ));
     }
 
-    let observed_sample_count = u32_to_usize(read_u32_at(mmap, sample_block_offset + 4)?)?;
+    let sample_block = read_exact_bytes(mmap, sample_block_offset, block_length)?;
+    let observed_sample_count = u32_to_usize(read_u32_at(sample_block, 4)?)?;
     if observed_sample_count != expected_sample_count {
         return Err(BgenError::InvalidFormat(format!(
             "Embedded BGEN sample block reports {observed_sample_count} samples, but the header reports {expected_sample_count}.",
         )));
     }
 
-    let mut cursor = sample_block_offset + 8;
+    let mut cursor = 8;
     for _sample_index in 0..expected_sample_count {
-        let identifier_length = usize::from(read_u16_at(mmap, cursor)?);
+        let identifier_length = usize::from(read_u16_at(sample_block, cursor)?);
         cursor += VARIANT_IDENTIFIER_LENGTH_SIZE_IN_BYTES;
-        let _identifier_bytes = read_exact_bytes(mmap, cursor, identifier_length)?;
+        let _identifier_bytes = read_exact_bytes(sample_block, cursor, identifier_length)?;
         cursor += identifier_length;
     }
-    if cursor != sample_block_stop {
+    if cursor != sample_block.len() {
         return Err(BgenError::InvalidFormat(
             "Embedded BGEN sample block length does not match the encoded sample identifiers.".to_string(),
         ));
@@ -110,6 +115,13 @@ pub(super) fn parse_variant_index(
     sample_count: usize,
     compression_type: CompressionType,
 ) -> Result<ParsedVariantIndex, BgenError> {
+    // Reject impossible header counts before allocating any per-variant arrays.
+    let remaining_bytes = mmap.len().saturating_sub(first_variant_offset);
+    if variant_count > remaining_bytes / MINIMUM_BIALLELIC_RECORD_BYTES {
+        return Err(BgenError::InvalidFormat(format!(
+            "BGEN header declares {variant_count} variants, which cannot fit in {remaining_bytes} bytes.",
+        )));
+    }
     let maximum_block_length = maximum_supported_probability_block_length(sample_count)?;
     let minimum_block_length = sample_count + LAYOUT_TWO_FIXED_PROBABILITY_BLOCK_LENGTH;
     let mut cursor = first_variant_offset;
@@ -221,6 +233,11 @@ pub(super) fn parse_variant_index(
         variant_records.push(variant_record);
     }
 
+    if cursor != mmap.len() {
+        return Err(BgenError::InvalidFormat(format!(
+            "BGEN contains trailing bytes after {variant_count} declared variants at offset {cursor}.",
+        )));
+    }
     chromosome_boundary_indices.push(variant_count);
     // All published buffers below have exact lengths. Include dictionary Arc
     // allocations and array control blocks in the cache's storage budget;

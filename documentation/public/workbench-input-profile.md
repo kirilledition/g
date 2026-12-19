@@ -31,8 +31,10 @@ print(json.dumps(dataclasses.asdict(result), indent=2))
 
 Use files inside the approved Workbench environment. A `gs://` URI must first be
 localized; this profiler accepts local filesystem paths. `read_header(path)`
-provides the same header parser for cheap sample/variant counts without scanning
-variant records or reading embedded sample identifiers.
+reports sample and variant counts without scanning variant records. When a
+sample block is present, the header parser checks each identifier length and
+skips the identifier bytes. This adds one length check per sample and requires
+constant extra memory. A zero-variant header must point to the end of the file.
 
 The preparation workflow additionally calls `validate_record_boundaries(path)`
 after export. This traverses every declared variant's metadata and stored block

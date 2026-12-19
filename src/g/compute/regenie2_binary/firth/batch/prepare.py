@@ -95,16 +95,20 @@ def build_flat_sparse_candidate_mask(
     sparse_candidate_mask: jax.Array | None,
     flat_variant_indices: jax.Array,
     flat_active_mask: jax.Array,
+    oriented_genotypes: jax.Array,
+    carrier_sample_mask: jax.Array,
 ) -> jax.Array:
-    """Gather the active sparse-correction mask for candidate lanes."""
+    """Confirm sparse eligibility on imputed minor-allele dosages before projection."""
     if sparse_candidate_mask is None:
-        flat_sparse_candidate_mask = jnp.zeros_like(flat_active_mask)
-    else:
-        flat_sparse_candidate_mask = (
-            jnp.take(jnp.asarray(sparse_candidate_mask, dtype=jnp.bool_), flat_variant_indices, axis=0)
-            & flat_active_mask
-        )
-    return flat_sparse_candidate_mask
+        return jnp.zeros_like(flat_active_mask)
+    # Native summaries include observed MAC < 50 and a permissive zero count.
+    # For example, original dosage 1.8 can pass that screen but flips to 0.2.
+    # REGENIE checks exact nonzeros for sparsity, then applies a separate
+    # carrier threshold. An empty carrier set falls back to the full likelihood.
+    eligible = jnp.take(jnp.asarray(sparse_candidate_mask, dtype=jnp.bool_), flat_variant_indices, axis=0)
+    nonzero_counts = jnp.count_nonzero(oriented_genotypes, axis=1)
+    sparse_enough = nonzero_counts <= oriented_genotypes.shape[1] // 2
+    return flat_active_mask & eligible & sparse_enough & jnp.any(carrier_sample_mask, axis=1)
 
 
 def build_firth_candidate_lane_inputs(
@@ -144,6 +148,8 @@ def prepare_scalar_firth_candidate_batch(
         sparse_candidate_mask=sparse_candidate_mask,
         flat_variant_indices=selected_rows.flat_variant_indices,
         flat_active_mask=selected_rows.flat_active_mask,
+        oriented_genotypes=raw_genotype_matrix_by_variant,
+        carrier_sample_mask=carrier_sample_mask,
     )
     lanes = build_firth_candidate_lane_inputs(
         chromosome_state=chromosome_state,

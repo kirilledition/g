@@ -9,8 +9,9 @@ use super::matrix::{
     selected_sample_count_to_i32, unphased_eight_bit_dosage,
 };
 use super::probability::{
-    PackedProbabilityReader, layout_two_probability_byte_count, parse_layout_two_probability_block, read_exact_bytes,
-    read_probability_block, validate_diploid_sample_flags, validate_stored_probability_pair,
+    PackedProbabilityReader, ParsedLayoutTwoProbabilityBlock, layout_two_probability_byte_count,
+    parse_layout_two_probability_block, read_exact_bytes, read_probability_block, validate_diploid_sample_flags,
+    validate_stored_probability_pair,
 };
 use super::{VariantDecodeFailure, VariantMajorTileDecodeRequest};
 use crate::common::DosageSummary;
@@ -72,9 +73,7 @@ pub(in crate::bgen) fn decode_variant_major_dosage_tile(
         tile_stats.dosage_square_sum[tile_variant_index] = variant_decode_result.dosage_square_sum;
         tile_stats.observation_count[tile_variant_index] = variant_decode_result.observation_count;
         if let Some(sparse_candidate_counts) = tile_stats.sparse_candidate_counts.as_mut() {
-            sparse_candidate_counts.zero_count[tile_variant_index] = variant_decode_result.zero_count;
-            sparse_candidate_counts.homozygous_alternate_count[tile_variant_index] =
-                variant_decode_result.homozygous_alternate_count;
+            sparse_candidate_counts[tile_variant_index] = variant_decode_result.into();
         }
     }
     Ok(())
@@ -87,9 +86,7 @@ pub(in crate::bgen) fn validate_variant_major_tile_stats_lengths(
     if tile_stats.dosage_sum.len() == variant_count
         && tile_stats.dosage_square_sum.len() == variant_count
         && tile_stats.observation_count.len() == variant_count
-        && tile_stats.sparse_candidate_counts.as_ref().is_none_or(|counts| {
-            counts.zero_count.len() == variant_count && counts.homozygous_alternate_count.len() == variant_count
-        })
+        && tile_stats.sparse_candidate_counts.as_ref().is_none_or(|counts| counts.len() == variant_count)
     {
         return Ok(());
     }
@@ -106,7 +103,6 @@ fn decode_variant_dosages_into_variant_major_row(
     collect_sparse_candidate_counts: bool,
     thread_scratch: &mut ThreadScratch,
 ) -> Result<DosageSummary, BgenError> {
-    let selected_sample_count = output_row.len();
     let probability_block = read_probability_block(mmap, compression_type, variant_record, thread_scratch)?;
     let parsed_probability_block = parse_layout_two_probability_block(probability_block, sample_count)?;
     if parsed_probability_block.minimum_ploidy != 2 || parsed_probability_block.maximum_ploidy != 2 {
@@ -115,7 +111,6 @@ fn decode_variant_dosages_into_variant_major_row(
             parsed_probability_block.minimum_ploidy, parsed_probability_block.maximum_ploidy,
         )));
     }
-    let sample_ploidy_and_missingness = parsed_probability_block.sample_ploidy_and_missingness;
     let phased_flag = parsed_probability_block.phased_flag;
     let probability_bit_count = parsed_probability_block.probability_bit_count;
     if phased_flag > 1 {
@@ -131,7 +126,7 @@ fn decode_variant_dosages_into_variant_major_row(
 
     if phased_flag == 0 && probability_bit_count == 8 {
         return decode_unphased_eight_bit_dosages_into_variant_major_row(
-            sample_ploidy_and_missingness,
+            parsed_probability_block.sample_ploidy_and_missingness,
             parsed_probability_block.probability_bytes,
             sample_selection,
             output_row,
@@ -139,9 +134,28 @@ fn decode_variant_dosages_into_variant_major_row(
         );
     }
 
+    decode_generic_dosages_into_variant_major_row(
+        &parsed_probability_block,
+        sample_selection,
+        output_row,
+        collect_sparse_candidate_counts,
+    )
+}
+
+fn decode_generic_dosages_into_variant_major_row(
+    parsed_probability_block: &ParsedLayoutTwoProbabilityBlock<'_>,
+    sample_selection: &SampleSelection,
+    output_row: &mut [MaybeUninit<f32>],
+    collect_sparse_candidate_counts: bool,
+) -> Result<DosageSummary, BgenError> {
+    let sample_ploidy_and_missingness = parsed_probability_block.sample_ploidy_and_missingness;
+    let sample_count = sample_ploidy_and_missingness.len();
+    let phased_flag = parsed_probability_block.phased_flag;
+    let probability_bit_count = parsed_probability_block.probability_bit_count;
     let maximum_probability_value =
         if probability_bit_count == 32 { u32::MAX } else { (1_u32 << probability_bit_count) - 1 };
     let probability_scale_denominator = f64::from(maximum_probability_value);
+    let maximum_raw_dosage = 2 * u64::from(maximum_probability_value);
     let expected_probability_byte_count = layout_two_probability_byte_count(sample_count, probability_bit_count)?;
     if parsed_probability_block.probability_bytes.len() != expected_probability_byte_count {
         return Err(BgenError::InvalidFormat(format!(
@@ -150,8 +164,8 @@ fn decode_variant_dosages_into_variant_major_row(
         )));
     }
     let mut bit_reader = PackedProbabilityReader::new(parsed_probability_block.probability_bytes);
-    selected_sample_count_to_i32(selected_sample_count)?;
-    let mut dosage_sum = 0.0_f64;
+    selected_sample_count_to_i32(output_row.len())?;
+    let mut raw_dosage_sum = 0_u64;
     let mut dosage_square_sum = 0.0_f64;
     let mut observation_count = 0_i32;
     let mut has_missing_values = false;
@@ -169,13 +183,14 @@ fn decode_variant_dosages_into_variant_major_row(
             is_missing,
             file_sample_index,
         )?;
-        let first_probability_scaled = f64::from(first_probability) / probability_scale_denominator;
-        let second_probability_scaled = f64::from(second_probability) / probability_scale_denominator;
-        let dosage_value_f64 = if phased_flag == 0 {
-            2.0_f64 - ((2.0 * first_probability_scaled) + second_probability_scaled)
-        } else {
-            2.0_f64 - (first_probability_scaled + second_probability_scaled)
-        };
+        // P(0) counts twice for unphased genotypes. A phased pair instead
+        // records one reference probability for each allele.
+        let raw_dosage = maximum_raw_dosage
+            - u64::from(2 - phased_flag) * u64::from(first_probability)
+            - u64::from(second_probability);
+        // Each numerator is at most 2 * u32::MAX, exactly representable in f64.
+        #[allow(clippy::cast_precision_loss)]
+        let dosage_value_f64 = raw_dosage as f64 / probability_scale_denominator;
         // A BGEN dosage is bounded to [0, 2]; f32 is the engine's documented
         // genotype storage contract.
         #[allow(clippy::cast_possible_truncation)]
@@ -191,11 +206,15 @@ fn decode_variant_dosages_into_variant_major_row(
             has_missing_values = true;
             continue;
         }
-        dosage_sum += dosage_value_f64;
+        // The checked i32 sample limit keeps even a full 32-bit cohort in u64.
+        raw_dosage_sum += raw_dosage;
         dosage_square_sum += dosage_value_f64 * dosage_value_f64;
         observation_count += 1;
         if let Some((zero_count, homozygous_alternate_count)) = sparse_candidate_counts.as_mut() {
-            preprocess::increment_sparse_candidate_counts(dosage_value, zero_count, homozygous_alternate_count);
+            // A positive minor dosage can disappear when a near-two
+            // alternate dosage is rounded to f32 and subsequently flipped.
+            *zero_count += i32::from(raw_dosage == 0);
+            *homozygous_alternate_count += i32::from(raw_dosage == maximum_raw_dosage);
         }
     }
 
@@ -205,9 +224,21 @@ fn decode_variant_dosages_into_variant_major_row(
         ));
     }
 
+    let low_minor_allele_count =
+        preprocess::has_low_minor_allele_count(raw_dosage_sum, observation_count, maximum_probability_value);
+    // Only the reported moment and imputation require floating-point scaling.
+    #[allow(clippy::cast_precision_loss)]
+    let dosage_sum = raw_dosage_sum as f64 / probability_scale_denominator;
     impute_variant_major_row_if_needed(output_row, dosage_sum, observation_count, has_missing_values);
     let (zero_count, homozygous_alternate_count) = sparse_candidate_counts.unwrap_or_default();
-    Ok(DosageSummary { dosage_sum, dosage_square_sum, observation_count, zero_count, homozygous_alternate_count })
+    Ok(DosageSummary {
+        dosage_sum,
+        dosage_square_sum,
+        observation_count,
+        zero_count,
+        homozygous_alternate_count,
+        low_minor_allele_count,
+    })
 }
 
 fn decode_unphased_eight_bit_dosages_into_variant_major_row(

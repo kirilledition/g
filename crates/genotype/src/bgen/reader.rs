@@ -20,6 +20,9 @@ use super::{index, index_cache, packed8};
 
 mod variant_major;
 
+// Layout 2 defines compression in bits 0-1, layout in 2-5 and sample presence in bit 31.
+const RESERVED_HEADER_FLAGS: u32 = 0x7fff_ffc0;
+
 #[derive(Debug)]
 pub struct BgenReaderCore {
     pub(super) mmap: Mmap,
@@ -86,6 +89,13 @@ impl BgenReaderCore {
                 "BGEN header block length must be at least 20 bytes. Observed {header_block_length}.",
             )));
         }
+        let sample_block_offset = 4 + header_block_length;
+        if !(sample_block_offset..=mmap.len()).contains(&first_variant_offset) {
+            return Err(BgenError::InvalidFormat(format!(
+                "BGEN first variant offset {first_variant_offset} is outside {sample_block_offset}..={}.",
+                mmap.len(),
+            )));
+        }
         let variant_count = u32_to_usize(read_u32_at(&mmap, 8)?)?;
         let sample_count = u32_to_usize(read_u32_at(&mmap, 12)?)?;
 
@@ -97,8 +107,14 @@ impl BgenReaderCore {
             ));
         }
 
-        let header_flags_offset = 4 + header_block_length - 4;
+        let header_flags_offset = sample_block_offset - 4;
         let header_flags = read_u32_at(&mmap, header_flags_offset)?;
+        if header_flags & RESERVED_HEADER_FLAGS != 0 {
+            return Err(BgenError::UnsupportedFormat(format!(
+                "BGEN header sets reserved flag bits: {:#010x}.",
+                header_flags & RESERVED_HEADER_FLAGS,
+            )));
+        }
         let compression_type = CompressionType::try_from(header_flags & 0b11)?;
         let layout_identifier = (header_flags >> 2) & 0b1111;
         if layout_identifier != 2 {
@@ -108,7 +124,6 @@ impl BgenReaderCore {
         }
         let contains_embedded_samples = ((header_flags >> 31) & 1) == 1;
 
-        let sample_block_offset = 4 + header_block_length;
         if contains_embedded_samples {
             index::validate_sample_identifier_block(&mmap, sample_block_offset, first_variant_offset, sample_count)?;
         }
@@ -415,6 +430,85 @@ mod tests {
         let mut bytes = minimal_bgen_header_bytes(1, 3, 2 << 2);
         bytes.extend_from_slice(&payload);
         fs::write(path, bytes).expect("BGEN test fixture should be written");
+    }
+
+    fn read_fixture_variant_count(bytes: &[u8]) -> Result<usize, BgenError> {
+        let path = temporary_bgen_path("structure");
+        fs::write(&path, bytes).expect("BGEN test fixture should be written");
+        let cache = Mutex::new(index_cache::IndexCache::new(TEST_INDEX_STORAGE_BYTES));
+        let result = BgenReaderCore::open_with_index_cache(&path, &cache).map(|reader| reader.variant_count());
+        fs::remove_file(path).expect("BGEN test fixture should be removed");
+        result
+    }
+
+    #[test]
+    fn declared_variants_must_consume_the_file_exactly() {
+        let mut bytes = minimal_bgen_header_bytes(0, 3, 2 << 2);
+        assert_eq!(read_fixture_variant_count(&bytes).expect("empty BGEN should open"), 0);
+
+        let record = variant_payload(&trusted_probability_block(&[0, 0, 255, 0, 0, 255]));
+        bytes.extend_from_slice(&record);
+        bytes.extend_from_slice(&record);
+        for variant_count in [0_u32, 1, 3] {
+            bytes[8..12].copy_from_slice(&variant_count.to_le_bytes());
+            assert!(matches!(read_fixture_variant_count(&bytes), Err(BgenError::InvalidFormat(_))));
+        }
+
+        bytes[8..12].copy_from_slice(&2_u32.to_le_bytes());
+        assert_eq!(read_fixture_variant_count(&bytes).expect("both records should open"), 2);
+        bytes.push(0);
+        assert!(matches!(read_fixture_variant_count(&bytes), Err(BgenError::InvalidFormat(_))));
+    }
+
+    #[test]
+    fn impossible_variant_count_is_rejected_before_index_allocation() {
+        let bytes = minimal_bgen_header_bytes(1, 3, 2 << 2);
+        let error = read_fixture_variant_count(&bytes).expect_err("missing variant should be rejected");
+        assert!(matches!(error, BgenError::InvalidFormat(message) if message.contains("cannot fit")));
+    }
+
+    #[test]
+    fn first_variant_offset_allows_padding_but_must_follow_the_header_and_stay_in_bounds() {
+        let mut bytes = minimal_bgen_header_bytes(0, 3, 2 << 2);
+        for offset in [19_u32, 21] {
+            bytes[..4].copy_from_slice(&offset.to_le_bytes());
+            assert!(matches!(read_fixture_variant_count(&bytes), Err(BgenError::InvalidFormat(_))));
+        }
+
+        bytes[..4].copy_from_slice(&21_u32.to_le_bytes());
+        bytes.push(0);
+        bytes[8..12].copy_from_slice(&1_u32.to_le_bytes());
+        bytes.extend_from_slice(&variant_payload(&trusted_probability_block(&[0, 0, 255, 0, 0, 255])));
+        assert_eq!(read_fixture_variant_count(&bytes).expect("padding should be skipped"), 1);
+    }
+
+    #[test]
+    fn reserved_header_flags_are_unsupported() {
+        for reserved_flag in [1_u32 << 6, 1 << 30] {
+            let bytes = minimal_bgen_header_bytes(0, 3, (2 << 2) | reserved_flag);
+            assert!(matches!(read_fixture_variant_count(&bytes), Err(BgenError::UnsupportedFormat(_))));
+        }
+    }
+
+    #[test]
+    fn embedded_identifiers_must_fit_their_block_before_the_first_variant() {
+        let mut bytes = minimal_bgen_header_bytes(1, 3, (1 << 31) | (2 << 2));
+        let sample_block_start = bytes.len();
+        bytes.extend_from_slice(&0_u32.to_le_bytes());
+        bytes.extend_from_slice(&3_u32.to_le_bytes());
+        for identifier in ["first", "second", "third"] {
+            append_bgen_string(&mut bytes, identifier);
+        }
+        let block_length = u32::try_from(bytes.len() - sample_block_start).expect("block length should fit u32");
+        bytes[sample_block_start..sample_block_start + 4].copy_from_slice(&block_length.to_le_bytes());
+        bytes[..4].copy_from_slice(&(20 + block_length).to_le_bytes());
+        bytes.extend_from_slice(&variant_payload(&trusted_probability_block(&[0, 0, 255, 0, 0, 255])));
+        assert_eq!(read_fixture_variant_count(&bytes).expect("embedded identifiers should open"), 1);
+
+        for invalid_length in [7, block_length - 1, block_length + 1] {
+            bytes[sample_block_start..sample_block_start + 4].copy_from_slice(&invalid_length.to_le_bytes());
+            assert!(matches!(read_fixture_variant_count(&bytes), Err(BgenError::InvalidFormat(_))));
+        }
     }
 
     fn fixture_identifier_offset(bytes: &[u8]) -> usize {

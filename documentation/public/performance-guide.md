@@ -253,12 +253,34 @@ otherwise-supported biallelic diploid Layout-2 inputs that are not
 packed8-compatible use dosage delivery. Multiallelic, non-diploid,
 or otherwise unsupported input fails instead.
 
-Approximate Firth uses an aggregate hard static JAX capacity of the configured
-value, capped by the static compute chunk width, multiplied by the trait count.
-The packaged per-trait scaling value is 1,024. A batch with more aggregate
-candidates is not truncated: it finishes the normal device-to-host result
-synchronization and then fails with an instruction to increase
-`[compute] firth_candidate_capacity`.
+### Sizing the approximate Firth candidate buffer
+
+The hard limit for a compute group is
+`min(firth_candidate_capacity, static chunk width) × trait count`.
+All traits in the group share this buffer. For example, two traits with
+1,536 and 512 candidates fit the default combined limit of 2,048.
+One more candidate in either trait exceeds that limit. The default
+`[compute] firth_batch_size` of 512 controls how many candidates the solver
+processes together. Increasing it leaves the hard limit unchanged.
+Larger solver batches can reduce cache-loading time in fresh processes while
+increasing device execution time. Measure the complete workflow when tuning.
+
+For one trait, the defaults allow 1,024 of 16,384 variants per full chunk
+(6.25%). With uniformly distributed null p-values and a threshold of 0.10,
+the expected count is 1,638.4. Even at 0.05 a local cluster of associations
+can exceed capacity. Estimate the peak count per chunk across the group
+using a matched score-only run. To accommodate every possible candidate,
+set `[trait] bsize` at or below `[compute] firth_candidate_capacity` and
+check the memory required on the target device.
+
+There is no automatic overflow retry. After device-to-host synchronization,
+the engine reports the actual count and capacity and rejects the entire
+overflowing batch. Earlier output parts may exist and the run is incomplete.
+Increase `[compute] firth_candidate_capacity` or reduce `[trait] bsize`
+and start a fresh run with a new output path. Both settings affect the
+execution plan, so the previous run cannot be resumed with those changes.
+
+### Device transfer and cache settings
 
 For compatible zlib-compressed packed8 input, GPU runs transfer aligned raw
 DEFLATE members and decode them on the active device with nvCOMP. Selection,
@@ -274,12 +296,6 @@ Older pre-release configurations may contain
 `firth_newton_raphson_zero_start_iterations`. Remove that key when upgrading;
 the production scalar solver always starts at zero and the separate setting was
 unreachable, so it is no longer accepted.
-The V100-tuned binary path uses 512-lane Firth batches and a
-1,024-candidate-per-trait middle dispatch tier. Larger candidate sets retain
-the full-chunk overflow path.
-Larger batches can reduce some separate-process cache-load overhead while
-increasing device execution time, so compare complete workflows rather than
-choosing from compile or kernel timing alone.
 
 Project profiling recipes isolate CPU JAX caches by host and CPU feature
 fingerprint under `/tmp/g-jax-cpu-profile-cache` by default. This avoids reusing
