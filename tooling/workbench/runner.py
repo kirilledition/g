@@ -114,7 +114,11 @@ def build_engine_spec(
     binary = (
         g_regenie.RegenieBinaryOptions(
             fallback_method=g_regenie.RegenieBinaryFallback(job.analysis.fallback_method.value),
-            p_threshold=job.analysis.p_threshold,
+            p_threshold=(
+                job.analysis.p_threshold
+                if job.analysis.fallback_method == manifest.FallbackMethod.FIRTH_APPROXIMATE
+                else None
+            ),
             firth_se=None,
         )
         if job.analysis.fallback_method is not None

@@ -13,11 +13,13 @@ import struct
 import subprocess
 import sys
 import time
+import tomllib
 import typing
 from pathlib import Path
 
 import pytest
 
+from tooling.common import g_regenie
 from tooling.workbench import manifest, preflight, runner, storage
 
 
@@ -90,7 +92,8 @@ def job_arguments(
 def fake_engine(root: Path, mode: str) -> tuple[str, ...]:
     path = root / "fake_engine.py"
     path.write_text(
-        """import json
+        """import hashlib
+import json
 import os
 import signal
 import pathlib
@@ -116,11 +119,14 @@ for phenotype in configuration["input"]["pheno_columns"]:
     parts.mkdir(parents=True)
     commits = [{"chunk_identifier": 0, "variant_start_index": 0, "variant_stop_index": 2,
                 "row_count": 2, "chunk_file_name": "part.parquet"}]
+    plan = {"phenotype_name": phenotype, "variant_count": 2,
+            "output_writer": {"parquet_part_binding": "execution_plan_hash_v1"}}
+    plan_hash = hashlib.sha256(json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     table = pyarrow.table({"GENPOS": [1, 2]}).replace_schema_metadata(
-        {b"g.output.chunk_commits": json.dumps(commits).encode()})
+        {b"g.output.chunk_commits": json.dumps(commits).encode(), b"g.output.execution_plan_hash": plan_hash.encode()})
     pyarrow.parquet.write_table(table, parts / "part.parquet")
     (run / "run_manifest.json").write_text(json.dumps({"status": "completed",
-        "execution_plan": {"phenotype_name": phenotype, "variant_count": 2}, "committed_chunks": commits}))
+        "execution_plan": plan, "execution_plan_hash": plan_hash, "committed_chunks": commits}))
 """
     )
     return (sys.executable, str(path), mode)
@@ -643,6 +649,24 @@ except KeyboardInterrupt:
         if wrapper_identifier is not None:
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(wrapper_identifier, signal.SIGKILL)
+
+
+@pytest.mark.parametrize("method", list(manifest.FallbackMethod))
+def test_workbench_emits_threshold_only_for_firth(tmp_path: Path, method: manifest.FallbackMethod) -> None:
+    payload = job_payload(tmp_path)
+    analysis = manifest.mapping(payload["analysis"], "analysis")
+    analysis["trait_type"] = "binary"
+    analysis["binary"] = {"fallback_method": method.value, "p_threshold": 0.01}
+    job = manifest.parse_manifest(payload)
+    capacity = preflight.plan_capacity(job, sample_count=8, variant_count=2)
+    spec = runner.build_engine_spec(job, preflight.input_paths(job), tmp_path, tmp_path / "cache", capacity, ("g",))
+    binary = tomllib.loads(g_regenie.render_regenie_toml(spec))["binary"]
+    assert binary["fallback_method"] == method.value
+    assert job.analysis.p_threshold is not None
+    if method == manifest.FallbackMethod.FIRTH_APPROXIMATE:
+        assert binary["p_threshold"] == pytest.approx(job.analysis.p_threshold)
+    else:
+        assert "p_threshold" not in binary
 
 
 @pytest.mark.parametrize("threshold", [0.0, 1.0, 1.01, 0.999999999, 1e-100])

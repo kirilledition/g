@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from tooling.workbench import profile
+from tooling.workbench import preflight, profile
 
 
 @dataclass(frozen=True)
@@ -406,6 +406,57 @@ def test_sample_errors_do_not_disclose_identifiers(tmp_path: Path, content: str)
     with pytest.raises(profile.BgenProfileError) as exception:
         profile.validate_sample_file(path, 2)
     assert "private-a" not in str(exception.value)
+
+
+@pytest.mark.parametrize(
+    "encoded_value",
+    ["0", "3", "-1", "1.00000001", "1.99999999", "1.00000000000000001", "2.00000000000000001e0"],
+)
+def test_binary_labels_must_be_exact_before_rounding(tmp_path: Path, encoded_value: str) -> None:
+    path = tmp_path / "phenotypes.tsv"
+    path.write_text(f"FID\tIID\ttrait\nfamily\tperson\t{encoded_value}\n")
+    with pytest.raises(ValueError, match="1=control and 2=case"):
+        preflight.read_selected_table(path, ("trait",), binary=True)
+    preflight.read_selected_table(path, ("trait",), binary=False)
+
+
+def test_exact_decimal_binary_labels_remain_valid(tmp_path: Path) -> None:
+    path = tmp_path / "phenotypes.tsv"
+    path.write_text("FID\tIID\tfirst\tsecond\tthird\nfamily\tperson\t+01.00\t20e-1\t.1E1\n")
+    result = preflight.read_selected_table(path, ("first", "second", "third"), binary=True)
+    assert result[profile.SampleIdentifier("family", "person")] == pytest.approx((1.0, 2.0, 1.0))
+
+
+@pytest.mark.parametrize("encoded_value", ["", "NaN", "-9", "-999", "-999.0", "-9.99e2"])
+def test_regenie_comparisons_reject_ambiguous_missing_values(tmp_path: Path, encoded_value: str) -> None:
+    path = tmp_path / "table.tsv"
+    path.write_text(f"FID\tIID\ttrait\nfamily\tperson\t{encoded_value}\n")
+    native = preflight.read_selected_table(path, ("trait",), binary=False)
+    observed = native[profile.SampleIdentifier("family", "person")][0]
+    if encoded_value in {"", "NaN", "-9"}:
+        assert observed is None
+    else:
+        assert observed == pytest.approx(-999.0)
+    with pytest.raises(ValueError, match="REGENIE"):
+        preflight.read_selected_table(path, ("trait",), binary=False, compare_with_regenie=True)
+
+
+def test_regenie_sentinel_check_precedes_float32_rounding(tmp_path: Path) -> None:
+    path = tmp_path / "table.tsv"
+    path.write_text("FID\tIID\tfirst\tsecond\tthird\n-9\t-999\tNA\t-9.0\t-999.00001\n")
+    result = preflight.read_selected_table(path, ("first", "second", "third"), binary=False, compare_with_regenie=True)
+    observed = result[profile.SampleIdentifier("-9", "-999")]
+    assert observed[0] is None
+    assert observed[1:] == pytest.approx((-9.0, -999.0))
+
+
+def test_regenie_comparisons_reject_missing_prediction_sentinel(tmp_path: Path) -> None:
+    path = tmp_path / "predictions.loco"
+    path.write_text("FID_IID family_person\n22 -9.99e2\n")
+    selected = {profile.SampleIdentifier("family", "person")}
+    assert preflight.validate_loco(path, selected) == ("22",)
+    with pytest.raises(ValueError, match="REGENIE"):
+        preflight.validate_loco(path, selected, compare_with_regenie=True)
 
 
 def test_import_does_not_load_accelerator_or_native_modules() -> None:

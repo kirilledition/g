@@ -73,10 +73,22 @@ def read_sample_identifiers(path: Path, expected_sample_count: int) -> tuple[pro
     return result
 
 
-def finite_float32(value: str) -> float:
-    """Match native float32 parsing and reject overflow before engine launch."""
+def finite_float32(value: str, *, binary: bool = False, compare_with_regenie: bool = False) -> float:
+    """Validate discrete labels and upstream missing codes before float32 rounding."""
+    if not value.isascii() or "_" in value:
+        raise ValueError("Selected values must use ASCII numeric notation without underscores.")
+    numeric = float(value)
+    # REGENIE v4.1 compares parsed doubles against this exact sentinel.
+    if compare_with_regenie and numeric == -999.0:
+        raise ValueError("REGENIE treats numeric -999 as missing. Check the input encoding before comparing results.")
+    if binary:
+        # The significand check also catches inexact labels that round to 1 or 2 in float64.
+        significand = value.lower().partition("e")[0]
+        if numeric not in (1.0, 2.0) or sum("1" <= digit <= "9" for digit in significand) != 1:
+            raise ValueError("Selected binary phenotypes must use 1=control and 2=case.")
+        return numeric
     try:
-        result = struct.unpack("<f", struct.pack("<f", float(value)))[0]
+        result = struct.unpack("<f", struct.pack("<f", numeric))[0]
     except OverflowError as error:
         raise ValueError("Selected numeric value exceeds the finite float32 range.") from error
     if not math.isfinite(result):
@@ -85,9 +97,9 @@ def finite_float32(value: str) -> float:
 
 
 def read_selected_table(
-    path: Path, columns: tuple[str, ...], *, binary: bool
+    path: Path, columns: tuple[str, ...], *, binary: bool, compare_with_regenie: bool = False
 ) -> dict[profile.SampleIdentifier, tuple[float | None, ...]]:
-    """Read selected numeric values with the engine's missing-value conventions."""
+    """Read native table values and optionally reject incompatible REGENIE missing codes."""
     result: dict[profile.SampleIdentifier, tuple[float | None, ...]] = {}
     with path.open(encoding="utf-8", newline="") as source:
         records = csv.reader(source, delimiter="\t")
@@ -115,12 +127,13 @@ def read_selected_table(
             for index in indexes[2:]:
                 value = fields[index]
                 if value in MISSING_TOKENS:
+                    if compare_with_regenie and value not in {"NA", "nan"}:
+                        raise ValueError(
+                            "Ambiguous missing value for REGENIE comparison. Use NA for verified missing observations."
+                        )
                     values.append(None)
                     continue
-                numeric = finite_float32(value)
-                if not math.isfinite(numeric) or (binary and numeric not in {1.0, 2.0}):
-                    raise ValueError("Selected values must be finite; binary phenotypes must use 1=control and 2=case.")
-                values.append(numeric)
+                values.append(finite_float32(value, binary=binary, compare_with_regenie=compare_with_regenie))
             result[identifier] = tuple(values)
     return result
 
@@ -141,7 +154,9 @@ def ascii_fields(line: str) -> list[str]:
     return re.split(r"[ \t\r\n\v\f]+", line.strip(" \t\r\n\v\f"))
 
 
-def validate_loco(path: Path, selected: set[profile.SampleIdentifier]) -> tuple[str, ...]:
+def validate_loco(
+    path: Path, selected: set[profile.SampleIdentifier], *, compare_with_regenie: bool = False
+) -> tuple[str, ...]:
     """Validate selected LOCO membership and finite values without retaining rows."""
     expected_keys = {identifier.loco_key() for identifier in selected}
     with path.open(encoding="utf-8-sig") as source:
@@ -162,8 +177,8 @@ def validate_loco(path: Path, selected: set[profile.SampleIdentifier]) -> tuple[
             if chromosome in chromosomes:
                 raise ValueError("LOCO prediction file contains duplicate chromosome rows.")
             chromosomes.add(chromosome)
-            if any(not math.isfinite(finite_float32(fields[index])) for index in selected_indexes):
-                raise ValueError("LOCO predictions for selected samples must be finite and nonmissing.")
+            for index in selected_indexes:
+                finite_float32(fields[index], compare_with_regenie=compare_with_regenie)
     if not chromosomes:
         raise ValueError("LOCO prediction file has no chromosome rows.")
     return tuple(sorted(chromosomes))
