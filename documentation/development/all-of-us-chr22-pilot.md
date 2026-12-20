@@ -365,7 +365,8 @@ intersection as a separate control.
 
 For each REGENIE version and trait, create a fresh directory
 `$PANEL/reference-$version/$trait`. Run Step 2 with the matching predictions,
-`--phenoColList "$trait" --write-samples --print-pheno` and
+`--qt --ref-first --phenoColList "$trait" --write-samples --print-pheno`
+and
 `--out "$PANEL/reference-$version/$trait/result"`. Separate prefixes preserve
 each `result.log`. Check the version in every log.
 Set `ATTEMPT` to the completed Workbench attempt. Repeat the following
@@ -393,10 +394,41 @@ The helper checks IDs in order and finite selected LOCO values, then compares
 chromosome lists, counts and fingerprints with the alignment report. The
 runner writes that report before executing the model. Separately verify the
 input hashes in `job.json`, including the LOCO hash per trait, and inspect
-the actual output manifests. Check each variant's N against the available
-genotype calls within its trait's mask. Keep all files, fingerprints and
-intersections private, including the summary. Apply the same disclosure
-review as for LDL-C.
+the actual output manifests.
+
+### Check N for every variant and trait
+
+Use the same physical Step 2 panel, including the same post-conversion BGEN
+and Oxford SAMPLE for a [PLINK 2 source](../public/all-of-us-preparation.md#genotype-preparation).
+Run this additional check inside the approved workspace from the reviewed
+checkout. It requires standard uncompressed single-trait tables with one
+additive row per BGEN record. Choose a common eligible site list before
+both scans. Use `--minMAC 0.5` for the common-variant comparison and avoid
+any further row filters. If either scan skips sites, preserve the failure
+and investigate the eligibility rule.
+
+```bash
+references=()
+for trait in LDLC HDLC TG TC; do
+  references+=(--reference "$trait" "$PANEL/reference-$version/$trait/result_${trait}.regenie")
+done
+bgen_sha256=$(jq -er '.inputs.bgen.sha256' "$ATTEMPT/job.json")
+python -m tooling.benchmark.variant_counts "${selection[@]}" \
+  --bgen-sha256 "$bgen_sha256" --native "$ATTEMPT/engine" \
+  "${references[@]}" "${ids[@]}" --ids-with-header \
+  --out "$PANEL/variant-counts-$version"
+```
+
+Supply only one engine directory per invocation. The attempt may also
+contain a publication copy of the same run. Repeat for the other device
+in a new output directory. For LDL-C alone use one trait and its two
+reference files. Omit `--ids-with-header` when all lists are headerless.
+
+A pass establishes agreement for [ordered site keys and sample counts](regenie-parity-suite.md#checking-variant-sample-counts).
+Continue to check the provenance of the original paired reference
+artifacts, native BGEN and LOCO inputs and compare association statistics.
+Keep all files, fingerprints and intersections private, including the
+summary. Apply the same disclosure review as for LDL-C.
 
 ## Conditional extension: type 2 diabetes
 

@@ -518,6 +518,56 @@ The report also records hashes of both output tables, the upstream log
 and the paired score table when used. Keep all per-variant evidence inside
 the approved workspace for restricted data.
 
+### Checking variant sample counts
+
+Equal cohort sizes can hide different denominators at individual variants.
+`python -m tooling.benchmark.variant_counts` independently counts nonmissing
+genotype calls in each quantitative trait's selected sample. See the
+[worked command for four traits](all-of-us-chr22-pilot.md#check-n-for-every-variant-and-trait).
+This is an optional post-run check. It leaves the runner, the paper matrix
+and all numerical tolerances unchanged.
+
+Use one completed native QT output root and one standard REGENIE BGEN
+table per trait. For each `--reference TRAIT PREFIX_TRAIT.regenie` supply
+`--ids TRAIT PREFIX_TRAIT.regenie.ids` from that same invocation. Use
+`--ids-with-header` only for `--print-pheno` lists. Keep the original
+names, paired files, command lines, logs and independently recorded hashes.
+A count match cannot distinguish relabelled data with identical counts.
+
+The check applies the `trait_samples` selection to the physical Oxford order.
+It verifies each list of participants and the native ordered sample
+fingerprint. Multiple traits require native per-phenotype inclusion. It
+checks the native plan and Parquet integrity, the SAMPLE, phenotype and
+covariate file digests, and the selected covariate names. A relocated
+native manifest supplies only a comparable BGEN size. Pin the original
+input digest with `--bgen-sha256` and check the original run provenance
+independently. Embedded sample IDs are checked when present. Retain a
+separate sample order check for files without those IDs.
+
+Use biallelic diploid Layout 2 records in REF-first order. The reader checks
+block structure, ploidy, phase and missing bits for each sample. The limits
+are 64 MiB stored and 256 MiB expanded per block. The check reads both
+phase encodings. Require compatibility with both engines separately before
+running either one. The check does not decode probability values, compare
+dosages, test the LOCO predictions or establish statistical equivalence.
+
+All inputs must use the same literal, unique, physical site order and
+unpadded autosomes 1 through 22. To change chromosome spelling, prepare a
+new physical panel before association testing. Duplicate source keys are
+tracked in a temporary SQLite database next to the requested output. Plan
+for one copy of the keys on disk and one in-memory mask per trait. The
+check streams each native table and reference independently, requiring
+the standard header with INFO, an integer N and one ADD row per variant.
+
+Only a complete match produces a private `summary.json` in a new directory.
+It records input and native manifest hashes, selection fingerprints,
+per-trait N ranges, counts of incomplete variants and total missing calls.
+Each `ordered_keys_n_sha256` covers UTF-8 TSV with an LF after every line,
+including the header `CHROM GENPOS ID ALLELE0 ALLELE1 N` with tab separators.
+The site ID is the second BGEN identifier. A failure warrants investigation
+with the original inputs retained. Preserve all previous parity failures
+even if this additional check passes.
+
 ### Freezing a common variant panel
 
 Choose the INFO definition, cutoff, reference sample and missingness rule
