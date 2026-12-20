@@ -60,6 +60,14 @@ boundary and do not estimate its prevalence.
 
 ## Mixed BGEN probability widths
 
+The strict paper matrix checks the final BGEN before starting Step 2.
+It decompresses each record and requires a single probability width,
+unphased biallelic diploid calls and valid sample descriptors. This adds
+one sequential preflight pass, shared by modes with the same input.
+The check bounds stored blocks at 64 MiB and expanded blocks at 256 MiB.
+It checks structure only. Use the native reader for probability validation.
+Exploratory runs without `--strict` remain available to diagnose mixed inputs.
+
 For an upstream comparison, check every record in the actual BGEN.
 The [REGENIE reader](https://github.com/rgcgithub/regenie/blob/5ff08954c5ada4c8fd037a8d38cbb57acbf0dd01/src/Geno.cpp#L1826-L1851)
 checks the first record when [selecting the 8-bit streaming path](https://github.com/rgcgithub/regenie/blob/5ff08954c5ada4c8fd037a8d38cbb57acbf0dd01/src/Geno.cpp#L1939-L1955).
@@ -78,6 +86,27 @@ This control demonstrates a possible reference error on one binary
 fixture. It does not establish how often this occurs or validate mixed or
 phased inputs for other runs. Use [independent panels by probability width](../public/compatibility.md#comparing-bgen-probability-widths)
 and retain the original mixed file for diagnosis.
+
+## Sample pairs in comparisons
+
+Use unquoted, tab-separated tables with `FID` and `IID` as the first two
+columns on the first line. Give the selected phenotypes and selected
+covariates distinct names across the two tables. REGENIE 4.1 and 4.1.3
+silently omitted a covariate that shared a selected phenotype name in a
+synthetic control. With one further covariate and 128 participants this
+changed five effect signs and three decisions at p < 0.05 across 32 variants.
+The paired tools reject that ambiguity before selection. The name check
+is case sensitive and ignores unselected columns.
+
+REGENIE can identify participants by concatenating family and individual IDs
+with an underscore. For example, the distinct pairs `(a_b, c)` and `(a, b_c)`
+produce the same string. In a 128-sample synthetic control this changed the
+selected sample size by one at every variant. The paper matrix and the
+per-trait keep-file tool check all phenotype and covariate rows against
+Oxford SAMPLE before intersecting the tables. A different pair that
+serializes to an Oxford key stops preparation, including a row with missing
+values. Ordinary underscores and unrelated extra rows remain valid. Resolve
+the ambiguity in every source and regenerate the prediction files.
 
 ## Quantitative traits with partial sample overlap
 
@@ -608,6 +637,58 @@ analysis sample. Report exclusions separately from significance changes on
 shared sites. Filtering each result table independently can change the
 denominator even when both commands specify the same cutoff.
 
+#### Selecting by native dosage INFO before association
+
+Use the following development tool when the predeclared rule uses
+[g dosage INFO](../public/compatibility.md#variant-selection-and-info).
+It takes the original REF-first Layout 2 BGEN, its Oxford SAMPLE and one
+headerless, tab-separated FID and IID list per **distinct** sample set.
+Supply a nonempty subsequence of the physical sample order. For example,
+use the `.keep` files written by `tooling.workbench.trait_samples`. If
+several traits have identical masks, pass that mask once. Equal numbers
+of participants alone do not identify the same mask.
+
+Build the trusted reader from this checkout. Use a new output directory
+under a private writable parent. The selector runs the executable passed
+to `--decoder` once per mask. The reader checks the full source without
+a validation cache and computes observed N and INFO in chunks through the
+native QT decoder. Each mask adds a validation and a decoding pass. Allow
+space for the on-disk SQLite key index, the native BGEN index and the
+sample axis in memory. No phenotype, LOCO file or association output
+enters the calculation.
+
+```bash
+cargo build --release --locked -p g-genotype --example dosage_info
+decoder="${CARGO_TARGET_DIR:-target}/release/examples/dosage_info"
+uv run --no-sync python -m tooling.benchmark.dosage_panel \
+  --decoder "$decoder" --bgen /analysis/source.bgen \
+  --sample /analysis/source.sample --min-info 0.9 \
+  --keep Y1 /analysis/Y1.keep --keep Y2 /analysis/Y2.keep \
+  --out /analysis/eligibility
+sha256sum /analysis/eligibility/selection.json
+```
+
+The rule keeps a site when its stored Float32 INFO, promoted without
+rounding to binary64, meets the inclusive cutoff in every supplied set.
+An undefined value excludes that site even at a zero cutoff. Each set
+reports its undefined count separately. A single shared list can remove
+sites passing in an individual sample. Quantify these exclusions by trait
+and retain the unfiltered comparison. The example cutoff illustrates a
+sensitivity analysis. It has no universal interpretation as imputation
+quality.
+
+The version 2 `selection.json` records both source digests, the reader
+digest, sample counts, ordered sample fingerprints and the selection
+histogram described below. Each `table_sha256` covers one headerless ASCII
+stream in source order, with zero-based variant index, observed N and
+`format(float(info), ".17g")` or `NA`, separated by tabs and terminated by
+LF on every row. Site identity follows from that index in the pinned BGEN.
+Pin the receipt and [build the physical panel](#binding-the-selection-to-a-physical-panel).
+The check rejects a different Oxford SAMPLE even without embedded IDs.
+Independently establish the original SAMPLE order against the source
+genotypes. To claim agreement with a phenotype's analysis sample, compare
+its `sample_set_fingerprint` to the native execution plan.
+
 #### Selecting sites from several sample sets
 
 Choose a quality measure and its sample sets before inspecting association
@@ -652,8 +733,12 @@ chromosome, an empty intersection or disjoint retained chromosome blocks.
 `selection.json` records the cutoff, source identity, file digests,
 per-set counts, selected key digest and a histogram. Bin `k` counts
 variants passing in exactly `k` sample sets, starting at zero. Keep the
-receipt hash independently. To bind this decision to a physical panel,
-set `SELECTION_SHA256` to the recorded hash, then run
+receipt hash independently. This external-table workflow writes a version 1
+selection receipt and retains its original input checks.
+
+#### Binding the selection to a physical panel
+
+For either selection workflow, set `SELECTION_SHA256` to the recorded hash, then run
 
 ```bash
 uv run --no-sync python -m tooling.benchmark.variant_panel \
@@ -761,37 +846,22 @@ Keep all panels, keys, logs and receipts inside the authorized environment.
 Run this small example from the repository root with g installed in the
 frozen development environment. Set `REGENIE` to the path of the official
 REGENIE 4.1.3 executable and use new output directories. The last command
-requires CUDA. The first pass screens all 500 variants using only the
-finite INFO values from g CPU for quantitative trait Y1. It preserves
-physical order and allele case. This retrospective rule demonstrates
-reproducible selection. It does not validate INFO or recommend a cutoff.
+requires CUDA. Use all 500 people in the verified training FAM as the
+reference sample. This reproduces the earlier 496-key selection from Y1
+without running a preliminary association scan. Use an empty private
+`results` directory.
 
 ```bash
 set -euo pipefail
-uv run --no-sync python -m tooling.benchmark.prepare_open \
-  --regenie "$REGENIE" --out results/original
-uv run --no-sync python -m tooling.benchmark.paper_matrix \
-  --inputs results/original/inputs.json --regenie "$REGENIE" \
-  --out results/screen --modes qt --skip-gpu
-uv run --no-sync python - <<'PY'
-from pathlib import Path
-
-import pyarrow.parquet
-
-columns = ["CHROM", "GENPOS", "ID", "ALLELE0", "ALLELE1", "INFO"]
-directory = Path("results/screen/qt/g_cpu/association")
-with Path("results/Y1.tsv").open("x") as output:
-    print(*columns, sep="\t", file=output)
-    for path in sorted(directory.glob("*.run/parts/*.parquet")):
-        table = pyarrow.parquet.ParquetFile(path).read(columns=columns)
-        for row in table.to_pylist():
-            row["INFO"] = format(float(row["INFO"]), ".17g")
-            print(*(row[name] for name in columns), sep="\t", file=output)
-PY
+umask 077
+mkdir results
+cargo build --release --locked -p g-genotype --example dosage_info
+decoder="${CARGO_TARGET_DIR:-target}/release/examples/dosage_info"
 source=reference/regenie-patched/example/example_3chr
-uv run --no-sync python -m tooling.benchmark.info_panel \
-  --bgen "$source.bgen" --min-info 0.9 \
-  --quality Y1 "$source.fam" results/Y1.tsv --out results/eligibility
+awk 'BEGIN {OFS="\t"} {print $1,$2}' "$source.fam" > results/all.keep
+uv run --no-sync python -m tooling.benchmark.dosage_panel \
+  --decoder "$decoder" --bgen "$source.bgen" --sample "$source.sample" \
+  --min-info 0.9 --keep Y1 results/all.keep --out results/eligibility
 echo "6865a1b5d693c09fd6aa8f5229ca58262267ff3233fcb6ed7fd792d35589e4aa  results/eligibility/selected.keys.tsv" | sha256sum -c
 sha256sum results/eligibility/selection.json > results/selection.sha256
 uv run --no-sync python -m tooling.benchmark.prepare_open \

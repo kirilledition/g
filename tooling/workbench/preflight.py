@@ -79,6 +79,28 @@ def read_sample_identifiers(path: Path, expected_sample_count: int) -> tuple[pro
     return result
 
 
+def validate_regenie_columns(phenotypes: tuple[str, ...], covariates: tuple[str, ...]) -> None:
+    """Reject selected covariates that REGENIE would silently omit from the design."""
+    if not set(phenotypes).isdisjoint(covariates):
+        raise ValueError("REGENIE drops covariates named after a selected phenotype. Rename the conflicting columns.")
+
+
+def validate_regenie_identifiers(
+    samples: tuple[profile.SampleIdentifier, ...],
+    phenotypes: collections.abc.Iterable[profile.SampleIdentifier],
+    covariates: collections.abc.Iterable[profile.SampleIdentifier] | None,
+) -> None:
+    """Reject a table pair that REGENIE would map to a different Oxford pair."""
+    # REGENIE joins on FID_IID. Check even rows outside the native intersection
+    # because a different placement of the separator can turn one into a match.
+    by_key = {sample.loco_key(): sample for sample in samples}
+    for table in (phenotypes, covariates or ()):
+        for identifier in table:
+            sample = by_key.get(identifier.loco_key())
+            if sample is not None and sample != identifier:
+                raise ValueError("A table FID/IID pair aliases a different Oxford sample in REGENIE.")
+
+
 def fingerprint_sample_set(
     identifiers: tuple[profile.SampleIdentifier, ...], selected_indices: collections.abc.Sequence[int]
 ) -> str:
@@ -132,20 +154,30 @@ def parse_table_value(value: str, *, binary: bool = False, compare_with_regenie:
     return numeric
 
 
+def regenie_table_lines(lines: collections.abc.Iterable[str]) -> collections.abc.Iterator[str]:
+    """Reject double quotes before the native CSV parser can strip them from fields."""
+    for line in lines:
+        if '"' in line:
+            raise ValueError("REGENIE comparison requires an unquoted tab-separated table.")
+        yield line
+
+
 def read_selected_table(
     path: Path, columns: tuple[str, ...], *, binary: bool, compare_with_regenie: bool = False
 ) -> dict[profile.SampleIdentifier, tuple[float | None, ...]]:
-    """Read native table values and optionally reject incompatible REGENIE missing codes."""
+    """Read native table values and optionally enforce REGENIE header, quoting and missing codes."""
     result: dict[profile.SampleIdentifier, tuple[float | None, ...]] = {}
     # The Rust CSV reader strips an initial BOM. REGENIE requires a literal FID.
     encoding = "utf-8" if compare_with_regenie else "utf-8-sig"
     with path.open(encoding=encoding, newline="") as source:
-        records = csv.reader(source, delimiter="\t")
+        records = csv.reader(regenie_table_lines(source) if compare_with_regenie else source, delimiter="\t")
         header: list[str] = []
         for row in records:
             if compare_with_regenie and row and row[0].startswith("\ufeff"):
                 raise ValueError("Remove the UTF-8 byte order mark before comparison with REGENIE.")
             header = [item.strip() for item in row]
+            if compare_with_regenie and header[:2] != ["FID", "IID"]:
+                raise ValueError("REGENIE requires FID and IID as the first two columns on the first line.")
             if any(header):
                 break
         selected = ("FID", "IID", *columns)

@@ -132,9 +132,7 @@ def select_keys(bgen: Path, quality: list[QualitySource], minimum: float, output
     if not 0 <= minimum <= 1:
         raise ValueError("Invalid INFO cutoff.")
     paths = [bgen, *(source.sample_list for source in quality), *(source.table for source in quality)]
-    identities = {path: variant_panel.input_identity(path) for path in paths}
-    if len({(identity.device, identity.inode) for identity in identities.values()}) != len(paths):
-        raise ValueError("Use distinct inputs for every table, sample list and BGEN.")
+    identities = input_snapshot(paths)
     with tempfile.TemporaryDirectory(dir=output.parent) as temporary:
         directory = Path(temporary)
         keys = directory / "selected.keys.tsv"
@@ -145,9 +143,7 @@ def select_keys(bgen: Path, quality: list[QualitySource], minimum: float, output
                 add_quality(connection, source, index, expected, minimum) for index, source in enumerate(quality)
             ]
             histogram = write_selection(connection, len(summaries), keys)
-        if any(variant_panel.input_identity(path) != before for path, before in identities.items()):
-            raise ValueError("Inputs changed during selection.")
-        receipt = {
+        receipt: dict[str, object] = {
             "schema_version": 1,
             "source_bgen_sha256": source_digest.sha256,
             "source_variant_count": expected,
@@ -157,12 +153,31 @@ def select_keys(bgen: Path, quality: list[QualitySource], minimum: float, output
             "selected_variant_count": histogram[-1],
             "selected_keys_sha256": storage.file_digest(keys).sha256,
         }
-        manifest = directory / "selection.json"
-        manifest.write_text(json.dumps(receipt, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
-        output.mkdir(mode=0o700)
-        for path in (keys, manifest):
-            path.chmod(0o600)
-            path.rename(output / path.name)
+        publish(keys, receipt, identities, output)
+
+
+def input_snapshot(paths: list[Path]) -> dict[Path, variant_panel.FileIdentity]:
+    """Reject aliases and non-regular inputs before reading the source or sample sets."""
+    if any(not path.is_file() for path in paths):
+        raise ValueError("Expected regular selection inputs.")
+    identities = {path: variant_panel.input_identity(path) for path in paths}
+    if len({(identity.device, identity.inode) for identity in identities.values()}) != len(paths):
+        raise ValueError("Use distinct selection inputs.")
+    return identities
+
+
+def publish(
+    keys: Path, receipt: dict[str, object], identities: dict[Path, variant_panel.FileIdentity], output: Path
+) -> None:
+    """Check all input identities again and install the completion receipt last."""
+    if any(variant_panel.input_identity(path) != before for path, before in identities.items()):
+        raise ValueError("Inputs changed during selection.")
+    manifest = keys.with_name("selection.json")
+    manifest.write_text(json.dumps(receipt, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
+    output.mkdir(mode=0o700)
+    for path in (keys, manifest):
+        path.chmod(0o600)
+        path.rename(output / path.name)
 
 
 def main(arguments: list[str] | None = None) -> None:

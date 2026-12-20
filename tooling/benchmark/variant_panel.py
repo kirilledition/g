@@ -55,6 +55,8 @@ class PanelReceipt:
             source_variant_count=self.source_variant_count,
             ordered_keys_sha256=self.ordered_keys_sha256,
             selected_variant_count=self.expected_variant_count,
+            source_sample_sha256=self.sample_sha256,
+            source_sample_count=self.sample_count,
         )
 
 

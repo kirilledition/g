@@ -8,6 +8,7 @@ import sqlite3
 import struct
 import sys
 import tomllib
+import zlib
 from pathlib import Path
 
 import pyarrow as pa
@@ -501,6 +502,40 @@ def strict_inputs(root: Path, *, panel: bool = False, pin_selection: bool = Fals
     document["step1_receipt_sha256"] = storage.file_digest(receipt).sha256
     path.write_text(json.dumps(document))
     return path
+
+
+@pytest.mark.parametrize("panel", [False, True])
+@pytest.mark.parametrize(("phase", "bits", "reason"), [(0, 16, "probability width"), (1, 8, "unphased")])
+def test_strict_rejects_incompatible_final_encoding_before_execution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: int, bits: int, reason: str, *, panel: bool
+) -> None:
+    original = demo.encode_variant
+
+    def change_record(index: int) -> bytes:
+        if index != demo.VARIANT_COUNT - 2:
+            return original(index)
+        # The last even site survives panel selection. Keep its key and encode valid hard calls.
+        identifier = f"synthetic_{index:04d}"
+        metadata = b"".join(demo.encode_short_text(value) for value in (identifier, identifier, "22"))
+        metadata += struct.pack("<IH", 100_000 + index, 2) + b"\x01\0\0\0A\x01\0\0\0G"
+        payload = struct.pack("<IHBB", demo.SAMPLE_COUNT, 2, 2, 2) + bytes([2] * demo.SAMPLE_COUNT)
+        payload += bytes([phase, bits]) + bytes(2 * demo.SAMPLE_COUNT * bits // 8)
+        compressed = zlib.compress(payload)
+        return metadata + struct.pack("<II", len(compressed) + 4, len(payload)) + compressed
+
+    monkeypatch.setattr(demo, "encode_variant", change_record)
+    path = strict_inputs(tmp_path / "fixture", panel=panel, pin_selection=panel)
+    monkeypatch.setattr(paper_matrix, "environment", lambda *args: {})
+    monkeypatch.setattr(paper_matrix, "run_cell", lambda cell: pytest.fail("Preflight must block every process"))
+    arguments = ["matrix", "--inputs", str(path), "--modes", "qt"]
+    output = tmp_path / "strict"
+    monkeypatch.setattr(sys, "argv", [*arguments, "--out", str(output), "--strict"])
+    assert paper_matrix.main() == 1
+    report = json.loads((output / "report.json").read_text())
+    assert reason in report["evidence_error"]
+    assert all(cell["status"] == "not_run" for cell in report["cells"])
+    monkeypatch.setattr(sys, "argv", [*arguments, "--out", str(tmp_path / "exploration"), "--plan-only"])
+    assert paper_matrix.main() == 0
 
 
 @pytest.mark.parametrize("permuted", [False, True])

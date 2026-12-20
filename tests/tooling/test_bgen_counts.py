@@ -9,7 +9,7 @@ import zlib
 import pytest
 
 from tests.tooling import test_variant_panel as fixture
-from tooling.benchmark import bgen_counts
+from tooling.benchmark import bgen_counts, variant_panel
 from tooling.workbench import profile, trait_samples
 
 if typing.TYPE_CHECKING:
@@ -64,6 +64,49 @@ def test_observed_calls_per_trait_and_site(
         bgen_counts.CountRow("22\t125\tprivate_rsid\tAA\tT", {"left": 0, "right": 0, "same": 0}),
         bgen_counts.CountRow("22\t126\tprivate_rsid\tAA\tT", {"left": 2, "right": 1, "same": 2}),
     ]
+
+
+@pytest.mark.parametrize("compression", list(profile.BgenCompression))
+@pytest.mark.parametrize("bits", [1, 8, 9, 16, 32])
+def test_reference_accepts_one_unphased_width_with_missing_calls(
+    tmp_path: Path, compression: profile.BgenCompression, bits: int
+) -> None:
+    path = tmp_path / "source.bgen"
+    path.write_bytes(
+        bgen(probability_block(bits=bits), probability_block(ALL_MISSING, bits=bits), compression=compression)
+    )
+    bgen_counts.verify_reference_encoding(path, profile.read_header(path))
+
+
+@pytest.mark.parametrize(
+    ("last", "reason"),
+    [
+        (probability_block(phase=1), "unphased"),
+        (probability_block(bits=16), "probability width"),
+        (probability_block(bytes([2, 2, 2, 2, 1])), "diploid"),
+    ],
+)
+def test_reference_checks_the_last_record(tmp_path: Path, last: bytes, reason: str) -> None:
+    path = tmp_path / "source.bgen"
+    path.write_bytes(bgen(probability_block(), probability_block(), last))
+    with pytest.raises(ValueError, match=reason):
+        bgen_counts.verify_reference_encoding(path, profile.read_header(path))
+
+
+def test_selection_can_expose_an_eight_bit_first_record(tmp_path: Path) -> None:
+    source = tmp_path / "source.bgen"
+    source.write_bytes(bgen(*(probability_block(bits=width) for width in (9, 8, 16))))
+    sample = tmp_path / "source.sample"
+    sample.write_text("ID_1 ID_2\n0 0\n" + "".join(f"{item.family} {item.individual}\n" for item in SAMPLES))
+    keys = tmp_path / "keys.tsv"
+    rows = list(bgen_counts.iter_counts(source, SELECTION))
+    keys.write_bytes(variant_panel.KEY_HEADER + b"".join((row.key + "\n").encode() for row in rows[1:]))
+    variant_panel.build_panel(source, sample, keys, tmp_path / "selected")
+    panel = tmp_path / "selected/panel.bgen"
+    assert list(bgen_counts.iter_counts(panel, SELECTION)) == rows[1:]
+    for path in (source, panel):
+        with pytest.raises(ValueError, match="probability width"):
+            bgen_counts.verify_reference_encoding(path, profile.read_header(path))
 
 
 @pytest.mark.parametrize(

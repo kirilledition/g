@@ -21,7 +21,7 @@ import time
 import typing
 from pathlib import Path
 
-from tooling.benchmark import prepare_open, regenie_step2, variant_panel
+from tooling.benchmark import bgen_counts, prepare_open, regenie_step2, variant_panel
 from tooling.common import g_regenie
 from tooling.workbench import manifest, outputs, preflight, profile, storage
 
@@ -342,6 +342,7 @@ def validate_inputs(
     """Check the cohort, coding, upstream LOCO IDs and variant count before either engine runs."""
     if spec.covariate_path is None:
         raise ValueError("A covariate table is required.")
+    preflight.validate_regenie_columns(spec.phenotype_columns, spec.covariate_columns)
     if strict and "step1_receipt_sha256" not in document:
         raise ValueError("Strict comparison requires step1_receipt_sha256 and step1-commands.json.")
     header = profile.read_header(spec.bgen_path)
@@ -365,6 +366,7 @@ def validate_inputs(
     covariates = preflight.read_selected_table(
         spec.covariate_path, spec.covariate_columns, binary=False, compare_with_regenie=True
     )
+    preflight.validate_regenie_identifiers(samples, traits, covariates)
     selected_indices = [
         index
         for index, sample in enumerate(samples)
@@ -417,6 +419,9 @@ def validate_inputs(
         verify_variant_panel(sources["variant_panel"], spec, header, chromosomes, digests)
     elif set(variant_panel.verify_matrix_layout(spec.bgen_path, header, None)) != chromosomes:
         raise ValueError("Physical BGEN chromosomes differ from the analysis manifest.")
+    # Decompress the final panel only once when both quantitative and binary modes use it.
+    if strict and not (native_inputs and any(item.spec.bgen_path == spec.bgen_path for item in native_inputs.values())):
+        bgen_counts.verify_reference_encoding(spec.bgen_path, header)
     counts = {"source_samples": header.sample_count, "analysis_samples": len(selected_indices)}
     if binary:
         cases = sum(traits[samples[index]][0] == 2.0 for index in selected_indices)

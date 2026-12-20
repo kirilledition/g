@@ -24,3 +24,7 @@ workspace = true
 [[bench]]
 name = "bgen_read"
 harness = false
+
+[[example]]
+name = "dosage_info"
+test = true

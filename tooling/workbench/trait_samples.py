@@ -56,6 +56,7 @@ def select_samples(
     """Apply Workbench per-trait selection with the stricter REGENIE input conventions."""
     if bool(columns) != (covariates is not None):
         raise ValueError("Supply --covariates and --columns together.")
+    preflight.validate_regenie_columns(traits, columns)
     with bgen.open("rb") as stream:
         header = profile.parse_header(stream, os.fstat(stream.fileno()).st_size)
         if header.layout != 2 or header.variant_count <= 0 or header.sample_count <= 0:
@@ -70,6 +71,7 @@ def select_samples(
         if covariates is not None
         else None
     )
+    preflight.validate_regenie_identifiers(samples, values, adjustments)
     indices: dict[str, tuple[int, ...]] = {}
     for column, trait in enumerate(traits):
         indices[trait] = tuple(

@@ -82,6 +82,10 @@ Important migration limits:
 
 ## Comparing BGEN probability widths
 
+The strict paper matrix now rejects mixed widths and phased records before
+launching Step 2. This check applies to the benchmark. The g association
+CLI retains its existing BGEN support.
+
 Check the probability width and phase flag of every record in the final
 BGEN before using REGENIE as a reference. Selecting variants can change
 the first record. In a [synthetic binary test](../development/regenie-parity-suite.md#mixed-bgen-probability-widths)
@@ -99,6 +103,8 @@ test statistics. Phased input needs independent validation.
 For each trait, compare the default per-phenotype run in `g` to a separate
 REGENIE Step 2 run on that trait. Keep the same covariates, prediction file,
 variant list and allele orientation. Verify the ordered participant pairs.
+The [paired comparison checks](../development/regenie-parity-suite.md#sample-pairs-in-comparisons)
+reject different pairs with the same concatenated REGENIE identifier.
 Two traits can have the same sample count and different people.
 
 A joint REGENIE 4.1.3 run can change the estimate for one trait when a
@@ -132,7 +138,10 @@ even if the retained counts match. Define a common variant list externally
 before comparing association statistics. Check the variant keys and both
 alleles for every trait. The [panel preparation tools](../development/regenie-parity-suite.md#freezing-a-common-variant-panel)
 can select the intersection across specified sample sets and bind the
-selection to one BGEN export. For comparisons requiring identical literal
+selection to one BGEN export. The [native dosage selector](../development/regenie-parity-suite.md#selecting-by-native-dosage-info-before-association)
+computes the g measure from genotypes and ordered participant lists before
+association testing and pins the Oxford SAMPLE used for selection.
+For comparisons requiring identical literal
 keys, the optional preparation flag `--canonicalize-chromosomes` converts
 `01` through `09` in a new panel and records the original spellings.
 The g association CLI retains the original chromosome labels.
