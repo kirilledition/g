@@ -122,6 +122,8 @@ def read_identity_mapping(path: Path) -> tuple[IdentityMapping, ...]:
 def read_cohort_list(path: Path) -> frozenset[SampleIdentity]:
     """Read a headered canonical FID/IID list, including an empty exclusion list."""
     table = read_text_table(path)
+    if "#FID" in table.columns and "FID" in table.columns:
+        raise ValueError(f"{path}: ambiguous family identifier columns #FID and FID.")
     if table.columns[0] == "#FID":
         table = dataclasses.replace(table, columns=("FID", *table.columns[1:]))
     indices = require_columns(table, ("FID", "IID"), path)

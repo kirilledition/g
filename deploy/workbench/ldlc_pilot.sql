@@ -101,21 +101,27 @@ demographics AS (
   FROM `wb-silky-artichoke-2408.C2025Q4R6.person` AS person
   JOIN `wb-silky-artichoke-2408.C2025Q4R6.concept` AS sex
     ON sex.concept_id = person.sex_at_birth_concept_id
+),
+pilot_measurements AS (
+  SELECT
+    index_measurement.person_id,
+    -- The continuous age covariate can be just under 18 on the 18th birthday.
+    DATE_DIFF(measurement_date, birth_date, DAY) / 365.2425 AS age_at_ldl,
+    sex_binary,
+    -- Statin adjustment follows the cited TOPMed method https://doi.org/10.1038/s41467-022-33510-7
+    IF(treated.person_id IS NULL, ldl_mg_dl, ldl_mg_dl / 0.7) AS ldl_adjusted_mg_dl,
+    measurement_date AS index_date,
+    ldl_mg_dl AS measured_ldl_mg_dl,
+    same_day_measurements,
+    treated.person_id IS NOT NULL AS recorded_active_statin,
+    measurement_date >= DATE_ADD(birth_date, INTERVAL 18 YEAR) AS adult_at_ldl
+  FROM index_measurement
+  JOIN demographics USING (person_id)
+  LEFT JOIN treated_at_measurement AS treated USING (person_id)
 )
-SELECT
-  index_measurement.person_id,
-  DATE_DIFF(measurement_date, birth_date, DAY) / 365.2425 AS age_at_ldl,
-  sex_binary,
-  -- Statin adjustment follows the cited TOPMed method https://doi.org/10.1038/s41467-022-33510-7
-  IF(treated.person_id IS NULL, ldl_mg_dl, ldl_mg_dl / 0.7) AS ldl_adjusted_mg_dl,
-  measurement_date AS index_date,
-  ldl_mg_dl AS measured_ldl_mg_dl,
-  same_day_measurements,
-  treated.person_id IS NOT NULL AS recorded_active_statin
-FROM index_measurement
-JOIN demographics USING (person_id)
-LEFT JOIN treated_at_measurement AS treated USING (person_id)
-WHERE measurement_date >= DATE_ADD(birth_date, INTERVAL 18 YEAR)
+SELECT *
+FROM pilot_measurements
+WHERE adult_at_ldl
   AND sex_binary IS NOT NULL
   AND IF(
     (SELECT COUNT(DISTINCT concept_code) FROM statin_ingredients) = 7,

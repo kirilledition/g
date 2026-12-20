@@ -13,9 +13,27 @@ Use release `C2025Q4R6` and GRCh38. The 535,662 srWGS participants reported for 
 | Genome-wide Step 1 genotypes | A local QC-selected canonical-ID PLINK2 PGEN/PVAR/PSAM fileset and one marker-ID list spanning all 22 autosomes. Use an existing qualifying panel or assemble one from the v9 ACAF PGEN shards as shown below. Use common, LD-pruned, biallelic SNPs with good call rates, e.g. 50,000 across all autosomes for the pilot. Record the thresholds, pruning parameters, final per-chromosome counts, identities and hashes. Select the same pilot participants as for Step 2. Where source formats are affected by known issue 2, mask the published chr4 and chr19 intervals. |
 | Software and directories | Pin the reviewed commit, official unmodified REGENIE binary, PLINK2 build and `g` wheel. Follow the [app installation instructions](../public/workbench-deployment.md). The phenotype helper and paper matrix use the locked **dev** group in addition to workbench dependencies. Use owner-only workspace directories and a new output destination per attempt. |
 
-For the commands below, export `PILOT` as an absolute private working directory. Place the reviewed TSV inputs in `$PILOT/inputs`. Set `SOURCE_BGEN`, `SOURCE_SAMPLE` to the verified local source files, `SOURCE_REF_ORDER` to the verified PLINK `ref-first` or `ref-last`, `STEP1_PGEN` to the prepared all-autosome PLINK prefix, `STEP1_MARKERS` to its marker list, and `REGENIE` to the absolute path of the official executable. Run shell blocks in Bash from the repository root with the isolated Python environment and `g` on `PATH`. The researcher supplies the private ID crosswalk, reviewed genomic QC resources and either the Step 1 panel or the per-chromosome PGEN source prefixes.
+For the commands below, export `PILOT` as an absolute private working directory without whitespace or a trailing slash. Place the reviewed TSV inputs in `$PILOT/inputs`. Set `SOURCE_BGEN`, `SOURCE_SAMPLE` to the verified local source files, `SOURCE_REF_ORDER` to the verified PLINK `ref-first` or `ref-last`, `STEP1_PGEN` to the prepared all-autosome PLINK prefix, `STEP1_MARKERS` to its marker list, and `REGENIE` to the absolute path of the official executable. Run shell blocks in Bash from the repository root with the isolated Python environment and `g` on `PATH`. The researcher supplies the private ID crosswalk, reviewed genomic QC resources and either the Step 1 panel or the per-chromosome PGEN source prefixes.
 
 ## CPU app: synthetic rehearsal and source inspection
+
+For this pilot, include both locked groups when following the
+[app setup](../public/workbench-deployment.md#install-in-an-existing-workbench-app).
+The phenotype preparation and statistical comparison import Polars from
+`dev`. Use the same setup in each app, with the reviewed source as the
+current directory. Set `PILOT_WHEEL` to the absolute path of the approved
+wheel. Synchronize before installing it, since a later sync can remove a
+separately installed wheel. Check GPU visibility only in the GPU app.
+
+```bash
+set -euo pipefail
+umask 077
+UV_PROJECT_ENVIRONMENT=.venv-workbench uv sync --python 3.14.7 --locked \
+  --no-default-groups --group workbench --group dev --no-install-project
+uv pip install --python .venv-workbench/bin/python --no-deps "$PILOT_WHEEL"
+export PYTHONPATH="$PWD" PATH="$PWD/.venv-workbench/bin:$PATH"
+JAX_PLATFORMS=cpu python -c 'import jax, polars, g._core; print(jax.devices("cpu"))'
+```
 
 ```bash
 set -euo pipefail
@@ -57,8 +75,25 @@ bq --project_id="$BILLING_PROJECT" extract --destination_format=CSV "$PRIVATE_TA
 gcloud storage cp "$PRIVATE_CSV_URI" "$PILOT/inputs/ldlc.csv"
 python -m deploy.workbench.prepare_ldlc_pilot --sample-count 2000 \
   --measurements "$PILOT/inputs/ldlc.csv" --eligible-samples "$PILOT/inputs/eligible.tsv" \
+  --exclusions "$PILOT/inputs/exclusions.tsv" \
   --out "$PILOT/trait"
 ```
+
+Keep the `adult_at_ldl` column from the SQL export. It tests whether the
+measurement date is on or after the 18th birthday. The helper accepts
+case-insensitive `TRUE` and `FALSE`, excludes false rows and rejects missing
+or invalid flags. The regression still uses age in days divided by 365.2425.
+That value can be slightly below 18 on the birthday. Legacy files without
+the flag retain the original numeric `age_at_ldl >= 18` eligibility rule.
+Record which export was used and regenerate both steps if eligibility changes.
+
+Use the same canonical `FID` and `IID` exclusion list during both phenotype
+and genotype preparation. The helper applies it before sampling, fitting
+and ranking. Supply either `FID` or a leading `#FID` as the family column.
+Including both is ambiguous and stops preparation. Keep the header for an
+empty list. Omitting `--exclusions`
+retains the previous assumption that eligibility has already been filtered.
+If an exclusion changes, regenerate the cohort and refit both steps.
 
 The helper intersects on a unique person ID, samples deterministically after sorting with the locked Polars version, and fits LDL-C on intercept, age and sex within the selected cohort. It converts residuals to normal scores using average tied rank and $(r-0.5)/N$. Both Step 1 and Step 2 use the same transformed trait, canonical IDs and first five genetic PCs. The helper rejects undersized cohorts, rank-deficient regressions and residuals with no variation above floating-point precision.
 
@@ -73,7 +108,19 @@ python -m tooling.cli.data --config-name data_all_of_us \
   "tool.phenotype_file=$PILOT/trait/phenotypes.tsv" 'tool.phenotype_columns=[LDLC]' \
   "tool.covariate_file=$PILOT/trait/covariates.tsv" 'tool.covariate_columns=[PC1,PC2,PC3,PC4,PC5]' \
   "tool.variant_extract_file=$PILOT/inputs/chr22-candidates.txt" tool.release_label=C2025Q4R6 \
-  tool.threads=8 tool.memory_megabytes=16384 "tool.output_directory=$PILOT/prepared"
+  tool.hash_genotype_inputs=true tool.threads=8 tool.memory_megabytes=16384 \
+  "tool.output_directory=$PILOT/prepared"
+python - "$PILOT" <<'PY'
+from pathlib import Path
+import sys
+from tooling.data import all_of_us_inputs
+
+root = Path(sys.argv[1])
+ranked = all_of_us_inputs.read_cohort_list(root / "trait/keep.tsv")
+prepared = all_of_us_inputs.read_cohort_list(root / "prepared/cohort.keep.tsv")
+if len(ranked) != 2000 or prepared != ranked:
+    raise SystemExit("Resolve eligibility and regenerate the phenotype before Step 1.")
+PY
 plink2 --pfile "$PILOT/prepared/genotypes" --chr 22 --nonfounders \
   --maf 0.05000001 --geno 0.05 --hwe 1e-15 --write-snplist --out "$PILOT/pass"
 plink2 --pfile "$PILOT/prepared/genotypes" --extract "$PILOT/pass.snplist" \
@@ -84,6 +131,15 @@ plink2 --pfile "$PILOT/prepared/genotypes" --extract "$PILOT/pass.snplist" \
 **If a matching training panel is unavailable**, assemble it from the 22 PGEN shards. Under `$PILOT/inputs`, supply `pgen-prefixes.txt` with one private readable absolute PGEN prefix per line in chromosome order, and confirm their PSAM source ID conventions match `source.keep.tsv`. Use GRCh38 ACAF PGEN with verified variant IDs. This example computes MAF, call rate and HWE on the selected unrelated cohort, prunes at `r²=0.2` in 200 kb windows, then selects up to 50,000 training markers. Keep the logs and marker hashes. Record step-specific costs; if the source shards must all be copied to disk, revise the disk and timing estimates first.
 
 ```bash
+set -euo pipefail
+# Provide one exact ID per line without a header, blank lines or duplicates.
+# For affected shards use reviewed, chromosome-specific variant IDs from
+# the published intervals, before pruning or thinning. For each unaffected
+# shard document why no variants need removal and supply an empty list.
+for chromosome in 4 19; do
+  test -f "$PILOT/inputs/issue2-chr$chromosome.ids"
+done
+sha256sum "$PILOT/inputs/issue2-chr"{4,19}.ids > "$PILOT/issue2.sha256"
 mapfile -t sources < "$PILOT/inputs/pgen-prefixes.txt"
 test "${#sources[@]}" -eq 22
 panel="$PILOT/training"
@@ -93,9 +149,27 @@ for chromosome in $(seq 1 22); do
   source_args=(--pfile "$prefix")
   if [[ -f "$prefix.pvar.zst" && ! -f "$prefix.pvar" ]]; then source_args+=(vzs); fi
   compact="$panel/chr$chromosome"
+  mask=""
+  if [[ "$chromosome" == 4 || "$chromosome" == 19 ]]; then
+    mask="$PILOT/inputs/issue2-chr$chromosome.ids"
+  fi
+  if [[ -s "$mask" ]]; then
+    LC_ALL=C sort "$mask" > "$compact.issue2.expected"
+    LC_ALL=C sort -cu "$compact.issue2.expected"
+    plink2 "${source_args[@]}" --chr "$chromosome" --extract "$mask" \
+      --write-snplist --out "$compact.issue2"
+    LC_ALL=C sort "$compact.issue2.snplist" > "$compact.issue2.observed"
+    cmp "$compact.issue2.expected" "$compact.issue2.observed"
+    source_args+=(--exclude "$mask")
+  fi
   plink2 "${source_args[@]}" --chr "$chromosome" --keep "$PILOT/prepared/source.keep.tsv" \
     --snps-only just-acgt --min-alleles 2 --max-alleles 2 --rm-dup exclude-all \
     --maf 0.05 --geno 0.02 --hwe 1e-15 --make-pgen --out "$compact"
+  if [[ -s "$mask" ]]; then
+    awk 'NR == FNR {masked[$1] = 1; next}
+         !/^#/ && ($3 in masked) {print "Masked variant survived filtering" > "/dev/stderr"; exit 1}' \
+      "$mask" "$compact.pvar"
+  fi
   plink2 --pfile "$compact" --indep-pairwise 200kb 1 0.2 --out "$compact.ld"
   plink2 --pfile "$compact" --extract "$compact.ld.prune.in" \
     --update-ids "$PILOT/prepared/identity.update.tsv" --make-pgen --sort-vars --out "$compact.pruned"
@@ -104,24 +178,58 @@ done
 export STEP1_PGEN="$panel/all" STEP1_MARKERS="$panel/train.snplist"
 plink2 --pmerge-list "$panel/merge-list.txt" pfile --sample-inner-join --out "$STEP1_PGEN"
 plink2 --pfile "$STEP1_PGEN" --thin-count 50000 --seed 20261201 --write-snplist --out "$panel/train"
+sha256sum --check "$PILOT/issue2.sha256"
 ```
 
-Check the eligible participants, marker coverage across all 22 autosomes and the variant counts in the pruned panel before fitting Step 1.
+Check the eligible participants, marker coverage across all 22 autosomes and the variant counts in the pruned panel before fitting Step 1. For chr4 and chr19, compare the mask counts to the PLINK extraction logs. The checks above confirm that every listed variant belongs to the source shard and is absent from its filtered PVAR. They cannot detect variants omitted when preparing the lists. Verify coverage of the published intervals separately.
 
 ```bash
+sha256sum "$REGENIE" "$(command -v plink2)" "$STEP1_PGEN".{pgen,pvar,psam} \
+  "$STEP1_MARKERS" "$PILOT/prepared/regenie.keep" "$PILOT/trait/"{phenotypes,covariates}.tsv \
+  "$PILOT/inputs/"{identity,exclusions}.tsv "$PILOT/chr22."{bgen,sample} \
+  > "$PILOT/training-inputs.sha256"
 "$REGENIE" --step 1 --qt --pgen "$STEP1_PGEN" --extract "$STEP1_MARKERS" \
   --keep "$PILOT/prepared/regenie.keep" --phenoFile "$PILOT/trait/phenotypes.tsv" --phenoColList LDLC \
   --covarFile "$PILOT/trait/covariates.tsv" --covarColList PC1,PC2,PC3,PC4,PC5 \
   --bsize 1000 --threads 8 --out "$PILOT/step1/ldlc"
+sha256sum --check "$PILOT/training-inputs.sha256"
 ```
 
-Check that all 2,000 selected IDs are present in the Step 1 panel and Step 1 log; record the final training markers per autosome. Inspect `ldlc_pred.list` for one LDLC entry with an **absolute path** to its real, finite genome-wide LOCO file. The Step 2 matrix verifies the selected IDs and presence of the chr22 LOCO row. Preserve the exact private files and hashes between app sessions. Never use the demo's zero predictions here.
+Match the 2,000 selected pairs in the keep file against the training PSAM
+and the LOCO header. Verify the analyzed sample count in the Step 1 log and
+record the final training marker counts per autosome. Inspect `ldlc_pred.list`
+for a single LDLC entry with an **absolute path** to its finite genome-wide
+LOCO file. Verify the chr22 predictions against the Step 1 run and preserve
+the files and hashes across app sessions. Never use the demo's zero predictions here.
+
+```bash
+predictions="$PILOT/step1/ldlc_pred.list"
+test "$(awk 'NF {count++} END {print count+0}' "$predictions")" -eq 1
+loco=$(awk '$1 == "LDLC" && NF == 2 {print $2}' "$predictions")
+[[ "$loco" = /* && "$loco" = "$PILOT/step1/ldlc_1.loco" && -s "$loco" ]]
+(cd "$PILOT" && sha256sum step1/{ldlc_pred.list,ldlc_1.loco} chr22.{bgen,sample} \
+  trait/{keep,phenotypes,covariates}.tsv > step2-inputs.sha256)
+```
 
 ## GPU app: one comparative run
 
-Use a CUDA-capable Workbench JupyterLab app and the same reviewed revision. Restore the prepared chr22 BGEN/sample, the three trait tables, the LDLC prediction list and its verified LOCO file at the expected paths. If the LOCO path changed, re-point the private prediction list to the same verified bytes. Rebuild the synthetic demo locally so its absolute manifest paths match this app. The GPU manifests below declare a 16 GiB budget on the example 24 GiB L4. Adjust it to the available memory on the actual GPU. The shipped WDL requests CPU.
+Use a CUDA-capable Workbench JupyterLab app and the same reviewed revision.
+Restore the seven files and the original `step2-inputs.sha256` under the
+GPU app's private `PILOT` directory, preserving their relative paths.
+Check **these local copies** before creating a fresh prediction list with
+the GPU app's absolute path. Keep the original list unchanged. Rebuild
+the synthetic demo locally so its absolute manifest paths match this app.
+The GPU manifests below declare a 16 GiB budget on the example 24 GiB L4.
+Adjust it to the available memory on the actual GPU. The shipped WDL requests CPU.
 
 ```bash
+set -euo pipefail
+umask 077
+(cd "$PILOT" && sha256sum --check step2-inputs.sha256)
+[[ "$PILOT" = /* && "$PILOT" != *[[:space:]]* ]]
+mkdir "$PILOT/step2"
+printf 'LDLC %s\n' "$PILOT/step1/ldlc_1.loco" > "$PILOT/step2/ldlc_pred.list"
+(cd "$PILOT" && sha256sum step2/ldlc_pred.list > step2/predictions.sha256)
 python -c 'import jax; print(jax.devices("gpu"))'
 nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv > "$PILOT/gpu.csv"
 mkdir -p "$PILOT/gpu-attempts"
@@ -140,27 +248,31 @@ import sys
 from tooling.workbench import profile
 root = Path(sys.argv[1]).resolve()
 manifest = {
-    "dataset": "CDRv9 LDL-C chr22 engineering pilot", "chromosomes": ["22"],
+    "dataset": "CDRv9 LDL-C chr22 engineering pilot", "chromosomes": ["22"], "sample_count": 2000,
     "expected_variant_count": profile.read_header(root / "chr22.bgen").variant_count,
     "bgen": "chr22.bgen", "sample": "chr22.sample", "covariates": "trait/covariates.tsv",
     "covariate_columns": ["PC1", "PC2", "PC3", "PC4", "PC5"], "qt_column": "LDLC",
-    "qt_phenotypes": "trait/phenotypes.tsv", "qt_predictions": "step1/ldlc_pred.list",
+    "qt_phenotypes": "trait/phenotypes.tsv", "qt_predictions": "step2/ldlc_pred.list",
 }
 with (root / "ldlc-matrix.json").open("x") as output:
     json.dump(manifest, output, indent=2)
 PY
+(cd "$PILOT" && sha256sum --check step2-inputs.sha256 step2/predictions.sha256)
 /usr/bin/time -v -o "$PILOT/matrix-resources.txt" \
   python -m tooling.benchmark.paper_matrix --inputs "$PILOT/ldlc-matrix.json" \
   --out "$PILOT/ldlc-comparison-01" --regenie "$REGENIE" --threads 4 --modes qt
 ```
 
 This minimal manifest is for exploration. It leaves `verified_loco.qt=false`.
-For a publication run, set `tool.hash_genotype_inputs=true` during preparation,
+The preparation hashes cover the files produced before the final PLINK export.
+Check the final BGEN and sample digests in `training-inputs.sha256` before
+Step 2, including when the apps use different paths. For a publication run,
 preserve an independently verified ordered FAM export for the final chr22 BGEN,
 and freeze the 2,000-sample count, hashes and Step 1 receipt as described in the
 [strict comparison protocol](regenie-parity-suite.md#strict-publication-comparison).
 Run the matrix with `--strict` in a new output directory. A changed prediction
 list after relocation requires a new documented preparation record.
+Preserve both prediction lists and their checksum files with the receipt.
 
 For large result tables, the matrix can use
 [SQLite comparisons](regenie-parity-suite.md#comparing-large-result-tables)

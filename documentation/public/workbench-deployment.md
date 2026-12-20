@@ -50,6 +50,8 @@ uv pip install --python .venv-workbench/bin/python --no-deps /approved/path/g-0.
 export PYTHONPATH="$PWD"
 export PATH="$PWD/.venv-workbench/bin:$PATH"
 .venv-workbench/bin/g --help
+.venv-workbench/bin/python -c 'import jax; print(jax.devices("cpu"))'
+# Run this additional check in the GPU app.
 .venv-workbench/bin/python -c 'import jax; print(jax.devices("gpu"))'
 ```
 
@@ -139,8 +141,11 @@ output location. GCS inputs can also pin an immutable generation.
   tool.work_directory=/approved/workspace/attempts tool.dry_run=false
 ```
 
-Each attempt gets its own localized inputs, native configuration, cache,
-logs and status. An output bundle is accepted only after checking completed
+Each attempt gets its own localized inputs, native configuration, logs and
+status. Attempts with the same work directory and device share a private
+JAX compilation cache in `trusted-jax-cache/<device>`. Use a fresh private
+work directory for a run that requires an empty cache.
+An output bundle is accepted only after checking completed
 Parquet files and native completion metadata; `COMMITTED.json` is published
 last. A failed attempt does not publish a successful bundle. Retain failed
 attempts and logs in the workspace for diagnosis.
