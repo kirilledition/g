@@ -282,6 +282,80 @@ and check for leftover files after an interrupted attempt.
 
 Check three process outcomes and both comparisons against REGENIE. Expect equal variant keys, alleles, N and nonfinite masks. Pre-register the paper matrix tolerances. Inspect any sign or significance discordance and summarize discrepancies against MAC, missingness and signal strength. Save per-cell wall time, peak RAM/VRAM, CPU threads, chunk size, source and exported BGEN routes, GPU/driver, compile and file-cache state, bytes localized, durable outputs and actual billed hours. For GPU memory, sample `nvidia-smi` during the run; the process-level `time` summary does not measure VRAM. With a single run, report engineering comparability and observed timing only. All three cells here run on the GPU VM for a common technical environment; price-isolated CPU-vs-GPU comparisons need separate machines.
 
+## Extension after the LDL-C pilot
+
+Rehearse the four quantitative traits on local 1000 Genomes genotypes with
+simulated measurements first. For a Controlled Tier analysis, confirm project
+scope, phenotype definitions, measurement dates, units, transformations,
+exclusions, marker selection and the new cost estimate before expanding
+beyond LDL-C. The LDL-C helper selects people with usable LDL-C. Using that
+list for the panel would lose people who have only the other measurements.
+
+Use a separate private `PANEL` directory. Prepare the BGEN and matching Oxford
+SAMPLE for the approved panel after exclusions. Compare every ordered pair
+with an independent export. Supply a tab-separated table with `FID IID LDLC
+HDLC TG TC` for LDL-C, HDL-C, triglycerides and total cholesterol and a
+separate table with the same keys and the selected covariates. Use `NA` for
+missing measurements. The following command reads these prepared inputs
+without fitting models or changing measurements.
+
+```bash
+set -euo pipefail
+umask 077
+selection=(
+  --bgen "$PANEL/chr22.bgen" --sample "$PANEL/chr22.sample"
+  --phenotypes "$PANEL/phenotypes.tsv" --traits LDLC HDLC TG TC
+  --covariates "$PANEL/covariates.tsv" --columns PC1 PC2 PC3 PC4 PC5
+)
+python -m tooling.workbench.trait_samples "${selection[@]}" --out "$PANEL/masks"
+```
+
+Each headerless `TRAIT.keep` gives the physical SAMPLE order for that trait.
+A missing phenotype row, a missing selected covariate or an absent covariate
+row excludes the participant from the affected analyses. The private
+`summary.json` reports counts, pairwise and common intersections, ordered
+sample fingerprints and groups of identical masks. Equal counts can describe
+different people. The helper checks the BGEN header and sample count.
+Validate allele order, sample identity and genotype content independently.
+
+Train each trait separately using its own `--keep` on the same genome-wide
+training panel. Archive the PGEN, PVAR, PSAM, filter lists, hashes, commands,
+logs and LOCO evidence as above. For Step 2, run each reference separately
+with `--phenoColList` selecting one trait and `--write-samples`. Use the same
+wide input tables for those runs and for one Workbench job with all four
+traits and per-phenotype inclusion. Let each reference derive inclusion
+from its inputs so the resulting IDs provide an independent check. Keep
+the full intersection as a separate control.
+
+Set `REFERENCE` to the common output prefix of the four reference files below.
+Use the actual paths if the runs used different prefixes. Set `ATTEMPT` to
+the Workbench attempt directory. Provide one line per trait in
+`predictions.list` with the trait name and the absolute path to its LOCO.
+Rerun this check for each reference version with a fresh output directory.
+
+```bash
+ids=()
+for trait in LDLC HDLC TG TC; do
+  ids+=(--ids "$trait" "${REFERENCE}_${trait}.regenie.ids")
+done
+python -m tooling.workbench.trait_samples "${selection[@]}" "${ids[@]}" \
+  --predictions "$PANEL/predictions.list" --alignment "$ATTEMPT/alignment.json" \
+  --out "$PANEL/checked-4.1.3"
+for trait in LDLC HDLC TG TC; do
+  cmp "$PANEL/masks/$trait.keep" "$PANEL/checked-4.1.3/$trait.keep"
+done
+```
+
+The ID files must be headerless unless every run used `--print-pheno`.
+In that case, add `--ids-with-header` to require the phenotype name and
+`NA` on the first line of each file. The helper compares ordered reference
+IDs, checks that selected LOCO values are finite and matches chromosome
+lists, counts and fingerprints against the Workbench alignment report.
+Verify prediction provenance and the actual output manifests separately.
+Check each variant's N against the available genotype calls within that
+trait's mask. Keep all files, fingerprints and intersections private,
+including the summary. Apply the same disclosure review as for LDL-C.
+
 ## Conditional extension: type 2 diabetes
 
 Use the published T2D-EHR **case** algorithm (Fig. 1B) and **control** algorithm (Fig. 1C), including survey-based exclusions for controls. Obtain its versioned cohort definitions and code lists from the authors' Workbench resource; pin the export and vocabulary release. A diagnosis code alone does not implement this algorithm. Remove unclassified participants; require canonical 1 = control and 2 = case, inspect counts and covariate/ancestry coverage, and train a separate genome-wide Step 1 with `--bt --cc12`. Prepare and QC the BGEN on the actual T2D-complete cohort. Use the paper matrix binary modes with the T2D predictions and compare both score-only and approximate Firth, including correction counts and failures. This extension awaits the code-list handoff and a cohort with adequate cases; its costs are additional. [T2D definitions](https://pmc.ncbi.nlm.nih.gov/articles/PMC11542015/)
