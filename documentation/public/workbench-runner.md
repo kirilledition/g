@@ -160,6 +160,13 @@ sample count and output disk requirements cannot yet be determined; those checks
 run again after localization.
 
 `profile` localizes and verifies every input before bounded encoding inspection.
+For a real `run`, the launcher loads the PyArrow Parquet reader and the
+association schema after parsing the manifest, before checking remote inputs
+or starting the engine. Install the [Workbench dependency group](workbench-deployment.md)
+in the Python environment running the launcher. A separate engine environment
+does not provide the launcher's dependencies. Preflight, profiling and dry
+runs skip this import. Completed runs still validate every output part.
+
 `run` performs localization, structural alignment, capacity planning and one
 fresh native execution. Change `tool.runner_prefix` only when the executable
 needs an explicit command prefix; it is a shell-free argument list, normally

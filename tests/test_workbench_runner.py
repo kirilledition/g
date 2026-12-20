@@ -15,6 +15,7 @@ import subprocess
 import sys
 import time
 import tomllib
+import types
 import typing
 from pathlib import Path
 
@@ -360,6 +361,50 @@ def test_remote_dry_run_never_starts_subprocess(tmp_path: Path, monkeypatch: pyt
     assert result.publication_uri is None
 
 
+@pytest.mark.parametrize("failure", [ImportError, OSError])
+def test_missing_output_validator_stops_run_before_input_checks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: type[Exception]
+) -> None:
+    arguments = job_arguments(tmp_path, job_payload(tmp_path), ("g", "regenie"))
+
+    def unavailable(name: str) -> typing.NoReturn:
+        assert name == "tooling.workbench.association_rows"
+        raise failure("private-loader-detail")
+
+    def forbidden(*arguments: object, **keywords: object) -> typing.NoReturn:
+        pytest.fail("A run without a validator must stop before checking or localizing data.")
+
+    monkeypatch.setattr(runner, "importlib", types.SimpleNamespace(import_module=unavailable))
+    monkeypatch.setattr(preflight, "run_preflight", forbidden)
+    monkeypatch.setattr(runner, "localize_inputs", forbidden)
+    monkeypatch.setattr(runner, "execute_engine", forbidden)
+    with pytest.raises(RuntimeError, match=r"PyArrow.*workbench") as error:
+        runner.run_attempt(arguments)
+    assert isinstance(error.value.__cause__, failure)
+    (attempt,) = arguments.work_directory.glob("attempt-*")
+    status = json.loads((attempt / "status.json").read_text())
+    assert status["status"] == "failed" and status["publication_committed"] is False
+    assert status["error"] == str(error.value)
+    assert "private-loader-detail" not in status["error"]
+    assert not (tmp_path / "published").exists()
+
+
+@pytest.mark.parametrize("action", [runner.Action.RUN, runner.Action.PREFLIGHT, runner.Action.PROFILE])
+def test_planning_actions_skip_output_validator(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, action: runner.Action
+) -> None:
+    arguments = job_arguments(tmp_path, job_payload(tmp_path), ("g", "regenie"))
+
+    def forbidden() -> typing.NoReturn:
+        pytest.fail("Dry-run, preflight and profiling must work without PyArrow.")
+
+    monkeypatch.setattr(runner, "require_output_validator", forbidden)
+    monkeypatch.setattr(runner.profile, "profile_bgen", lambda path, *args, **kwargs: runner.profile.read_header(path))
+    result = runner.run_attempt(dataclasses.replace(arguments, action=action, dry_run=action == runner.Action.RUN))
+    assert result.publication_uri is None
+    assert (result.attempt_directory / "preflight.json").is_file()
+
+
 def test_local_success_publishes_atomic_complete_bundle(tmp_path: Path) -> None:
     payload = job_payload(tmp_path)
     arguments = job_arguments(tmp_path, payload, fake_engine(tmp_path, "success"))
@@ -654,9 +699,14 @@ def test_publication_refuses_existing_destination_and_symlink(tmp_path: Path) ->
         storage.publish_bundle(bundle, str(output), "attempt-new", None)
 
 
-def test_dry_run_preflight_module_imports_no_jax() -> None:
+def test_dry_run_preflight_module_imports_no_jax_or_pyarrow() -> None:
     result = subprocess.run(
-        [sys.executable, "-c", "import sys; import tooling.workbench.runner; assert 'jax' not in sys.modules"],
+        [
+            sys.executable,
+            "-c",
+            "import sys; import tooling.workbench.runner; "
+            "assert 'jax' not in sys.modules; assert 'pyarrow' not in sys.modules",
+        ],
         capture_output=True,
         text=True,
         check=False,

@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import datetime
 import enum
+import importlib
 import importlib.metadata
 import importlib.util
 import os
@@ -347,6 +348,17 @@ def provenance_document(
     }
 
 
+def require_output_validator() -> None:
+    """Load the Parquet reader and association schema before spending resources on a run."""
+    try:
+        importlib.import_module("tooling.workbench.association_rows")
+    except (ImportError, OSError) as error:
+        raise RuntimeError(
+            "Cannot load the PyArrow output validator. Check the workbench dependency group "
+            "in the Python environment that launches the runner."
+        ) from error
+
+
 def run_attempt(arguments: RunnerArguments) -> AttemptResult:
     """Verify, localize and execute an isolated job, committing only valid outputs."""
     if not arguments.runner_prefix or any(not value or "\x00" in value for value in arguments.runner_prefix):
@@ -363,6 +375,8 @@ def run_attempt(arguments: RunnerArguments) -> AttemptResult:
     failure_context: dict[str, str] = {}
     try:
         job = manifest.load_manifest(attempt / "job.json")
+        if arguments.action == Action.RUN and not arguments.dry_run:
+            require_output_validator()
         report = preflight.run_preflight(
             job,
             arguments.work_directory,

@@ -177,8 +177,8 @@ def validate_parquet_part(
 ) -> None:
     """Check framing, chunk metadata, the execution plan hash, schema and every data page.
 
-    PyArrow is imported only at the output-validation boundary. Planning and
-    input preflight therefore remain usable without loading native libraries.
+    Direct callers load PyArrow here. The runner also checks that the validator
+    loads before launching a real analysis. Planning and input preflight stay lazy.
     """
     size_bytes = path.stat().st_size
     if size_bytes < 12:
