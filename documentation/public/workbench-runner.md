@@ -193,6 +193,27 @@ at the declared memory multiplied by
 `memory_fraction`, which must be positive and at most 0.8. A configuration unable
 to accommodate even one estimated variant is rejected.
 
+### Firth candidate limit
+
+Approximate Firth also needs room for the candidates selected by the score test.
+For a group of T traits, the engine can accept up to 1024 × T candidates in
+a wide chunk. A chunk can fit the memory budget and still exceed this limit.
+When the planned width exceeds 1024, `capacity.firth_candidate_warning` in
+`preflight.json` and `firth_candidate_warning` in `capacity.json` describe this
+risk. The field is null for narrower chunks, widths of exactly 1024, quantitative
+traits and score-only runs. A preflight without a local BGEN header can leave
+the entire capacity plan pending.
+
+If the engine exits unsuccessfully, check `engine.stderr.log` for the actual
+cause. The runner repeats any candidate warning in `status.json` on a nonzero
+engine exit. If the aggregate Firth candidate count exceeded capacity,
+start a fresh attempt with `resources.max_chunk_variants` set to 1024 or less
+and keep the same `p_threshold`. This width accommodates every possible
+candidate in the chunk. The memory estimate still applies.
+`resources.firth_batch_size` controls solver batches. Changing it cannot raise
+the candidate limit. Workbench sets `firth_candidate_capacity` itself in the
+generated TOML.
+
 This is a **conservative working-set heuristic, not an out-of-memory guarantee**.
 Compiler temporaries, genotype encodings, allocator fragmentation, simultaneous
 phenotype groups, driver allocations and other processes can change actual use.

@@ -29,10 +29,10 @@ def source_record(path: Path) -> dict[str, manifest.JsonValue]:
     return {"uri": str(path), "size_bytes": len(content), "sha256": hashlib.sha256(content).hexdigest()}
 
 
-def job_payload(root: Path) -> dict[str, manifest.JsonValue]:
+def job_payload(root: Path, *, variant_count: int = 2) -> dict[str, manifest.JsonValue]:
     root.mkdir(parents=True, exist_ok=True)
     bgen = root / "input.bgen"
-    bgen.write_bytes(struct.pack("<IIII4sI", 20, 20, 2, 8, b"bgen", 8) + b"records")
+    bgen.write_bytes(struct.pack("<IIII4sI", 20, 20, variant_count, 8, b"bgen", 8) + b"records")
     sample = root / "input.sample"
     sample.write_text("ID_1 ID_2 missing\n0 0 0\n" + "".join(f"family{index} person{index} 0\n" for index in range(8)))
     phenotype = root / "phenotype.tsv"
@@ -125,6 +125,7 @@ mode = sys.argv[1]
 if mode == "exit_failure":
     output.mkdir()
     (output / "preserved-evidence.txt").write_text("failed")
+    print("sensitive-token", file=sys.stderr)
     raise SystemExit(7)
 if mode == "mutate_input":
     pathlib.Path(configuration["input"]["bgen"]).write_bytes(b"changed")
@@ -508,11 +509,59 @@ def test_failed_process_never_publishes_and_retry_is_new(tmp_path: Path, mode: s
     status = json.loads((attempts[0] / "status.json").read_text())
     assert status["status"] == "failed"
     assert status["publication_committed"] is False
+    assert "firth_candidate_warning" not in status
     assert not Path(str(payload["output_uri"])).exists()
     successful = dataclasses.replace(arguments, runner_prefix=fake_engine(tmp_path, "success"))
     result = runner.run_attempt(successful)
     assert result.attempt_directory != attempts[0]
     assert (attempts[0] / "engine.stderr.log").exists()
+
+
+@pytest.mark.parametrize(
+    ("method", "variant_count"),
+    [
+        (manifest.FallbackMethod.FIRTH_APPROXIMATE, 1024),
+        (manifest.FallbackMethod.FIRTH_APPROXIMATE, 1025),
+        (manifest.FallbackMethod.SCORE_ONLY, 1025),
+    ],
+)
+def test_engine_failure_preserves_conditional_firth_guidance(
+    tmp_path: Path, method: manifest.FallbackMethod, variant_count: int
+) -> None:
+    payload = job_payload(tmp_path, variant_count=variant_count)
+    analysis = manifest.mapping(payload["analysis"], "analysis")
+    analysis["trait_type"] = "binary"
+    analysis["binary"] = {"fallback_method": method.value, "p_threshold": 0.05}
+    phenotype = tmp_path / "phenotype.tsv"
+    phenotype.write_text(
+        "FID\tIID\ttrait\n" + "".join(f"family{index}\tperson{index}\t{1 + index % 2}\n" for index in range(8))
+    )
+    manifest.mapping(payload["inputs"], "inputs")["pheno_file"] = source_record(phenotype)
+    arguments = job_arguments(tmp_path, payload, fake_engine(tmp_path, "exit_failure"))
+    with pytest.raises(subprocess.CalledProcessError) as error:
+        runner.run_attempt(arguments)
+    assert error.value.returncode == 7
+    (attempt,) = arguments.work_directory.glob("attempt-*")
+    capacity = json.loads((attempt / "capacity.json").read_text())
+    assert json.loads((attempt / "preflight.json").read_text())["capacity"] == capacity
+    assert capacity["chunk_variants"] == variant_count
+    assert "sensitive-token" in (attempt / "engine.stderr.log").read_text()
+    raw_status = (attempt / "status.json").read_text()
+    assert "sensitive-token" not in raw_status
+    status = json.loads(raw_status)
+    assert status["error_type"] == "CalledProcessError"
+    assert status["publication_committed"] is False
+    assert not (tmp_path / "published").exists()
+    if method == manifest.FallbackMethod.FIRTH_APPROXIMATE and variant_count > 1024:
+        warning = capacity["firth_candidate_warning"]
+        assert status["firth_candidate_warning"] == warning
+        assert warning in error.value.__notes__
+        assert "If engine.stderr.log" in warning
+        assert "resources.max_chunk_variants" in warning and "1024" in warning
+        assert "same threshold" in warning
+    else:
+        assert capacity["firth_candidate_warning"] is None
+        assert "firth_candidate_warning" not in status
 
 
 def test_cloud_localization_pins_generation_and_verifies_bytes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -750,6 +799,18 @@ def binary_job(job: manifest.JobManifest, phenotype_count: int, covariate_count:
     )
 
 
+def test_firth_warning_uses_planned_width_before_trait_group_padding(tmp_path: Path) -> None:
+    quantitative = manifest.parse_manifest(job_payload(tmp_path))
+    assert preflight.plan_capacity(quantitative, 8, 100_000).firth_candidate_warning is None
+    job = binary_job(quantitative, phenotype_count=2, covariate_count=1)
+    job = dataclasses.replace(job, resources=dataclasses.replace(job.resources, firth_batch_size=1000))
+    exact = preflight.plan_capacity(job, 8, 1024)
+    wider = preflight.plan_capacity(job, 8, 1025)
+    assert exact.padded_correction_candidate_lanes == wider.padded_correction_candidate_lanes == 3000
+    assert exact.firth_candidate_warning is None
+    assert wider.firth_candidate_warning is not None
+
+
 def test_firth_capacity_models_all_trait_candidates_and_covariate_gathers(tmp_path: Path) -> None:
     job = binary_job(manifest.parse_manifest(job_payload(tmp_path)), phenotype_count=8, covariate_count=20)
     plan = preflight.plan_capacity(job, 100_000, 100_000)
@@ -770,7 +831,8 @@ def test_firth_default_batch_adapts_to_large_cohort_without_discarding_samples(t
     job = binary_job(manifest.parse_manifest(job_payload(tmp_path)), phenotype_count=1, covariate_count=20)
     plan = preflight.plan_capacity(job, 400_000, 100_000)
     assert plan.firth_batch_size is not None and plan.firth_batch_size < 256
-    assert plan.chunk_variants >= 1
+    assert 1 <= plan.chunk_variants <= 1024
+    assert plan.firth_candidate_warning is None
     assert plan.estimated_chunk_working_set_bytes <= plan.working_memory_budget_bytes
     explicit = dataclasses.replace(job, resources=dataclasses.replace(job.resources, firth_batch_size=256))
     with pytest.raises(ValueError, match="cannot accommodate"):

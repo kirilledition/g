@@ -37,6 +37,7 @@ class CapacityPlan:
     estimated_chunk_working_set_bytes: int
     firth_batch_size: int | None
     out_of_memory_guarantee: bool = False
+    firth_candidate_warning: str | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -388,6 +389,14 @@ def plan_capacity(job: manifest.JobManifest, sample_count: int, variant_count: i
     correction = estimate_correction_memory(
         sample_count, phenotype_count, covariate_count, lower_width, firth_batch_size
     )
+    candidate_warning = None
+    if firth_batch_size is not None and lower_width > FIRTH_CANDIDATE_CAPACITY:
+        candidate_warning = (
+            f"At {lower_width} variants per chunk, the aggregate Firth candidate buffer may overflow. "
+            "If engine.stderr.log reports an aggregate Firth candidate count above capacity, "
+            f"start a new attempt with resources.max_chunk_variants at most {FIRTH_CANDIDATE_CAPACITY} "
+            "and the same threshold."
+        )
     return CapacityPlan(
         chunk_variants=lower_width,
         declared_memory_bytes=memory_bytes,
@@ -400,6 +409,7 @@ def plan_capacity(job: manifest.JobManifest, sample_count: int, variant_count: i
         bytes_per_variant_estimate=bytes_per_variant,
         estimated_chunk_working_set_bytes=fixed_memory + correction.total_bytes() + lower_width * bytes_per_variant,
         firth_batch_size=firth_batch_size,
+        firth_candidate_warning=candidate_warning,
     )
 
 

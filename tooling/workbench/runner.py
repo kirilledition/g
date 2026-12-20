@@ -360,6 +360,7 @@ def run_attempt(arguments: RunnerArguments) -> AttemptResult:
         status_path, {"status": "preparing", "attempt_id": attempt.name, "started_at": utc_timestamp()}
     )
     publishing_started = False
+    failure_context: dict[str, str] = {}
     try:
         job = manifest.load_manifest(attempt / "job.json")
         report = preflight.run_preflight(
@@ -419,7 +420,13 @@ def run_attempt(arguments: RunnerArguments) -> AttemptResult:
         storage.write_json_atomic(
             status_path, {"status": "running", "attempt_id": attempt.name, "started_at": utc_timestamp()}
         )
-        execute_engine(command, attempt, environment)
+        try:
+            execute_engine(command, attempt, environment)
+        except subprocess.CalledProcessError as error:
+            if capacity.firth_candidate_warning is not None:
+                failure_context["firth_candidate_warning"] = capacity.firth_candidate_warning
+                error.add_note(capacity.firth_candidate_warning)
+            raise
         verify_localized_inputs(localized)
         if storage.file_digest(spec.inputs.prediction_list_path) != expected_inputs.prediction_list:
             raise ValueError("Generated prediction list changed during execution.")
@@ -450,6 +457,7 @@ def run_attempt(arguments: RunnerArguments) -> AttemptResult:
                 "error": str(error),
                 "completed_at": utc_timestamp(),
                 "publication_committed": None if publishing_started else False,
+                **failure_context,
             },
         )
         raise
