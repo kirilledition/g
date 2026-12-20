@@ -190,8 +190,26 @@ telemetry is disabled. Binary runs created before this check need a fresh
 output directory because the execution plan now includes this policy.
 
 Binary preparation centers and scales nuisance covariates in `float64`, then
-uses a QR basis with the intercept preserved. The conditioned design is shared
-by the null fit, score projection, and approximate-Firth correction. The null
+uses a QR basis with the intercept preserved. The rank check compares the
+singular values of the triangular factor with
+`max(samples, columns) × eps64 × largest singular value`. A value at or
+below this bound fails the existing rank check.
+
+Nearly dependent columns can amplify QR rounding errors enough to give
+different fitted values to samples with identical covariates. For a full-rank
+design with at least two nonconstant covariates, preparation refines the basis
+when the rank bound exceeds `eps32 × smallest singular value`. Here `eps32`
+and `eps64` denote the spacing above one in each floating-point format.
+The first triangular factor supplies a change of coordinates. The engine
+applies it to the original rows, splitting the products into high and low
+parts to preserve small contrasts, then repeats the QR factorization.
+The second triangular factor gives a common transformation for all rows,
+so matching rows do not depend on their positions in the factorization.
+The refinement keeps all columns, the original rank decision and the same
+model. It cannot recover a contrast already lost in the input file.
+
+The null fit, score projection and approximate-Firth correction share the
+resulting `float32` basis with a unit intercept. The null
 solver absorbs the mean LOCO offset into the intercept, initializes from the
 observed case fraction, fits in `float64`, and safeguards Newton proposals with a finite
 likelihood check and step reduction. A small reduced step alone does not

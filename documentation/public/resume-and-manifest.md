@@ -259,6 +259,17 @@ QT keeps the `centered_scaled_float64_qr_tiled_score_v2` projection policy
 and its historical inactive threshold in the plan. Existing QT runs with
 matching policies, schema and inputs remain eligible for resume.
 
+BT score and approximate Firth record `binary_covariate_policy` as
+`centered_scaled_float64_qr_to_float32_v2` in `execution_plan.jax_policy`.
+This field identifies how the covariates are prepared before fitting the
+binary null model. If the field is missing or has a different value,
+including `centered_scaled_float64_qr_to_float32_v1`, start a new run in
+a fresh output directory with `resume = false`. This applies to both
+dosage and packed8, even for completed runs. Workbench and the strict
+comparison workflow also check the current policy when they validate
+completed BT outputs. See [binary covariate preparation](algorithm.md#binary-score-test)
+for the refinement rule.
+
 Both binary modes require `binary_score_validity_policy` set to
 `weighted_qr_float64_score_v3` in `execution_plan.jax_policy`. Approximate
 Firth also records `binary_firth_selection_policy` as

@@ -34,6 +34,7 @@ fn assert_legacy_policy_rejected_before_mutation(
     let compatible_manifest = read_manifest(&run_directory);
     let previous_policy = match policy_name {
         "linear_dosage_precision_policy" => "alt_float64_above_8_bits_v1",
+        "binary_covariate_policy" => "centered_scaled_float64_qr_to_float32_v1",
         "binary_dosage_precision_policy" => "oriented_float64_above_8_bits_v1",
         "binary_score_validity_policy" => "reject_uniform_dosages_tiled_float64_score_v2",
         _ => "previous_numerical_policy",
@@ -59,6 +60,15 @@ fn assert_legacy_policy_rejected_before_mutation(
             crate::manifest::build_manifest_value_sha256(&legacy_manifest["execution_plan"])
                 .expect("legacy execution plan hashes"),
         );
+        assert_ne!(legacy_manifest["execution_plan_hash"], compatible_manifest["execution_plan_hash"]);
+        let reverse_error = crate::manifest::reconcile_output_run_resume(
+            &run_directory.join("parts"),
+            &compatible_manifest.to_string(),
+            &legacy_manifest,
+            &std::collections::BTreeMap::new(),
+        )
+        .expect_err("a legacy plan must reject current results before inspecting parts");
+        assert!(reverse_error.to_string().contains(expected_mismatch), "unexpected error: {reverse_error}");
         let legacy_manifest_bytes = serde_json::to_vec_pretty(&legacy_manifest).expect("legacy manifest serializes");
         std::fs::write(&manifest_path, &legacy_manifest_bytes).expect("legacy manifest is written");
         let mut resume_plan = run_plan(&directory, &inputs, &phenotype_names, true, 1);
@@ -158,13 +168,15 @@ fn score_only_rejects_unbound_parquet_part_policy() {
 fn every_binary_correction_rejects_legacy_null_covariate_and_score_policies() {
     for correction_method in [g_plan::BinaryFallbackMethod::ScoreOnly, g_plan::BinaryFallbackMethod::FirthApproximate] {
         for policy_name in ["binary_null_logistic_policy", "binary_covariate_policy", "binary_score_validity_policy"] {
-            assert_legacy_policy_rejected_before_mutation(
-                g_plan::AssociationMode::Regenie2Binary,
-                correction_method,
-                g_plan::GpuGenotypeFormat::Packed8,
-                "/execution_plan/jax_policy",
-                policy_name,
-            );
+            for format in [g_plan::GpuGenotypeFormat::Packed8, g_plan::GpuGenotypeFormat::Dosage] {
+                assert_legacy_policy_rejected_before_mutation(
+                    g_plan::AssociationMode::Regenie2Binary,
+                    correction_method,
+                    format,
+                    "/execution_plan/jax_policy",
+                    policy_name,
+                );
+            }
         }
     }
 }
@@ -232,6 +244,10 @@ fn dosage_precision_policies_match_association_mode_and_resolved_format() {
                 let policies = &manifest["execution_plan"]["jax_policy"];
                 let binary_mode = association_mode == g_plan::AssociationMode::Regenie2Binary;
                 let firth = binary_mode && correction_method == g_plan::BinaryFallbackMethod::FirthApproximate;
+                assert_eq!(
+                    policies.get("binary_covariate_policy"),
+                    binary_mode.then_some(&serde_json::json!("centered_scaled_float64_qr_to_float32_v2")),
+                );
                 assert_eq!(
                     policies.get("binary_score_validity_policy"),
                     binary_mode.then_some(&serde_json::json!("weighted_qr_float64_score_v3")),

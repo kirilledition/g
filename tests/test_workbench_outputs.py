@@ -74,6 +74,7 @@ def completed_fixture(
     correction: manifest.FallbackMethod | None = None,
     statistic_types: dict[str, object] | None = None,
     jax_policy: dict[str, object] | None = None,
+    covariate_policy: str | None = "centered_scaled_float64_qr_to_float32_v2",
     genotype_format: str = "dosage",
     threshold: object = 0.05,
 ) -> OutputFixture:
@@ -107,6 +108,8 @@ def completed_fixture(
                 jax_policy["binary_dosage_precision_policy"] = "oriented_before_rounding_all_widths_v2"
         if correction == manifest.FallbackMethod.FIRTH_APPROXIMATE:
             jax_policy["binary_firth_selection_policy"] = "strict_float64_log10p_v1"
+    if binary and covariate_policy is not None:
+        jax_policy = {"binary_covariate_policy": covariate_policy, **jax_policy}
     execution_plan = {
         "phenotype_name": phenotype_name,
         "variant_count": 4,
@@ -320,6 +323,17 @@ def test_binary_policy_matches_the_resolved_backend(
 ) -> None:
     completed_fixture(tmp_path, correction=method, genotype_format=genotype_format)
     outputs.validate_completed_outputs(tmp_path, ("trait_a",), 4)
+
+
+@pytest.mark.parametrize("method", list(manifest.FallbackMethod))
+@pytest.mark.parametrize("genotype_format", ["dosage", "packed8"])
+@pytest.mark.parametrize("covariate_policy", [None, "centered_scaled_float64_qr_to_float32_v1"])
+def test_binary_policy_rejects_missing_or_stale_covariate_policy_with_valid_digests(
+    tmp_path: Path, method: manifest.FallbackMethod, genotype_format: str, covariate_policy: str | None
+) -> None:
+    completed_fixture(tmp_path, correction=method, genotype_format=genotype_format, covariate_policy=covariate_policy)
+    with pytest.raises(ValueError, match="Invalid binary_covariate_policy"):
+        outputs.validate_completed_outputs(tmp_path, ("trait_a",), 4)
 
 
 @pytest.mark.parametrize(

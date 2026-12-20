@@ -54,7 +54,13 @@ in `float32`, persistent storage grows by approximately
 `4 × samples × (covariate parameters + phenotypes)` bytes: about 60 MB for
 500,000 samples, 20 parameters, and 10 phenotypes. Setup also needs temporary
 conditioning arrays. Binary preparation stores its final conditioned design
-in `float32` and pays the QR cost during group preparation.
+in `float32`. For nearly dependent covariates,
+[basis refinement](algorithm.md#binary-score-test) adds two small triangular
+solves, nine matrix products of split inputs, a second reduced QR and
+one final matrix product in `float64`
+during group preparation. The additional temporary arrays scale with the
+number of samples times the number of covariate columns. This cost is shared
+across chromosomes and variants of the group.
 Its chromosome-level null fit uses `float64` safeguarded Newton arithmetic.
 Each trait and chromosome also requires a reduced QR factorization of the
 weighted design after the null fit. The score projection, residuals and

@@ -9,6 +9,7 @@ import jax
 import jax.numpy as jnp
 
 from g.compute.regenie2_binary import config as regenie2_binary_config
+from g.compute.regenie2_binary import design as regenie2_binary_design
 from g.compute.regenie2_binary import logistic as regenie2_binary_logistic
 from g.compute.regenie2_binary import null_logistic as regenie2_binary_null_logistic
 
@@ -187,6 +188,17 @@ def prepare_multi_binary_state(
     singular_values = jnp.linalg.svd(triangular_factor, compute_uv=False)
     rank_tolerance = max(sample_count, covariate_count) * jnp.finfo(jnp.float64).eps * singular_values[0]
     has_full_column_rank = jnp.all(jnp.isfinite(singular_values) & (singular_values > rank_tolerance))
+    if covariate_count > 2:
+        # Refine if the rank-scale perturbation can exceed float32 resolution
+        # in the weakest direction. Keep the original rank decision.
+        needs_refinement = rank_tolerance > jnp.finfo(jnp.float32).eps * singular_values[-1]
+        orthonormal_covariate_matrix = jax.lax.cond(
+            has_full_column_rank & needs_refinement,
+            lambda: regenie2_binary_design.refine_covariate_basis(
+                covariate_matrix_float64, covariate_offsets, covariate_scales, triangular_factor
+            ),
+            lambda: orthonormal_covariate_matrix,
+        )
     scaled_covariate_basis = (
         (orthonormal_covariate_matrix * jnp.sqrt(jnp.asarray(sample_count, dtype=jnp.float64))).at[:, 0].set(1.0)
     )
