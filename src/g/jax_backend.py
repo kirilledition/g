@@ -98,6 +98,7 @@ class LinearJaxBackend(transport.BackendTransport):
             association = self._linear_score.compute_regenie2_linear_chunk_trait_major_variant_major_donating_inputs(
                 chromosome_state=chromosome_state,
                 genotype_matrix_by_variant=batch.genotype_values,
+                native_oriented_dosage=batch.native_oriented_dosage,
                 native_genotype_mean=batch.genotype_mean,
                 genotype_imputed_dosage_square_sum=batch.imputed_dosage_square_sum,
                 linear_minimum_variance=self.minimum_variance,
@@ -164,24 +165,6 @@ class BinaryJaxBackendBase(transport.BackendTransport):
                 selection_start=selection_start,
                 selected_sample_indices=selected_sample_indices,
             ),
-        )
-
-    def transfer_oriented_dosage(
-        self,
-        genotype_values: npt.NDArray[np.float32] | npt.NDArray[np.float64],
-        genotype_mean: npt.NDArray[np.float32],
-        imputed_dosage_square_sum: None,
-        sparse_candidate_mask: npt.NDArray[np.bool_] | None,
-    ) -> contracts.DeviceGenotypeBatch:
-        """Preserve native dosage precision and retain ALT means for effect signs."""
-        return contracts.DeviceGenotypeBatch(
-            genotype_values=jax.device_put(genotype_values),
-            genotype_mean=jax.device_put(genotype_mean),
-            imputed_dosage_square_sum=imputed_dosage_square_sum,
-            sparse_candidate_mask=None if sparse_candidate_mask is None else jax.device_put(sparse_candidate_mask),
-            packed8=False,
-            native_oriented_dosage=True,
-            raw_packed8_statistics=None,
         )
 
 

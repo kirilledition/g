@@ -80,9 +80,10 @@ rejects the resulting timestamp.
 ## Typed Buffer Boundaries
 
 `BgenReadSession::decode_variant_major_batch_with_format` returns a
-`GenotypeBatch`. The decoded payload owns `Vec<f32>` for ordinary dosage,
-`Vec<f64>` for `OrientedDosage64`, or a `PooledPacked8Buffer` backed by
-`Vec<u8>`. Changing dosage precision leaves JAX indices and counts at `i32`.
+`GenotypeBatch`. The decoded payload owns `Vec<f32>` for `Dosage` and
+`OrientedDosage`, `Vec<f64>` for `OrientedDosage64`, or a
+`PooledPacked8Buffer` backed by `Vec<u8>`. Changing dosage precision
+leaves JAX indices and counts at `i32`.
 The decoder publishes the vector length only after writing every requested
 position in the reserved storage. No address or value-count wrapper crosses
 from `g-genotype` to `g-engine`.

@@ -58,6 +58,27 @@ For a GPU repeat on `landau`, use `JAX_PLATFORMS=cuda` and
 bounds as the external comparisons. They target the carrier selection
 boundary and do not estimate its prevalence.
 
+## Mixed BGEN probability widths
+
+For an upstream comparison, check every record in the actual BGEN.
+The [REGENIE reader](https://github.com/rgcgithub/regenie/blob/5ff08954c5ada4c8fd037a8d38cbb57acbf0dd01/src/Geno.cpp#L1826-L1851)
+checks the first record when [selecting the 8-bit streaming path](https://github.com/rgcgithub/regenie/blob/5ff08954c5ada4c8fd037a8d38cbb57acbf0dd01/src/Geno.cpp#L1939-L1955).
+That path [reads two bytes per sample](https://github.com/rgcgithub/regenie/blob/5ff08954c5ada4c8fd037a8d38cbb57acbf0dd01/src/Geno.cpp#L2241-L2278)
+even when a later record declares a different probability width.
+
+A synthetic binary control used 1,028 samples and 16 unphased variants,
+four each at 8, 9, 16 and 32 bits. We prepended the same hard-call variant
+at each of those four widths. The other 16 records were byte-identical
+across the four files. With an 8-bit first record, REGENIE 4.1 and 4.1.3
+reported `A1FREQ=0.875486` for one later variant in the score test. With a
+9-, 16- or 32-bit first record, both reported `0.75`. The 4.1 run had no
+missing test results in the 8-bit-first case.
+
+This control demonstrates a possible reference error on one binary
+fixture. It does not establish how often this occurs or validate mixed or
+phased inputs for other runs. Use [independent panels by probability width](../public/compatibility.md#comparing-bgen-probability-widths)
+and retain the original mixed file for diagnosis.
+
 ## Quantitative traits with partial sample overlap
 
 `tests/test_qt_sample_masks.py` keeps the first quantitative trait fixed

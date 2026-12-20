@@ -144,7 +144,9 @@ Numerical policy:
   Residuals below the scale-dependent `float64` projection resolution are
   treated as zero variance, so roundoff from a trait in the covariate span
   cannot become an association signal.
-- If allele-one mean dosage is greater than `1`, `g` may shift or flip the internal genotype representation to reduce cancellation. The public `BETA` is restored to `ALLELE1` orientation.
+- With a leading intercept, the projection shifts a genotype when its
+  original `float32` mean dosage of `ALLELE1` exceeds one. This preserves
+  the effect orientation of `ALLELE1`.
 - Quantitative tests calculate shifted genotype sums of squares directly from
   shifted dosages. Reconstructing them from rounded raw moments can lose rare
   allele contributions in large cohorts. Unshifted variants also recompute
@@ -349,18 +351,29 @@ Native dosage moments remain in `float64` through accumulation, imputation,
 and summary-statistic calculation. Packed probability records retain exact
 integer moments until this conversion, including GPU-produced summaries.
 
-Binary dosage delivery uses `ALLELE0` internally when the original `float32`
-mean dosage of `ALLELE1` exceeds one. Reported effects and frequencies
-still refer to `ALLELE1`. A phased or unphased record with 9–32 bits per
-probability triggers `float64` transfer of the entire chunk. For each such
-record, `g` computes the chosen allele dosage directly from integer codes
-and imputes missing values in `float64`.
+For dosage delivery on CPU and GPU, a single phased or unphased record
+with 9–32 bits per probability selects `float64` for the whole chunk.
+For each such record, `g` computes dosage from the integer probability
+codes and imputes missing calls in `float64`. A chunk with at most eight
+bits throughout uses `float32`. Packed8 delivery is unchanged.
 
-Records with at most eight bits retain their rounding order even in a
-mixed chunk. Score-only runs round to `float32` before flipping alleles.
-Approximate-Firth runs flip before rounding. After screening, the correction
-step gathers candidate dosages in `float32` for all probability widths.
-Quantitative analyses and packed8 delivery keep their existing precision.
+- **Quantitative traits.** In a `float64` chunk, the decoder supplies
+  `ALLELE0` dosage when the original `float32` mean dosage of `ALLELE1`
+  exceeds one. Other rows retain `ALLELE1` dosage. With a leading
+  intercept, the projection negates the `ALLELE0` dosage. This avoids
+  subtracting two from a rounded value near two for 9–32-bit records.
+  Without an intercept, the projection subtracts the `ALLELE0` dosage
+  from two to recover `ALLELE1`. Rows with at most eight bits retain
+  their usual `float32` rounding before widening and any allele flip.
+  The variance thresholds are unchanged.
+- **Binary traits.** When the original `float32` mean dosage of `ALLELE1`
+  exceeds one, the test uses `ALLELE0` internally. For rows with at most
+  eight bits, score-only runs round to `float32` before flipping alleles.
+  Approximate-Firth runs flip before rounding. Mixed chunks preserve that
+  order. After screening, the correction step gathers candidate dosages
+  in `float32` at every probability width.
+
+Reported effects and frequencies refer to `ALLELE1`.
 
 | Field | Meaning |
 | --- | --- |

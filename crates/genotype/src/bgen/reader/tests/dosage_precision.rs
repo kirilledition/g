@@ -32,7 +32,7 @@ fn block<const SAMPLES: usize, const PROBABILITIES: usize>(
 }
 
 fn with_session(blocks: &[Vec<u8>], sample_count: u32, selection: &[usize], check: impl FnOnce(&BgenReadSession<'_>)) {
-    let path = temporary_bgen_path("binary-dosage");
+    let path = temporary_bgen_path("dosage-precision");
     let count = u32::try_from(blocks.len()).expect("fixture variant count should fit u32");
     let mut bytes = minimal_bgen_header_bytes(count, sample_count, 2 << 2);
     for block in blocks {
@@ -54,7 +54,10 @@ fn decode(
     format: VariantMajorFormat,
 ) -> Result<GenotypeBatchPayload, BgenError> {
     let policy = ChunkStatisticsPolicy {
-        retain_imputed_dosage_square_sum: format == VariantMajorFormat::Dosage,
+        retain_imputed_dosage_square_sum: matches!(
+            format,
+            VariantMajorFormat::Dosage | VariantMajorFormat::LinearScore
+        ),
         collect_sparse_candidate_mask: format == VariantMajorFormat::OrientedDosage,
     };
     session
@@ -62,13 +65,11 @@ fn decode(
         .map(|batch| batch.payload)
 }
 
-#[test]
-fn wide_binary_rows_use_integer_probabilities_for_both_orientations_and_phasing_modes() {
+fn wide_probability_blocks() -> Vec<Vec<u8>> {
     let mut blocks = Vec::new();
     for bits in 9..=32 {
         let maximum = u32::MAX >> (32 - bits);
-        // Each pair of variants swaps REF and ALT. The missing sample must
-        // receive the mean of the two observed, oriented values.
+        // Each pair of variants swaps REF and ALT. The middle sample is missing.
         blocks.extend([
             block(bits, false, MIDDLE_MISSING, [1, maximum - 1, 0, 0, maximum, 0]),
             block(bits, false, MIDDLE_MISSING, [0, maximum - 1, 0, 0, 0, 0]),
@@ -76,6 +77,12 @@ fn wide_binary_rows_use_integer_probabilities_for_both_orientations_and_phasing_
             block(bits, true, MIDDLE_MISSING, [0, maximum - 1, 0, 0, 0, 0]),
         ]);
     }
+    blocks
+}
+
+#[test]
+fn wide_binary_rows_use_integer_probabilities_for_both_orientations_and_phasing_modes() {
+    let blocks = wide_probability_blocks();
     with_session(&blocks, 3, &[2, 1, 0], |session| {
         // Test each bit depth in isolation so wider neighbours cannot mask an incorrect cutoff.
         for (index, bits) in (9..=32).enumerate() {
@@ -99,13 +106,42 @@ fn wide_binary_rows_use_integer_probabilities_for_both_orientations_and_phasing_
 }
 
 #[test]
-fn nine_bit_imputation_preserves_constant_dosage_in_both_orientations() {
+fn linear_score_orients_wide_dosages_and_keeps_alt_statistics_in_both_phasing_modes() {
+    let blocks = wide_probability_blocks();
+    with_session(&blocks, 3, &[2, 1, 0], |session| {
+        for (index, bits) in (9..=32).enumerate() {
+            let denominator = f64::from(u32::MAX >> (32 - bits));
+            let dosage = (denominator - 1.0) / denominator;
+            let expected = [0.0, dosage / 2.0, dosage].repeat(4);
+            let GenotypeBatchPayload::Decoded { genotypes, statistics } =
+                decode(session, 4 * index, 4 * index + 4, 4, VariantMajorFormat::LinearScore)
+                    .expect("wide linear records should decode")
+            else {
+                panic!("linear records should be decoded on the host");
+            };
+            assert_eq!(genotypes, OwnedGenotypeBuffer::OrientedDosage64(expected), "{bits}-bit linear score");
+            assert_eq!(statistics.output.observation_count, vec![2; 4]);
+            for means in statistics.compute.genotype_mean.chunks_exact(2) {
+                assert!(means[0] < 1.0 && means[1] > 1.0);
+            }
+            for frequencies in statistics.output.allele_one_frequency.chunks_exact(2) {
+                assert!(frequencies[0] < 0.5 && frequencies[1] > 0.5);
+            }
+        }
+    });
+}
+
+fn constant_nine_bit_blocks() -> [Vec<u8>; 2] {
     let flags = [2, 2, 2, 0x82];
-    let blocks = [
+    [
         block(9, false, flags, [256, 255, 256, 255, 256, 255, 0, 0]),
         block(9, false, flags, [0, 255, 0, 255, 0, 255, 0, 0]),
-    ];
-    with_session(&blocks, 4, &[0, 1, 2, 3], |session| {
+    ]
+}
+
+#[test]
+fn nine_bit_imputation_preserves_constant_dosage_in_both_orientations() {
+    with_session(&constant_nine_bit_blocks(), 4, &[0, 1, 2, 3], |session| {
         for format in BINARY_FORMATS {
             let GenotypeBatchPayload::Decoded { genotypes, statistics } =
                 decode(session, 0, 2, 2, format).expect("constant records should decode")
@@ -120,6 +156,20 @@ fn nine_bit_imputation_preserves_constant_dosage_in_both_orientations() {
 }
 
 #[test]
+fn linear_score_imputes_constant_nine_bit_rows_without_creating_variation() {
+    with_session(&constant_nine_bit_blocks(), 4, &[0, 1, 2, 3], |session| {
+        let GenotypeBatchPayload::Decoded { genotypes, statistics } =
+            decode(session, 0, 2, 2, VariantMajorFormat::LinearScore).expect("constant records should decode")
+        else {
+            panic!("linear records should be decoded on the host");
+        };
+        assert_eq!(genotypes, OwnedGenotypeBuffer::OrientedDosage64(vec![255.0 / 511.0; 8]));
+        assert_eq!(statistics.output.observation_count, vec![3, 3]);
+        assert_eq!(statistics.compute.genotype_mean, vec![255.0 / 511.0, 767.0 / 511.0]);
+    });
+}
+
+#[test]
 fn orientation_uses_selected_native_f32_mean_even_when_exact_mean_exceeds_one() {
     let maximum = u32::MAX;
     let step = 1.0 / f64::from(maximum);
@@ -128,11 +178,13 @@ fn orientation_uses_selected_native_f32_mean_even_when_exact_mean_exceeds_one() 
         block(32, false, [2; 3], [0, maximum, maximum, 0, 0, 1]),
     ];
     with_session(&blocks, 3, &[2, 0], |session| {
-        for format in BINARY_FORMATS {
+        for format in
+            [VariantMajorFormat::LinearScore, VariantMajorFormat::BinaryScore, VariantMajorFormat::OrientedDosage]
+        {
             let GenotypeBatchPayload::Decoded { genotypes, statistics } =
                 decode(session, 0, 2, 2, format).expect("subset should decode")
             else {
-                panic!("binary records should be decoded on the host");
+                panic!("score records should be decoded on the host");
             };
             assert_eq!(statistics.compute.genotype_mean, vec![1.0, 1.5]);
             assert_eq!(genotypes, OwnedGenotypeBuffer::OrientedDosage64(vec![2.0, step, step, 1.0]));
@@ -162,8 +214,7 @@ fn legacy_oriented_values(payload: GenotypeBatchPayload, format: VariantMajorFor
     values.into_iter().map(f64::from).collect()
 }
 
-#[test]
-fn mixed_binary_chunk_widens_legacy_values_and_zeroes_all_missing_and_padded_rows() {
+fn mixed_probability_blocks() -> Vec<Vec<u8>> {
     let wide = block(32, false, MIDDLE_MISSING, [0, 1, 0, 0, 0, 0]);
     let mut blocks = vec![wide.clone()];
     for _ in 0..16 {
@@ -172,8 +223,14 @@ fn mixed_binary_chunk_widens_legacy_values_and_zeroes_all_missing_and_padded_row
             block(7, true, MIDDLE_MISSING, [127, 1, 0, 0, 127, 127]),
         ]);
     }
-    let narrow_end = blocks.len();
     blocks.extend([wide, block(32, false, [0x82; 3], [0; 6])]);
+    blocks
+}
+
+#[test]
+fn mixed_binary_chunk_widens_legacy_values_and_zeroes_all_missing_and_padded_rows() {
+    let blocks = mixed_probability_blocks();
+    let narrow_end = blocks.len() - 2;
     with_session(&blocks, 3, &[2, 1, 0], |session| {
         for format in BINARY_FORMATS {
             let legacy =
@@ -197,9 +254,10 @@ fn mixed_binary_chunk_widens_legacy_values_and_zeroes_all_missing_and_padded_row
             assert_eq!(&statistics.output.observation_count[narrow_end - 1..], &[2, 0]);
         }
         let GenotypeBatchPayload::Decoded { genotypes: OwnedGenotypeBuffer::Dosage(values), statistics } =
-            decode(session, 1, blocks.len(), blocks.len(), VariantMajorFormat::Dosage).expect("QT should decode")
+            decode(session, 1, blocks.len(), blocks.len(), VariantMajorFormat::Dosage)
+                .expect("legacy ALT should decode")
         else {
-            panic!("QT should retain ALT f32 values");
+            panic!("legacy dosage should retain ALT f32 values");
         };
         assert_eq!(&values[(narrow_end - 1) * 3..], &[2.0, 2.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
         assert!(statistics.compute.imputed_dosage_square_sum.is_some());
@@ -207,10 +265,96 @@ fn mixed_binary_chunk_widens_legacy_values_and_zeroes_all_missing_and_padded_row
 }
 
 #[test]
-fn wide_binary_records_reject_invalid_probabilities_in_unselected_samples() {
+fn linear_score_orients_widened_narrow_rows_only_in_mixed_chunks_and_pads_statistics() {
+    let blocks = mixed_probability_blocks();
+    let narrow_end = blocks.len() - 2;
+    with_session(&blocks, 3, &[2, 1, 0], |session| {
+        let GenotypeBatchPayload::Decoded { genotypes: OwnedGenotypeBuffer::Dosage(narrow), .. } =
+            decode(session, 1, narrow_end, narrow_end - 1, VariantMajorFormat::LinearScore)
+                .expect("narrow linear records should decode")
+        else {
+            panic!("narrow linear chunks should retain f32 ALT values");
+        };
+        // Multiplication by the f32 reciprocal differs from flipping the rounded REF dosage by one ulp.
+        let rounded_alt = 509.0_f32 * (1.0 / 255.0);
+        assert_ne!(rounded_alt.to_bits(), (2.0_f32 - 1.0 / 255.0).to_bits());
+        assert_eq!(&narrow[..3], &[2.0, 1019.0 / 510.0, rounded_alt]);
+        let GenotypeBatchPayload::Decoded { genotypes: OwnedGenotypeBuffer::Dosage(legacy), statistics: legacy_stats } =
+            decode(session, 1, blocks.len(), blocks.len(), VariantMajorFormat::Dosage)
+                .expect("legacy ALT should decode")
+        else {
+            panic!("legacy dosage should retain ALT f32 values");
+        };
+        assert_eq!(&legacy[..narrow.len()], narrow.as_slice());
+        let GenotypeBatchPayload::Decoded { genotypes, statistics } =
+            decode(session, 1, blocks.len(), blocks.len(), VariantMajorFormat::LinearScore)
+                .expect("mixed linear records should decode")
+        else {
+            panic!("linear records should be decoded on the host");
+        };
+        let mut expected: Vec<f64> = narrow.into_iter().map(f64::from).collect();
+        for (row, &mean) in expected.chunks_exact_mut(3).zip(&legacy_stats.compute.genotype_mean) {
+            if mean > 1.0 {
+                for dosage in row {
+                    *dosage = 2.0 - *dosage;
+                }
+            }
+        }
+        let step = 1.0 / f64::from(u32::MAX);
+        expected.extend([0.0, step / 2.0, step, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(genotypes, OwnedGenotypeBuffer::OrientedDosage64(expected));
+        assert_eq!(statistics, legacy_stats);
+        assert_eq!(&statistics.output.observation_count[narrow_end - 1..], &[2, 0]);
+        assert_eq!(&statistics.compute.genotype_mean[narrow_end - 1..], &[2.0, 0.0, 0.0]);
+        let sums = statistics.compute.imputed_dosage_square_sum.expect("linear scores need the imputed square sums");
+        assert_eq!(&sums[narrow_end - 1..], &[12.0, 0.0, 0.0]);
+    });
+}
+
+#[test]
+fn linear_score_flips_after_widening_narrow_alt_and_uses_the_native_mean_boundary() {
+    let maximum = u32::MAX;
+    let denominator = f64::from(maximum);
+    let blocks = [
+        block(8, false, MIDDLE_MISSING, [254, 1, 0, 0, 0, 0]),
+        // Both exact ALT means exceed one. Only the second rounds above one in f32.
+        block(32, false, MIDDLE_MISSING, [maximum - 511, 511, 0, 0, 0, 0]),
+        block(32, false, MIDDLE_MISSING, [maximum - 513, 513, 0, 0, 0, 0]),
+    ];
+    with_session(&blocks, 3, &[2, 1, 0], |session| {
+        let GenotypeBatchPayload::Decoded { genotypes, statistics } =
+            decode(session, 0, 3, 3, VariantMajorFormat::LinearScore).expect("mixed linear records should decode")
+        else {
+            panic!("linear records should be decoded on the host");
+        };
+        let narrow_alt = 1.0_f32 / 255.0;
+        let flipped = 2.0 - f64::from(narrow_alt);
+        assert_ne!(flipped.to_bits(), f64::from(2.0_f32 - narrow_alt).to_bits());
+        let reference = (2.0 * denominator - 513.0) / denominator;
+        let expected = vec![
+            0.0,
+            2.0 - f64::from(511.0_f32 / 510.0),
+            flipped,
+            2.0,
+            (2.0 * denominator + 511.0) / (2.0 * denominator),
+            511.0 / denominator,
+            0.0,
+            reference / 2.0,
+            reference,
+        ];
+        assert_eq!(genotypes, OwnedGenotypeBuffer::OrientedDosage64(expected));
+        assert_eq!(statistics.compute.genotype_mean, vec![511.0 / 510.0, 1.0, 1.0 + f32::EPSILON]);
+        assert_eq!(statistics.output.observation_count, vec![2; 3]);
+    });
+}
+
+#[test]
+fn wide_score_records_reject_invalid_probabilities_in_unselected_samples() {
     let blocks = [block(32, false, [2; 3], [0, 0, u32::MAX, 1, 0, 0])];
     with_session(&blocks, 3, &[2, 0], |session| {
-        for format in BINARY_FORMATS {
+        for format in
+            [VariantMajorFormat::LinearScore, VariantMajorFormat::BinaryScore, VariantMajorFormat::OrientedDosage]
+        {
             assert!(matches!(decode(session, 0, 1, 1, format), Err(BgenError::InvalidFormat(_))));
         }
     });

@@ -32,7 +32,12 @@ fn assert_legacy_policy_rejected_before_mutation(
     let config_path = run_directory.join("effective_config.toml");
     let original_config_bytes = std::fs::read(&config_path).expect("configuration is readable");
     let compatible_manifest = read_manifest(&run_directory);
-    for replacement in [None, Some("previous_numerical_policy")] {
+    let previous_policy = if policy_name == "linear_dosage_precision_policy" {
+        "alt_float64_above_8_bits_v1"
+    } else {
+        "previous_numerical_policy"
+    };
+    for replacement in [None, Some(previous_policy)] {
         let mut legacy_manifest = compatible_manifest.clone();
         let policies = legacy_manifest
             .pointer_mut(policy_parent)
@@ -136,6 +141,17 @@ fn every_binary_correction_rejects_legacy_null_covariate_and_score_policies() {
 }
 
 #[test]
+fn linear_dosage_resume_rejects_legacy_precision_before_mutation() {
+    assert_legacy_policy_rejected_before_mutation(
+        g_plan::AssociationMode::Regenie2Linear,
+        g_plan::BinaryFallbackMethod::ScoreOnly,
+        g_plan::GpuGenotypeFormat::Dosage,
+        "/execution_plan/jax_policy",
+        "linear_dosage_precision_policy",
+    );
+}
+
+#[test]
 fn binary_dosage_resume_rejects_legacy_precision_before_mutation() {
     for correction_method in [g_plan::BinaryFallbackMethod::ScoreOnly, g_plan::BinaryFallbackMethod::FirthApproximate] {
         assert_legacy_policy_rejected_before_mutation(
@@ -149,7 +165,7 @@ fn binary_dosage_resume_rejects_legacy_precision_before_mutation() {
 }
 
 #[test]
-fn only_binary_dosage_manifests_record_oriented_precision() {
+fn dosage_precision_policies_match_association_mode_and_resolved_format() {
     let directory = TestDirectory::new("dosage-precision");
     let phenotype_names = [PRIMARY_PHENOTYPE];
     let inputs = test_inputs(&directory, &phenotype_names);
@@ -162,7 +178,12 @@ fn only_binary_dosage_manifests_record_oriented_precision() {
             let plan = Arc::get_mut(&mut plan).expect("test plan has one owner");
             plan.association_mode = association_mode;
             plan.correction.method = correction_method;
-            for format in [g_plan::GpuGenotypeFormat::Packed8, g_plan::GpuGenotypeFormat::Dosage] {
+            for (device, format) in [
+                (g_plan::Device::Cpu, g_plan::GpuGenotypeFormat::Dosage),
+                (g_plan::Device::Gpu, g_plan::GpuGenotypeFormat::Dosage),
+                (g_plan::Device::Gpu, g_plan::GpuGenotypeFormat::Packed8),
+            ] {
+                plan.compute.device = device;
                 let mut input = header(PRIMARY_PHENOTYPE, &inputs, 1);
                 input.resolved_gpu_genotype_format = format;
                 let manifest = crate::manifest::build_current_run_manifest_header_value_with_cache(
@@ -171,13 +192,22 @@ fn only_binary_dosage_manifests_record_oriented_precision() {
                     &mut fingerprint_cache,
                 )
                 .expect("manifest header builds");
-                let policy = manifest["execution_plan"]["jax_policy"].get("binary_dosage_precision_policy");
-                if association_mode == g_plan::AssociationMode::Regenie2Binary
-                    && format == g_plan::GpuGenotypeFormat::Dosage
-                {
-                    assert_eq!(policy, Some(&serde_json::json!("oriented_float64_above_8_bits_v1")));
-                } else {
-                    assert_eq!(policy, None);
+                let policies = &manifest["execution_plan"]["jax_policy"];
+                let linear = policies.get("linear_dosage_precision_policy");
+                let binary = policies.get("binary_dosage_precision_policy");
+                match (association_mode, format) {
+                    (g_plan::AssociationMode::Regenie2Linear, g_plan::GpuGenotypeFormat::Dosage) => {
+                        assert_eq!(linear, Some(&serde_json::json!("oriented_float64_above_8_bits_v1")));
+                        assert!(binary.is_none());
+                    }
+                    (g_plan::AssociationMode::Regenie2Binary, g_plan::GpuGenotypeFormat::Dosage) => {
+                        assert!(linear.is_none());
+                        assert_eq!(binary, Some(&serde_json::json!("oriented_float64_above_8_bits_v1")));
+                    }
+                    (_, g_plan::GpuGenotypeFormat::Packed8) => {
+                        assert!(linear.is_none());
+                        assert!(binary.is_none());
+                    }
                 }
             }
         }

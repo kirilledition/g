@@ -13,13 +13,13 @@ use super::probability::{
     validate_diploid_sample_flags, validate_stored_probability_pair, validate_unphased_eight_bit_pairs,
 };
 use super::{VariantDecodeFailure, VariantMajorTileDecodeRequest};
-use crate::common::{DosageSummary, EIGHT_BIT_PROBABILITY_SCALE_RECIPROCAL};
+use crate::common::{DosageSummary, EIGHT_BIT_PROBABILITY_SCALE_RECIPROCAL, VariantMajorFormat};
 use crate::preprocess;
 
 #[derive(Clone, Copy)]
 pub(in crate::bgen) struct DosageDecodePolicy {
     collect_sparse_candidate_counts: bool,
-    orient_dosages: bool,
+    format: VariantMajorFormat,
 }
 
 /// Storage and orientation for a variant-major dosage row.
@@ -49,7 +49,7 @@ pub(in crate::bgen) fn decode_variant_major_dosage_tile<Value: DosageValue>(
     output_values: &mut [MaybeUninit<Value>],
     tile_stats: &mut VariantMajorTileStatsMut<'_>,
     thread_scratch: &mut ThreadScratch,
-    orient_dosages: bool,
+    format: VariantMajorFormat,
 ) -> Result<(), VariantDecodeFailure> {
     let VariantMajorTileDecodeRequest {
         mmap,
@@ -79,10 +79,8 @@ pub(in crate::bgen) fn decode_variant_major_dosage_tile<Value: DosageValue>(
     if selected_sample_count == 0 {
         return Ok(());
     }
-    let policy = DosageDecodePolicy {
-        collect_sparse_candidate_counts: tile_stats.sparse_candidate_counts.is_some(),
-        orient_dosages,
-    };
+    let policy =
+        DosageDecodePolicy { collect_sparse_candidate_counts: tile_stats.sparse_candidate_counts.is_some(), format };
     let mut narrow_row = Value::Scratch::default();
     for ((tile_variant_index, variant_record), output_row) in
         variant_records.iter().enumerate().zip(output_values.chunks_exact_mut(selected_sample_count))
@@ -188,7 +186,7 @@ unsafe impl DosageValue for f32 {
                 policy.collect_sparse_candidate_counts,
             )?
         };
-        if policy.orient_dosages && flip_dosage(&summary) {
+        if policy.format == VariantMajorFormat::OrientedDosage && flip_dosage(&summary) {
             write_reference_dosages(block, selection, output, summary.observation_count)?;
         }
         Ok(summary)
@@ -224,14 +222,20 @@ unsafe impl DosageValue for f64 {
     ) -> Result<DosageSummary, BgenError> {
         if block.probability_bit_count <= 8 {
             // A wide neighbour must not change an ordinary row's rounding.
-            // Firth orients before rounding, score-only subtracts in f32 afterwards.
+            // Firth orients before rounding, binary score subtracts in f32 afterwards.
+            // Linear score widens the rounded ALT before shifting in f64.
             narrow_row.resize_with(output.len(), MaybeUninit::uninit);
             let summary = f32::decode_row(block, selection, narrow_row, policy, &mut ())?;
-            let flip_after_rounding = !policy.orient_dosages && flip_dosage(&summary);
+            let flip_after_rounding = flip_dosage(&summary);
             for (slot, source) in output.iter_mut().zip(narrow_row) {
                 // SAFETY: successful narrow decoding writes and imputes every selected lane.
                 let value = unsafe { source.assume_init() };
-                slot.write(Self::from(if flip_after_rounding { 2.0_f32 - value } else { value }));
+                let dosage = match policy.format {
+                    VariantMajorFormat::LinearScore if flip_after_rounding => 2.0 - Self::from(value),
+                    VariantMajorFormat::BinaryScore if flip_after_rounding => Self::from(2.0_f32 - value),
+                    _ => Self::from(value),
+                };
+                slot.write(dosage);
             }
             return Ok(summary);
         }
@@ -241,7 +245,11 @@ unsafe impl DosageValue for f64 {
             output,
             policy.collect_sparse_candidate_counts,
         )?;
-        if flip_dosage(&summary) {
+        if matches!(
+            policy.format,
+            VariantMajorFormat::LinearScore | VariantMajorFormat::BinaryScore | VariantMajorFormat::OrientedDosage
+        ) && flip_dosage(&summary)
+        {
             write_reference_dosages(block, selection, output, summary.observation_count)?;
         }
         Ok(summary)
@@ -250,7 +258,7 @@ unsafe impl DosageValue for f64 {
 
 // Reuse the validated, decompressed probabilities only for flipped rows.
 // Subtracting rounded ALT dosages (or the rounded ALT imputation mean) from
-// two can move a rare dosage across the Firth carrier threshold.
+// two can cross the Firth carrier or linear residual variance threshold.
 fn write_reference_dosages<Value: DosageValue>(
     block: &ParsedLayoutTwoProbabilityBlock<'_>,
     sample_selection: &SampleSelection,

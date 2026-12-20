@@ -80,6 +80,20 @@ Important migration limits:
 - Consume each phenotype run's `parts/` directory as a Parquet dataset. This is
   the sole result contract; there is no consolidated result file.
 
+## Comparing BGEN probability widths
+
+Check the probability width and phase flag of every record in the final
+BGEN before using REGENIE as a reference. Selecting variants can change
+the first record. In a [synthetic binary test](../development/regenie-parity-suite.md#mixed-bgen-probability-widths)
+with REGENIE 4.1 and 4.1.3, changing only the encoding width of that
+record changed results for later variants.
+
+For a mixed-width input, prepare separate unphased reference panels, one
+per width. Copy the original variant records in file order and keep the
+sample order and test settings fixed. Match each result by chromosome,
+position, ID and both alleles. Verify `N` and `A1FREQ` before comparing
+test statistics. Phased input needs independent validation.
+
 ## Comparing quantitative traits with different samples
 
 For each trait, compare the default per-phenotype run in `g` to a separate

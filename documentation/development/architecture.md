@@ -122,12 +122,19 @@ FFI handler and all raw-DEFLATE validation/finalization live in
 `g-genotype-cuda`; binding code performs only lazy library loading and target
 registration required by PyO3/JAX.
 
-For binary dosage delivery, `g-genotype` selects the buffer width per chunk.
-A phased or unphased record with 9–32 bits per probability selects
-`OrientedDosage64` for the whole chunk. Rust orients and imputes the rows.
-JAX uses the original ALT means to restore effect signs. The
-[precision policy](floating-point-policy.md#binary-dosage) covers mixed
-chunks and Firth candidate selection.
+For host-decoded dosage on CPU and GPU, `g-genotype` selects the buffer
+width per chunk. A phased or unphased record with 9–32 bits per probability
+selects `f64` for the whole chunk. Other dosage chunks use `f32`.
+
+Both modes use `OrientedDosage64` for `f64` chunks. Rust supplies REF
+dosage where the original `f32` ALT mean exceeds one and ALT elsewhere.
+The binding passes these means alongside the dosages.
+
+- [QT](floating-point-policy.md#quantitative-dosage) requests `LinearScore`.
+  For REF rows, JAX projects `-REF` with a leading intercept and `2 - REF`
+  without one. The `f32` path continues to deliver ALT in `Dosage`.
+- [BT](floating-point-policy.md#binary-dosage) uses the original ALT
+  means to restore effect signs.
 
 Binary approximate-Firth GPU runs independently probe `g-compute-cuda` and
 register its private component-reduction target once. Compatible runs use the

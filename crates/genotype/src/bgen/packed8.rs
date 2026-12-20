@@ -195,6 +195,7 @@ mod tests {
     use super::super::metadata::VariantRecord;
     use super::super::sample_selection::build_sample_selection;
     use super::*;
+    use crate::common::VariantMajorFormat;
 
     fn trusted_probability_block(
         sample_count: u32,
@@ -302,7 +303,7 @@ mod tests {
                 &mut output,
                 &mut tile_stats,
                 &mut thread_scratch,
-                false,
+                VariantMajorFormat::Dosage,
             ),
             "trusted variant-major tile should decode",
         );
@@ -346,7 +347,7 @@ mod tests {
                 &mut identity_output,
                 &mut identity_stats,
                 &mut thread_scratch,
-                false,
+                VariantMajorFormat::Dosage,
             ),
             "trusted identity decode should succeed",
         );
@@ -382,7 +383,7 @@ mod tests {
                 &mut noncontiguous_output,
                 &mut noncontiguous_stats,
                 &mut thread_scratch,
-                false,
+                VariantMajorFormat::Dosage,
             ),
             "trusted non-contiguous decode should succeed",
         );

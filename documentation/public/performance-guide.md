@@ -198,9 +198,9 @@ statistics written to output, and result rows retain the logical variant count.
 Chunk grids restart at each chromosome, avoiding the extra boundary fragment
 created by a whole-file grid. This trades bounded tail transfer and compute for
 reuse of that shape's executable. Different sample or trait counts can
-trigger separate compilations. Binary runs that switch between `float32`
-and `float64` dosage chunks may also compile another JAX executable at
-the same shape.
+trigger separate compilations. Quantitative and binary runs that switch
+between `float32` and `float64` dosage chunks may also compile another
+JAX executable at the same shape.
 
 The native association scheduler starts one compute thread, one host-result
 materialization thread, and one bounded channel set for each direct delivery.
@@ -257,14 +257,16 @@ the host and device. The example uses N = 100,000 and B = 16,384.
 | Matrix | Bytes per matrix | Example |
 | --- | ---: | ---: |
 | Packed8 probability pairs | `2 × N × B` | 3.05 GiB |
-| All quantitative dosage chunks and binary dosage chunks with at most eight bits per probability | `4 × N × B` | 6.10 GiB |
-| Binary dosage with any 9–32-bit probability record | `8 × N × B` | 12.21 GiB |
+| QT or BT dosage, all records at most 8 bits per probability | `4 × N × B` | 6.10 GiB |
+| QT or BT dosage, any record at 9–32 bits per probability | `8 × N × B` | 12.21 GiB |
 
-One record above eight bits widens the entire dosage chunk for binary
-score and approximate Firth. In mixed chunks, budget one `float32` scratch
-row on the host (`4 × N` bytes) per active decode tile that processes
-records with at most eight bits. Other live buffers, compiled kernels,
-retained state and the allocator also need space. If one matrix alone
+One record above eight bits doubles the dosage matrix size, including
+zero padding. Budget the extra `4 × N × B` bytes for each live copy,
+including the host buffer and the GPU input when both are resident.
+In mixed chunks, budget one `float32` scratch row on the host (`4 × N`
+bytes) per active decode tile that processes records with at most eight
+bits. Other live buffers, compiled kernels, retained state and the
+allocator also need space. If one matrix alone
 exceeds available memory, lower `[trait] bsize` before the scan. Recheck
 the delivery format and peak memory after changes to sample count,
 missingness or probability width.

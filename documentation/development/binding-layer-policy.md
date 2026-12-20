@@ -75,10 +75,11 @@ materialize_batch
 ```
 
 For decoded batches, the adapter moves the dosage vector into NumPy with
-its original element type. Both `OrientedDosage` (`f32`) and
-`OrientedDosage64` (`f64`) dispatch to the private Python method
-`transfer_oriented_dosage`. The original ALT means travel separately as
-`f32`. The genotype crate owns the choice of dosage width and orientation.
+its original element type. The ALT buffer `Dosage` (`f32`) uses
+`transfer_batch`. Both QT and BT use `transfer_oriented_dosage` for
+`OrientedDosage64` (`f64`). BT also uses it for `OrientedDosage` (`f32`).
+The original ALT means travel separately as `f32`. The genotype crate
+owns the choice of dosage width and orientation.
 
 Backend construction receives the canonical `g-plan::Device` separately from
 the mode-specific kernel plan. CPU and host-delivered GPU runs never import or

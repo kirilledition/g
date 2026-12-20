@@ -309,7 +309,7 @@ impl PreparedRun {
                             progress,
                             gpu_genotype_format: resolved_gpu_genotype_format,
                             dosage_format: match run_plan.association_mode {
-                                g_plan::AssociationMode::Regenie2Linear => g_genotype::VariantMajorFormat::Dosage,
+                                g_plan::AssociationMode::Regenie2Linear => g_genotype::VariantMajorFormat::LinearScore,
                                 g_plan::AssociationMode::Regenie2Binary if use_firth => {
                                     g_genotype::VariantMajorFormat::OrientedDosage
                                 }

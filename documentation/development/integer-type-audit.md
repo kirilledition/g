@@ -35,10 +35,10 @@ indices. The binding converts engine-owned active trait indices to checked
 integer crosses PyO3.
 
 The decoded `GenotypeBatch` payload owns its dosage vector directly or
-its packed pairs through `PooledPacked8Buffer`. `OrientedDosage64` uses
-`f64` elements with the same checked dimensions as `f32` dosage. The decoder
-publishes the vector length after all tiles succeed. Allocation addresses
-and pointer-sized counts stay inside Rust.
+its packed pairs through `PooledPacked8Buffer`. Both QT and BT use
+`OrientedDosage64` for `f64` elements with the same checked dimensions
+as `f32` dosage. The decoder publishes the vector length after all tiles
+succeed. Allocation addresses and pointer-sized counts stay inside Rust.
 
 ## Enforcement Notes
 

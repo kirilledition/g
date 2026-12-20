@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import dataclasses
+
 import jax
 import numpy as np
 import numpy.typing as npt
@@ -88,7 +90,7 @@ class BackendTransport:
 
     def transfer_batch(
         self,
-        genotype_values: npt.NDArray[np.float32] | npt.NDArray[np.uint8],
+        genotype_values: npt.NDArray[np.float32] | npt.NDArray[np.float64] | npt.NDArray[np.uint8],
         genotype_mean: npt.NDArray[np.float32],
         imputed_dosage_square_sum: npt.NDArray[np.float32] | None,
         sparse_candidate_mask: npt.NDArray[np.bool_] | None,
@@ -109,6 +111,17 @@ class BackendTransport:
             native_oriented_dosage=False,
             raw_packed8_statistics=None,
         )
+
+    def transfer_oriented_dosage(
+        self,
+        genotype_values: npt.NDArray[np.float32] | npt.NDArray[np.float64],
+        genotype_mean: npt.NDArray[np.float32],
+        imputed_dosage_square_sum: npt.NDArray[np.float32] | None,
+        sparse_candidate_mask: npt.NDArray[np.bool_] | None,
+    ) -> contracts.DeviceGenotypeBatch:
+        """Preserve native dosage precision and retain ALT means for effect signs."""
+        batch = self.transfer_batch(genotype_values, genotype_mean, imputed_dosage_square_sum, sparse_candidate_mask)
+        return dataclasses.replace(batch, native_oriented_dosage=True)
 
     def transfer_compressed_batch[AssociationState](
         self,

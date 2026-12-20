@@ -367,7 +367,7 @@ mod tests {
     use super::*;
     use crate::common::{ChunkStatisticsPolicy, GenotypeBatchPayload, OwnedGenotypeBuffer};
 
-    mod binary_dosage;
+    mod dosage_precision;
 
     const COMPLETE_STATISTICS_POLICY: ChunkStatisticsPolicy =
         ChunkStatisticsPolicy { retain_imputed_dosage_square_sum: true, collect_sparse_candidate_mask: true };

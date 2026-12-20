@@ -6,6 +6,7 @@ use super::super::metadata::VariantRecord;
 use super::super::sample_selection::build_sample_selection;
 use super::probability::PackedProbabilityReader;
 use super::*;
+use crate::common::VariantMajorFormat;
 
 #[derive(Debug)]
 struct DecodedTile {
@@ -198,7 +199,7 @@ fn decode_encoded_blocks(
             &mut output_values,
             &mut tile_stats,
             &mut thread_scratch,
-            orient_dosages,
+            if orient_dosages { VariantMajorFormat::OrientedDosage } else { VariantMajorFormat::Dosage },
         )?;
     }
 
@@ -967,7 +968,7 @@ fn variant_major_tile_collects_statistics_and_rejects_shape_mismatches() {
         &mut output_values,
         &mut tile_stats,
         &mut thread_scratch,
-        false,
+        VariantMajorFormat::Dosage,
     )
     .expect_err("short output should fail");
     assert!(shape_failure.source.to_string().contains("contains 3 values, expected 4"));

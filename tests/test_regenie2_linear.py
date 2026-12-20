@@ -335,6 +335,7 @@ def test_linear_covariate_affine_changes_preserve_statistics(
         genotype_imputed_dosage_square_sum=None,
         linear_minimum_variance=1.0e-8,
         linear_relative_variance_tolerance=1.0e-7,
+        native_oriented_dosage=False,
     )
 
     assert_linear_statistics_match_reference(observed, compute_linear_reference(fixture))
@@ -374,6 +375,7 @@ def test_linear_loco_covariate_components_enter_null_variance() -> None:
         genotype_imputed_dosage_square_sum=None,
         linear_minimum_variance=1.0e-8,
         linear_relative_variance_tolerance=1.0e-7,
+        native_oriented_dosage=False,
     )
     baseline_reference = compute_linear_reference(baseline_fixture)
     transformed_reference = compute_linear_reference(transformed_fixture)
@@ -414,6 +416,7 @@ def test_linear_loco_preserves_near_zero_effect_sign() -> None:
         genotype_imputed_dosage_square_sum=jnp.full((2,), 16.0, dtype=jnp.float32),
         linear_minimum_variance=1.0e-8,
         linear_relative_variance_tolerance=1.0e-6,
+        native_oriented_dosage=False,
     )
 
     expected_beta = offset_scale * math.sqrt(8.0 / 7.0) * np.asarray([[-1.0, 1.0]])
@@ -451,6 +454,7 @@ def test_linear_phenotype_covariate_components_preserve_statistics() -> None:
         genotype_imputed_dosage_square_sum=None,
         linear_minimum_variance=1.0e-8,
         linear_relative_variance_tolerance=1.0e-7,
+        native_oriented_dosage=False,
     )
 
     assert_linear_statistics_match_reference(observed, compute_linear_reference(baseline_fixture))
@@ -489,6 +493,7 @@ def test_linear_nearly_collinear_full_rank_design_preserves_statistics() -> None
         genotype_imputed_dosage_square_sum=None,
         linear_minimum_variance=1.0e-8,
         linear_relative_variance_tolerance=1.0e-7,
+        native_oriented_dosage=False,
     )
 
     assert_linear_statistics_match_reference(observed, compute_linear_reference(reference_fixture))
@@ -561,6 +566,7 @@ def test_linear_phenotype_in_covariate_span_has_invalid_statistics(covariate_coe
         genotype_imputed_dosage_square_sum=None,
         linear_minimum_variance=1.0e-8,
         linear_relative_variance_tolerance=1.0e-7,
+        native_oriented_dosage=False,
     )
 
     np.testing.assert_allclose(np.asarray(chromosome_state.adjusted_residual_sum_squares), np.zeros(1))
@@ -589,6 +595,7 @@ def test_linear_loco_explaining_residual_has_invalid_statistics() -> None:
         genotype_imputed_dosage_square_sum=None,
         linear_minimum_variance=1.0e-8,
         linear_relative_variance_tolerance=1.0e-7,
+        native_oriented_dosage=False,
     )
 
     np.testing.assert_allclose(np.asarray(chromosome_state.adjusted_residual_sum_squares), np.zeros(1))
@@ -624,6 +631,7 @@ def test_linear_small_residual_scale_retains_valid_statistics(
         genotype_imputed_dosage_square_sum=None,
         linear_minimum_variance=1.0e-8,
         linear_relative_variance_tolerance=1.0e-7,
+        native_oriented_dosage=False,
     )
 
     assert bool(np.all(np.asarray(chromosome_state.adjusted_residual_sum_squares) > 0.0))
@@ -648,6 +656,7 @@ def test_linear_chunk_matches_independent_numpy_reference(
         genotype_imputed_dosage_square_sum=None,
         linear_minimum_variance=1.0e-8,
         linear_relative_variance_tolerance=1.0e-7,
+        native_oriented_dosage=False,
     )
 
     tests.numerical.assert_absolute_difference_less_than(
@@ -690,6 +699,7 @@ def test_linear_scaled_traits_share_their_standardized_loco_predictions() -> Non
         genotype_imputed_dosage_square_sum=None,
         linear_minimum_variance=1.0e-8,
         linear_relative_variance_tolerance=1.0e-7,
+        native_oriented_dosage=False,
     )
     reference = compute_linear_reference(fixture)
     tests.numerical.assert_absolute_difference_less_than(
@@ -730,6 +740,7 @@ def test_linear_native_statistics_path_uses_unshifted_supplied_moments() -> None
         genotype_imputed_dosage_square_sum=None,
         linear_minimum_variance=1.0e-8,
         linear_relative_variance_tolerance=1.0e-7,
+        native_oriented_dosage=False,
     )
     summarized = regenie2_linear_score.compute_regenie2_linear_chunk_trait_major_variant_major_core(
         chromosome_state=chromosome_state,
@@ -738,6 +749,7 @@ def test_linear_native_statistics_path_uses_unshifted_supplied_moments() -> None
         genotype_imputed_dosage_square_sum=jnp.asarray(native_genotype_square_sums),
         linear_minimum_variance=1.0e-8,
         linear_relative_variance_tolerance=1.0e-7,
+        native_oriented_dosage=False,
     )
 
     assert float(np.max(np.abs(np.asarray(summarized.beta) - np.asarray(direct.beta)))) > 1.0e-3
@@ -804,6 +816,7 @@ def test_linear_preserves_variance_after_subtracting_large_projection(encoding: 
             genotype_imputed_dosage_square_sum=squares,
             linear_minimum_variance=1.0e-8,
             linear_relative_variance_tolerance=1.0e-6,
+            native_oriented_dosage=False,
         )
 
     np.testing.assert_array_equal(np.asarray(observed.correction_code), types.BinaryCorrectionCode.SCORE_SUCCESS.value)
@@ -859,6 +872,7 @@ def test_linear_large_cohort_rare_alleles_match_float64_reference() -> None:
             ),
             linear_minimum_variance=1.0e-8,
             linear_relative_variance_tolerance=1.0e-7,
+            native_oriented_dosage=False,
         )
         packed_result = regenie2_linear_score.compute_multi_linear_chunk_packed8_donating_inputs(
             chromosome_state=chromosome_state,
@@ -903,6 +917,7 @@ def test_linear_monomorphic_variant_produces_invalid_statistics(constant_dosage:
         genotype_imputed_dosage_square_sum=None,
         linear_minimum_variance=1.0e-8,
         linear_relative_variance_tolerance=1.0e-8,
+        native_oriented_dosage=False,
     )
 
     np.testing.assert_array_equal(np.asarray(observed.correction_code), types.BinaryCorrectionCode.SCORE_FAILED.value)
@@ -932,6 +947,7 @@ def test_linear_constant_dosages_fail_without_losing_singletons() -> None:
         genotype_imputed_dosage_square_sum=jnp.sum(jnp.square(decoded_genotypes), axis=1),
         linear_minimum_variance=1.0e-8,
         linear_relative_variance_tolerance=1.0e-7,
+        native_oriented_dosage=False,
     )
     packed_result = regenie2_linear_score.compute_multi_linear_chunk_packed8_donating_inputs(
         chromosome_state=chromosome_state,
@@ -971,6 +987,7 @@ def test_linear_rejects_nonconstant_dosages_in_covariate_span() -> None:
         genotype_imputed_dosage_square_sum=None,
         linear_minimum_variance=1.0e-8,
         linear_relative_variance_tolerance=1.0e-6,
+        native_oriented_dosage=False,
     )
 
     # The three covariates are orthogonal with norm 4. The final genotype
@@ -1031,6 +1048,7 @@ def test_linear_large_cohort_preserves_collinearity_and_positive_control(
             genotype_imputed_dosage_square_sum=squares,
             linear_minimum_variance=1.0e-8,
             linear_relative_variance_tolerance=1.0e-6,
+            native_oriented_dosage=False,
         )
 
     expected_codes = np.full((1, variant_count), types.BinaryCorrectionCode.SCORE_FAILED.value, dtype=np.uint8)
@@ -1076,12 +1094,34 @@ def test_linear_constant_dosage_without_intercept_remains_estimable(constant_dos
         genotype_imputed_dosage_square_sum=None,
         linear_minimum_variance=1.0e-8,
         linear_relative_variance_tolerance=1.0e-7,
+        native_oriented_dosage=False,
     )
 
     assert_linear_statistics_match_reference(observed, compute_linear_reference(fixture))
     np.testing.assert_allclose(np.asarray(observed.beta), [[2.0 / constant_dosage]], atol=1.0e-6)
     np.testing.assert_allclose(np.asarray(observed.chi_squared), [[2.4]], atol=1.0e-6)
     np.testing.assert_array_equal(np.asarray(observed.correction_code), types.BinaryCorrectionCode.SCORE_SUCCESS.value)
+
+
+def test_linear_native_orientation_without_intercept_recovers_alternate_dosages() -> None:
+    """An intercept-free projection must restore the ALT offset on flipped rows."""
+    fixture = LinearFixture(
+        covariate_matrix=np.asarray([[-1.0], [1.0], [-1.0], [1.0]]),
+        phenotype_matrix=np.asarray([[1.0, 1.0, 3.0, 3.0]]),
+        loco_prediction_matrix=np.zeros((1, 4), dtype=np.float64),
+        genotype_matrix_by_variant=np.asarray([[1.5, 1.5, 2.0, 2.0], [0.5, 0.5, 0.0, 0.0]]),
+    )
+    observed = regenie2_linear_score.compute_regenie2_linear_chunk_trait_major_variant_major_core(
+        chromosome_state=build_linear_chromosome_state(fixture),
+        genotype_matrix_by_variant=jnp.asarray([[0.5, 0.5, 0.0, 0.0]] * 2, dtype=jnp.float64),
+        native_genotype_mean=jnp.asarray([1.75, 0.25], dtype=jnp.float32),
+        native_oriented_dosage=True,
+        genotype_imputed_dosage_square_sum=None,
+        linear_minimum_variance=1.0e-8,
+        linear_relative_variance_tolerance=1.0e-7,
+    )
+
+    assert_linear_statistics_match_reference(observed, compute_linear_reference(fixture))
 
 
 def test_linear_status_is_local_to_each_trait_and_variant() -> None:
@@ -1101,6 +1141,7 @@ def test_linear_status_is_local_to_each_trait_and_variant() -> None:
         genotype_imputed_dosage_square_sum=None,
         linear_minimum_variance=1.0e-8,
         linear_relative_variance_tolerance=1.0e-7,
+        native_oriented_dosage=False,
     )
 
     # The first genotype is orthogonal to the first trait. For the final
@@ -1149,6 +1190,7 @@ def test_linear_packed8_path_matches_explicit_decode() -> None:
         genotype_imputed_dosage_square_sum=None,
         linear_minimum_variance=1.0e-8,
         linear_relative_variance_tolerance=1.0e-6,
+        native_oriented_dosage=False,
     )
 
     for result in (packed_result, decoded_result):

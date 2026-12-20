@@ -293,7 +293,7 @@ fn shared_text_allocation_bytes(text_byte_count: usize) -> usize {
     unaligned_bytes.saturating_add(padding)
 }
 
-/// Size the binary dosage buffer without decompressing any record twice.
+/// Size the association dosage buffer without decompressing any record twice.
 /// Diploid biallelic Layout 2 stores a flag and two probabilities per
 /// file sample. A ninth bit always needs at least one more byte.
 /// Decoding still checks each block's actual bit count, length and contents.

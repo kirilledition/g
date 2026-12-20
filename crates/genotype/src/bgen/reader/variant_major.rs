@@ -176,16 +176,16 @@ impl BgenReadSession<'_> {
         let mut decoded = if format == VariantMajorFormat::Packed8 {
             self.decode_owned_packed8_batch(read_shape, variant_start, compute_variant_count, statistics_policy)?
         } else {
-            let orient_dosages = format == VariantMajorFormat::OrientedDosage;
-            let binary = matches!(format, VariantMajorFormat::BinaryScore | VariantMajorFormat::OrientedDosage);
             let records = &self.reader.variant_records[variant_start..variant_stop];
-            if binary && crate::bgen::index::has_wide_probabilities(records, self.reader.sample_count)? {
+            if format != VariantMajorFormat::Dosage
+                && crate::bgen::index::has_wide_probabilities(records, self.reader.sample_count)?
+            {
                 self.decode_owned_dosage_batch(
                     read_shape,
                     variant_start,
                     compute_variant_count,
                     statistics_policy,
-                    orient_dosages,
+                    format,
                     OwnedGenotypeBuffer::OrientedDosage64,
                 )?
             } else {
@@ -194,8 +194,12 @@ impl BgenReadSession<'_> {
                     variant_start,
                     compute_variant_count,
                     statistics_policy,
-                    orient_dosages,
-                    if orient_dosages { OwnedGenotypeBuffer::OrientedDosage } else { OwnedGenotypeBuffer::Dosage },
+                    format,
+                    if format == VariantMajorFormat::OrientedDosage {
+                        OwnedGenotypeBuffer::OrientedDosage
+                    } else {
+                        OwnedGenotypeBuffer::Dosage
+                    },
                 )?
             }
         };
@@ -216,7 +220,7 @@ impl BgenReadSession<'_> {
         variant_start: usize,
         compute_variant_count: usize,
         statistics_policy: ChunkStatisticsPolicy,
-        orient_dosages: bool,
+        format: VariantMajorFormat,
         buffer: fn(Vec<Value>) -> OwnedGenotypeBuffer,
     ) -> Result<OwnedVariantMajorDecode, BgenError> {
         let logical_output_value_count = read_shape.dosage_value_count()?;
@@ -236,7 +240,7 @@ impl BgenReadSession<'_> {
                 variant_start + read_shape.selected_variant_count,
                 logical_output,
                 statistics_policy,
-                orient_dosages,
+                format,
             )?;
             for dosage in compute_tail {
                 dosage.write(Value::from(0.0_f32));
@@ -306,7 +310,7 @@ impl BgenReaderCore {
         variant_stop: usize,
         output_values: &mut [MaybeUninit<Value>],
         statistics_policy: ChunkStatisticsPolicy,
-        orient_dosages: bool,
+        format: VariantMajorFormat,
     ) -> Result<ChunkStats, BgenError> {
         validate_variant_bounds(variant_start, variant_stop, self.variant_count)?;
         let read_shape = VariantMajorReadShape::from_selection(sample_selection, variant_start, variant_stop);
@@ -317,12 +321,7 @@ impl BgenReaderCore {
 
         let decode_request = VariantMajorDecodeRequest { sample_selection, variant_start, shape: read_shape };
         let mut stats_buffers = VariantMajorStatsBuffers::new(read_shape.selected_variant_count, statistics_policy);
-        self.decode_preprocessed_variant_major_dosage_tiles(
-            decode_request,
-            output_values,
-            &mut stats_buffers,
-            orient_dosages,
-        )?;
+        self.decode_preprocessed_variant_major_dosage_tiles(decode_request, output_values, &mut stats_buffers, format)?;
         stats_buffers.into_chunk_stats(read_shape.selected_sample_count, statistics_policy)
     }
 
@@ -357,7 +356,7 @@ impl BgenReaderCore {
         request: VariantMajorDecodeRequest<'_>,
         output_values: &mut [MaybeUninit<Value>],
         stats_buffers: &mut VariantMajorStatsBuffers,
-        orient_dosages: bool,
+        format: VariantMajorFormat,
     ) -> Result<(), BgenError> {
         let output_tile_value_count = request.dosage_tile_value_count()?;
         let selected_variant_records = &self.variant_records[request.variant_start..request.variant_stop()];
@@ -378,7 +377,7 @@ impl BgenReaderCore {
                 output_tile,
                 tile_stats,
                 thread_scratch,
-                orient_dosages,
+                format,
             )
         };
         decode_variant_major_tiles(

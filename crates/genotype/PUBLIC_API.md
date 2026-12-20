@@ -38,15 +38,23 @@ compatibility; callers do not restat it from the configured path. The cache
 stores typed compatible and dosage-required outcomes so an incompatible source
 is not rescanned on every run.
 
-For binary dosage, `BgenReadSession::decode_variant_major_batch_with_format`
-accepts `VariantMajorFormat::BinaryScore` or `VariantMajorFormat::OrientedDosage`.
-One record with 9–32 bits per probability selects
-`OwnedGenotypeBuffer::OrientedDosage64(Vec<f64>)` for the entire batch,
-including compute padding. With at most eight bits throughout, the two
-formats return `Dosage` and `OrientedDosage` respectively, both backed by
-`Vec<f32>`. Both oriented buffers use REF for rows whose original `f32`
-ALT mean exceeds one. `Dosage` and the reported statistics retain the ALT
-orientation.
+`BgenReadSession::decode_variant_major_batch_with_format` selects one
+`OwnedGenotypeBuffer` per decoded dosage batch. The selection includes
+both phased and unphased records and applies to zero-filled compute padding.
+
+| Requested `VariantMajorFormat` | All records at most 8 bits per probability | Any record at 9–32 bits |
+| --- | --- | --- |
+| `Dosage` | `Dosage(Vec<f32>)` | `Dosage(Vec<f32>)` |
+| `LinearScore` | `Dosage(Vec<f32>)` | `OrientedDosage64(Vec<f64>)` |
+| `BinaryScore` | `Dosage(Vec<f32>)` | `OrientedDosage64(Vec<f64>)` |
+| `OrientedDosage` | `OrientedDosage(Vec<f32>)` | `OrientedDosage64(Vec<f64>)` |
+
+`Dosage` and the reported statistics retain ALT orientation. Both
+oriented buffers use REF where the original `f32` ALT mean exceeds one
+and ALT elsewhere. In `LinearScore` batches with `OrientedDosage64`,
+9–32-bit rows use the integer probability codes for the selected allele.
+Rows with at most eight bits retain the usual `f32` ALT rounding before
+widening to `f64` and, for REF rows, subtracting that value from two.
 
 Repeated opens also reuse the last successfully parsed immutable index within
 the process when its estimated allocation is at most 256 MiB. This separate single-entry

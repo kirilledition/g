@@ -74,8 +74,12 @@ def reduce_linear_score_genotypes(
     genotype_values: jax.Array,
     native_genotype_mean: jax.Array | None,
     genotype_imputed_dosage_square_sum: jax.Array | None,
+    *,
+    native_oriented_dosage: bool,
 ) -> LinearScoreReduction:
     """Project dosage or packed8 rows in bounded tiles at the precision of the QR basis."""
+    if native_oriented_dosage and (native_genotype_mean is None or genotype_values.ndim != 2):
+        raise ValueError("Native oriented dosages require a matrix and the original ALT means.")
     covariate_count = chromosome_state.adjusted_residual_projection_coordinate_matrix.shape[1]
 
     def reduce_rows(inputs: tuple[jax.Array, jax.Array | None, jax.Array | None]) -> LinearScoreReduction:
@@ -87,7 +91,13 @@ def reduce_linear_score_genotypes(
         genotype_means = jnp.mean(dosages, axis=1) if native_means is None else native_means
         # Only a design with an intercept absorbs the constant shift.
         shift_genotype = chromosome_state.has_leading_intercept & (genotype_means > 1.0)
-        normalized_dosages = dosages - jnp.where(shift_genotype, genotype.ALLELE_COUNT_MULTIPLIER, 0.0)[:, None]
+        if native_oriented_dosage:
+            # With an intercept ALT - 2 equals -REF. Recovering ALT first can
+            # round away enough of a rare REF to change the variance decision.
+            alternate_offset = jnp.where(chromosome_state.has_leading_intercept, 0.0, genotype.ALLELE_COUNT_MULTIPLIER)
+            normalized_dosages = jnp.where((genotype_means > 1.0)[:, None], alternate_offset - dosages, dosages)
+        else:
+            normalized_dosages = dosages - jnp.where(shift_genotype, genotype.ALLELE_COUNT_MULTIPLIER, 0.0)[:, None]
         # A rounded square sum can lose most of the variance left after
         # subtracting the covariate projection, even without an allele shift.
         genotype_sum_squares = jnp.sum(jnp.square(normalized_dosages), axis=1)
@@ -159,6 +169,7 @@ def compute_multi_linear_chunk_packed8_donating_inputs(
     return compute_regenie2_linear_chunk_trait_major_variant_major_core(
         chromosome_state=chromosome_state,
         genotype_matrix_by_variant=packed_probability_pairs_by_variant,
+        native_oriented_dosage=False,
         native_genotype_mean=native_genotype_mean,
         genotype_imputed_dosage_square_sum=genotype_imputed_dosage_square_sum,
         linear_minimum_variance=linear_minimum_variance,
@@ -174,6 +185,7 @@ def compute_regenie2_linear_chunk_trait_major_variant_major_core(
     genotype_imputed_dosage_square_sum: jax.Array | None,
     linear_minimum_variance: float,
     linear_relative_variance_tolerance: float,
+    native_oriented_dosage: bool,
 ) -> Regenie2MultiLinearChunkResult:
     """Compute linear score-test statistics for trait-major residuals and variant-major genotypes."""
     reduction = reduce_linear_score_genotypes(
@@ -181,6 +193,7 @@ def compute_regenie2_linear_chunk_trait_major_variant_major_core(
         genotype_matrix_by_variant,
         native_genotype_mean,
         genotype_imputed_dosage_square_sum,
+        native_oriented_dosage=native_oriented_dosage,
     )
     covariate_count = chromosome_state.adjusted_residual_projection_coordinate_matrix.shape[1]
     stacked_projection_product = reduction.projection_product.T
@@ -251,6 +264,6 @@ def compute_regenie2_linear_chunk_trait_major_variant_major_core(
 
 compute_regenie2_linear_chunk_trait_major_variant_major_donating_inputs = jax.jit(
     compute_regenie2_linear_chunk_trait_major_variant_major_core,
-    static_argnames=("linear_minimum_variance", "linear_relative_variance_tolerance"),
+    static_argnames=("linear_minimum_variance", "linear_relative_variance_tolerance", "native_oriented_dosage"),
     donate_argnames=("native_genotype_mean", "genotype_imputed_dosage_square_sum"),
 )

@@ -11,8 +11,8 @@ stability.
 ## Contract
 
 1. Phenotypes, covariates and LOCO predictions reach the JAX boundary as
-   `f64`. QT dosage buffers use `f32`. Binary dosage buffers use `f32` or
-   `f64` according to the [binary dosage policy](#binary-dosage).
+   `f64`. Host-decoded [QT dosage](#quantitative-dosage) and
+   [BT dosage](#binary-dosage) use `f32` or `f64` per chunk on CPU and GPU.
    Floating-point genotype summaries remain `f32`.
 2. QT projection and BT score reductions use bounded tiles in `float64`.
    BT retains the score projection, residuals and Bernoulli weights in
@@ -31,6 +31,35 @@ stability.
    user option.
 7. Epsilon is derived from the active array dtype with `jnp.finfo(dtype).eps`.
    A float64 epsilon must never be cast down and used as a float32 tolerance.
+
+## Quantitative dosage
+
+For QT with dosage delivery, the engine requests `VariantMajorFormat::LinearScore`.
+Rust supplies ALT dosage in `Dosage(Vec<f32>)` when every record uses at
+most eight bits per probability. One phased or unphased record with 9–32
+bits selects `OrientedDosage64(Vec<f64>)` for the entire chunk. Both
+buffers use zero padding. Genotype summaries retain ALT orientation.
+
+In an oriented chunk, a row uses REF dosage when the original `f32` ALT
+mean is strictly above one. All other rows use ALT dosage.
+
+- For 9–32-bit records, Rust computes the selected dosage directly from
+  integer probability codes and imputes missing values in `f64`. For REF
+  rows it uses the same `write_reference_dosages` routine as BT.
+- For records with at most eight bits, Rust preserves the usual `f32`
+  ALT decoding and imputation. It widens the result before computing
+  `2.0_f64 - f64::from(alt)` for REF rows.
+- JAX uses the original ALT mean to identify REF rows. With a leading
+  intercept, it projects `-REF`, equivalent to `ALT - 2`. Without an
+  intercept, it projects `2 - REF`. ALT rows pass through unchanged.
+
+Direct REF decoding avoids losing small differences when subtracting two
+from a rounded ALT dosage near two. This can affect a variance decision
+near the configured floor. The variance thresholds are unchanged and
+floating-point cancellation can still leave a nonzero residual.
+
+Generic `VariantMajorFormat::Dosage` requests still return `f32`. Packed8
+delivery has its own representation.
 
 ## Binary dosage
 
@@ -51,7 +80,7 @@ JAX restores the effect sign for ALT output.
   The solver follows the precision rules above.
 
 Chunks with at most eight bits per probability keep their `f32` dosage
-buffer. QT dosage and packed8 delivery are unchanged.
+buffer.
 
 ## Quantitative projection
 

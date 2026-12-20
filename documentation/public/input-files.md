@@ -68,6 +68,12 @@ nvCOMP on the active device. Uncompressed and Zstandard blocks remain fully
 supported through host packed8 decoding; this difference is an internal
 delivery policy and does not change accepted BGEN input or output semantics.
 
+For CPU and GPU dosage delivery, a record above eight bits per probability
+widens the whole chunk to `float64`. Check [memory per chunk](performance-guide.md#choosing-a-chunk-width)
+before choosing `--bsize`. For comparisons with REGENIE, check the
+[probability widths and phasing](compatibility.md#comparing-bgen-probability-widths)
+of the final variant panel.
+
 ## Sample Identity
 
 Sample alignment always uses the `(FID, IID)` pair. Both values must be
