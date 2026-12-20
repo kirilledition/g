@@ -29,15 +29,17 @@ def encode_variant(
     reference: bytes,
     alternate: bytes,
     probabilities: collections.abc.Sequence[tuple[int, int] | None],
+    *,
+    sample_count: int = SAMPLE_COUNT,
 ) -> bytes:
     """Encode a diploid, unphased, zlib-compressed BGEN Layout 2 record."""
     assert len(identifier) == 5
-    assert len(probabilities) == SAMPLE_COUNT
+    assert len(probabilities) == sample_count
     metadata = struct.pack("<H5sH5sH2sIH", 5, identifier, 5, identifier, 2, b"22", position, 2)
     alleles = struct.pack("<I1sI1s", 1, reference, 1, alternate)
     ploidy = bytes(0x82 if pair is None else 2 for pair in probabilities)
     packed = b"".join(bytes(pair) if pair is not None else bytes(2) for pair in probabilities)
-    payload = struct.pack("<IHBB", SAMPLE_COUNT, 2, 2, 2) + ploidy + bytes([0, 8]) + packed
+    payload = struct.pack("<IHBB", sample_count, 2, 2, 2) + ploidy + bytes([0, 8]) + packed
     compressed = zlib.compress(payload)
     return metadata + alleles + struct.pack("<II", len(compressed) + 4, len(payload)) + compressed
 

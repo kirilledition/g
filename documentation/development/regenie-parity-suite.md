@@ -58,6 +58,26 @@ For a GPU repeat on `landau`, use `JAX_PLATFORMS=cuda` and
 bounds as the external comparisons. They target the carrier selection
 boundary and do not estimate its prevalence.
 
+## Quantitative traits with partial sample overlap
+
+`tests/test_qt_sample_masks.py` keeps the first quantitative trait fixed
+and adds a second trait with a different sample selection. Each has 144
+observations among 240 synthetic samples. Only 48 people have observations
+for both. The target trait must retain its separate-run result when the
+second trait is included in per-phenotype mode.
+
+This is a deliberately constructed one-variant regression test. In a separate
+REGENIE 4.1.3 check with `--ref-first`, the target alone gave a printed
+`BETA` of 0.28125 and `LOG10P` of 1.47467. A joint run with both traits
+gave 0.200893 and 1.14027. The nominal decision changed even though both
+runs reported `N=144` and `A1FREQ=0.25`. The example demonstrates a possible
+discrepancy. It cannot estimate its frequency.
+
+When testing a new workload, preserve the individual REGENIE outputs and
+their ordered sample lists. Compare the target trait in `g` against that
+individual reference before comparing grouped reference runs. Record sign
+and threshold changes separately from absolute numerical differences.
+
 ## Golden Workflows
 
 The quantitative oracle was generated with:

@@ -80,6 +80,21 @@ Important migration limits:
 - Consume each phenotype run's `parts/` directory as a Parquet dataset. This is
   the sole result contract; there is no consolidated result file.
 
+## Comparing quantitative traits with different samples
+
+For each trait, compare the default per-phenotype run in `g` to a separate
+REGENIE Step 2 run on that trait. Keep the same covariates, prediction file,
+variant list and allele orientation. Verify the ordered participant pairs.
+Two traits can have the same sample count and different people.
+
+A joint REGENIE 4.1.3 run can change the estimate for one trait when a
+second trait brings in additional people. This can happen even when the
+first trait's own rows and per-variant counts remain fixed. If grouping
+reference runs, use identical sample selections within a group and verify
+agreement with the separate runs. Choosing complete cases across all traits
+changes the question by restricting the sample to their intersection.
+See the [synthetic comparison](../development/regenie-parity-suite.md#quantitative-traits-with-partial-sample-overlap).
+
 ## Versioning Expectations
 
 Until the project declares a stable release:
@@ -92,8 +107,14 @@ Until the project declares a stable release:
 - Performance assumptions are workload-dependent and should be re-measured on
   the target machine.
 
+## Variant selection and INFO
+
 On the public three-chromosome hard-call example, REGENIE v4.1 reports
 `INFO=1` for every variant. The native `INFO` column measures a dosage-variance
-ratio and can be below one on the same hard calls. Apply a common external
-variant list for QC when comparing association statistics.
+ratio and can be below one on the same hard calls. With probabilistic BGEN
+genotypes, REGENIE 4.1.3 uses the uncertainty in genotype probabilities.
+The two measures can select different variants at the same threshold,
+even if the retained counts match. Define a common variant list externally
+before comparing association statistics. Check the variant keys and both
+alleles for every trait.
 See [column definitions](algorithm.md) and the [public comparison](../development/regenie-parity-suite.md#running-the-comparison).
