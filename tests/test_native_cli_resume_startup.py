@@ -15,6 +15,7 @@ import typing
 from dataclasses import dataclass
 from pathlib import Path
 
+import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
@@ -331,6 +332,55 @@ def test_completed_resume_skips_jax_startup(tmp_path: Path, stage: StartupStage)
     assert artifact_signatures(tmp_path) == baseline
 
 
+@pytest.mark.parametrize("column", ["CHISQ", "LOG10P"])
+def test_resume_rejects_narrow_quantitative_part_with_matching_hashes(tmp_path: Path, column: str) -> None:
+    """Check each test column's physical precision even when all part digests agree."""
+    complete_fixture(tmp_path)
+    enable_resume(tmp_path)
+    directory = interruption_tests.native_run_directory(tmp_path)
+    manifest = interruption_tests.read_manifest(tmp_path)
+    plan = typing.cast("dict[str, object]", manifest["execution_plan"])
+    writer = typing.cast("dict[str, object]", plan["output_writer"])
+    assert "result_statistic_dtype" not in writer
+    assert writer["result_statistic_dtypes"] == {
+        "BETA": "float32",
+        "SE": "float32",
+        "CHISQ": "float64",
+        "LOG10P": "float64",
+    }
+
+    part = next((directory / "parts").glob("*.parquet"))
+    table = pq.read_table(part)
+    # Keep both footer bindings when changing the type of only one column.
+    metadata = pq.read_metadata(part).metadata
+    assert metadata is not None
+    table = table.replace_schema_metadata(
+        {key: metadata[key] for key in (b"g.output.chunk_commits", b"g.output.execution_plan_hash")}
+    )
+    position = table.schema.get_field_index(column)
+    assert table.schema.field(position).type == pa.float64()
+    narrowed = table.set_column(
+        position, pa.field(column, pa.float32(), nullable=False), table.column(column).cast(pa.float32())
+    )
+    pq.write_table(narrowed, part)
+    digest = hashlib.sha256(part.read_bytes()).hexdigest()
+    typing.cast("dict[str, str]", manifest["part_sha256"])[part.name] = digest
+    (directory / "run_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    part.with_name(f".{part.name}.sha256").write_text(digest, encoding="ascii")
+    before = artifact_signatures(tmp_path)
+
+    observed = observe_startup(
+        StartupScenario(tmp_path, StartupStage.IMPORT, interruption_tests.FailureKind.RUNTIME_ERROR)
+    )
+
+    assert observed.exit_code == 1, observed
+    assert "incompatible schema" in observed.stderr
+    assert not observed.jax_imported
+    assert not observed.startup_calls
+    assert not observed.visited_stages
+    assert artifact_signatures(tmp_path) == before
+
+
 def test_completed_resume_rejects_configured_process_cache_conflict(tmp_path: Path) -> None:
     interruption_tests.write_native_inputs(tmp_path)
 
@@ -441,8 +491,12 @@ def test_partial_resume_initializes_backend_and_computes_only_pending_chromosome
     completed_parts = artifact_signatures(tmp_path).parts
     assert preserved_parts.items() <= completed_parts.items()
     part_paths = sorted((interruption_tests.native_run_directory(tmp_path) / "parts").glob("*.parquet"))
-    chromosomes = [chromosome for path in part_paths for chromosome in pq.read_table(path).column("CHROM").to_pylist()]
-    assert chromosomes == ["22", "23"]
+    tables = [pq.read_table(path) for path in part_paths]
+    assert [chromosome for table in tables for chromosome in table.column("CHROM").to_pylist()] == ["22", "23"]
+    for table in tables:
+        assert table.schema.field("CHISQ").type == table.schema.field("LOG10P").type == pa.float64()
+        assert table.column("CHISQ").to_pylist() == [interruption_tests.CHI_SQUARED]
+        assert table.column("LOG10P").to_pylist() == [interruption_tests.LOG10_P_VALUE]
 
 
 def test_empty_startup_memory_error_keeps_type_and_gives_one_hint(tmp_path: Path) -> None:

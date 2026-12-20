@@ -1,6 +1,7 @@
 """Benchmark comparisons detect cohort, orientation and statistical discrepancies."""
 
 import json
+import math
 import sqlite3
 import typing
 from pathlib import Path
@@ -475,6 +476,24 @@ def test_strict_table_compares_stored_values_to_unrounded_significance_boundarie
         for side in ("upstream", "native"):
             assert totals[threshold][side] == sum(expected)
             assert decisions.get_column(f"{side}_significant_{threshold}").to_list() == expected
+
+
+@pytest.mark.parametrize("threshold", [0.05, 5e-8])
+def test_quantitative_decisions_distinguish_adjacent_float64_values(
+    tmp_path: Path, table: pl.DataFrame, threshold: float
+) -> None:
+    """Preserve distinct decisions for three values that round to the same float32."""
+    boundary = -math.log10(threshold)
+    values = [math.nextafter(boundary, -math.inf), boundary, math.nextafter(boundary, math.inf)]
+    assert len(set(np.asarray(values, dtype=np.float32))) == 1
+    reference = table.with_columns(LOG10P=pl.Series(values, dtype=pl.Float64))
+    report = compare(tmp_path, reference, reference.reverse(), strict=True)
+    assert report["status"] == "passed"
+    totals = typing.cast("dict[str, dict[str, int]]", report["significance_decisions"])
+    assert totals[str(threshold)] == {"upstream": 1, "native": 1, "ambiguous_upstream": 3, "mismatched": 0}
+    decisions = pl.read_csv(str(report["decision_table"]), separator="\t")
+    assert decisions.get_column("LOG10P_native").to_list() == values
+    assert decisions.get_column(f"native_significant_{threshold}").to_list() == [False, False, True]
 
 
 def test_nonfinite_log10p_never_counts_as_significant(tmp_path: Path, table: pl.DataFrame) -> None:

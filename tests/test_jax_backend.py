@@ -27,7 +27,7 @@ if typing.TYPE_CHECKING:
     from g.compute.regenie2_binary import state as regenie2_binary_state
     from g.compute.regenie2_linear import state as regenie2_linear_state
 
-# The adapter uses the same float32 score products as the direct linear kernel.
+# The adapter uses the same score products as the direct linear kernel.
 # QR basis reorientation changes their accumulation: the measured beta error
 # is 5.86e-7 against an oracle on the actual quantized inputs. Keep this adapter
 # check within the existing direct-kernel beta budget, with all other bounds
@@ -824,6 +824,36 @@ def build_linear_backend() -> jax_backend.LinearJaxBackend:
     )
 
 
+def assert_linear_materialization_preserves_bits(batch: contracts.DeviceAssociationBatch) -> None:
+    """Check both full and sliced device-to-host paths against the computed buffers."""
+    source = batch.association
+    variant_count = source.beta.shape[1]
+    for selected in (None, np.asarray([1, 0], dtype=np.int32), np.asarray([1], dtype=np.int32)):
+        for logical_count in (variant_count, variant_count - 1):
+            host = materialization.materialize_batch(
+                device_result=batch,
+                active_trait_indices=selected,
+                logical_variant_count=logical_count,
+            ).association
+            assert host.beta.dtype == host.standard_error.dtype == np.float32
+            assert host.chi_squared.dtype == host.log10_p_value.dtype == np.float64
+            assert host.correction_code is not None
+            assert source.correction_code is not None
+            for device_column, host_column in (
+                (source.beta, host.beta),
+                (source.standard_error, host.standard_error),
+                (source.chi_squared, host.chi_squared),
+                (source.log10_p_value, host.log10_p_value),
+                (source.correction_code, host.correction_code),
+            ):
+                expected = np.asarray(device_column)[:, :logical_count]
+                if selected is not None:
+                    expected = expected[selected]
+                assert host_column.dtype == expected.dtype
+                assert host_column.shape == expected.shape
+                assert host_column.tobytes() == expected.tobytes()
+
+
 def test_linear_backend_runs_decoded_batch_against_independent_oracle() -> None:
     fixture = tests.test_regenie2_linear.build_linear_fixture()
     genotype_mean = np.asarray(np.mean(fixture.genotype_matrix_by_variant, axis=1), dtype=np.float32)
@@ -855,6 +885,7 @@ def test_linear_backend_runs_decoded_batch_against_independent_oracle() -> None:
 
     observed = backend.compute_batch(chromosome_state=chromosome_state, batch=batch)
 
+    assert_linear_materialization_preserves_bits(observed)
     tests.numerical.assert_absolute_difference_less_than(
         observed.association.beta,
         reference.beta,
@@ -932,6 +963,7 @@ def test_linear_backend_runs_packed8_batch_equivalent_to_decoded_probabilities()
 
     observed = backend.compute_batch(chromosome_state=chromosome_state, batch=batch)
 
+    assert_linear_materialization_preserves_bits(observed)
     tests.numerical.assert_absolute_difference_less_than(
         observed.association.beta,
         reference.beta,

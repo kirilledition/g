@@ -44,9 +44,16 @@ fn assert_legacy_policy_rejected_before_mutation(
             .and_then(Value::as_object_mut)
             .expect("policy parent is an object");
         policies.remove(policy_name).expect("new manifests fingerprint the numerical policy");
-        if let Some(replacement) = replacement {
-            policies.insert(policy_name.to_string(), Value::String(replacement.to_string()));
-        }
+        let expected_mismatch = if policy_name == "result_statistic_dtypes" && replacement.is_none() {
+            // Legacy QT and current BT declare one scalar type for all four fields.
+            policies.insert("result_statistic_dtype".to_string(), Value::String("float32".to_string()));
+            "result_statistic_dtype"
+        } else {
+            if let Some(replacement) = replacement {
+                policies.insert(policy_name.to_string(), Value::String(replacement.to_string()));
+            }
+            policy_name
+        };
         legacy_manifest["execution_plan_hash"] = Value::String(
             crate::manifest::build_manifest_value_sha256(&legacy_manifest["execution_plan"])
                 .expect("legacy execution plan hashes"),
@@ -62,7 +69,7 @@ fn assert_legacy_policy_rejected_before_mutation(
         let error = resume_manager
             .initialize(vec![new_header()], &single_chunk_plan(0..1), false)
             .expect_err("missing or mismatched numerical policy rejects legacy resume");
-        assert!(error.to_string().contains(policy_name), "unexpected error: {error}");
+        assert!(error.to_string().contains(expected_mismatch), "unexpected error: {error}");
         drop(resume_manager);
         assert_eq!(std::fs::read(&manifest_path).expect("manifest remains readable"), legacy_manifest_bytes);
         assert_eq!(std::fs::read(&config_path).expect("configuration remains readable"), original_config_bytes);
@@ -99,6 +106,19 @@ fn linear_resume_rejects_legacy_projection_loco_and_score_status_policies() {
             g_plan::GpuGenotypeFormat::Packed8,
             "/execution_plan/jax_policy",
             policy_name,
+        );
+    }
+}
+
+#[test]
+fn linear_output_rejects_legacy_or_incompatible_statistic_types_before_mutation() {
+    for format in [g_plan::GpuGenotypeFormat::Packed8, g_plan::GpuGenotypeFormat::Dosage] {
+        assert_legacy_policy_rejected_before_mutation(
+            g_plan::AssociationMode::Regenie2Linear,
+            g_plan::BinaryFallbackMethod::ScoreOnly,
+            format,
+            "/execution_plan/output_writer",
+            "result_statistic_dtypes",
         );
     }
 }
@@ -192,6 +212,22 @@ fn dosage_precision_policies_match_association_mode_and_resolved_format() {
                     &mut fingerprint_cache,
                 )
                 .expect("manifest header builds");
+                let writer = &manifest["execution_plan"]["output_writer"];
+                match association_mode {
+                    g_plan::AssociationMode::Regenie2Linear => {
+                        assert!(writer.get("result_statistic_dtype").is_none());
+                        assert_eq!(
+                            writer["result_statistic_dtypes"],
+                            serde_json::json!({
+                                "BETA": "float32", "SE": "float32", "CHISQ": "float64", "LOG10P": "float64",
+                            })
+                        );
+                    }
+                    g_plan::AssociationMode::Regenie2Binary => {
+                        assert_eq!(writer["result_statistic_dtype"], "float32");
+                        assert!(writer.get("result_statistic_dtypes").is_none());
+                    }
+                }
                 let policies = &manifest["execution_plan"]["jax_policy"];
                 let linear = policies.get("linear_dosage_precision_policy");
                 let binary = policies.get("binary_dosage_precision_policy");

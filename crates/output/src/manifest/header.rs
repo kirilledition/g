@@ -125,7 +125,7 @@ pub(crate) fn build_current_run_manifest_header_value_with_cache(
         jax_policy["null_firth_initial_convergence_policy"] = json!("finite_initial_state_converged_score_v1");
         jax_policy["approximate_firth_sparsity_policy"] = json!("orient_before_float32_carriers_v2");
     }
-    let output_writer = json!({
+    let mut output_writer = json!({
         "writer_thread_count": run_plan.output.writer_thread_count,
         "writer_queue_depth": crate::WRITER_QUEUE_DEPTH,
         "chunks_per_parquet_file": crate::CHUNKS_PER_PARQUET_FILE,
@@ -134,9 +134,21 @@ pub(crate) fn build_current_run_manifest_header_value_with_cache(
         "parquet_write_batch_size": crate::writer::REGENIE_STEP2_PARQUET_WRITE_BATCH_SIZE,
         "parquet_max_row_group_size": crate::writer::REGENIE_STEP2_PARQUET_MAX_ROW_GROUP_SIZE,
         "parquet_float_column_encoding": crate::writer::REGENIE_STEP2_PARQUET_FLOAT_ENCODING.to_string(),
-        "result_statistic_dtype": "float32",
         "parquet_part_binding": "execution_plan_hash_sha256_v2",
     });
+    match run_plan.association_mode {
+        g_plan::AssociationMode::Regenie2Linear => {
+            output_writer["result_statistic_dtypes"] = json!({
+                "BETA": "float32",
+                "SE": "float32",
+                "CHISQ": "float64",
+                "LOG10P": "float64",
+            });
+        }
+        g_plan::AssociationMode::Regenie2Binary => {
+            output_writer["result_statistic_dtype"] = json!("float32");
+        }
+    }
     let sample_count = i64::try_from(input.sample_count)
         .map_err(|_| OutputError::InvalidInput("Sample count does not fit manifest int64.".to_string()))?;
     let variant_count = i64::try_from(input.variant_count)

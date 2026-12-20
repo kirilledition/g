@@ -14,6 +14,7 @@ use crate::writer::{RegenieStep2ChunkJob, RegenieStep2ChunkWriteBatch, build_par
 use super::worker_pool::{OutputWriteCompletionTracker, OutputWriterPool};
 
 pub(crate) struct OutputWriterConfig {
+    pub(crate) schemas: &'static crate::schema::ResultSchemas,
     pub(crate) run_directory: PathBuf,
     pub(crate) parts_directory: PathBuf,
     pub(crate) execution_plan_hash: String,
@@ -124,6 +125,14 @@ impl OutputWriterSession {
         log10_p_value: ArrayRef,
         correction_code: Option<ArrayRef>,
     ) -> Result<(), OutputError> {
+        let expected_type = &self.config.schemas.test_statistic_type;
+        if chi_squared.data_type() != expected_type || log10_p_value.data_type() != expected_type {
+            return Err(OutputError::InvalidInput(format!(
+                "Expected {expected_type} CHISQ and LOG10P for this execution plan, got {} and {}.",
+                chi_squared.data_type(),
+                log10_p_value.data_type()
+            )));
+        }
         let job = RegenieStep2ChunkJob {
             chunk_handle,
             beta,

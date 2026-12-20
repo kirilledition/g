@@ -17,7 +17,7 @@ if typing.TYPE_CHECKING:
     from g.compute.regenie2_linear import state as regenie2_linear_state
 
 
-type Regenie2MultiLinearChunkResult = association_result.AssociationResult[jax.Array, jax.Array]
+type Regenie2MultiLinearChunkResult = association_result.AssociationResult[jax.Array, jax.Array, jax.Array]
 
 # Limit a promoted genotype tile to 32 MiB, or a single variant for larger cohorts.
 MAXIMUM_TILE_DOSAGES = 4 * 1024 * 1024
@@ -234,20 +234,21 @@ def compute_regenie2_linear_chunk_trait_major_variant_major_core(
         covariance_squared * genotype_residual_sum_squares_inverse[None, :] / null_mean_squared_error[:, None],
         jnp.nan,
     )
-    log10_p_value = pvalue.chi_squared_to_log10_p_value(chi_squared).astype(jnp.float32)
-    chi_squared = chi_squared.astype(jnp.float32)
-    # Keep the existing float32 score overflow policy, without rounding a
-    # finite covariance square before computing the chi-square statistic.
+    log10_p_value = pvalue.chi_squared_to_log10_p_value(chi_squared)
+    # Preserve float32 eligibility checks while retaining both float64
+    # statistics for decisions near significance thresholds.
+    eligibility_chi_squared = chi_squared.astype(jnp.float32)
+    eligibility_log10_p_value = log10_p_value.astype(jnp.float32)
     score_success = (
         valid_statistic_mask
         & jnp.isfinite(covariance_squared.astype(jnp.float32))
         & jnp.isfinite(beta)
         & jnp.isfinite(standard_error)
         & (standard_error > 0.0)
-        & jnp.isfinite(chi_squared)
-        & (chi_squared >= 0.0)
-        & jnp.isfinite(log10_p_value)
-        & (log10_p_value >= 0.0)
+        & jnp.isfinite(eligibility_chi_squared)
+        & (eligibility_chi_squared >= 0.0)
+        & jnp.isfinite(eligibility_log10_p_value)
+        & (eligibility_log10_p_value >= 0.0)
     )
     return association_result.AssociationResult(
         beta=jnp.where(jnp.isfinite(beta), beta, jnp.nan),

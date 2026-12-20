@@ -193,7 +193,8 @@ manage manifests/resume, select cleanup policy, or own telemetry lifecycle.
   operating system default action.
 - Unsupported REGENIE options are rejected, not silently adapted.
 - Aligned table inputs, QT projections and binary score reductions use `f64`.
-  Genotype means and public floating-point statistics use `f32`.
+  Genotype means, BETA, SE and binary test statistics use `f32`.
+  QT keeps CHISQ and LOG10P in `f64` through Parquet.
   Approximate Firth gathers candidate dosages in `f32`, evaluates its inner
   proposal in `f32` and validates updates in `f64`.
 - Production exports are limited to `g._core.cli`.

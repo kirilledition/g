@@ -18,7 +18,10 @@ stability.
    BT retains the score projection, residuals and Bernoulli weights in
    `float64`. Rounding the projection before a precise dot product can
    dominate a nearly collinear genotype's remaining variance.
-   Persisted association statistics use `float32`.
+   For QT, CHISQ and LOG10P remain `float64` through selection, transfer,
+   writing and reading. The original `float32` finite-range checks still
+   determine score eligibility. Effects, standard errors and the two BT
+   test statistics are persisted as `float32`.
 3. Null Firth, approximate-Firth outer components, convergence checks,
    likelihood, information, corrected statistics, and fallback Newton-Raphson
    use JAX `float64`.
@@ -118,5 +121,7 @@ array dtype at the point of use.
   `float32` exception.
 - New convergence constants derive from the operand dtype.
 - No configuration or manifest field reintroduces `firth_dtype`.
-- Output narrowing occurs once during materialization. Inner-proposal products
-  widen before every `float64` reduction.
+- Materialization preserves each output type, including for reordered traits
+  and the final padded chunk. Test both sides of each significance cutoff on
+  stored QT results. Inner-proposal products widen before every `float64`
+  reduction.

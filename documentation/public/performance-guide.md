@@ -260,6 +260,14 @@ the host and device. The example uses N = 100,000 and B = 16,384.
 | QT or BT dosage, all records at most 8 bits per probability | `4 × N × B` | 6.10 GiB |
 | QT or BT dosage, any record at 9–32 bits per probability | `8 × N × B` | 12.21 GiB |
 
+For T traits, each live QT result block uses `24 × B × T` bytes for
+the four statistics before compression. Each row has `float32` BETA and
+SE and `float64` CHISQ and LOG10P. Compared
+with an all-single-precision block, allow an extra `8 × B × T` bytes
+per live copy, including any copies queued for writing. BT still uses
+`16 × B × T` bytes for those four arrays. These figures exclude status
+codes, genotype summaries, metadata and writer scratch space.
+
 One record above eight bits doubles the dosage matrix size, including
 zero padding. Budget the extra `4 × N × B` bytes for each live copy,
 including the host buffer and the GPU input when both are resident.

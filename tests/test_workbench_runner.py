@@ -161,7 +161,12 @@ for phenotype, indices in masks.items():
                      "ctime_ns": identity.st_ctime_ns, "content_hash_algorithm": "opened-file-identity",
                      "content_sha256": None},
             "association_mode": "regenie2_linear", "binary_correction_plan": {"method": "score_only"},
-            "output_writer": {"parquet_part_binding": "execution_plan_hash_sha256_v2"}}
+            "output_writer": {"parquet_part_binding": "execution_plan_hash_sha256_v2",
+                              "result_statistic_dtypes": {"BETA": "float32", "SE": "float32",
+                                                          "CHISQ": "float64", "LOG10P": "float64"}}}
+    if mode == "legacy_quantitative":
+        del plan["output_writer"]["result_statistic_dtypes"]
+        plan["output_writer"]["result_statistic_dtype"] = "float32"
     # Change one plan before binding the complete output to it.
     if phenotype == "trait" and mode == "missing_peer":
         group.pop()
@@ -208,7 +213,10 @@ for phenotype, indices in masks.items():
               "A1FREQ": 0.5, "INFO": 1.0, "N": len(indices), "BETA": 0.0, "SE": 1.0, "CHISQ": 0.0, "LOG10P": 0.0,
               "CORRECTION_METHOD": "score", "CORRECTION_STATUS": "success"}
     column_types = {str: pyarrow.string(), float: pyarrow.float32(), int: pyarrow.int32()}
-    schema = pyarrow.schema([pyarrow.field(name, pyarrow.int64() if name == "GENPOS" else column_types[type(value)],
+    overrides = {"GENPOS": pyarrow.int64()}
+    if mode != "legacy_quantitative":
+        overrides.update(CHISQ=pyarrow.float64(), LOG10P=pyarrow.float64())
+    schema = pyarrow.schema([pyarrow.field(name, overrides.get(name, column_types[type(value)]),
                                            nullable=name == "INFO") for name, value in fields.items()])
     table = pyarrow.Table.from_pylist([fields, dict(fields, GENPOS=2)], schema=schema).replace_schema_metadata(
         {b"g.output.chunk_commits": json.dumps(commits).encode(), b"g.output.execution_plan_hash": plan_hash.encode()})
@@ -328,8 +336,23 @@ def test_capacity_reduces_width_preserving_full_sample_count(tmp_path: Path) -> 
     job = manifest.parse_manifest(job_payload(tmp_path))
     plan = preflight.plan_capacity(job, sample_count=400_000, variant_count=100_000)
     assert 1 <= plan.chunk_variants < 16384
-    assert plan.bytes_per_variant_estimate == 400_000 * 4 * 10
+    assert plan.bytes_per_variant_estimate == 400_000 * 4 * 10 + 8
     assert plan.estimated_chunk_working_set_bytes <= plan.working_memory_budget_bytes
+
+
+def test_capacity_budgets_two_wider_test_statistics_per_quantitative_trait(tmp_path: Path) -> None:
+    job = manifest.parse_manifest(job_payload(tmp_path))
+    traits = ("ldl", "hdl", "triglycerides", "total")
+    quantitative = dataclasses.replace(job.analysis, phenotype_columns=traits)
+    binary = dataclasses.replace(
+        quantitative, trait_type=manifest.TraitType.BINARY, fallback_method=manifest.FallbackMethod.SCORE_ONLY
+    )
+    score = preflight.plan_capacity(dataclasses.replace(job, analysis=binary), 80, 101)
+    linear = preflight.plan_capacity(dataclasses.replace(job, analysis=quantitative), 80, 101)
+    assert score.chunk_variants == linear.chunk_variants == 101
+    assert score.bytes_per_variant_estimate == 80 * 4 * (8 + 2 * len(traits))
+    assert linear.bytes_per_variant_estimate == score.bytes_per_variant_estimate + 8 * len(traits)
+    assert linear.estimated_chunk_working_set_bytes == score.estimated_chunk_working_set_bytes + 101 * 8 * len(traits)
 
 
 def test_capacity_rejects_insufficient_declared_memory(tmp_path: Path) -> None:
@@ -543,7 +566,7 @@ def test_bad_prediction_is_not_echoed_in_workbench_status(tmp_path: Path) -> Non
     assert not (attempt / "engine.toml").exists()
 
 
-@pytest.mark.parametrize("mode", ["exit_failure", "no_outputs", "mutate_input", "genpos_only"])
+@pytest.mark.parametrize("mode", ["exit_failure", "no_outputs", "mutate_input", "genpos_only", "legacy_quantitative"])
 def test_failed_process_never_publishes_and_retry_is_new(tmp_path: Path, mode: str) -> None:
     payload = job_payload(tmp_path)
     arguments = job_arguments(tmp_path, payload, fake_engine(tmp_path, mode))

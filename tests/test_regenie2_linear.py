@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import math
 from dataclasses import dataclass
 
@@ -16,7 +17,7 @@ from g.compute.common import genotype, linalg, pvalue
 from g.compute.regenie2_linear import score as regenie2_linear_score
 from g.compute.regenie2_linear import state as regenie2_linear_state
 
-# The independent oracle uses float64 and production returns float32 columns.
+# The independent oracle uses float64. Effects retain their float32 output.
 # These exclusive per-statistic bounds exceed twice the largest measured
 # cross-host maxima (5.48e-7, 1.03e-7, 4.52e-6, and 1.24e-6 respectively).
 # That headroom covers architecture-dependent float32 lowering of this
@@ -1056,8 +1057,9 @@ def test_linear_large_cohort_preserves_collinearity_and_positive_control(
         expected_codes[0, -1] = types.BinaryCorrectionCode.SCORE_SUCCESS.value
     np.testing.assert_array_equal(np.asarray(observed.correction_code), expected_codes, strict=True)
     failed = expected_codes == types.BinaryCorrectionCode.SCORE_FAILED.value
+    assert observed.beta.dtype == observed.standard_error.dtype == jnp.float32
+    assert observed.chi_squared.dtype == observed.log10_p_value.dtype == jnp.float64
     for statistic in (observed.beta, observed.standard_error, observed.chi_squared, observed.log10_p_value):
-        assert statistic.dtype == jnp.float32
         np.testing.assert_array_equal(np.isnan(np.asarray(statistic)), failed)
     if include_control:
         degrees_of_freedom = sample_count - 2
@@ -1075,7 +1077,11 @@ def test_linear_large_cohort_preserves_collinearity_and_positive_control(
         lower_bound = (degrees_of_freedom + math.log(math.pi * degrees_of_freedom / 2)) / (2 * math.log(10))
         upper_bound = lower_bound + math.log10(1 + 1 / degrees_of_freedom)
         assert np.float32(lower_bound) == np.float32(upper_bound)
-        assert float(observed.log10_p_value[0, -1]) == np.float32(lower_bound)
+        observed_tail = float(observed.log10_p_value[0, -1])
+        assert np.float32(observed_tail) == np.float32(lower_bound)
+        tests.numerical.assert_absolute_difference_less_than(
+            observed_tail, (lower_bound + upper_bound) / 2, LINEAR_LOG10_P_VALUE_ABSOLUTE_TOLERANCE
+        )
 
 
 @pytest.mark.parametrize("constant_dosage", [0.5, 1.5, 2.0])
@@ -1153,6 +1159,94 @@ def test_linear_status_is_local_to_each_trait_and_variant() -> None:
     np.testing.assert_allclose(np.asarray(observed.chi_squared)[0, [0, 2]], [0.0, 7.0], atol=1.0e-6)
     for values in (observed.standard_error, observed.chi_squared, observed.log10_p_value):
         np.testing.assert_array_equal(np.isnan(np.asarray(values)), expected == failed)
+
+
+def test_linear_keeps_float32_overflow_policy_for_float64_chi_squared() -> None:
+    """Isolate score overflow from covariance and standard error validity."""
+    phenotype = np.asarray([[-1.0, 1.0] * 4] * 2)
+    fixture = LinearFixture(
+        covariate_matrix=np.ones((8, 1), dtype=np.float64),
+        phenotype_matrix=phenotype,
+        loco_prediction_matrix=np.zeros_like(phenotype),
+        genotype_matrix_by_variant=np.asarray([[0.0, 2.0] * 4]),
+    )
+    # Artificially vary the null norm alone. The same covariance of eight
+    # gives CHISQ of 8e37 (representable) or 8e38 (outside float32).
+    chromosome_state = dataclasses.replace(
+        build_linear_chromosome_state(fixture),
+        adjusted_residual_sum_squares=jnp.asarray([7.0e-37, 7.0e-38], dtype=jnp.float64),
+    )
+    observed = regenie2_linear_score.compute_regenie2_linear_chunk_trait_major_variant_major_core(
+        chromosome_state=chromosome_state,
+        genotype_matrix_by_variant=jnp.asarray(fixture.genotype_matrix_by_variant),
+        native_genotype_mean=None,
+        genotype_imputed_dosage_square_sum=None,
+        linear_minimum_variance=1.0e-8,
+        linear_relative_variance_tolerance=1.0e-7,
+        native_oriented_dosage=False,
+    )
+
+    assert np.all(np.asarray(observed.beta) == 1.0)
+    assert observed.correction_code[0, 0] == types.BinaryCorrectionCode.SCORE_SUCCESS.value
+    assert observed.correction_code[1, 0] == types.BinaryCorrectionCode.SCORE_FAILED.value
+    for values in (observed.standard_error, observed.chi_squared, observed.log10_p_value):
+        assert np.isfinite(float(values[0, 0]))
+        assert np.isnan(float(values[1, 0]))
+
+
+def test_linear_integer_dosage_steps_straddle_both_significance_thresholds() -> None:
+    """Keep adjacent 32-bit BGEN codes distinguishable for both allele orders."""
+    # Four orthogonal factorial contrasts and two controls leave 256 residual
+    # degrees of freedom. LOCO raises the null mean square from 1 to 17/16.
+    contrasts = np.tile(np.arange(16), 16)[:, None] & np.asarray([1, 2, 4, 8])
+    covariate, trait, prediction, background = np.pad(np.where(contrasts, 1, -1), ((0, 2), (0, 0))).T
+    covariate[-2:] = [-1, 1]
+    amplitude = 2**29
+    null_variance = 17 / 16
+    levels = []
+    for quantile in (3.841458820694124, 29.71678548976306):
+        lower = math.floor(amplitude * math.sqrt(quantile * null_variance / (256 - quantile * null_variance)))
+        levels.extend([lower, lower + 1])
+    signal = np.asarray(levels)
+    codes = 3 * 2**30 + amplitude * (covariate + background) + signal[:, None] * trait
+    # The native reader supplies the same physical minor dosage in either
+    # orientation, along with the original ALT mean to select the sign.
+    dosages = np.tile(codes / (2**32 - 1), (2, 1))
+    means = np.mean(dosages, axis=1)
+    means[4:] = 2.0 - means[4:]
+    fixture = LinearFixture(
+        covariate_matrix=np.column_stack([np.ones_like(covariate), covariate]).astype(np.float64),
+        phenotype_matrix=np.asarray([7 + 2 * covariate + trait], dtype=np.float64),
+        loco_prediction_matrix=np.asarray([0.25 * prediction]),
+        genotype_matrix_by_variant=dosages,
+    )
+    observed = regenie2_linear_score.compute_regenie2_linear_chunk_trait_major_variant_major_donating_inputs(
+        chromosome_state=build_linear_chromosome_state(fixture),
+        genotype_matrix_by_variant=jnp.asarray(fixture.genotype_matrix_by_variant),
+        native_genotype_mean=jnp.asarray(means, dtype=jnp.float32),
+        genotype_imputed_dosage_square_sum=None,
+        linear_minimum_variance=1.0e-8,
+        linear_relative_variance_tolerance=1.0e-7,
+        native_oriented_dosage=True,
+    )
+
+    # Orthogonality cancels the common BGEN denominator exactly.
+    expected_chi_squared = 256.0 * signal**2 / (amplitude**2 + signal**2) / null_variance
+    expected_log10_p_value = compute_negative_log10_chi_square_probability(expected_chi_squared)
+    thresholds = -np.log10([0.05, 0.05, 5.0e-8, 5.0e-8])
+    decisions = [False, True, False, True]
+    np.testing.assert_array_equal(expected_log10_p_value > thresholds, decisions)
+    assert np.all(expected_log10_p_value.astype(np.float32) > thresholds)
+    np.testing.assert_array_equal(np.asarray(observed.correction_code), types.BinaryCorrectionCode.SCORE_SUCCESS.value)
+    assert observed.chi_squared.dtype == observed.log10_p_value.dtype == jnp.float64
+    assert np.all(np.asarray(observed.beta)[0, :4] > 0.0)
+    assert np.all(np.asarray(observed.beta)[0, 4:] < 0.0)
+    for start in (0, 4):
+        chi_squared = np.asarray(observed.chi_squared)[0, start : start + 4]
+        log10_p_value = np.asarray(observed.log10_p_value)[0, start : start + 4]
+        np.testing.assert_array_equal(log10_p_value > thresholds, decisions)
+        tests.numerical.assert_absolute_difference_less_than(chi_squared, expected_chi_squared, 1.0e-10)
+        tests.numerical.assert_absolute_difference_less_than(log10_p_value, expected_log10_p_value, 2.5e-11)
 
 
 def test_linear_packed8_path_matches_explicit_decode() -> None:

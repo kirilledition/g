@@ -71,6 +71,15 @@ class ChunkCommit:
     chunk_file_name: str
 
 
+@dataclass(frozen=True)
+class ResultPolicy:
+    """Checked native model, correction labels and CHISQ/LOG10P precision for one run."""
+
+    trait_type: job_manifest.TraitType
+    allow_firth: bool
+    double_precision_tests: bool
+
+
 def require_json_object(value: object, context: str) -> dict[str, object]:
     """Read a JSON object without silently coercing malformed fields."""
     if not isinstance(value, dict) or any(not isinstance(key, str) for key in value):
@@ -172,8 +181,7 @@ def validate_parquet_part(
     expected_commits: tuple[ChunkCommit, ...],
     execution_plan_hash: str,
     sample_count: int,
-    *,
-    allow_firth: bool,
+    policy: ResultPolicy,
 ) -> None:
     """Check framing, chunk metadata, the execution plan hash, schema and every data page.
 
@@ -203,7 +211,7 @@ def validate_parquet_part(
         with pyarrow.parquet.ParquetFile(path, page_checksum_verification=True) as reader:
             metadata = reader.metadata
             validate_part_metadata(path, expected_commits, execution_plan_hash, metadata.num_rows, metadata.metadata)
-            association_rows.validate_association_rows(reader, path, sample_count, allow_firth=allow_firth)
+            association_rows.validate_association_rows(reader, path, sample_count, policy)
     except (OSError, pa.ArrowException) as error:
         raise ValueError(f"Cannot decode Parquet part {path}: {error}") from error
 
@@ -253,10 +261,15 @@ def hash_output_file(path: Path, output_root: Path) -> OutputFile:
     return OutputFile(relative_path=path.relative_to(output_root).as_posix(), sha256=digest, size_bytes=after.st_size)
 
 
-def validate_correction_plan(
-    execution_plan: dict[str, object], analysis: job_manifest.Analysis | None, path: Path
-) -> bool:
-    """Check the association family and return whether approximate Firth labels are allowed."""
+def validate_result_policy(
+    execution_plan: dict[str, object],
+    writer: dict[str, object],
+    analysis: job_manifest.Analysis | None,
+    path: Path,
+    *,
+    allow_legacy_quantitative: bool,
+) -> ResultPolicy:
+    """Bind the correction policy and exact physical statistic types to the requested model."""
     mode = execution_plan.get("association_mode")
     binary = mode == "regenie2_binary"
     if not binary and mode != "regenie2_linear":
@@ -274,7 +287,24 @@ def validate_correction_plan(
         threshold = correction.get("p_threshold")
         if allow_firth and (not isinstance(threshold, ManifestFloat) or float(threshold.text) != analysis.p_threshold):
             raise ValueError(f"Native Firth threshold differs from requested analysis: {path}")
-    return allow_firth
+    scalar = "result_statistic_dtype"
+    per_column = "result_statistic_dtypes"
+    uniform_float32 = writer.get(scalar) == "float32" and per_column not in writer
+    if binary:
+        if not uniform_float32:
+            raise ValueError(f"Invalid binary result_statistic_dtype: {path}")
+        return ResultPolicy(job_manifest.TraitType.BINARY, allow_firth=allow_firth, double_precision_tests=False)
+
+    if allow_legacy_quantitative and uniform_float32:
+        return ResultPolicy(job_manifest.TraitType.QUANTITATIVE, allow_firth=False, double_precision_tests=False)
+    if scalar in writer or writer.get(per_column) != {
+        "BETA": "float32",
+        "SE": "float32",
+        "CHISQ": "float64",
+        "LOG10P": "float64",
+    }:
+        raise ValueError(f"Invalid quantitative result_statistic_dtypes: {path}")
+    return ResultPolicy(job_manifest.TraitType.QUANTITATIVE, allow_firth=False, double_precision_tests=True)
 
 
 @dataclass(frozen=True)
@@ -369,6 +399,7 @@ def validate_completed_outputs(
     *,
     analysis: job_manifest.Analysis | None = None,
     expected_inputs: ExpectedInputs | None = None,
+    allow_legacy_quantitative: bool = False,
 ) -> tuple[OutputFile, ...]:
     """Require complete native results and return content identities for upload.
 
@@ -378,6 +409,7 @@ def validate_completed_outputs(
         variant_count: Number of source variants expected in every phenotype output.
         analysis: Requested model and correction policy when checking a Workbench job.
         expected_inputs: Localized job and independent selection required before publication.
+        allow_legacy_quantitative: Accept an all-Float32 QT archive for read-only count audits.
 
     Returns:
         Content identities for every ordinary output file, sorted by relative path.
@@ -391,6 +423,10 @@ def validate_completed_outputs(
         raise ValueError("Expected phenotype names must be nonempty and unique.")
     if isinstance(variant_count, bool) or variant_count <= 0:
         raise ValueError("Expected variant_count must be a positive integer.")
+    if allow_legacy_quantitative and (
+        expected_inputs is not None or analysis is None or analysis.trait_type != job_manifest.TraitType.QUANTITATIVE
+    ):
+        raise ValueError("Legacy quantitative output is restricted to read-only quantitative audits.")
     if expected_inputs is not None:
         requested = expected_inputs.job.analysis
         if phenotype_columns != requested.phenotype_columns or (analysis is not None and analysis != requested):
@@ -401,6 +437,7 @@ def validate_completed_outputs(
     if len(manifests) != len(phenotype_columns):
         raise ValueError("Output manifest count differs from the expected phenotype count.")
     observed_phenotypes: set[str] = set()
+    result_policy: ResultPolicy | None = None
     expected_digests: dict[Path, str] = {}
     for manifest_path in manifests:
         snapshot = read_output_manifest(manifest_path)
@@ -430,7 +467,12 @@ def validate_completed_outputs(
             raise ValueError(f"Invalid native sample_count: {manifest_path}")
         if expected_inputs is not None:
             validate_input_binding(execution_plan, phenotype_name, expected_inputs)
-        allow_firth = validate_correction_plan(execution_plan, analysis, manifest_path)
+        policy = validate_result_policy(
+            execution_plan, writer, analysis, manifest_path, allow_legacy_quantitative=allow_legacy_quantitative
+        )
+        if result_policy is not None and result_policy != policy:
+            raise ValueError(f"Native result policies differ between phenotypes: {manifest_path}")
+        result_policy = policy
         observed_phenotypes.add(phenotype_name)
         commits = read_chunk_commits(manifest.get("committed_chunks"), str(manifest_path))
         next_variant_index = 0
@@ -461,9 +503,7 @@ def validate_completed_outputs(
             receipt = parts_directory / f".{file_name}.sha256"
             if receipt in observed_parts:
                 expected_digests[receipt] = hashlib.sha256(digest.encode("ascii")).hexdigest()
-            validate_parquet_part(
-                part_path, tuple(part_commits), execution_plan_hash, sample_count, allow_firth=allow_firth
-            )
+            validate_parquet_part(part_path, tuple(part_commits), execution_plan_hash, sample_count, policy)
             expected_digests[part_path] = digest
     observed_parquet = {path for path in files if path.suffix.lower() == ".parquet"}
     if observed_parquet != {path for path in expected_digests if path.suffix == ".parquet"}:

@@ -190,7 +190,9 @@ those checks as pending rather than claiming success at validation.
 The chunk estimator preserves the full cohort and reduces variant width. It
 reserves one GiB for backend/compiler state, float64 design and per-trait arrays,
 eight float32 chunk matrices plus two per selected trait, and additional Firth
-workspace. For Firth, it models all grouped candidate lanes up to the native
+workspace. QT also reserves eight extra bytes per variant and trait for
+double-precision `CHISQ` and `LOG10P`. For Firth, it models all grouped
+candidate lanes up to the native
 per-trait capacity of 1024 (also explicitly set in generated TOML), padded to
 the solver batch width, including
 covariate-dependent gathered projection arrays and separate solver batch state. The native engine pads final or chromosome-tail chunks to this chosen width,
@@ -327,7 +329,11 @@ files were trained on the intended cohorts or assigned correctly in the job.
 The runner decodes all columns in batches of at most 65,536 rows. It checks
 the ordered [Step 2 schema](output-files.md), decoded row counts, frequency
 and observation ranges, and consistency between correction labels and
-statistics. Failed tests are valid output rows when their statistics follow
+statistics. The verified analysis mode determines the required writer
+policy and physical types. QT requires `Float64` for `CHISQ` and `LOG10P`
+in every part. BT requires `Float32` for both. Recompute earlier QT output
+with the current engine before publication.
+Failed tests are valid output rows when their statistics follow
 the documented missing-value convention. A damaged page, a missing column
 or an inconsistent result prevents publication. These checks establish
 structural integrity. Numerical agreement with REGENIE needs a separate run.

@@ -82,7 +82,10 @@ def validate_native(
         raise ValueError("Expected exactly the input identities for the selected columns.")
     traits = tuple(selection.indices)
     analysis = manifest.Analysis(manifest.TraitType.QUANTITATIVE, traits, columns, None, None)
-    identities = outputs.validate_completed_outputs(root, traits, variant_count, analysis=analysis)
+    # N and the variant keys are unchanged across the two QT statistic schemas.
+    identities = outputs.validate_completed_outputs(
+        root, traits, variant_count, analysis=analysis, allow_legacy_quantitative=True
+    )
     parts: dict[str, tuple[Path, ...]] = {}
     for identity in identities:
         path = root / identity.relative_path

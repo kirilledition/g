@@ -9,21 +9,10 @@ import jax.numpy as jnp
 
 from g.backend import contracts
 from g.compute.common import compressed_genotype
-from g.compute.common import result as association_result
 
 if typing.TYPE_CHECKING:
     import numpy as np
     import numpy.typing as npt
-
-
-def select_trait_variant_values(
-    values: jax.Array,
-    active_trait_indices: jax.Array | None,
-    logical_variant_count: int,
-) -> jax.Array:
-    """Select traits in caller order and remove the padded variant tail."""
-    selected_values = values if active_trait_indices is None else jnp.take(values, active_trait_indices, axis=0)
-    return selected_values[:, :logical_variant_count]
 
 
 def select_association(
@@ -37,40 +26,14 @@ def select_association(
     active_trait_index_array = (
         None if active_trait_indices is None else jnp.asarray(active_trait_indices, dtype=jnp.int32)
     )
-    beta = jnp.asarray(
-        select_trait_variant_values(association.beta, active_trait_index_array, logical_variant_count),
-        dtype=jnp.float32,
-    )
-    standard_error = jnp.asarray(
-        select_trait_variant_values(association.standard_error, active_trait_index_array, logical_variant_count),
-        dtype=jnp.float32,
-    )
-    chi_squared = jnp.asarray(
-        select_trait_variant_values(association.chi_squared, active_trait_index_array, logical_variant_count),
-        dtype=jnp.float32,
-    )
-    log10_p_value = jnp.asarray(
-        select_trait_variant_values(association.log10_p_value, active_trait_index_array, logical_variant_count),
-        dtype=jnp.float32,
-    )
-    if association.correction_code is None:
-        return association_result.AssociationResult(
-            beta=beta,
-            standard_error=standard_error,
-            chi_squared=chi_squared,
-            log10_p_value=log10_p_value,
-            correction_code=None,
-        )
-    return association_result.AssociationResult(
-        beta=beta,
-        standard_error=standard_error,
-        chi_squared=chi_squared,
-        log10_p_value=log10_p_value,
-        correction_code=jnp.asarray(
-            select_trait_variant_values(association.correction_code, active_trait_index_array, logical_variant_count),
-            dtype=jnp.uint8,
-        ),
-    )
+
+    def select_trait_variant_values(values: jax.Array) -> jax.Array:
+        selected = values if active_trait_index_array is None else jnp.take(values, active_trait_index_array, axis=0)
+        return selected[:, :logical_variant_count]
+
+    # Slicing each leaf preserves the kernel's per-column precision. Absent
+    # correction codes remain None because they have no leaves.
+    return jax.tree.map(select_trait_variant_values, association)
 
 
 def materialize_batch(

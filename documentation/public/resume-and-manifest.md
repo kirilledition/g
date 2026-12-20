@@ -242,7 +242,22 @@ policies were recorded require fresh output directories in both quantitative
 and binary modes; their results cannot be mixed with current parts.
 
 The execution plan records `table_input_dtype = "float64"` and `score_dtype = "float64"`.
-Public result columns remain `float32`. QT records
+These describe the inputs and internal score computation. For stored
+statistics, inspect `execution_plan.output_writer`.
+
+| Mode | Field | Value |
+| --- | --- | --- |
+| QT | `result_statistic_dtypes` | `{"BETA":"float32","SE":"float32","CHISQ":"float64","LOG10P":"float64"}` |
+| BT score and approximate Firth | `result_statistic_dtype` | `"float32"` |
+
+The QT mapping is part of the execution plan hash for both dosage and
+packed8. Resume checks each part against the schema for the requested mode.
+Earlier all-single-precision QT runs require a fresh output directory with
+`resume = false`, even for 8-bit input or a completed run. Keep old parts
+and receipts together in their original directory. The BT writer contract
+is unchanged. See [Output Files](output-files.md#result-schema).
+
+QT records
 `centered_scaled_float64_qr_tiled_score_v2` as the linear projection policy.
 Both binary modes record `reject_uniform_dosages_tiled_float64_score_v2` as
 the score validity policy. These changes require fresh runs even when all

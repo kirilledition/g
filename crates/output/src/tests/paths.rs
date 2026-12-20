@@ -5,7 +5,7 @@ use super::{
     PRIMARY_PHENOTYPE, TestDirectory, header, initialize_manager, metadata_store, planned_run_directories, run_plan,
     single_chunk_plan, test_chunk, test_inputs,
 };
-use crate::{OutputManager, write_regenie2_multi_trait_chunk_f32};
+use crate::{OutputManager, write_regenie2_multi_trait_chunk};
 
 #[test]
 fn output_directory_resolution_preserves_links_before_parent_components() {
@@ -193,7 +193,7 @@ fn missing_parent_components_cannot_hide_populated_output_from_fresh_planning() 
     let delivery =
         manager.delivery_state_for_phenotypes(&[PRIMARY_PHENOTYPE.to_string()]).expect("initial delivery is available");
     let chunk = test_chunk(&metadata_store(1), 0..1, 1);
-    write_regenie2_multi_trait_chunk_f32(&delivery.writer_sessions, None, &chunk.handle, chunk.statistics)
+    write_regenie2_multi_trait_chunk(&delivery.writer_sessions, None, &chunk.handle, chunk.statistics)
         .expect("initial chunk writes");
     drop(delivery);
     let completed = manager.finish().expect("initial output completes");
@@ -229,7 +229,7 @@ fn fresh_output_uses_resolved_paths_without_creating_cancelled_components() {
         .delivery_state_for_phenotypes(&[PRIMARY_PHENOTYPE.to_string()])
         .expect("resolved delivery is available");
     let chunk = test_chunk(&metadata_store(1), 0..1, 1);
-    write_regenie2_multi_trait_chunk_f32(&delivery.writer_sessions, None, &chunk.handle, chunk.statistics)
+    write_regenie2_multi_trait_chunk(&delivery.writer_sessions, None, &chunk.handle, chunk.statistics)
         .expect("resolved output accepts its planned chunk");
     drop(delivery);
     let completed = manager.finish().expect("fresh resolved output completes");

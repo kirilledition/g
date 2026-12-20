@@ -15,7 +15,7 @@ use serde_json::Value;
 
 use crate::{
     CurrentRunManifestHeaderInput, NativeChunkHandle, NativeVariantMetadataHandle, OutputManager, OutputWriterSession,
-    Regenie2StatisticBatch, write_regenie2_multi_trait_chunk_f32,
+    Regenie2StatisticBatch, Regenie2TestStatistics, write_regenie2_multi_trait_chunk,
 };
 
 const PRIMARY_PHENOTYPE: &str = "trait_alpha";
@@ -28,6 +28,9 @@ mod paths;
 
 #[path = "tests/policies.rs"]
 mod policies;
+
+#[path = "tests/precision.rs"]
+mod precision;
 
 #[path = "tests/staging.rs"]
 mod staging;
@@ -285,8 +288,7 @@ fn test_chunk(store: &Arc<VariantMetadataStore>, chunk_range: Range<usize>, trai
             variant_count: row_count,
             beta,
             standard_error,
-            chi_squared,
-            log10_p_value,
+            test_statistics: Regenie2TestStatistics::Binary { chi_squared, log10_p_value },
             correction_code,
         },
     }
@@ -366,7 +368,7 @@ fn writer_persists_nullable_info_labels_and_pre_release_contract_versions() {
         .expect("delivery state exists")
         .writer_sessions;
     let chunk = test_chunk(&metadata_store(3), 0..3, 1);
-    write_regenie2_multi_trait_chunk_f32(&sessions, None, &chunk.handle, chunk.statistics).expect("chunk is accepted");
+    write_regenie2_multi_trait_chunk(&sessions, None, &chunk.handle, chunk.statistics).expect("chunk is accepted");
     drop(sessions);
     let completed = manager.finish().expect("manager finishes");
     assert_eq!(completed.len(), 1);
@@ -442,7 +444,7 @@ fn enabled_stage_timing_records_writer_and_finish_metrics() {
         .expect("delivery state exists")
         .writer_sessions;
     let chunk = test_chunk(&metadata_store(2), 0..2, 1);
-    write_regenie2_multi_trait_chunk_f32(&sessions, None, &chunk.handle, chunk.statistics).expect("chunk is accepted");
+    write_regenie2_multi_trait_chunk(&sessions, None, &chunk.handle, chunk.statistics).expect("chunk is accepted");
     drop(sessions);
     let completed = manager.finish().expect("manager finishes");
 
@@ -476,8 +478,7 @@ fn writer_groups_eight_chunks_and_flushes_tail_with_sorted_commits() {
     let store = metadata_store(9);
     for chunk_range in planned_chunk_ranges.clone() {
         let chunk = test_chunk(&store, chunk_range, 1);
-        write_regenie2_multi_trait_chunk_f32(&sessions, None, &chunk.handle, chunk.statistics)
-            .expect("chunk is accepted");
+        write_regenie2_multi_trait_chunk(&sessions, None, &chunk.handle, chunk.statistics).expect("chunk is accepted");
     }
     drop(sessions);
     let completed = manager.finish().expect("manager finishes");
@@ -516,11 +517,10 @@ fn reordered_partial_traits_preserve_trait_major_values_across_resume() {
         variant_count: 2,
         beta: vec![10.0, 11.0, 20.0, 21.0],
         standard_error: chunk.statistics.standard_error,
-        chi_squared: chunk.statistics.chi_squared,
-        log10_p_value: chunk.statistics.log10_p_value,
+        test_statistics: chunk.statistics.test_statistics,
         correction_code: chunk.statistics.correction_code,
     };
-    write_regenie2_multi_trait_chunk_f32(&sessions, Some(&[2, 0]), &chunk.handle, statistics)
+    write_regenie2_multi_trait_chunk(&sessions, Some(&[2, 0]), &chunk.handle, statistics)
         .expect("reordered subset writes");
     drop(sessions);
     manager.finish_interrupted("SIGTERM").expect("partial trait output is resumable");
@@ -540,11 +540,10 @@ fn reordered_partial_traits_preserve_trait_major_values_across_resume() {
         variant_count: 2,
         beta: vec![30.0, 31.0],
         standard_error: resumed_chunk.statistics.standard_error,
-        chi_squared: resumed_chunk.statistics.chi_squared,
-        log10_p_value: resumed_chunk.statistics.log10_p_value,
+        test_statistics: resumed_chunk.statistics.test_statistics,
         correction_code: resumed_chunk.statistics.correction_code,
     };
-    write_regenie2_multi_trait_chunk_f32(&resumed_sessions, Some(&[1]), &resumed_chunk.handle, resumed_statistics)
+    write_regenie2_multi_trait_chunk(&resumed_sessions, Some(&[1]), &resumed_chunk.handle, resumed_statistics)
         .expect("remaining trait writes after resume");
     drop(resumed_sessions);
     resume_manager.finish().expect("resume manager finishes");
@@ -575,7 +574,7 @@ fn interrupted_finish_flushes_pending_chunk_and_records_signal() {
         .expect("delivery state exists")
         .writer_sessions;
     let chunk = test_chunk(&metadata_store(1), 0..1, 1);
-    write_regenie2_multi_trait_chunk_f32(&sessions, None, &chunk.handle, chunk.statistics).expect("chunk is accepted");
+    write_regenie2_multi_trait_chunk(&sessions, None, &chunk.handle, chunk.statistics).expect("chunk is accepted");
     let run_directory = directory.path.join("results").join("phenotype_0000_trait_alpha.regenie2_binary.run");
     drop(sessions);
     manager.finish_interrupted("SIGTERM").expect("interrupted finish succeeds");
@@ -622,7 +621,7 @@ fn failed_terminal_manifest_persistence_preserves_parts_for_strict_resume() {
             .expect("delivery state exists")
             .writer_sessions;
         let chunk = test_chunk(&metadata_store(2), 0..2, 1);
-        write_regenie2_multi_trait_chunk_f32(&sessions, None, &chunk.handle, chunk.statistics)
+        write_regenie2_multi_trait_chunk(&sessions, None, &chunk.handle, chunk.statistics)
             .expect("tail chunk is accepted");
         drop(sessions);
         let run_directory = directory.path.join("results").join("phenotype_0000_trait_alpha.regenie2_binary.run");
@@ -667,13 +666,13 @@ fn abort_discards_pending_chunks_and_closes_retained_session() {
         .writer_sessions;
     let retained_session: Arc<OutputWriterSession> = Arc::clone(&sessions[0]);
     let chunk = test_chunk(&metadata_store(1), 0..1, 1);
-    write_regenie2_multi_trait_chunk_f32(&sessions, None, &chunk.handle, chunk.statistics).expect("chunk is accepted");
+    write_regenie2_multi_trait_chunk(&sessions, None, &chunk.handle, chunk.statistics).expect("chunk is accepted");
     drop(sessions);
     manager.abort().expect("abort succeeds");
 
     let second_chunk = test_chunk(&metadata_store(1), 0..1, 1);
     let error =
-        write_regenie2_multi_trait_chunk_f32(&[retained_session], None, &second_chunk.handle, second_chunk.statistics)
+        write_regenie2_multi_trait_chunk(&[retained_session], None, &second_chunk.handle, second_chunk.statistics)
             .expect_err("closed session rejects writes");
     assert!(error.to_string().contains("already closed"));
     let run_directory = directory.path.join("results").join("phenotype_0000_trait_alpha.regenie2_binary.run");
@@ -696,8 +695,7 @@ fn abort_leaves_completed_worker_part_for_strict_resume_repair() {
     let store = metadata_store(8);
     for chunk_range in planned_chunk_ranges.clone() {
         let chunk = test_chunk(&store, chunk_range, 1);
-        write_regenie2_multi_trait_chunk_f32(&sessions, None, &chunk.handle, chunk.statistics)
-            .expect("chunk is accepted");
+        write_regenie2_multi_trait_chunk(&sessions, None, &chunk.handle, chunk.statistics).expect("chunk is accepted");
     }
     drop(sessions);
     manager.abort().expect("abort waits for enqueued worker");
@@ -732,7 +730,7 @@ fn strict_resume_repairs_orphan_commit_and_rejects_each_nonzero_contract_version
         .expect("delivery state exists")
         .writer_sessions;
     let chunk = test_chunk(&metadata_store(1), 0..1, 1);
-    write_regenie2_multi_trait_chunk_f32(&sessions, None, &chunk.handle, chunk.statistics).expect("chunk is accepted");
+    write_regenie2_multi_trait_chunk(&sessions, None, &chunk.handle, chunk.statistics).expect("chunk is accepted");
     drop(sessions);
     let completed = manager.finish().expect("manager finishes");
     let run_directory = &completed[0].run_directory;
@@ -788,7 +786,9 @@ fn strict_linear_resume_rejects_threshold_changes_before_mutation() {
         .writer_sessions;
     let mut chunk = test_chunk(&metadata_store(1), 0..1, 1);
     chunk.statistics.correction_code = None;
-    write_regenie2_multi_trait_chunk_f32(&sessions, None, &chunk.handle, chunk.statistics).expect("chunk is accepted");
+    chunk.statistics.test_statistics =
+        Regenie2TestStatistics::Linear { chi_squared: vec![0.75], log10_p_value: vec![1.0] };
+    write_regenie2_multi_trait_chunk(&sessions, None, &chunk.handle, chunk.statistics).expect("chunk is accepted");
     drop(sessions);
     let completed = manager.finish().expect("linear manager finishes");
     let run_directory = &completed[0].run_directory;

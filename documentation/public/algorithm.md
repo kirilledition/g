@@ -152,7 +152,7 @@ Numerical policy:
   allele contributions in large cohorts. Unshifted variants also recompute
   their norm from dosages whenever the native summary has lower precision
   than the projection. When subtracting the projected sum of squares could
-  lose a unit of output precision, the kernel uses the squared norm of the
+  lose a unit of `float32` precision, the kernel uses the squared norm of the
   explicit residual in the same tile. Both paths apply the same validity
   rules to the resulting variance.
 - A variant is invalid when residualized genotype variance is too close to zero under `[compute].linear_minimum_variance` and `[compute].linear_relative_variance_tolerance`.
@@ -404,9 +404,13 @@ Multiple phenotypes are requested with repeated `--phenoCol` options.
 | `--firth-se` | Changes reported `SE` for successful Firth rows only. |
 
 The QT projection and BT score reductions use `float64` arithmetic on
-bounded tiles. Persisted public statistics use `float32` precision. Approximate-Firth follows the mixed inner-proposal and `float64`
-validation policy above before corrected results are converted to public output
-precision.
+bounded tiles. QT retains `float64` for `CHISQ` and `LOG10P` through Parquet
+to distinguish close values near significance thresholds. Its original
+finite-range checks still apply, including the check for overflow when
+converted to `float32`. QT effects and standard errors and all four BT
+statistics use `float32` in the [output files](output-files.md#result-schema).
+Approximate Firth follows the mixed inner-proposal and `float64` validation
+policy above before conversion to the BT output types.
 
 Runtime options such as `--bsize`, `[compute] cpu_threads`, `[compute] device`,
 resume, and `[diagnostics] telemetry` should not intentionally change scientific

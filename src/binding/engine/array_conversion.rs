@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use numpy::ndarray::{Array2, ArrayView, ArrayView1, ArrayView2, ArrayView3, Ix1, Ix2};
 use numpy::{
-    Element, IntoPyArray, PyArray, PyArray1, PyArray2, PyArray3, PyArrayDescrMethods, PyArrayMethods, PyUntypedArray,
-    PyUntypedArrayMethods, dtype,
+    Element, IntoPyArray, PyArray, PyArray1, PyArray2, PyArray3, PyArrayDescrMethods, PyArrayMethods, PyReadonlyArray2,
+    PyUntypedArray, PyUntypedArrayMethods, dtype,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -14,7 +14,7 @@ use g_engine as native_engine;
 use g_genotype as native_genotype;
 use g_output as native_output;
 
-use super::PyJaxBackendError;
+use super::{BackendKind, PyJaxBackendError};
 
 #[pyclass(frozen)]
 struct Packed8ArrayOwner {
@@ -123,11 +123,12 @@ pub(super) fn into_python_genotype_batch(
 pub(super) fn parse_host_materialized_batch(
     py: Python<'_>,
     payload: &Bound<'_, PyAny>,
+    kind: BackendKind,
     output_statistics: Option<g_genotype_contracts::ChunkOutputStatistics>,
     logical_variant_count: usize,
 ) -> PyResult<native_engine::MaterializedAssociationBatch> {
     let association_payload = payload.getattr("association")?;
-    let association = parse_host_association_batch(py, &association_payload, logical_variant_count)?;
+    let association = parse_host_association_batch(py, &association_payload, kind, logical_variant_count)?;
     let raw_statistics_payload = payload.getattr("raw_packed8_statistics")?;
     let genotype_statistics = match (output_statistics, raw_statistics_payload.is_none()) {
         (Some(statistics), true) => native_engine::MaterializedGenotypeStatistics::Ready(statistics),
@@ -190,52 +191,42 @@ fn parse_host_vector<ElementType: Element + Copy>(
     Ok(copy_array_values(&values.as_array()))
 }
 
+fn read_statistic_matrix<'py, ElementType: Element>(
+    payload: &Bound<'py, PyAny>,
+    label: &str,
+    beta_shape: Option<&[usize]>,
+) -> PyResult<PyReadonlyArray2<'py, ElementType>> {
+    let object = payload.getattr(label)?;
+    let values = object.cast::<PyUntypedArray>()?;
+    let expected_dtype = dtype::<ElementType>(payload.py());
+    if !values.dtype().is_equiv_to(&expected_dtype) {
+        return Err(PyValueError::new_err(format!("{label} must use {expected_dtype} dtype.")));
+    }
+    if let Some(expected_shape) = beta_shape
+        && values.shape() != expected_shape
+    {
+        return Err(PyValueError::new_err(format!(
+            "{label} shape {:?} does not match beta shape {expected_shape:?}.",
+            values.shape()
+        )));
+    }
+    Ok(values.cast::<PyArray2<ElementType>>()?.readonly())
+}
+
 fn parse_host_association_batch(
     py: Python<'_>,
     payload: &Bound<'_, PyAny>,
+    kind: BackendKind,
     logical_variant_count: usize,
 ) -> PyResult<native_output::Regenie2StatisticBatch> {
-    let beta_object = payload.getattr("beta")?;
-    let standard_error_object = payload.getattr("standard_error")?;
-    let chi_squared_object = payload.getattr("chi_squared")?;
-    let log10_p_value_object = payload.getattr("log10_p_value")?;
-    let beta = beta_object.cast::<PyUntypedArray>()?;
-    let standard_error = standard_error_object.cast::<PyUntypedArray>()?;
-    let chi_squared = chi_squared_object.cast::<PyUntypedArray>()?;
-    let log10_p_value = log10_p_value_object.cast::<PyUntypedArray>()?;
-    let observed_dtype = beta.dtype();
-    for (label, values) in
-        [("standard_error", standard_error), ("chi_squared", chi_squared), ("log10_p_value", log10_p_value)]
-    {
-        if !values.dtype().is_equiv_to(&observed_dtype) {
-            return Err(PyValueError::new_err(format!("{label} dtype must match beta dtype.")));
-        }
-    }
-    if !observed_dtype.is_equiv_to(&dtype::<f32>(py)) {
-        return Err(PyValueError::new_err("Host association statistics must use float32 dtype."));
-    }
-    let beta = beta.cast::<PyArray<f32, Ix2>>()?.readonly();
-    let standard_error = standard_error.cast::<PyArray<f32, Ix2>>()?.readonly();
-    let chi_squared = chi_squared.cast::<PyArray<f32, Ix2>>()?.readonly();
-    let log10_p_value = log10_p_value.cast::<PyArray<f32, Ix2>>()?.readonly();
-    let expected_shape = beta.shape();
-    for (label, observed_shape) in [
-        ("standard_error", standard_error.shape()),
-        ("chi_squared", chi_squared.shape()),
-        ("log10_p_value", log10_p_value.shape()),
-    ] {
-        if observed_shape != expected_shape {
-            return Err(PyValueError::new_err(format!(
-                "{label} shape {observed_shape:?} does not match beta shape {expected_shape:?}."
-            )));
-        }
-    }
-    let (trait_count, materialized_variant_count) = (expected_shape[0], expected_shape[1]);
+    let beta = read_statistic_matrix::<f32>(payload, "beta", None)?;
+    let (trait_count, materialized_variant_count) = (beta.shape()[0], beta.shape()[1]);
     if logical_variant_count != materialized_variant_count {
         return Err(PyValueError::new_err(format!(
             "materialized variant count {materialized_variant_count} does not match logical variant count {logical_variant_count}."
         )));
     }
+    let standard_error = read_statistic_matrix::<f32>(payload, "standard_error", Some(beta.shape()))?;
     let correction_code_object = payload.getattr("correction_code")?;
     let correction_code = if correction_code_object.is_none() {
         None
@@ -247,13 +238,30 @@ fn parse_host_association_batch(
             logical_variant_count,
         )?)
     };
+    let test_statistics = match kind {
+        BackendKind::Linear => {
+            let chi_squared = read_statistic_matrix::<f64>(payload, "chi_squared", Some(beta.shape()))?;
+            let log10_p_value = read_statistic_matrix::<f64>(payload, "log10_p_value", Some(beta.shape()))?;
+            native_output::Regenie2TestStatistics::Linear {
+                chi_squared: copy_array_values(&chi_squared.as_array()),
+                log10_p_value: copy_array_values(&log10_p_value.as_array()),
+            }
+        }
+        BackendKind::BinaryScore | BackendKind::BinaryFirth => {
+            let chi_squared = read_statistic_matrix::<f32>(payload, "chi_squared", Some(beta.shape()))?;
+            let log10_p_value = read_statistic_matrix::<f32>(payload, "log10_p_value", Some(beta.shape()))?;
+            native_output::Regenie2TestStatistics::Binary {
+                chi_squared: copy_array_values(&chi_squared.as_array()),
+                log10_p_value: copy_array_values(&log10_p_value.as_array()),
+            }
+        }
+    };
     Ok(native_output::Regenie2StatisticBatch {
         trait_count,
         variant_count: logical_variant_count,
         beta: copy_array_values(&beta.as_array()),
         standard_error: copy_array_values(&standard_error.as_array()),
-        chi_squared: copy_array_values(&chi_squared.as_array()),
-        log10_p_value: copy_array_values(&log10_p_value.as_array()),
+        test_statistics,
         correction_code,
     })
 }
@@ -335,5 +343,14 @@ mod tests {
         let codes = Array2::from_shape_vec((2, 4), vec![0_u8, 1, 2, 3, 4, 5, 6, 7])
             .expect("correction dimensions match storage");
         assert_eq!(copy_array_values(&codes.slice(s![.., ..;2])), vec![0, 2, 4, 6]);
+    }
+
+    #[test]
+    fn strided_linear_test_statistics_retain_full_precision_in_trait_major_order() {
+        let expected = [1.0_f64, 1.0_f64.next_up(), 2.0_f64, 2.0_f64.next_up()];
+        let statistics = Array2::from_shape_vec((2, 4), expected.into_iter().flat_map(|value| [value, 0.0]).collect())
+            .expect("linear statistic dimensions match storage");
+        let copied = copy_array_values(&statistics.slice(s![.., ..;2]));
+        assert_eq!(copied.into_iter().map(f64::to_bits).collect::<Vec<_>>(), expected.map(f64::to_bits));
     }
 }

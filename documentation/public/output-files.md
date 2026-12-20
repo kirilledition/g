@@ -73,10 +73,9 @@ Chunk grouping and Parquet compression are internal policies, not public
 configuration keys.
 
 Current parts use Parquet format version 2.0. Integer and string columns use
-the format's delta fallbacks where applicable, and all `Float32` result columns
-use `BYTE_STREAM_SPLIT` before Zstandard compression. These are physical
-encodings only: the logical schema below remains pre-release output schema
-version `0`.
+the format's delta fallbacks where applicable. Both `Float32` and `Float64`
+columns use `BYTE_STREAM_SPLIT` before Zstandard compression. The pre-release
+output schema version remains `0`.
 Supported Python readers are PyArrow `>=24.0.0` and Polars `>=1.41.2`, matching
 the project's dependency floors. Older readers must support Parquet 2.0 and
 `BYTE_STREAM_SPLIT` or be upgraded before consuming current parts.
@@ -123,13 +122,20 @@ recognized stale temporary part files are removed before writing resumes.
 | `N` | `Int32` | No | sample count | Number of observed genotypes used in statistics. |
 | `BETA` | `Float32` | No | effect size | Estimated effect for `ALLELE1`. |
 | `SE` | `Float32` | No | effect size standard error | Standard error for `BETA`. |
-| `CHISQ` | `Float32` | No | chi-squared statistic | Score statistic or equivalent Step 2 metric. |
-| `LOG10P` | `Float32` | No | -log10(p) | Association significance. |
+| `CHISQ` | QT `Float64`, BT `Float32` | No | chi-squared statistic | Score statistic or equivalent Step 2 metric. |
+| `LOG10P` | QT `Float64`, BT `Float32` | No | -log10(p) | Association significance. |
 | `CORRECTION_METHOD` | `Utf8` | No | - | Diagnostic correction method label. |
 | `CORRECTION_STATUS` | `Utf8` | No | - | Diagnostic correction status label. |
 
-The schema applies to both association modes: `regenie2_linear` and
-`regenie2_binary`.
+QT (`regenie2_linear`) uses double precision for the two test statistics on
+both devices, for dosage and packed8 inputs. BT (`regenie2_binary`) uses
+single precision for these columns for both score and approximate Firth.
+
+When testing a significance threshold, compare the stored `LOG10P` directly
+with `-log10(threshold)` in double precision. Keep the strict `>` comparison
+for a strict p-value cutoff. Converting the QT column to single precision can
+merge values on opposite sides of a cutoff. Reconstructing `CHISQ` from the
+rounded `BETA` and `SE` can also change the result.
 
 ### Comparing results across tools
 
@@ -172,8 +178,9 @@ Current schema properties:
 - Column order is part of the contract for stable downstream parsing.
 - Invalid association statistics are stored as `NaN`. Undefined `INFO` values
   use Arrow nulls because the genotype has no valid expected-variance denominator.
-- `A1FREQ`, `INFO`, `BETA`, `SE`, `CHISQ`, and `LOG10P` are persisted as
-  `Float32`.
+- `A1FREQ`, `INFO`, `BETA` and `SE` use `Float32` in both modes.
+- The association mode determines the types of `CHISQ` and `LOG10P`. All
+  parts within a run must have the same ordered schema.
 
 Compatibility policy:
 
@@ -186,8 +193,11 @@ Compatibility policy:
 - Additional correction labels or diagnostic meanings require a documented
   schema policy change before release.
 
-Public result statistics are written as `float32`, even when an internal kernel
-uses wider precision.
+Earlier pre-release QT parts used `Float32` for all four statistics.
+Read those datasets separately. Widening an old column cannot recover lost
+digits. To obtain the current precision, rerun QT in a new directory with
+`resume = false`. See [Resume and Manifest](resume-and-manifest.md) for the
+fields that identify the format.
 
 ## Telemetry And Logs
 

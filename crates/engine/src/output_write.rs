@@ -24,5 +24,5 @@ pub(crate) fn write_host_association_batch(
     let chunk_identifier = i64::try_from(variant_start_index)
         .map_err(|_| OutputError::InvalidInput("Variant start index does not fit into int64 output.".to_string()))?;
     let chunk_handle = NativeChunkHandle::try_new(metadata, statistics, chunk_identifier)?;
-    g_output::write_regenie2_multi_trait_chunk_f32(writer_sessions, active_trait_indices, &chunk_handle, result)
+    g_output::write_regenie2_multi_trait_chunk(writer_sessions, active_trait_indices, &chunk_handle, result)
 }

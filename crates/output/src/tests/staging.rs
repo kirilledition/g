@@ -11,7 +11,7 @@ use super::{
     PRIMARY_PHENOTYPE, TestDirectory, header, initialize_manager, metadata_store, planned_run_directories,
     read_manifest, run_plan, single_chunk_plan, test_chunk, test_inputs,
 };
-use crate::{OutputManager, resume, write_regenie2_multi_trait_chunk_f32, writer};
+use crate::{OutputManager, Regenie2TestStatistics, resume, write_regenie2_multi_trait_chunk, writer};
 
 fn chunk_write_batch(chunk_ranges: &[Range<usize>]) -> writer::RegenieStep2ChunkWriteBatch {
     let first_range = chunk_ranges.first().expect("test batch contains chunks");
@@ -26,12 +26,16 @@ fn chunk_write_batch(chunk_ranges: &[Range<usize>]) -> writer::RegenieStep2Chunk
             .iter()
             .map(|chunk_range| {
                 let chunk = test_chunk(&store, chunk_range.clone(), 1);
+                let Regenie2TestStatistics::Binary { chi_squared, log10_p_value } = chunk.statistics.test_statistics
+                else {
+                    panic!("staging fixture requires binary statistics");
+                };
                 writer::RegenieStep2ChunkJob {
                     chunk_handle: chunk.handle,
                     beta: Arc::new(Float32Array::from(chunk.statistics.beta)),
                     se: Arc::new(Float32Array::from(chunk.statistics.standard_error)),
-                    chisq: Arc::new(Float32Array::from(chunk.statistics.chi_squared)),
-                    log10p: Arc::new(Float32Array::from(chunk.statistics.log10_p_value)),
+                    chisq: Arc::new(Float32Array::from(chi_squared)),
+                    log10p: Arc::new(Float32Array::from(log10_p_value)),
                     correction_code: chunk
                         .statistics
                         .correction_code
@@ -81,9 +85,15 @@ fn failed_part_publication_leaves_hidden_staging_outside_dataset_discovery() {
     let legacy_path = directory.path.join(format!("{}.tmp", batch.chunk_file_name));
     std::fs::create_dir(&final_path).expect("directory prevents atomic publication");
 
-    writer::write_regenie_step2_chunk_job(&directory.path, "test-plan", batch, false)
-        .err()
-        .expect("publication fails after staging file closes");
+    writer::write_regenie_step2_chunk_job(
+        &directory.path,
+        "test-plan",
+        crate::schema::result_schemas(g_plan::AssociationMode::Regenie2Binary),
+        batch,
+        false,
+    )
+    .err()
+    .expect("publication fails after staging file closes");
 
     assert!(staging_path.is_file());
     assert!(!legacy_path.exists());
@@ -112,8 +122,14 @@ fn resume_removes_crashed_tail_before_regrouping_chunks() {
             let part_path = parts_directory.join(&batch.chunk_file_name);
             let prefix = if hidden_staging { "." } else { "" };
             let staging_path = parts_directory.join(format!("{prefix}{}.tmp", batch.chunk_file_name));
-            writer::write_regenie_step2_chunk_job(&parts_directory, "test-plan", batch, false)
-                .expect("tail fixture writes");
+            writer::write_regenie_step2_chunk_job(
+                &parts_directory,
+                "test-plan",
+                crate::schema::result_schemas(g_plan::AssociationMode::Regenie2Binary),
+                batch,
+                false,
+            )
+            .expect("tail fixture writes");
             std::fs::rename(&part_path, &staging_path).expect("crash leaves only unpublished tail staging");
             if !complete_staging {
                 std::fs::write(&staging_path, b"PAR1 interrupted before footer").expect("tail fixture is truncated");
@@ -137,7 +153,7 @@ fn resume_removes_crashed_tail_before_regrouping_chunks() {
             let store = metadata_store(8);
             for chunk_range in planned_ranges {
                 let chunk = test_chunk(&store, chunk_range, 1);
-                write_regenie2_multi_trait_chunk_f32(&delivery.writer_sessions, None, &chunk.handle, chunk.statistics)
+                write_regenie2_multi_trait_chunk(&delivery.writer_sessions, None, &chunk.handle, chunk.statistics)
                     .expect("regrouped chunk is accepted");
             }
             drop(delivery);

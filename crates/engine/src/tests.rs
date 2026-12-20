@@ -10,7 +10,9 @@ use g_genotype::{ChunkComputeStatistics, ChunkStats, GenotypeBatch, GenotypeBatc
 use g_genotype_contracts::{
     BgenSourceIdentity, ChunkOutputStatistics, NullableFloat32Column, VariantMetadataColumns, VariantMetadataStore,
 };
-use g_output::{ManifestFileFingerprintCache, NativeVariantMetadataHandle, Regenie2StatisticBatch};
+use g_output::{
+    ManifestFileFingerprintCache, NativeVariantMetadataHandle, Regenie2StatisticBatch, Regenie2TestStatistics,
+};
 
 use crate::association_scheduler::{AssociationBatchPipeline, ScheduledAssociationBatch, SchedulerError};
 use crate::backend::{
@@ -225,8 +227,10 @@ impl AssociationBackend for TestBackend {
                 variant_count: logical_variant_count,
                 beta: vec![start_value; value_count],
                 standard_error: vec![1.0; value_count],
-                chi_squared: vec![2.0; value_count],
-                log10_p_value: vec![3.0; value_count],
+                test_statistics: Regenie2TestStatistics::Linear {
+                    chi_squared: vec![2.0; value_count],
+                    log10_p_value: vec![3.0; value_count],
+                },
                 correction_code: None,
             },
             genotype_statistics: MaterializedGenotypeStatistics::Ready(result.statistics),

@@ -88,7 +88,11 @@ stores prepared-run fields, input fingerprints, and Parquet writer settings in
 one canonical `execution_plan` object plus `execution_plan_hash`. Top-level
 state is limited to schema and mutable lifecycle fields such as committed
 chunks. The pre-release Parquet output schema is version `0`; `INFO` is nullable
-when its expected-variance denominator is undefined.
+when its expected-variance denominator is undefined. The association mode
+selects the public schema and the staging schema before any part is read or
+written. QT stores CHISQ and LOG10P as Parquet DOUBLE, BT as FLOAT. The
+[writer policy](../public/resume-and-manifest.md) in the hashed plan records
+this choice. Resume checks the physical widths as well as the Arrow fields.
 
 Each compute group records a required fingerprint of its trait-major aligned
 phenotype matrix, including phenotype names, shape, and float64 values. Resume

@@ -35,6 +35,7 @@ def write_output(
     *,
     columns: tuple[str, ...] = (),
     changes: dict[str, object] | None = None,
+    legacy: bool = False,
     files: tuple[str, ...] = PARTS,
     counts: tuple[int, ...] = (5, 4, 3),
     ranges: tuple[tuple[int, int], ...] = ((0, 1), (1, 2), (2, 3)),
@@ -42,6 +43,16 @@ def write_output(
     """Recompute plan, footer and content hashes even for a semantically invalid output."""
     directory = root / f"{trait}.run"
     (directory / "parts").mkdir(parents=True)
+    writer: dict[str, object] = {"parquet_part_binding": "execution_plan_hash_sha256_v2"}
+    if legacy:
+        writer["result_statistic_dtype"] = "float32"
+    else:
+        writer["result_statistic_dtypes"] = {
+            "BETA": "float32",
+            "SE": "float32",
+            "CHISQ": "float64",
+            "LOG10P": "float64",
+        }
     plan: dict[str, object] = {
         "phenotype_name": trait,
         "variant_count": 3,
@@ -50,7 +61,7 @@ def write_output(
         "multi_phenotype_sample_mode": "per-phenotype",
         "association_mode": "regenie2_linear",
         "binary_correction_plan": {"method": "score_only"},
-        "output_writer": {"parquet_part_binding": "execution_plan_hash_sha256_v2"},
+        "output_writer": writer,
         "covariate_names": ["intercept", *columns],
         "bgen": {
             "path": "/old/source.bgen",
@@ -108,7 +119,8 @@ def write_output(
             b"g.output.chunk_commits": json.dumps(part_commits).encode(),
             b"g.output.execution_plan_hash": plan_hash.encode(),
         }
-        table = pa.table(fields, schema=association_rows.ASSOCIATION_SCHEMA).replace_schema_metadata(metadata)
+        schema = association_rows.BINARY_SCHEMA if legacy else association_rows.QUANTITATIVE_SCHEMA
+        table = pa.table(fields, schema=schema).replace_schema_metadata(metadata)
         path = directory / "parts" / name
         pyarrow.parquet.write_table(table, path, row_group_size=1, write_page_checksum=True)
         hashes[name] = hashlib.sha256(path.read_bytes()).hexdigest()
@@ -136,6 +148,15 @@ def test_relocated_root_orders_parts_by_commit_and_preserves_counts_and_case(tmp
         assert list(native_counts.iter_rows(parts)) == [
             native_counts.NativeRow(f"22\t{position}\tsite\tD\td", 5 - position) for position in range(3)
         ]
+
+
+def test_count_audit_accepts_legacy_quantitative_archive_but_not_mixed_generations(tmp_path: Path) -> None:
+    write_output(tmp_path, legacy=True)
+    result = native_counts.validate_native(tmp_path, FIRST, 3, columns=(), inputs=INPUTS)
+    assert [row.count for row in native_counts.iter_rows(result["first"])] == [5, 4, 3]
+    write_output(tmp_path, "second")
+    with pytest.raises(ValueError, match="result policies differ"):
+        native_counts.validate_native(tmp_path, BOTH, 3, columns=(), inputs=INPUTS)
 
 
 def test_complete_case_is_valid_for_one_trait_only(tmp_path: Path) -> None:

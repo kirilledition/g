@@ -80,6 +80,11 @@ def test_quantitative_score_status_reaches_parquet(tmp_path: Path, precision_cas
     assert results["CORRECTION_STATUS"].to_pylist() == ["success", "failed"]
     for column in ("BETA", "SE", "CHISQ", "LOG10P"):
         values = results[column].to_numpy()
+        if column in ("CHISQ", "LOG10P"):
+            assert values.dtype == np.float64
+            assert values[0] != np.float64(np.float32(values[0]))
+        else:
+            assert values.dtype == np.float32
         assert np.isfinite(values[0])
         assert np.isnan(values[1])
 

@@ -398,8 +398,14 @@ impl native_engine::AssociationBackend for PyJaxBackend {
                 .bind(py)
                 .call_method1("materialize_batch", (result, active_trait_indices, logical_variant_count))
                 .map_err(PyJaxBackendError::Python)?;
-            array_conversion::parse_host_materialized_batch(py, &materialized, output_statistics, logical_variant_count)
-                .map_err(PyJaxBackendError::Python)
+            array_conversion::parse_host_materialized_batch(
+                py,
+                &materialized,
+                self.kind,
+                output_statistics,
+                logical_variant_count,
+            )
+            .map_err(PyJaxBackendError::Python)
         })
     }
 }

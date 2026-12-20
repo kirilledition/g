@@ -9,7 +9,7 @@ import jax
 
 @jax.tree_util.register_dataclass
 @dataclass(frozen=True)
-class AssociationResult[StatisticArray, CorrectionArray]:
+class AssociationResult[EffectArray, StatisticArray, CorrectionArray]:
     """Trait-major association statistics.
 
     Attributes:
@@ -21,8 +21,8 @@ class AssociationResult[StatisticArray, CorrectionArray]:
 
     """
 
-    beta: StatisticArray
-    standard_error: StatisticArray
+    beta: EffectArray
+    standard_error: EffectArray
     chi_squared: StatisticArray
     log10_p_value: StatisticArray
     correction_code: CorrectionArray

@@ -41,6 +41,11 @@ class FailureKind(enum.StrEnum):
     XLA_ALLOCATION = "xla-allocation"
     XLA_THREADS = "xla-threads"
     QUOTED_FAILURE = "quoted-failure"
+    WIDE_BETA = "wide-beta"
+    WIDE_STANDARD_ERROR = "wide-standard-error"
+    NARROW_CHI_SQUARED = "narrow-chi-squared"
+    NARROW_LOG10_P_VALUE = "narrow-log10-p-value"
+    SHORT_LOG10_P_VALUE = "short-log10-p-value"
 
 
 SIMULATED_ERRORS = {
@@ -60,12 +65,18 @@ class CallbackScenario:
     occurrence: int
 
 
+# These two QT values would round away from the original numbers in float32.
+CHI_SQUARED = 3.841458820694124
+LOG10_P_VALUE = 1.3010299904783393
+type StubStatistic = npt.NDArray[np.float32] | npt.NDArray[np.float64]
+
+
 @dataclass(frozen=True)
 class StubAssociation:
-    beta: npt.NDArray[np.float32]
-    standard_error: npt.NDArray[np.float32]
-    chi_squared: npt.NDArray[np.float32]
-    log10_p_value: npt.NDArray[np.float32]
+    beta: StubStatistic
+    standard_error: StubStatistic
+    chi_squared: StubStatistic
+    log10_p_value: StubStatistic
     correction_code: None
 
 
@@ -136,13 +147,23 @@ class StubLinearBackend:
         logical_variant_count: int,
     ) -> StubMaterializedBatch:
         self.checkpoint(CallbackStage.MATERIALIZE_BATCH)
-        statistics = np.full((1, logical_variant_count), 0.25, dtype=np.float32)
+        shape = (1, logical_variant_count)
+        effect = np.full(shape, 0.25, dtype=np.float32)
+        chi_squared = np.full(shape, CHI_SQUARED, dtype=np.float64)
+        log10_p_value = np.full(shape, LOG10_P_VALUE, dtype=np.float64)
+        failure = self.scenario.failure
+        if failure == FailureKind.SHORT_LOG10_P_VALUE:
+            log10_p_value = log10_p_value[:, :0]
         return StubMaterializedBatch(
             association=StubAssociation(
-                beta=statistics,
-                standard_error=statistics,
-                chi_squared=statistics,
-                log10_p_value=statistics,
+                beta=effect.astype(np.float64) if failure == FailureKind.WIDE_BETA else effect,
+                standard_error=effect.astype(np.float64) if failure == FailureKind.WIDE_STANDARD_ERROR else effect,
+                chi_squared=chi_squared.astype(np.float32)
+                if failure == FailureKind.NARROW_CHI_SQUARED
+                else chi_squared,
+                log10_p_value=log10_p_value.astype(np.float32)
+                if failure == FailureKind.NARROW_LOG10_P_VALUE
+                else log10_p_value,
                 correction_code=None,
             ),
             raw_packed8_statistics=None,
@@ -332,6 +353,30 @@ def test_backend_interrupt_flushes_buffered_chromosome_output(tmp_path: Path) ->
     output_table = pq.read_table(part_files[0])
     assert output_table.num_rows == 1
     assert output_table.column("CHROM").to_pylist() == ["22"]
+    assert output_table.column("CHISQ").to_pylist() == [CHI_SQUARED]
+    assert output_table.column("LOG10P").to_pylist() == [LOG10_P_VALUE]
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected_error"),
+    [
+        (FailureKind.WIDE_BETA, "beta must use float32 dtype"),
+        (FailureKind.WIDE_STANDARD_ERROR, "standard_error must use float32 dtype"),
+        (FailureKind.NARROW_CHI_SQUARED, "chi_squared must use float64 dtype"),
+        (FailureKind.NARROW_LOG10_P_VALUE, "log10_p_value must use float64 dtype"),
+        (FailureKind.SHORT_LOG10_P_VALUE, "log10_p_value shape [1, 0] does not match beta shape [1, 1]"),
+    ],
+)
+def test_native_bridge_rejects_invalid_quantitative_statistics(
+    tmp_path: Path, failure: FailureKind, expected_error: str
+) -> None:
+    """Reject incorrect backend arrays before committing any output."""
+    observed = observe_scenario(CallbackScenario(tmp_path, CallbackStage.MATERIALIZE_BATCH, failure, 1))
+
+    assert observed["exit_code"] == 1, observed
+    assert expected_error in typing.cast("str", observed["stderr"])
+    assert read_manifest(tmp_path)["committed_chunks"] == []
+    assert not list((native_run_directory(tmp_path) / "parts").glob("*.parquet"))
 
 
 def test_runtime_error_text_does_not_become_an_interruption(tmp_path: Path) -> None:
@@ -393,6 +438,8 @@ def test_callback_fixture_completes_without_an_injected_failure(tmp_path: Path) 
     output_table = pq.read_table(part_files[0])
     assert output_table.num_rows == 2
     assert output_table.column("CHROM").to_pylist() == ["22", "23"]
+    assert output_table.column("CHISQ").to_pylist() == [CHI_SQUARED, CHI_SQUARED]
+    assert output_table.column("LOG10P").to_pylist() == [LOG10_P_VALUE, LOG10_P_VALUE]
 
 
 if __name__ == "__main__":

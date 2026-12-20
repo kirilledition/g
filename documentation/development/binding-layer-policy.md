@@ -138,6 +138,12 @@ forwarding adapter.
 
 ## Materialized Result Ownership
 
+The backend kind determines the required NumPy arrays. Both modes use
+`float32` for BETA and SE. QT requires `float64` for CHISQ and LOG10P
+and BT requires `float32` for both. The binding checks each type and
+shape. A single `Regenie2TestStatistics` variant owns the two test columns
+to keep their precision consistent throughout output delivery.
+
 Materialized association columns are copied once from NumPy into Rust-owned
 vectors before the asynchronous output pipeline accepts them. Output then
 moves those vectors into Arrow buffers without copying the statistic values
@@ -155,7 +161,9 @@ the row-major contiguous fast path and logical iteration for other layouts.
 Current conversion tests check independent result ownership after the source
 storage changes, along with row-major, Fortran-contiguous, and strided ordering.
 
-An allocation-and-copy microbenchmark on Leibniz on 2026-10-06 covered 26 full
+The following measurements use the four-single-precision layout still used
+for BT. Current QT batches add eight bytes per variant and trait to the copied
+statistics. An allocation-and-copy microbenchmark on Leibniz on 2026-10-06 covered 26 full
 chunks of 16,384 variants, or 425,984 variant rows. Each chunk copied four
 float32 association columns and uint8 correction codes with shape
 `(trait_count, 16384)`, plus two uint64 and one uint32 packed8 statistic columns

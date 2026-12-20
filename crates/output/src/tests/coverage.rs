@@ -6,13 +6,13 @@ use super::{
     PRIMARY_PHENOTYPE, TestDirectory, header, initialize_manager, metadata_store, only_parquet_part,
     planned_run_directories, read_manifest, run_plan, single_chunk_plan, test_chunk, test_inputs,
 };
-use crate::{OutputError, OutputManager, write_regenie2_multi_trait_chunk_f32};
+use crate::{OutputError, OutputManager, write_regenie2_multi_trait_chunk};
 
 fn submit(manager: &OutputManager, phenotype_names: &[&str], range: Range<usize>) -> Result<(), OutputError> {
     let names = phenotype_names.iter().map(ToString::to_string).collect::<Vec<_>>();
     let delivery = manager.delivery_state_for_phenotypes(&names)?;
     let chunk = test_chunk(&metadata_store(range.end), range, names.len());
-    write_regenie2_multi_trait_chunk_f32(&delivery.writer_sessions, None, &chunk.handle, chunk.statistics)
+    write_regenie2_multi_trait_chunk(&delivery.writer_sessions, None, &chunk.handle, chunk.statistics)
 }
 
 #[test]

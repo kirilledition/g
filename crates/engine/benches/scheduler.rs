@@ -23,7 +23,7 @@ use g_genotype::{ChunkComputeStatistics, ChunkStats, GenotypeBatch, GenotypeBatc
 use g_genotype_contracts::{
     ChunkOutputStatistics, NullableFloat32Column, VariantMetadataColumns, VariantMetadataStore,
 };
-use g_output::{NativeVariantMetadataHandle, Regenie2StatisticBatch};
+use g_output::{NativeVariantMetadataHandle, Regenie2StatisticBatch, Regenie2TestStatistics};
 use output_schedule::ActiveTraitSelection;
 
 const BATCH_COUNT: usize = 512;
@@ -92,8 +92,7 @@ impl AssociationBackend for MockBackend {
                 variant_count: logical_variant_count,
                 beta: Vec::new(),
                 standard_error: Vec::new(),
-                chi_squared: Vec::new(),
-                log10_p_value: Vec::new(),
+                test_statistics: Regenie2TestStatistics::Linear { chi_squared: Vec::new(), log10_p_value: Vec::new() },
                 correction_code: None,
             },
             genotype_statistics: MaterializedGenotypeStatistics::Ready(result),

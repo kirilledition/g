@@ -13,26 +13,33 @@ if typing.TYPE_CHECKING:
 
     import numpy.typing as npt
 
+    from tooling.workbench import outputs
 
-# Keep the public logical types in sync with crates/output/src/schema.rs.
-ASSOCIATION_SCHEMA = pa.schema(
-    [
-        pa.field("CHROM", pa.string(), nullable=False),
-        pa.field("GENPOS", pa.int64(), nullable=False),
-        pa.field("ID", pa.string(), nullable=False),
-        pa.field("ALLELE0", pa.string(), nullable=False),
-        pa.field("ALLELE1", pa.string(), nullable=False),
-        pa.field("A1FREQ", pa.float32(), nullable=False),
-        pa.field("INFO", pa.float32(), nullable=True),
-        pa.field("N", pa.int32(), nullable=False),
-        pa.field("BETA", pa.float32(), nullable=False),
-        pa.field("SE", pa.float32(), nullable=False),
-        pa.field("CHISQ", pa.float32(), nullable=False),
-        pa.field("LOG10P", pa.float32(), nullable=False),
-        pa.field("CORRECTION_METHOD", pa.string(), nullable=False),
-        pa.field("CORRECTION_STATUS", pa.string(), nullable=False),
-    ]
-)
+
+def association_schema(test_statistic_type: pa.DataType) -> pa.Schema:
+    """Mirror the ordered logical columns in crates/output/src/schema.rs."""
+    return pa.schema(
+        [
+            pa.field("CHROM", pa.string(), nullable=False),
+            pa.field("GENPOS", pa.int64(), nullable=False),
+            pa.field("ID", pa.string(), nullable=False),
+            pa.field("ALLELE0", pa.string(), nullable=False),
+            pa.field("ALLELE1", pa.string(), nullable=False),
+            pa.field("A1FREQ", pa.float32(), nullable=False),
+            pa.field("INFO", pa.float32(), nullable=True),
+            pa.field("N", pa.int32(), nullable=False),
+            pa.field("BETA", pa.float32(), nullable=False),
+            pa.field("SE", pa.float32(), nullable=False),
+            pa.field("CHISQ", test_statistic_type, nullable=False),
+            pa.field("LOG10P", test_statistic_type, nullable=False),
+            pa.field("CORRECTION_METHOD", pa.string(), nullable=False),
+            pa.field("CORRECTION_STATUS", pa.string(), nullable=False),
+        ]
+    )
+
+
+QUANTITATIVE_SCHEMA = association_schema(pa.float64())
+BINARY_SCHEMA = association_schema(pa.float32())
 
 
 def require_all_rows(condition: npt.NDArray[np.bool_], field: str, path: Path) -> None:
@@ -41,10 +48,12 @@ def require_all_rows(condition: npt.NDArray[np.bool_], field: str, path: Path) -
         raise ValueError(f"Invalid {field} in Parquet part: {path}")
 
 
-def validate_batch(batch: pa.RecordBatch, path: Path, sample_count: int, *, allow_firth: bool) -> None:
+def validate_batch(
+    batch: pa.RecordBatch, path: Path, sample_count: int, expected_schema: pa.Schema, *, allow_firth: bool
+) -> None:
     """Validate all decoded columns, including the status-specific NaN contract."""
     batch.validate(full=True)
-    for field, column in zip(ASSOCIATION_SCHEMA, batch.columns, strict=True):
+    for field, column in zip(expected_schema, batch.columns, strict=True):
         if not field.nullable and column.null_count:
             raise ValueError(f"Unexpected null in Parquet column {field.name}: {path}")
     position = batch.column("GENPOS").to_numpy()
@@ -76,15 +85,24 @@ def validate_batch(batch: pa.RecordBatch, path: Path, sample_count: int, *, allo
 
 
 def validate_association_rows(
-    reader: pyarrow.parquet.ParquetFile, path: Path, sample_count: int, *, allow_firth: bool
+    reader: pyarrow.parquet.ParquetFile, path: Path, sample_count: int, policy: outputs.ResultPolicy
 ) -> None:
     """Check the ordered schema, decode every data page and reconcile the physical row count."""
-    if not reader.schema_arrow.equals(ASSOCIATION_SCHEMA, check_metadata=False):
+    expected_schema = QUANTITATIVE_SCHEMA if policy.double_precision_tests else BINARY_SCHEMA
+    physical_schema = reader.schema
+    if len(physical_schema) != len(expected_schema) or not reader.schema_arrow.equals(
+        expected_schema, check_metadata=False
+    ):
         raise ValueError(f"Parquet schema differs from the native Step 2 schema: {path}")
+    for index, field in enumerate(expected_schema):
+        if pa.types.is_floating(field.type):
+            expected_type = "DOUBLE" if field.type == pa.float64() else "FLOAT"
+            if physical_schema.column(index).physical_type != expected_type:
+                raise ValueError(f"Unexpected physical Parquet type for {field.name}: {path}")
     decoded_rows = 0
     for batch in reader.iter_batches(batch_size=65_536, use_threads=False):
         if batch.num_rows:
-            validate_batch(batch, path, sample_count, allow_firth=allow_firth)
+            validate_batch(batch, path, sample_count, expected_schema, allow_firth=policy.allow_firth)
             decoded_rows += batch.num_rows
     if decoded_rows != reader.metadata.num_rows:
         raise ValueError(f"Parquet decoded row count differs from the footer: {path}")

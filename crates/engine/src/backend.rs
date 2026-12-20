@@ -203,7 +203,8 @@ pub trait AssociationBackend: Send + Sync {
     ) -> Result<Self::DeviceResult, Self::Error>;
 
     /// Select active traits, transfer one result to host, and retain only its
-    /// logical variant rows.
+    /// logical variant rows. Effects use float32. Linear test statistics
+    /// retain float64 precision, while binary test statistics use float32.
     ///
     /// # Errors
     ///

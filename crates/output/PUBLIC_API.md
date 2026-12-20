@@ -9,8 +9,10 @@ Output run preparation, manifest compatibility, resume validation, and chunked P
 `OutputManager`, `OutputDeliveryState`, `CompletedOutputRun`, opaque output
 writer sessions, native chunk handles, typed manifest inputs/fingerprints,
 `ManifestFileFingerprintCache`,
-trait-major statistic batches, and `OutputError`. Strict on-disk reconciliation
-is fixed policy owned by this crate.
+trait-major statistic batches, and `OutputError`. `Regenie2TestStatistics`
+groups CHISQ and LOG10P as `Linear` (`f64`) or `Binary` (`f32`). The mode
+of each output session fixes the required variant. BETA and SE use `f32`
+in both modes. This crate owns strict on-disk reconciliation.
 
 ## Public functions
 

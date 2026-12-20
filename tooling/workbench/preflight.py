@@ -354,6 +354,9 @@ def plan_capacity(job: manifest.JobManifest, sample_count: int, variant_count: i
     covariate_count = len(job.analysis.covariate_columns) + 1
     fixed_memory = GIBIBYTE + sample_count * 8 * (covariate_count * (3 + phenotype_count) + phenotype_count * 6 + 16)
     bytes_per_variant = sample_count * 4 * (8 + 2 * phenotype_count)
+    if job.analysis.trait_type == manifest.TraitType.QUANTITATIVE:
+        # QT retains CHISQ and LOG10P as Float64 instead of Float32 for each output row.
+        bytes_per_variant += phenotype_count * 2 * (8 - 4)
     firth_batch_size = None
     if job.analysis.fallback_method == manifest.FallbackMethod.FIRTH_APPROXIMATE:
         firth_batch_size = resources.firth_batch_size

@@ -1137,7 +1137,10 @@ def write_native_result(root: Path, directory: Path, device: str, alteration: st
     plan = {
         "association_mode": "regenie2_binary" if alteration == "model" else "regenie2_linear",
         "binary_correction_plan": {"method": "score_only", "firth_se": alteration == "firth_se"},
-        "output_writer": {"parquet_part_binding": "execution_plan_hash_sha256_v2"},
+        "output_writer": {
+            "parquet_part_binding": "execution_plan_hash_sha256_v2",
+            "result_statistic_dtypes": {"BETA": "float32", "SE": "float32", "CHISQ": "float64", "LOG10P": "float64"},
+        },
         "jax_policy": {"device": "cpu" if alteration in ("cpu", "policy") else device},
         "variant_count": demo.VARIANT_COUNT,
         "sample_count": demo.SAMPLE_COUNT,
@@ -1179,7 +1182,7 @@ def write_native_result(root: Path, directory: Path, device: str, alteration: st
         }
     ]
     row = ["22", 1, "marker", "A", "G", 0.5, 1.0, demo.SAMPLE_COUNT, 0.0, 1.0, 0.0, 0.0, "score", "success"]
-    table = pa.table([[value] * demo.VARIANT_COUNT for value in row], schema=association_rows.ASSOCIATION_SCHEMA)
+    table = pa.table([[value] * demo.VARIANT_COUNT for value in row], schema=association_rows.QUANTITATIVE_SCHEMA)
     pyarrow.parquet.write_table(
         table.replace_schema_metadata(
             {
