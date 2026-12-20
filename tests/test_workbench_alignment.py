@@ -53,12 +53,12 @@ def cohort(tmp_path: Path) -> Path:
     return directory
 
 
-def align(directory: Path) -> preflight.AlignmentReport:
+def align(directory: Path, covariate_columns: tuple[str, ...] = ("age",)) -> preflight.AlignmentReport:
     """Read the local tables with a common LOCO file and an explicit trait order."""
     job = manifest.load_manifest(demo.write_job(directory, manifest.TraitType.QUANTITATIVE))
     job = dataclasses.replace(
         job,
-        analysis=dataclasses.replace(job.analysis, phenotype_columns=TRAITS),
+        analysis=dataclasses.replace(job.analysis, phenotype_columns=TRAITS, covariate_columns=covariate_columns),
         predictions=tuple(dataclasses.replace(job.predictions[0], phenotype=trait) for trait in TRAITS),
     )
     paths = preflight.input_paths(job)
@@ -76,6 +76,21 @@ def test_native_ordered_membership_with_missing_covariates(cohort: Path) -> None
     assert fingerprints["alternate"] != fingerprints["quantitative"]
     serialized = json.dumps(dataclasses.asdict(report), ensure_ascii=False)
     assert all(key not in serialized for row in SAMPLE_ROWS for key in row.split())
+
+
+@pytest.mark.parametrize("columns", [("age", "sex"), ("sex", "age")])
+def test_missing_covariate_never_hides_nonfinite_value(cohort: Path, columns: tuple[str, ...]) -> None:
+    original = align(cohort)
+    path = cohort / "covariates.tsv"
+    header, *rows = path.read_text(encoding="utf-8").splitlines()
+    expanded = [f"{header}\tsex", *(f"{row}\t{index % 2}" for index, row in enumerate(rows))]
+    path.write_text("\n".join(expanded) + "\n", encoding="utf-8")
+    assert align(cohort, columns) == original
+
+    invalid = [f"{row}\tinf" if row.endswith("\tNA") else expanded[index] for index, row in enumerate(rows, start=1)]
+    path.write_text("\n".join([expanded[0], *invalid]) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="finite"):
+        align(cohort, columns)
 
 
 def test_reordering_tables_preserves_oxford_order(cohort: Path) -> None:

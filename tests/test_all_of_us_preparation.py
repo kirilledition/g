@@ -177,13 +177,26 @@ def test_tables_preserve_missing_values_and_do_not_impute(tmp_path: Path) -> Non
     assert all(fingerprint.sha256 for fingerprint in manifest.output_files)
 
 
-@pytest.mark.parametrize("value", ["inf", "1e100", "1_000", "0", "3", "1 "])
+@pytest.mark.parametrize(
+    "value", ["inf", "1e100", "1_000", "0", "3", "1 ", "1.00000000000000001", "2.00000000000000001e0"]
+)
 def test_binary_table_requires_finite_regenie_coding(tmp_path: Path, value: str) -> None:
     arguments = make_arguments(tmp_path)
     text = arguments.phenotype_file.read_text().replace("person_003\t1", f"person_003\t{value}")
     arguments.phenotype_file.write_text(text, encoding="utf-8")
     with pytest.raises(ValueError):
         all_of_us.prepare_cohort(dataclasses.replace(arguments, phenotype_trait=all_of_us.PhenotypeTrait.BINARY))
+
+
+def test_binary_preparation_preserves_exact_decimal_labels_and_missingness(tmp_path: Path) -> None:
+    arguments = make_arguments(tmp_path)
+    arguments.phenotype_file.write_text(
+        "FID\tIID\ttrait\nfamily\tperson_001\t20e-1\nfamily\tperson_002\tNA\nfamily\tperson_003\t+01.00\n",
+        encoding="utf-8",
+    )
+    prepared = all_of_us.prepare_cohort(dataclasses.replace(arguments, phenotype_trait=all_of_us.PhenotypeTrait.BINARY))
+    assert prepared.phenotypes.values == (("+01.00",), ("20e-1",), ("NA",))
+    assert prepared.plan.analysis_complete_case_counts == {"trait": 2}
 
 
 @pytest.mark.parametrize("table_error", ["duplicate", "blank", "short", "absent", "duplicate_header"])
@@ -268,6 +281,27 @@ def test_bgen_oxford_input_rejects_ambiguous_plink_rows(tmp_path: Path, sample_t
             ),
         )
     assert all(value not in str(error.value) for value in ("001", "002", "003", str(sample_path)))
+
+
+def test_bgen_preparation_detects_reordered_source_before_conversion(tmp_path: Path) -> None:
+    source = tmp_path / "source.bgen"
+    sample = tmp_path / "source.sample"
+    sample.write_text("ID_1 ID_2\n0 0\n0 001\n0 002\n0 003\n", encoding="utf-8")
+    tokens = b"".join(struct.pack("<H", 3) + value for value in (b"001", b"003", b"002"))
+    block = struct.pack("<II", 8 + len(tokens), 3) + tokens
+    source.write_bytes(struct.pack("<IIII4sI", 20 + len(block), 20, 1, 3, b"bgen", 9 | (1 << 31)) + block)
+    arguments = dataclasses.replace(
+        make_arguments(tmp_path),
+        source_format=all_of_us.SourceFormat.BGEN,
+        input_bgen=source,
+        input_sample=sample,
+        bgen_reference=all_of_us.ReferenceOrder.FIRST,
+        confirm_diploid=True,
+    )
+    with pytest.raises(ValueError, match="Oxford sample order") as error:
+        all_of_us.prepare_cohort(arguments)
+    assert "002" not in str(error.value)
+    assert not arguments.output_directory.exists()
 
 
 def test_oxford_export_resolves_named_identifiers_with_crlf(tmp_path: Path) -> None:

@@ -9,6 +9,7 @@ import re
 import typing
 from dataclasses import dataclass
 
+from tooling.workbench import preflight
 from tooling.workbench import profile as bgen_profile
 
 if typing.TYPE_CHECKING:
@@ -205,11 +206,16 @@ def validate_numeric_value(value: str, *, binary: bool, description: str) -> Non
         return
     if NUMBER_PATTERN.fullmatch(value) is None:
         raise ValueError(f"{description}: value is not a supported numeric or missing token.")
+    if binary:
+        # Check the original decimal token before float64 rounding can turn it into a valid label.
+        try:
+            preflight.parse_table_value(value, binary=True)
+        except ValueError as error:
+            raise ValueError(f"{description}: binary phenotypes require 1=control or 2=case.") from error
+        return
     numeric_value = float(value)
     if not math.isfinite(numeric_value) or abs(numeric_value) > FLOAT32_MAXIMUM:
         raise ValueError(f"{description}: value is not finite within float32 range.")
-    if binary and numeric_value not in {1.0, 2.0}:
-        raise ValueError(f"{description}: binary phenotypes require 1=control or 2=case.")
 
 
 def align_numeric_table(

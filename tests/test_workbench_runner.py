@@ -301,6 +301,20 @@ def test_preflight_detects_sample_count_mismatch(tmp_path: Path) -> None:
         preflight.run_preflight(manifest.parse_manifest(payload), tmp_path, dry_run=False, billing_project=None)
 
 
+def test_preflight_rejects_permuted_embedded_ids_even_with_fresh_checksums(tmp_path: Path) -> None:
+    payload = job_payload(tmp_path)
+    inputs = manifest.mapping(payload["inputs"], "inputs")
+    bgen = tmp_path / "input.bgen"
+    tokens = b"".join(struct.pack("<H", 7) + f"person{index}".encode() for index in reversed(range(8)))
+    block = struct.pack("<II", 8 + len(tokens), 8) + tokens
+    header = struct.pack("<IIII4sI", 20 + len(block), 20, 2, 8, b"bgen", 8 | (1 << 31))
+    bgen.write_bytes(header + block + b"records")
+    inputs["bgen"] = source_record(bgen)
+    with pytest.raises(ValueError, match="Oxford sample order") as error:
+        preflight.run_preflight(manifest.parse_manifest(payload), tmp_path, dry_run=False, billing_project=None)
+    assert "person" not in str(error.value)
+
+
 def test_loco_missing_selected_sample_fails(tmp_path: Path) -> None:
     path = tmp_path / "pred.loco"
     path.write_text("FID_IID other_person\n22 0\n")

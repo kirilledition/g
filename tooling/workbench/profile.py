@@ -7,6 +7,7 @@ whole-file compatibility gate. No JAX or native extension is imported.
 from __future__ import annotations
 
 import enum
+import itertools
 import math
 import os
 import re
@@ -188,6 +189,28 @@ def validate_embedded_sample_block(
         remaining_identifier_bytes -= identifier_length
     if remaining_identifier_bytes:
         raise BgenProfileError("Embedded BGEN sample block has trailing bytes after its identifiers.")
+
+
+def validate_embedded_order(stream: typing.BinaryIO, header: BgenHeader, samples: tuple[SampleIdentifier, ...]) -> None:
+    """Match a parsed BGEN sample block to Oxford order without reporting identifiers.
+
+    Every entry must follow the same unambiguous convention, either FID_IID
+    or IID alone. A file without embedded IDs requires independent order evidence.
+    """
+    if len(samples) != header.sample_count:
+        raise BgenProfileError("Oxford sample count differs from the BGEN header.")
+    if not header.embedded_samples:
+        return
+    # parse_header has bounded all identifier lengths within this block.
+    stream.seek(4 + header.header_block_length + 8)
+    joined = len({sample.loco_key() for sample in samples}) == len(samples)
+    individual = len({sample.individual for sample in samples}) == len(samples)
+    for sample in samples:
+        token = read_exact(stream, read_unsigned(stream, 2))
+        joined = joined and token == sample.loco_key().encode("utf-8")
+        individual = individual and token == sample.individual.encode("utf-8")
+        if not joined and not individual:
+            raise BgenProfileError("Embedded BGEN IDs differ from the Oxford sample order or are ambiguous.")
 
 
 def parse_header(stream: typing.BinaryIO, file_size_bytes: int) -> BgenHeader:
@@ -491,7 +514,7 @@ def profile_bgen(
     Args:
         path: Local BGEN input, already localized from approved cloud storage.
         max_variants: Positive maximum number of initial records to inspect.
-        sample_path: Optional Oxford file to validate against the header count.
+        sample_path: Optional Oxford file to check against the count and any embedded identifiers.
         max_compressed_bytes: Maximum stored genotype block size permitted.
         max_decompressed_bytes: Maximum expanded genotype block size permitted.
 
@@ -509,6 +532,14 @@ def profile_bgen(
     with path.open("rb") as stream:
         identity = os.fstat(stream.fileno())
         header = parse_header(stream, identity.st_size)
+        sample_file = None
+        if sample_path is not None:
+            if header.embedded_samples:
+                samples = itertools.islice(iter_sample_identifiers(sample_path), header.sample_count + 1)
+                validate_embedded_order(stream, header, tuple(samples))
+                sample_file = SampleFileProfile(sample_count=header.sample_count, unique_sample_keys=True)
+            else:
+                sample_file = validate_sample_file(sample_path, header.sample_count)
         stream.seek(header.first_variant_offset)
         for _ in range(min(max_variants, header.variant_count)):
             encodings.append(inspect_variant(stream, header, max_compressed_bytes, max_decompressed_bytes))
@@ -557,7 +588,7 @@ def profile_bgen(
         unsupported_variant_count=unsupported_count,
         sampled_packed8_compatible=packed_candidate,
         decode_route=route,
-        sample_file=validate_sample_file(sample_path, header.sample_count) if sample_path is not None else None,
+        sample_file=sample_file,
         probability_values_validated=False,
         native_preflight_required=True,
         whole_file_fastpath_qualified=False,

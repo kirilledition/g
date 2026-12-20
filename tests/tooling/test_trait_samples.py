@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import stat
+import struct
 import typing
 
 import pytest
@@ -81,6 +82,7 @@ def test_ordered_keep_matches_preflight_and_regenie(tmp_path: Path, panel: list[
         path.write_text((f"{name}\tNA\n" if with_header else "") + expected[name])
         panel.extend(["--ids", name, str(path)])
     panel.extend(["--predictions", str(tmp_path / "predictions.list"), "--alignment", str(tmp_path / "alignment.json")])
+    panel.extend(["--require-chromosome", "1", "--require-chromosome", "chr22"])
     trait_samples.main(panel)
     directory = tmp_path / "result"
     assert stat.S_IMODE(directory.stat().st_mode) == 0o700
@@ -98,6 +100,75 @@ def test_ordered_keep_matches_preflight_and_regenie(tmp_path: Path, panel: list[
     assert summary["intersections"]["first"] == {"first": 124, "second": 123, "third": 124, "fourth": 124}
     assert summary["selected_sample_fingerprints"]["first"] != summary["selected_sample_fingerprints"]["second"]
     assert summary["checked"] == {"alignment": True, "predictions": True, "ids": True}
+    assert summary["required_chromosomes"] == ["1", "22"]
+
+
+def test_require_chromosome_needs_predictions(tmp_path: Path, panel: list[str]) -> None:
+    with pytest.raises(SystemExit):
+        trait_samples.main([*panel, "--require-chromosome", "22"])
+    assert not (tmp_path / "result").exists()
+
+
+@pytest.mark.parametrize("suffix", ["", "\n"])
+def test_missing_required_chromosome_in_one_trait(
+    tmp_path: Path, panel: list[str], suffix: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    source = tmp_path / "inputs/synthetic.loco"
+    truncated = tmp_path / "fourth.loco"
+    truncated.write_text("".join(source.read_text().splitlines(keepends=True)[:-1]) + suffix)
+    predictions = tmp_path / "predictions.list"
+    predictions.write_text(predictions.read_text().replace(f"fourth {source}", f"fourth {truncated}"))
+    with pytest.raises(SystemExit):
+        trait_samples.main([*panel, "--predictions", str(predictions), "--require-chromosome", "22"])
+    assert "required chromosome" in capsys.readouterr().err
+    assert not (tmp_path / "result").exists()
+
+
+@pytest.mark.parametrize("alias", ["same", "hardlink", "symlink"])
+def test_equal_masks_need_distinct_regenie_files(
+    tmp_path: Path, panel: list[str], alias: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    panel[panel.index("first") : panel.index("--covariates")] = ["first", "third"]
+    first = tmp_path / "first.regenie.ids"
+    first.write_text("\n".join(pair(index) for index in range(4, demo.SAMPLE_COUNT)))
+    third = tmp_path / "third.regenie.ids"
+    if alias == "hardlink":
+        third.hardlink_to(first)
+    elif alias == "symlink":
+        third.symlink_to(first)
+    else:
+        third = first
+    with pytest.raises(SystemExit):
+        trait_samples.main([*panel, "--ids", "first", str(first), "--ids", "third", str(third)])
+    assert "separate REGENIE sample file" in capsys.readouterr().err
+    assert not (tmp_path / "result").exists()
+
+
+@pytest.mark.parametrize("permuted", [False, True])
+def test_embedded_order_checked_before_sample_selection(
+    tmp_path: Path, panel: list[str], capsys: pytest.CaptureFixture[str], *, permuted: bool
+) -> None:
+    bgen = tmp_path / "inputs/synthetic.bgen"
+    original = bytearray(bgen.read_bytes())
+    header = profile.read_header(bgen)
+    identifiers = [pair(index).replace("\t", "_") for index in range(demo.SAMPLE_COUNT)]
+    if permuted:
+        # Both swapped samples are excluded from all four masks.
+        identifiers[0], identifiers[1] = identifiers[1], identifiers[0]
+    encoded = b"".join(demo.encode_short_text(identifier) for identifier in identifiers)
+    block = struct.pack("<II", len(encoded) + 8, len(identifiers)) + encoded
+    struct.pack_into("<I", original, 0, header.header_block_length + len(block))
+    original[header.first_variant_offset - 1] |= 0x80
+    original[header.first_variant_offset : header.first_variant_offset] = block
+    bgen.write_bytes(original)
+    if permuted:
+        with pytest.raises(SystemExit):
+            trait_samples.main(panel)
+        assert "sample000" not in capsys.readouterr().err
+        assert not (tmp_path / "result").exists()
+    else:
+        trait_samples.main(panel)
+        assert (tmp_path / "result/summary.json").is_file()
 
 
 def test_one_trait_without_covariates_and_no_overwrite(tmp_path: Path, panel: list[str]) -> None:

@@ -359,13 +359,30 @@ available, and the input digests still match preflight. A successful strict
 run has `strict=true` and `status=passed` in `report.json`. Record the official
 Step 2 binary hash separately from Step 1 when testing multiple versions.
 
+Before numerical comparison, strict runs validate each native
+`run_manifest.json`, its execution plan hash, committed chunk ranges, Parquet
+footers, part digests and decoded rows. The plan must identify the requested
+phenotype, model, correction settings, covariates and ordered complete-case
+selection. Its SAMPLE, phenotype, covariate, prediction list and LOCO hashes
+must match preflight. The open BGEN identity is checked on the running host
+alongside the full file hashes before and after execution. A copy on another
+filesystem can have a different device or inode even when its bytes match.
+
+The runtime and JAX policy must both specify the requested device. Each
+verified native cell records its device, sample-set fingerprint, manifest
+SHA-256 and execution plan hash under `native_evidence` in `report.json`.
+These checks reject a CPU result relabelled as a GPU result. Establish
+actual GPU kernel execution separately with runtime tracing.
+
 The public preparation checks every ordered Oxford FID/IID pair against
 `example_3chr.fam` from the pinned Step 1 panel. The manifest records that
 file as `sample_order_source` and its file digest under the basename in
 `source_sha256`. The `sample_order_sha256` digest covers each pair serialized
 as UTF-8 FID, tab, IID, newline, in physical order. This cross-check detects
-permutations between the files. It cannot establish the original pairing if
-both exports contain the same error.
+permutations between the files. When a BGEN embeds sample IDs, the matrix
+also checks them against Oxford order, using either `FID_IID` throughout or
+unique `IID` throughout. Without embedded IDs, two exports with the same
+permutation can still agree on an incorrect order.
 
 Strict input manifests also require `step1_receipt_sha256` for the adjacent
 `step1-commands.json`. For each requested trait type the receipt must contain

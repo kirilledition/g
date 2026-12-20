@@ -133,6 +133,14 @@ Vertical tabs and nonbreaking spaces do not separate fields. A lone carriage
 return does not start a new row. Preserve sample identities and row order
 when normalizing a file upstream.
 
+During planning, the BGEN header count must match the Oxford row count.
+For both the source and the exported BGEN, embedded sample identifiers must
+match the Oxford order using one consistent, unique encoding of the keys
+(`FID_IID` or `IID`). Verify physical order independently when the sample block
+is absent. Keep the independent check for paper runs even with embedded IDs.
+See [Workbench input inspection](workbench-input-profile.md) for the separate
+native CPU scan of all probability values.
+
 `confirm_diploid=true` records an upstream input assertion; it is not a scan that
 qualifies every source genotype's ploidy. Check ploidy and upstream QC in the
 workspace before making that assertion.
@@ -148,6 +156,24 @@ The intermediate and canonical PGEN files remain in the attempt for inspection
 and genome-wide Step 1 reuse. Budget local disk for both PGEN filesets, the BGEN,
 temporary PLINK conversion files, and outputs. BGEN preparation can be a
 substantial CPU and storage workload.
+
+**The identity update covers the participant FID and IID only.** In a local
+1000 Genomes PGEN conversion, PLINK retained source parent IDs in PSAM
+`PAT` and `MAT` fields. A later FAM export retained those IDs too. Additional
+sample columns such as population labels can also reach the Oxford file.
+Keep every fileset private, including the canonical export. Inspect the full
+headers and parent references before reuse. For analyses that use family
+relationships or founder status, verify the pedigree mapping and the counts
+used by each QC filter. Do not infer de-identification from a successful
+pair and order check.
+
+Inspect the final BGEN encoding after conversion. Phased PGEN and unphased
+BGEN sources can yield different phase flags at identical hard-call dosages.
+Record reference-allele provenance and the actual decoder for each route.
+In our local hard-call pilot, REGENIE 4.1.3 rejected the phased BGEN.
+For comparisons, [check the prepared panel](workbench-input-profile.md#checking-phase-before-a-regenie-comparison)
+before launching the reference run. A successful native probability scan
+alone cannot establish reference compatibility.
 
 No fill-missing, genotype-imputation, or mean-imputation option is used. Hard-call
 roundtrip tests cover 0/0, 0/1, 1/1, missing calls, and allele order. Arbitrary

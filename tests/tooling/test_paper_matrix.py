@@ -5,14 +5,17 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+import struct
 import sys
 import tomllib
 from pathlib import Path
 
+import pyarrow as pa
+import pyarrow.parquet
 import pytest
 
 from tooling.benchmark import paper_matrix, regenie_step2, variant_panel
-from tooling.workbench import demo, manifest, storage
+from tooling.workbench import association_rows, demo, manifest, outputs, preflight, storage
 
 
 def synthetic_inputs(root: Path) -> Path:
@@ -477,6 +480,47 @@ def strict_inputs(root: Path, *, panel: bool = False) -> Path:
     return path
 
 
+@pytest.mark.parametrize("permuted", [False, True])
+def test_strict_preflight_checks_embedded_order_against_matching_fam_and_sample(
+    tmp_path: Path, *, permuted: bool
+) -> None:
+    path = strict_inputs(tmp_path / "fixture")
+    document = json.loads(path.read_text())
+    source = path.parent / document["bgen"]
+    identifiers = [f"sample{index:04d}" for index in range(demo.SAMPLE_COUNT)]
+    if permuted:
+        identifiers[:2] = reversed(identifiers[:2])
+    encoded = b"".join(demo.encode_short_text(identifier) for identifier in identifiers)
+    block = struct.pack("<II", len(encoded) + 8, demo.SAMPLE_COUNT) + encoded
+    header = struct.pack("<IIII4sI", 20 + len(block), 20, demo.VARIANT_COUNT, demo.SAMPLE_COUNT, b"bgen", (1 << 31) | 9)
+    source.write_bytes(header + block + source.read_bytes()[24:])
+    document["bgen_sha256"] = storage.file_digest(source).sha256
+    receipt = path.parent / "step1-commands.json"
+    history = json.loads(receipt.read_text())
+    history[0]["inputs"]["bgen_sha256"] = document["bgen_sha256"]
+    receipt.write_text(json.dumps(history))
+    document["step1_receipt_sha256"] = storage.file_digest(receipt).sha256
+    spec = paper_matrix.read_spec(document, path.parent, regenie_step2.AssociationMode.QUANTITATIVE, tmp_path)
+
+    def validate() -> None:
+        paper_matrix.validate_inputs(
+            spec,
+            document=document,
+            directory=path.parent,
+            binary=False,
+            expected=demo.VARIANT_COUNT,
+            chromosomes={"22"},
+            digests={},
+            strict=True,
+        )
+
+    if permuted:
+        with pytest.raises(ValueError, match="Embedded BGEN IDs"):
+            validate()
+    else:
+        validate()
+
+
 @pytest.mark.parametrize(
     ("field", "declared", "recorded"),
     [
@@ -663,6 +707,7 @@ def test_variant_panel_rechecked_before_comparison(
     monkeypatch.setattr(paper_matrix, "environment", lambda *args: provenance)
     monkeypatch.setattr(paper_matrix, "run_cell", run)
     monkeypatch.setattr(paper_matrix, "inspect_output", lambda *args: None)
+    monkeypatch.setattr(paper_matrix, "verify_native_output", lambda *args: None)
     monkeypatch.setattr("tooling.benchmark.paper_parity.compare_outputs", compare)
     if changed_file == "storage_failure":
         monkeypatch.setattr(variant_panel, "verify_reference_keys", fail_storage)
@@ -972,6 +1017,7 @@ def test_strict_comparison_requires_complete_evidence(
     monkeypatch.setattr(paper_matrix, "environment", lambda *args: provenance)
     monkeypatch.setattr(paper_matrix, "run_cell", run)
     monkeypatch.setattr(paper_matrix, "inspect_output", lambda *args: None)
+    monkeypatch.setattr(paper_matrix, "verify_native_output", lambda *args: None)
     monkeypatch.setattr("tooling.benchmark.paper_parity.compare_outputs", record)
     success = scenario in ("ok", "mapped")
     assert paper_matrix.main() == (0 if success else 1)
@@ -986,3 +1032,157 @@ def test_strict_comparison_requires_complete_evidence(
         assert "Input changed after preflight" in report["evidence_error"]
     if scenario == "scratch_error":
         assert "Scratch space exhausted" in (output / "report.md").read_text()
+
+
+def write_native_result(root: Path, directory: Path, device: str, alteration: str) -> None:
+    """Create an internally consistent native QT result, including plan and part digests."""
+    run = root / "quantitative.run"
+    (run / "parts").mkdir(parents=True)
+    bgen = directory / "synthetic.bgen"
+    metadata = bgen.stat()
+    sample = directory / "synthetic.sample"
+    identifiers = preflight.read_sample_identifiers(sample, demo.SAMPLE_COUNT)
+    indices = list(range(demo.SAMPLE_COUNT))
+    if alteration == "order":
+        indices[:2] = reversed(indices[:2])
+
+    def identity(path: Path) -> dict[str, object]:
+        digest = storage.file_digest(path)
+        return {"content_hash_algorithm": "sha256", "content_sha256": digest.sha256, "size": digest.size_bytes}
+
+    plan = {
+        "association_mode": "regenie2_binary" if alteration == "model" else "regenie2_linear",
+        "binary_correction_plan": {"method": "score_only", "firth_se": alteration == "firth_se"},
+        "output_writer": {"parquet_part_binding": "execution_plan_hash_sha256_v2"},
+        "jax_policy": {"device": "cpu" if alteration in ("cpu", "policy") else device},
+        "variant_count": demo.VARIANT_COUNT,
+        "sample_count": demo.SAMPLE_COUNT,
+        "sample_set_fingerprint": preflight.fingerprint_sample_set(identifiers, indices),
+        "phenotype_name": "binary" if alteration == "trait" else "quantitative",
+        "covariate_names": ["intercept", "sex" if alteration == "columns" else "age"],
+        "bgen": {
+            "content_hash_algorithm": "opened-file-identity",
+            "configured_path": str(bgen),
+            "path": str(bgen),
+            "size": metadata.st_size,
+            "device": metadata.st_dev,
+            "inode": metadata.st_ino + int(alteration == "bgen"),
+            "mtime_ns": metadata.st_mtime_ns,
+            "ctime_ns": metadata.st_ctime_ns,
+        },
+        "sample": identity(sample),
+        "phenotype_file": identity(directory / "phenotypes.tsv"),
+        "covariate_file": identity(directory / "covariates.tsv"),
+        "prediction_inputs": {
+            "prediction_list": identity(directory / ("binary.list" if alteration == "list" else "quantitative.list")),
+            "loco_files": [
+                {
+                    "phenotype": "quantitative",
+                    **identity(sample if alteration == "loco" else directory / "synthetic.loco"),
+                }
+            ],
+        },
+    }
+    digest = hashlib.sha256(outputs.compact_plan_json(plan).encode()).hexdigest()
+    part = run / "parts/part.parquet"
+    commits = [
+        {
+            "chunk_identifier": 0,
+            "variant_start_index": 0,
+            "variant_stop_index": demo.VARIANT_COUNT,
+            "row_count": demo.VARIANT_COUNT,
+            "chunk_file_name": part.name,
+        }
+    ]
+    row = ["22", 1, "marker", "A", "G", 0.5, 1.0, demo.SAMPLE_COUNT, 0.0, 1.0, 0.0, 0.0, "score", "success"]
+    table = pa.table([[value] * demo.VARIANT_COUNT for value in row], schema=association_rows.ASSOCIATION_SCHEMA)
+    pyarrow.parquet.write_table(
+        table.replace_schema_metadata(
+            {
+                b"g.output.execution_plan_hash": digest.encode(),
+                b"g.output.chunk_commits": json.dumps(commits).encode(),
+            }
+        ),
+        part,
+    )
+    if alteration != "missing":
+        (run / "run_manifest.json").write_text(
+            json.dumps(
+                {
+                    "status": "completed",
+                    "runtime": {"device": "cpu" if alteration in ("cpu", "runtime") else device},
+                    "execution_plan": plan,
+                    "execution_plan_hash": digest,
+                    "committed_chunks": commits,
+                    "part_sha256": {part.name: storage.file_digest(part).sha256},
+                }
+            )
+        )
+
+
+@pytest.mark.parametrize(
+    ("alteration", "reason"),
+    [
+        ("ok", ""),
+        ("missing", "manifest count"),
+        ("cpu", "device"),
+        ("runtime", "device"),
+        ("policy", "device"),
+        ("trait", "phenotype"),
+        ("model", "association"),
+        ("firth_se", "firth_se"),
+        ("order", "sample selection"),
+        ("columns", "covariate_names"),
+        ("list", "prediction_list"),
+        ("loco", "LOCO file"),
+        ("bgen", "BGEN identity"),
+    ],
+)
+def test_strict_matrix_binds_complete_native_results_before_comparison(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, alteration: str, reason: str
+) -> None:
+    path = strict_inputs(tmp_path / "fixture")
+    output = tmp_path / "results"
+    provenance = {
+        "g": {"executable_sha256": "a" * 64, "native_extension_sha256": "b" * 64},
+        "regenie": {"executable_sha256": "c" * 64},
+    }
+
+    def run(cell: paper_matrix.Cell) -> None:
+        if cell.implementation == paper_matrix.Implementation.UPSTREAM:
+            Path(f"{cell.output_root}_quantitative.regenie").write_text(
+                "ID CHROM N BETA A1FREQ\n" + "a 22 128 0 0.5\n" * demo.VARIANT_COUNT
+            )
+            cell.output_root.with_suffix(".log").write_text("finished")
+        elif cell.implementation == paper_matrix.Implementation.CPU:
+            write_native_result(cell.output_root, path.parent, "cpu", "ok")
+        else:
+            write_native_result(cell.output_root, path.parent, "gpu", alteration)
+        cell.status = paper_matrix.Status.PASSED
+        cell.return_code = 0
+
+    def compare(**options: object) -> dict[str, str]:
+        assert not reason and options["strict"]
+        return {"status": "passed"}
+
+    monkeypatch.setattr(
+        sys, "argv", ["matrix", "--inputs", str(path), "--out", str(output), "--modes", "qt", "--strict"]
+    )
+    monkeypatch.setattr(paper_matrix, "environment", lambda *args: provenance)
+    monkeypatch.setattr(paper_matrix, "run_cell", run)
+    monkeypatch.setattr("tooling.benchmark.paper_parity.compare_outputs", compare)
+    assert paper_matrix.main() == int(bool(reason))
+    report = json.loads((output / "report.json").read_text())
+    assert report["status"] == ("failed" if reason else "passed")
+    assert report["cells"][1]["native_evidence"]["device"] == "cpu"
+    gpu = report["cells"][2]
+    assert gpu["variant_rows"] == demo.VARIANT_COUNT
+    if reason:
+        assert gpu["status"] == "failed" and reason in report["evidence_error"]
+        assert all(cell["comparison"]["status"] == "not_run" for cell in report["cells"])
+    else:
+        assert gpu["native_evidence"]["device"] == "gpu"
+        assert (
+            gpu["native_evidence"]["sample_set_fingerprint"]
+            == report["cells"][1]["native_evidence"]["sample_set_fingerprint"]
+        )

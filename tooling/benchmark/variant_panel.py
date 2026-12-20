@@ -294,18 +294,7 @@ def check_sample_order(stream: typing.BinaryIO, header: profile.BgenHeader, samp
     identifiers = preflight.read_sample_identifiers(sample, header.sample_count)
     if not identifiers:
         raise ValueError("Expected a nonempty sample.")
-    if not header.embedded_samples:
-        return
-    # The validated sample block follows the header length and two block fields.
-    stream.seek(4 + header.header_block_length + 8)
-    joined = True
-    individual = len({pair.individual for pair in identifiers}) == len(identifiers)
-    for pair in identifiers:
-        token = read_token(stream, 2)
-        joined = joined and token == pair.loco_key()
-        individual = individual and token == pair.individual
-        if not joined and not individual:
-            raise ValueError("Embedded BGEN IDs differ from the Oxford sample order.")
+    profile.validate_embedded_order(stream, header, identifiers)
 
 
 def prepare_panel(bgen: Path, sample: Path, keys: Path, directory: Path) -> PanelReceipt:

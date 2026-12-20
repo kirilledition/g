@@ -22,7 +22,7 @@ from pathlib import Path
 
 from tooling.benchmark import prepare_open, regenie_step2, variant_panel
 from tooling.common import g_regenie
-from tooling.workbench import manifest, preflight, profile, storage
+from tooling.workbench import manifest, outputs, preflight, profile, storage
 
 BLOCK_SIZE = 400
 FIRTH_THRESHOLD = 0.05
@@ -60,6 +60,17 @@ class Cell:
     return_code: int | None = None
     variant_rows: int | None = None
     comparison: dict[str, object] = dataclasses.field(default_factory=lambda: {"status": Status.NOT_RUN})
+    native_evidence: dict[str, str] = dataclasses.field(default_factory=dict)
+
+
+@dataclasses.dataclass(frozen=True)
+class NativeInputs:
+    """Per-trait input identities and ordered complete cases fixed before the first process."""
+
+    spec: g_regenie.RegenieInputSpec
+    sample_count: int
+    sample_set_fingerprint: str
+    files: dict[str, storage.FileDigest]
 
 
 def read_spec(
@@ -305,6 +316,7 @@ def validate_inputs(
     chromosomes: set[str],
     digests: dict[str, str],
     strict: bool = False,
+    native_inputs: dict[str, NativeInputs] | None = None,
 ) -> dict[str, int]:
     """Check the cohort, coding, upstream LOCO IDs and variant count before either engine runs."""
     if spec.covariate_path is None:
@@ -315,6 +327,9 @@ def validate_inputs(
     if header.variant_count != expected:
         raise ValueError(f"Manifest declares {expected} variants; BGEN declares {header.variant_count}.")
     samples = preflight.read_sample_identifiers(spec.sample_path, header.sample_count)
+    if header.embedded_samples:
+        with spec.bgen_path.open("rb") as stream:
+            profile.validate_embedded_order(stream, header, samples)
     if strict or "sample_order_sha256" in document or "sample_order_source" in document:
         family_file = (directory / manifest.text(document.get("sample_order_source"), "sample_order_source")).resolve()
         source_hashes = manifest.mapping(document.get("source_sha256"), "source_sha256")
@@ -329,17 +344,18 @@ def validate_inputs(
     covariates = preflight.read_selected_table(
         spec.covariate_path, spec.covariate_columns, binary=False, compare_with_regenie=True
     )
-    selected = {
-        sample
-        for sample in samples
+    selected_indices = [
+        index
+        for index, sample in enumerate(samples)
         if sample in traits
         and traits[sample][0] is not None
         and sample in covariates
         and None not in covariates[sample]
-    }
-    if len(selected) <= len(spec.covariate_columns) + 2:
+    ]
+    if len(selected_indices) <= len(spec.covariate_columns) + 2:
         raise ValueError("Too few complete samples in the selected phenotype/covariate intersection.")
     prediction = preflight.single_prediction_path(spec.prediction_list_path, spec.phenotype_columns[0])
+    selected = (samples[index] for index in selected_indices)
     if not chromosomes.issubset(preflight.validate_loco(prediction, selected, compare_with_regenie=True)):
         raise ValueError("LOCO file lacks predictions for a declared test chromosome.")
     prefix = "bt" if binary else "qt"
@@ -374,15 +390,29 @@ def validate_inputs(
         verify_variant_panel(sources["variant_panel"], spec, header, chromosomes, digests)
     elif set(variant_panel.verify_matrix_layout(spec.bgen_path, header, None)) != chromosomes:
         raise ValueError("Physical BGEN chromosomes differ from the analysis manifest.")
-    counts = {"source_samples": header.sample_count, "analysis_samples": len(selected)}
+    counts = {"source_samples": header.sample_count, "analysis_samples": len(selected_indices)}
     if binary:
-        cases = sum(traits[sample][0] == 2.0 for sample in selected)
-        if cases in {0, len(selected)}:
+        cases = sum(traits[samples[index]][0] == 2.0 for index in selected_indices)
+        if cases in {0, len(selected_indices)}:
             raise ValueError("The complete-case binary sample must contain cases and controls.")
-        counts.update(cases=cases, controls=len(selected) - cases)
+        counts.update(cases=cases, controls=len(selected_indices) - cases)
     for key, value in (("sample_count", "analysis_samples"), ("case_count", "cases"), ("control_count", "controls")):
         if value in counts and key in document and manifest.positive_integer(document[key], key) != counts[value]:
             raise ValueError(f"{key} mismatch against the preparation manifest.")
+    if native_inputs is not None:
+        paths = {
+            "sample": spec.sample_path,
+            "phenotype_file": spec.phenotype_path,
+            "covariate_file": spec.covariate_path,
+            "prediction_list": spec.prediction_list_path,
+            "loco": prediction,
+        }
+        native_inputs[prefix] = NativeInputs(
+            spec,
+            len(selected_indices),
+            preflight.fingerprint_sample_set(samples, selected_indices),
+            {key: storage.FileDigest(digests[str(path)], path.stat().st_size) for key, path in paths.items()},
+        )
     return counts
 
 
@@ -545,6 +575,65 @@ def recheck_input_digests(hashes: dict[str, str]) -> None:
     for path, digest in hashes.items():
         if storage.file_digest(Path(path)).sha256 != digest:
             raise ValueError(f"Input changed after preflight: {path}.")
+
+
+def verify_native_output(cell: Cell, expected: NativeInputs, variant_count: int) -> None:
+    """Bind one completed, hash-checked native run to its requested model, device and inputs."""
+    binary = cell.mode != regenie_step2.AssociationMode.QUANTITATIVE
+    analysis: dict[str, manifest.JsonValue] = {
+        "trait_type": "binary" if binary else "quantitative",
+        "phenotype_columns": list(expected.spec.phenotype_columns),
+        "covariate_columns": list(expected.spec.covariate_columns),
+    }
+    if binary:
+        firth = cell.mode == regenie_step2.AssociationMode.BINARY_FIRTH
+        analysis["binary"] = {
+            "fallback_method": "firth_approximate" if firth else "score_only",
+            "p_threshold": FIRTH_THRESHOLD,
+        }
+    identities = outputs.validate_completed_outputs(
+        cell.output_root, expected.spec.phenotype_columns, variant_count, analysis=manifest.parse_analysis(analysis)
+    )
+    (identity,) = (entry for entry in identities if Path(entry.relative_path).name == "run_manifest.json")
+    snapshot = outputs.read_output_manifest(cell.output_root / identity.relative_path)
+    if snapshot.sha256 != identity.sha256:
+        raise ValueError("Native manifest changed after Parquet validation.")
+    plan = outputs.require_json_object(snapshot.contents["execution_plan"], "execution_plan")
+    runtime = outputs.require_json_object(snapshot.contents.get("runtime"), "runtime")
+    policy = outputs.require_json_object(plan.get("jax_policy"), "jax_policy")
+    device = manifest.Device.CPU if cell.implementation == Implementation.CPU else manifest.Device.GPU
+    if runtime.get("device") != device or policy.get("device") != device:
+        raise ValueError(f"Native device differs from the requested {device} execution.")
+    correction = outputs.require_json_object(plan.get("binary_correction_plan"), "binary_correction_plan")
+    if correction.get("firth_se") is not False:
+        raise ValueError("Native firth_se differs from the matrix configuration.")
+    if (
+        plan.get("sample_count") != expected.sample_count
+        or plan.get("sample_set_fingerprint") != expected.sample_set_fingerprint
+    ):
+        raise ValueError("Native ordered sample selection differs from the complete cases.")
+    if plan.get("covariate_names") != ["intercept", *expected.spec.covariate_columns]:
+        raise ValueError("Native covariate_names differ from the requested columns.")
+    for field in ("sample", "phenotype_file", "covariate_file"):
+        outputs.validate_content_identity(plan.get(field), expected.files[field], field)
+    predictions = outputs.require_json_object(plan.get("prediction_inputs"), "prediction_inputs")
+    outputs.validate_content_identity(
+        predictions.get("prediction_list"), expected.files["prediction_list"], "prediction_list"
+    )
+    files = predictions.get("loco_files")
+    if not isinstance(files, list) or len(files) != 1:
+        raise ValueError("Native prediction_inputs must contain exactly one LOCO file.")
+    loco = outputs.require_json_object(files[0], "LOCO file")
+    if loco.get("phenotype") != expected.spec.phenotype_columns[0]:
+        raise ValueError("Native LOCO phenotype differs from the requested column.")
+    outputs.validate_content_identity(loco, expected.files["loco"], "LOCO file")
+    outputs.validate_bgen_identity(plan.get("bgen"), expected.spec.bgen_path)
+    cell.native_evidence = {
+        "manifest_sha256": snapshot.sha256,
+        "execution_plan_hash": str(snapshot.contents["execution_plan_hash"]),
+        "device": device,
+        "sample_set_fingerprint": expected.sample_set_fingerprint,
+    }
 
 
 def inspect_output(cell: Cell, trait: str, expected: int) -> None:
@@ -733,6 +822,7 @@ def main() -> int:
     provenance = environment(args.regenie, native)
     hashes: dict[str, str] = {str(inputs): storage.file_digest(inputs).sha256}
     cohorts: dict[str, dict[str, int]] = {}
+    native_inputs: dict[str, NativeInputs] = {}
     cells: list[Cell] = []
     modes: list[regenie_step2.AssociationMode] = list(args.modes)
     if score_mode in modes and firth_mode in modes and modes.index(firth_mode) < modes.index(score_mode):
@@ -756,6 +846,7 @@ def main() -> int:
                     chromosomes={str(value) for value in chromosomes},
                     digests=hashes,
                     strict=args.strict,
+                    native_inputs=native_inputs if args.strict else None,
                 )
         except (OSError, ValueError) as error:
             input_error = str(error)
@@ -814,6 +905,17 @@ def main() -> int:
         try:
             if args.strict:
                 verify_execution_evidence(cells, hashes, provenance)
+                for cell in cells:
+                    if cell.implementation == Implementation.UPSTREAM:
+                        continue
+                    prefix = "qt" if cell.mode == regenie_step2.AssociationMode.QUANTITATIVE else "bt"
+                    try:
+                        verify_native_output(cell, native_inputs[prefix], expected)
+                    except (ValueError, OSError, RuntimeError) as error:
+                        cell.status, cell.reason = Status.FAILED, str(error)
+                        raise ValueError(
+                            f"Invalid native output for {cell.mode}/{cell.implementation}: {error}"
+                        ) from error
             elif panel_keys is not None:
                 recheck_input_digests(hashes)
             if panel_keys is not None:

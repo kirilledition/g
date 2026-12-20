@@ -263,6 +263,18 @@ def source_files(arguments: PreparationArguments) -> tuple[Path, ...]:
     return (*paths, index_path) if index_path.exists() else paths
 
 
+def verify_bgen_order(
+    path: Path, header: bgen_profile.BgenHeader, identities: tuple[cohort_inputs.SampleIdentity, ...]
+) -> None:
+    """Check Oxford order against embedded BGEN identities before and after conversion."""
+    if header.sample_count != len(identities):
+        raise ValueError("Oxford sample count differs from the BGEN header.")
+    if header.embedded_samples:
+        samples = tuple(bgen_profile.SampleIdentifier(pair.family_id, pair.individual_id) for pair in identities)
+        with path.open("rb") as stream:
+            bgen_profile.validate_embedded_order(stream, header, samples)
+
+
 def source_identities(
     arguments: PreparationArguments,
     mappings: tuple[cohort_inputs.IdentityMapping, ...],
@@ -272,7 +284,9 @@ def source_identities(
     if arguments.source_format == SourceFormat.TABLES:
         return tuple(mapping.source for mapping in mappings)
     if arguments.source_format == SourceFormat.BGEN:
-        return cohort_inputs.read_oxford_samples(paths[1], require_leading_identifiers=True)
+        samples = cohort_inputs.read_oxford_samples(paths[1], require_leading_identifiers=True)
+        verify_bgen_order(paths[0], bgen_profile.read_header(paths[0]), samples)
+        return samples
     if arguments.source_format == SourceFormat.BED:
         return cohort_inputs.read_family_samples(paths[2])
     return cohort_inputs.read_plink_samples(paths[2])
@@ -629,6 +643,7 @@ def validate_export(prepared: PreparedCohort, variant_count: int) -> None:
     header = bgen_profile.validate_record_boundaries(Path(outputs["bgen"]))
     if header.variant_count != variant_count or header.sample_count != len(expected):
         raise ValueError("Exported BGEN header does not match prepared variant/sample counts.")
+    verify_bgen_order(Path(outputs["bgen"]), header, expected)
 
 
 def execute_preparation(arguments: PreparationArguments, prepared: PreparedCohort) -> PreparationManifest:

@@ -254,6 +254,39 @@ def test_embedded_samples_counts_are_checked_without_identifier_output(tmp_path:
         profile.read_header(path)
 
 
+@pytest.mark.parametrize("joined", [True, False])
+def test_sample_order_is_checked_for_the_entire_embedded_block(tmp_path: Path, *, joined: bool) -> None:
+    sample = tmp_path / "input.sample"
+    sample.write_text("ID_1 ID_2\n0 0\n家 001\nB 002\nC 003\n", encoding="utf-8")
+    tokens = [("家_001" if joined else "001").encode(), b"B_002" if joined else b"002", b"C_003" if joined else b"003"]
+    path = write_bgen(tmp_path / "input.bgen", [VariantSpec(), VariantSpec()], embedded_identifiers=tokens)
+    report = profile.profile_bgen(path, 1, sample)
+    assert report.sample_file == profile.SampleFileProfile(sample_count=3, unique_sample_keys=True)
+    assert report.inspection_scope == profile.InspectionScope.PREFIX
+    assert "001" not in json.dumps(dataclasses.asdict(report))
+    sample.write_text("ID_1 ID_2\n0 0\n家 001\nC 003\nB 002\n", encoding="utf-8")
+    with pytest.raises(profile.BgenProfileError, match="Oxford sample order") as error:
+        profile.profile_bgen(path, 1, sample)
+    assert all(value not in str(error.value) for value in ("家", "002", "003"))
+
+
+@pytest.mark.parametrize(
+    ("rows", "tokens"),
+    [
+        ("a b_c\na_b c\nX y", [b"a_b_c", b"a_b_c", b"X_y"]),
+        ("A x\nB x\nC z", [b"x", b"x", b"z"]),
+        ("A x\nB y\nC z", [b"A_x", b"y", b"C_z"]),
+        ("A x\nB y\nC z", [b"x", b"y", b"\xff"]),
+    ],
+)
+def test_ambiguous_mixed_or_invalid_sample_tokens_are_rejected(tmp_path: Path, rows: str, tokens: list[bytes]) -> None:
+    sample = tmp_path / "input.sample"
+    sample.write_text(f"ID_1 ID_2\n0 0\n{rows}\n", encoding="utf-8")
+    path = write_bgen(tmp_path / "input.bgen", [VariantSpec()], embedded_identifiers=tokens)
+    with pytest.raises(profile.BgenProfileError, match="Oxford sample order"):
+        profile.profile_bgen(path, 1, sample)
+
+
 def test_embedded_block_must_not_overlap_variant(tmp_path: Path) -> None:
     path = write_bgen(tmp_path / "input.bgen", [VariantSpec()], embedded_identifiers=[b"a", b"b", b"c"])
     patch_integer(path, 24, 2**32 - 1)

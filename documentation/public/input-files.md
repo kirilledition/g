@@ -113,9 +113,11 @@ Binary phenotypes use REGENIE-style coding:
 | `1` | Control, recoded to `0`. |
 | `2` | Case, recoded to `1`. |
 
-The decimal value must be exactly `1` or `2`. For example, `1.00` and `20e-1`
-are valid. Values such as `1.00000001` and `1.99999999` are rejected even
-when rounding to float32 would produce an allowed code.
+All of Us preparation, Workbench preflight and the engine require a decimal
+value of exactly `1` or `2`. For example, `1.00` and `20e-1` are valid.
+They reject `1.00000001` and `1.99999999` even though these round to allowed
+codes in float32. They also reject `1.00000000000000001`, which rounds to
+`1` even in float64.
 
 After trimming whitespace, the missing tokens in phenotype and covariate
 tables are the empty string, `NA`, `NaN`, `nan`, and the exact text `-9`.

@@ -128,6 +128,15 @@ plink2 --pfile "$PILOT/prepared/genotypes" --extract "$PILOT/pass.snplist" \
   --out "$PILOT/chr22"
 ```
 
+Before scheduling association, set `ANALYSIS_BGEN="$PILOT/chr22.bgen"` and
+run the [native probability scan on CPU](../public/workbench-input-profile.md#checking-all-stored-probabilities-on-cpu)
+from the reviewed checkout if the Rust build is available. Save the result
+alongside the hash of the prepared input. For the four-trait panel use
+`ANALYSIS_BGEN="$PANEL/chr22.bgen"`. Record a skipped scan explicitly.
+The Python prefix inventory leaves probability values unchecked.
+Also [check phasing on every prepared variant](../public/workbench-input-profile.md#checking-phase-before-a-regenie-comparison)
+before using REGENIE. The PLINK export above can retain phase from PGEN.
+
 **If a matching training panel is unavailable**, assemble it from the 22 PGEN shards. Under `$PILOT/inputs`, supply `pgen-prefixes.txt` with one private readable absolute PGEN prefix per line in chromosome order, and confirm their PSAM source ID conventions match `source.keep.tsv`. Use GRCh38 ACAF PGEN with verified variant IDs. This example computes MAF, call rate and HWE on the selected unrelated cohort, prunes at `r²=0.2` in 200 kb windows, then selects up to 50,000 training markers. Keep the logs and marker hashes. Record step-specific costs; if the source shards must all be copied to disk, revise the disk and timing estimates first.
 
 ```bash
@@ -315,51 +324,74 @@ A missing phenotype row, a missing selected covariate or an absent covariate
 row excludes the participant from the affected analyses. The private
 `summary.json` reports counts, pairwise and common intersections, ordered
 sample fingerprints and groups of identical masks. Equal counts can describe
-different people. The helper checks the BGEN header and sample count.
-Validate allele order, sample identity and genotype content independently.
+different people. If the BGEN embeds sample IDs, the helper checks every
+entry against SAMPLE in physical order, including excluded rows. Use a
+consistent `FID_IID` encoding or unique IIDs throughout. Without embedded IDs
+the helper can only check the header and count against SAMPLE. Always verify
+the independent export, allele order and genotype content.
 
 Train each trait separately using its own `--keep` on the same genome-wide
 training panel. Archive the PGEN, PVAR, PSAM, filter lists, hashes, commands,
-logs and LOCO evidence as above. For Step 2, run each reference separately
-with `--phenoColList` selecting one trait and `--write-samples`. Use the same
-wide input tables for those runs and for one Workbench job with all four
-traits and per-phenotype inclusion. Let each reference derive inclusion
-from its inputs so the resulting IDs provide an independent check. Keep
-the full intersection as a separate control.
-
-Set `REFERENCE` to the common output prefix of the four reference files below.
-Use the actual paths if the runs used different prefixes. Set `ATTEMPT` to
-the Workbench attempt directory. Provide one line per trait in
-`predictions.list` with the trait name and the absolute path to its LOCO.
-Keep the original genome-wide row order in each prediction file. The
-`--predictions` comparison requires a nonempty first row after the header
-and checks each chromosome against its physical position, counting blank
-lines. Retain chromosome 22 on the 22nd data row. A stand-alone g run
-can locate rows by their labels even when the order differs.
-Rerun this check for each reference version with a fresh output directory.
+logs and LOCO evidence as above. Write one line per trait in
+`$PANEL/predictions.list` with its name and absolute LOCO path. Before
+starting Step 2, verify the predictions against the Step 1 receipts and
+check coverage for every trait.
 
 ```bash
-ids=()
+predictions=(--predictions "$PANEL/predictions.list" --require-chromosome 22)
+python -m tooling.workbench.trait_samples "${selection[@]}" "${predictions[@]}" \
+  --out "$PANEL/loco-check"
 for trait in LDLC HDLC TG TC; do
-  ids+=(--ids "$trait" "${REFERENCE}_${trait}.regenie.ids")
-done
-python -m tooling.workbench.trait_samples "${selection[@]}" "${ids[@]}" \
-  --predictions "$PANEL/predictions.list" --alignment "$ATTEMPT/alignment.json" \
-  --out "$PANEL/checked-4.1.3"
-for trait in LDLC HDLC TG TC; do
-  cmp "$PANEL/masks/$trait.keep" "$PANEL/checked-4.1.3/$trait.keep"
+  cmp "$PANEL/masks/$trait.keep" "$PANEL/loco-check/$trait.keep"
 done
 ```
 
-The ID files must be headerless unless every run used `--print-pheno`.
-In that case, add `--ids-with-header` to require the phenotype name and
-`NA` on the first line of each file. The helper compares ordered reference
-IDs, checks that selected LOCO values are finite and matches chromosome
-lists, counts and fingerprints against the Workbench alignment report.
-Verify prediction provenance and the actual output manifests separately.
-Check each variant's N against the available genotype calls within that
-trait's mask. Keep all files, fingerprints and intersections private,
-including the summary. Apply the same disclosure review as for LDL-C.
+Keep the original genome-wide LOCO row order. The comparison requires a
+nonempty first row and checks each row label against its physical position
+after the header, counting blank lines. The flag above also requires a
+populated 22nd row for chromosome 22. Repeat `--require-chromosome` for each
+additional target. A stand-alone g run can locate rows by their labels even
+when the order differs.
+
+Use the same wide input tables for one Workbench job with all four traits
+and per-phenotype inclusion and for each single-trait REGENIE Step 2 run.
+Let each reference derive inclusion from the inputs. Keep the full
+intersection as a separate control.
+
+For each REGENIE version and trait, create a fresh directory
+`$PANEL/reference-$version/$trait`. Run Step 2 with the matching predictions,
+`--phenoColList "$trait" --write-samples --print-pheno` and
+`--out "$PANEL/reference-$version/$trait/result"`. Separate prefixes preserve
+each `result.log`. Check the version in every log.
+Set `ATTEMPT` to the completed Workbench attempt. Repeat the following
+comparison for each reference version, setting `version` accordingly.
+
+```bash
+version=4.1.3
+jq -e '.status == "completed"' "$ATTEMPT/status.json" >/dev/null
+ids=()
+for trait in LDLC HDLC TG TC; do
+  ids+=(--ids "$trait" "$PANEL/reference-$version/$trait/result_${trait}.regenie.ids")
+done
+python -m tooling.workbench.trait_samples "${selection[@]}" "${predictions[@]}" \
+  "${ids[@]}" --ids-with-header --alignment "$ATTEMPT/alignment.json" \
+  --out "$PANEL/checked-$version"
+for trait in LDLC HDLC TG TC; do
+  cmp "$PANEL/masks/$trait.keep" "$PANEL/checked-$version/$trait.keep"
+done
+```
+
+With `--print-pheno`, the first line of each ID file must contain the trait
+name and `NA` separated by a tab. Omit `--ids-with-header` only for a set of
+headerless files. Each trait needs a distinct file even if masks coincide.
+The helper checks IDs in order and finite selected LOCO values, then compares
+chromosome lists, counts and fingerprints with the alignment report. The
+runner writes that report before executing the model. Separately verify the
+input hashes in `job.json`, including the LOCO hash per trait, and inspect
+the actual output manifests. Check each variant's N against the available
+genotype calls within its trait's mask. Keep all files, fingerprints and
+intersections private, including the summary. Apply the same disclosure
+review as for LDL-C.
 
 ## Conditional extension: type 2 diabetes
 

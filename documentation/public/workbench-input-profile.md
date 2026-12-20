@@ -64,11 +64,10 @@ unsupported ploidy, or corruption.
 | Non-biallelic or non-diploid inspected records | `unsupported_records_observed` | Prepare supported autosomal biallelic diploid inputs upstream without silently changing the biological interpretation. |
 | No declared records | `no_records_inspected` | There is no encoding evidence and this is not a usable association input. |
 
-Even when `inspection_scope="all_declared_records"`, this tool validates
-structural sizes and flags only. It does not decode or validate stored
-probability values, certify hard calls, compare embedded identifiers with an
-Oxford file, establish reference/effect allele semantics, or inspect the
-analysis's phenotype and prediction tables.
+Even when `inspection_scope="all_declared_records"`, the genotype inspection
+covers structural sizes and flags only. It does not decode or validate stored
+probability values, certify hard calls, establish reference/effect allele
+semantics, or inspect the analysis's phenotype and prediction tables.
 
 Consequently, every successful report retains:
 
@@ -84,6 +83,70 @@ Consequently, every successful report retains:
 The current engine chooses its packed route using compatibility of the complete
 BGEN source. A later missing call can therefore change the route for the entire
 file; a passing prefix never promises GPU decompression of that file.
+
+## Checking all stored probabilities on CPU
+
+For a full scan before provisioning a GPU, build the following example from
+the reviewed checkout with the repository Rust toolchain. The example is
+separate from the Python wheel and from the prefix inspection. Set
+`ANALYSIS_BGEN` to the final localized input. Protect the input against changes
+while it is mapped and record its SHA-256 with the result.
+
+```bash
+set -euo pipefail
+umask 077
+cargo build --locked --release -p g-genotype --example validate_bgen
+env -u HOME -u XDG_CACHE_HOME \
+  "${CARGO_TARGET_DIR:-target}/release/examples/validate_bgen" "$ANALYSIS_BGEN"
+```
+
+Unsetting both variables for that process disables persistent validation
+markers. The command fails if either variable is nonempty. It opens the native
+index, decompresses every record and checks probabilities even for participants
+excluded later. This costs a full read plus the native index and per-thread
+scratch memory. Use it once on the prepared panel before reusing the same bytes
+across analyses. Keep the large original source scan separate in the cost budget.
+
+On success, stdout contains JSON with `sample_count`, `variant_count` and
+`probability_encoding` (`packed8` or `dosage`). The command fails on empty
+or invalid input. A successful scan establishes probability compatibility.
+Determine the actual decoder and compute device from the association run.
+Check sample order, phenotype masks and allele semantics separately.
+
+## Checking phase before a REGENIE comparison
+
+On the local 1000 Genomes pilot, PLINK retained phase when exporting from
+PGEN. REGENIE 4.1.3 rejected those records even though their hard-call
+dosages matched the unphased panel. A `dosage` result from the native
+validator can also reflect missing calls or precision. Inspect the actual
+phase flags on the **small prepared panel** before comparing tools.
+Set `ANALYSIS_SAMPLE` to its matching Oxford file.
+
+```bash
+python - "$ANALYSIS_BGEN" "$ANALYSIS_SAMPLE" <<'PY'
+from pathlib import Path
+import sys
+from tooling.workbench import profile
+
+path = Path(sys.argv[1])
+count = profile.read_header(path).variant_count
+if not 1 <= count <= 10_000:
+    raise SystemExit("Expected the prepared pilot panel of at most 10,000 variants.")
+result = profile.profile_bgen(path, count, Path(sys.argv[2]))
+if result.inspection_scope != profile.InspectionScope.ALL_DECLARED_RECORDS:
+    raise SystemExit("Incomplete BGEN inspection.")
+if result.unsupported_variant_count or result.observed_phasing != (False,):
+    raise SystemExit("Expected only unphased, biallelic diploid variants for reference comparison.")
+print(f"Checked {count} unphased records.")
+PY
+```
+
+This check only establishes the encoding conditions above. Keep the original
+file and any reference rejection in the audit record. For a separately
+prepared unphased hard-call panel, verify all ordered participant pairs,
+variant keys, allele orientation, dosages and missingness before rerunning
+both engines on the same bytes. Do not generalize a hard-call conversion to
+fractional imputation probabilities.
 
 ## Bounds and malformed inputs
 
@@ -115,3 +178,12 @@ in different families. The uniqueness set uses memory proportional to sample
 count. Identifiers are omitted from both the returned report and validation
 errors. An explicit 65,536-character line limit prevents unbounded malformed
 sample rows.
+
+When both an Oxford file and an embedded block are present, the profiler
+and Workbench alignment check every identifier in physical order, even for a
+one-record prefix. The block must use one convention throughout. Joined
+`FID_IID` strings must uniquely identify the pairs, or each `IID` must be
+unique if used alone. A mixed convention or a permutation fails. An absent
+block provides no ordering evidence. Preserve an independent ordered export
+and compare it to the Oxford file. The standalone `g` CLI still takes its
+sample identities from the Oxford file.

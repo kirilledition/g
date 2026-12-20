@@ -266,6 +266,9 @@ def validate_alignment(
 ) -> AlignmentReport:
     """Check structural alignment and aggregate sample availability, without QC claims."""
     identifiers = read_sample_identifiers(paths["sample"], header.sample_count)
+    if header.embedded_samples:
+        with paths["bgen"].open("rb") as stream:
+            profile.validate_embedded_order(stream, header, identifiers)
     phenotypes = read_selected_table(
         paths["pheno_file"], job.analysis.phenotype_columns, binary=job.analysis.trait_type == manifest.TraitType.BINARY
     )
