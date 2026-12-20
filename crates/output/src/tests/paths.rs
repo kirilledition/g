@@ -282,3 +282,65 @@ fn resumed_output_rejects_retargeted_parts_links_before_cleanup_or_writes() {
         assert_eq!(std::fs::read(parts_directory.join("part_000000000.parquet.tmp")).unwrap(), b"preserve staging");
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn distinct_runs_cannot_resume_into_the_same_live_parts_directory() {
+    let directory = TestDirectory::new("concurrent-relocated-parts");
+    let names = [PRIMARY_PHENOTYPE];
+    let inputs = test_inputs(&directory, &names);
+    let ranges = single_chunk_plan(0..1);
+    let first = run_plan(&directory, &inputs, &names, false, 1);
+    let first_parts = planned_run_directories(&first)[0].join("parts");
+    let owner = initialize_manager(first, &inputs, &names, &ranges);
+    let staging = first_parts.join("part_000000000.parquet.tmp");
+    std::fs::write(&staging, b"live part").expect("first writer has staged bytes");
+
+    let mut second = run_plan(&directory, &inputs, &names, false, 1);
+    Arc::get_mut(&mut second).unwrap().output.output_run_root = directory.path.join("retry").display().to_string();
+    let second_run = planned_run_directories(&second).remove(0);
+    initialize_manager(Arc::clone(&second), &inputs, &names, &ranges).abort().unwrap();
+    let other_parts = second_run.join("parts");
+    std::fs::remove_dir(&other_parts).expect("second parts directory is empty");
+    std::os::unix::fs::symlink(&first_parts, &other_parts).expect("second run points to the first writer's parts");
+    let original_manifest = std::fs::read(second_run.join("run_manifest.json")).unwrap();
+    let original_config = std::fs::read(second_run.join("effective_config.toml")).unwrap();
+    Arc::get_mut(&mut second).unwrap().output.resume = true;
+
+    let mut contender = OutputManager::open(second, "# retry\n".to_string()).expect("independent run plans");
+    let error = contender
+        .initialize(vec![header(PRIMARY_PHENOTYPE, &inputs, 1)], &ranges, false)
+        .expect_err("a competing resume must not remove the first writer's staging file");
+    assert!(error.to_string().contains("Another writer holds the output parts directory"), "{error}");
+    assert_eq!(std::fs::read(&staging).unwrap(), b"live part");
+    assert_eq!(std::fs::read(second_run.join("run_manifest.json")).unwrap(), original_manifest);
+    assert_eq!(std::fs::read(second_run.join("effective_config.toml")).unwrap(), original_config);
+    owner.abort().expect("release the first writer's locks");
+    contender.initialize(vec![header(PRIMARY_PHENOTYPE, &inputs, 1)], &ranges, false).expect("retry after exit");
+    assert!(!staging.exists());
+    contender.abort().unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn resume_locks_recreated_parts_only_after_validation() {
+    let directory = TestDirectory::new("recreated-parts-lock");
+    let names = [PRIMARY_PHENOTYPE];
+    let inputs = test_inputs(&directory, &names);
+    let ranges = single_chunk_plan(0..1);
+    let first = run_plan(&directory, &inputs, &names, false, 1);
+    let parts = planned_run_directories(&first)[0].join("parts");
+    initialize_manager(first, &inputs, &names, &ranges).abort().unwrap();
+    std::fs::remove_dir(&parts).expect("empty parts directory");
+    let resume = run_plan(&directory, &inputs, &names, true, 1);
+    let mut manager = OutputManager::open(resume, String::new()).unwrap();
+    manager
+        .initialize(vec![header(PRIMARY_PHENOTYPE, &inputs, 2)], &single_chunk_plan(0..2), false)
+        .expect_err("changed variant count");
+    assert!(!parts.exists());
+    manager.initialize(vec![header(PRIMARY_PHENOTYPE, &inputs, 1)], &ranges, false).expect("valid empty resume");
+    let handle = std::fs::File::open(&parts).unwrap();
+    assert!(matches!(handle.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+    manager.abort().unwrap();
+    handle.try_lock().expect("lock is released on abort");
+}

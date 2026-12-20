@@ -65,15 +65,14 @@ fn validate_output_directory_ownership(runs: &[ManagedOutputRun]) -> OutputResul
     Ok(())
 }
 
-fn remove_validated_staging_files(runs: &[ManagedOutputRun]) -> OutputResult<()> {
-    let staging_paths = runs
+fn validated_staging_files(runs: &[ManagedOutputRun]) -> OutputResult<Vec<PathBuf>> {
+    Ok(runs
         .iter()
         .map(|run| crate::resume::find_stale_chunk_staging_files(&run.paths.parts_directory))
         .collect::<OutputResult<Vec<_>>>()?
         .into_iter()
         .flatten()
-        .collect::<Vec<_>>();
-    crate::resume::remove_stale_chunk_staging_files(&staging_paths)
+        .collect())
 }
 
 /// Writer and resume state consumed by one association group.
@@ -111,27 +110,52 @@ pub struct OutputManager {
 }
 
 #[cfg(target_os = "linux")]
+fn lock_directory(directory: &Path, role: &str) -> OutputResult<std::fs::File> {
+    // Manifests and staged parts are replaced by rename. Lock the stable directory inode.
+    let handle = std::fs::File::open(directory).map_err(OutputError::runtime)?;
+    handle.try_lock().map_err(|error| match error {
+        std::fs::TryLockError::WouldBlock => OutputError::InvalidInput(format!(
+            "Another writer holds the output {role} directory '{}'. Wait for it to exit before retrying.",
+            directory.display()
+        )),
+        std::fs::TryLockError::Error(source) => {
+            OutputError::Runtime(format!("Cannot lock output {role} directory '{}': {source}", directory.display()))
+        }
+    })?;
+    Ok(handle)
+}
+
+#[cfg(target_os = "linux")]
 fn lock_run_directories(runs: &[ManagedOutputRun], resume: bool) -> OutputResult<Vec<std::fs::File>> {
-    let mut locks = Vec::with_capacity(runs.len());
+    let mut locks = Vec::with_capacity(2 * runs.len());
     for run in runs {
         let directory = &run.paths.run_directory;
         if !resume {
             std::fs::create_dir_all(directory).map_err(OutputError::runtime)?;
         }
-        // The manifest is replaced by rename. Lock the stable directory inode.
-        let handle = std::fs::File::open(directory).map_err(OutputError::runtime)?;
-        handle.try_lock().map_err(|error| match error {
-            std::fs::TryLockError::WouldBlock => OutputError::InvalidInput(format!(
-                "Another writer holds the output run directory '{}'. Wait for it to exit before retrying.",
-                directory.display()
-            )),
-            std::fs::TryLockError::Error(source) => {
-                OutputError::Runtime(format!("Cannot lock output run directory '{}': {source}", directory.display()))
-            }
-        })?;
-        locks.push(handle);
+        locks.push(lock_directory(directory, "run")?);
     }
     Ok(locks)
+}
+
+// Separate run directories can point to the same relocated parts directory.
+// Defer creation until every phenotype's commits and staging paths have passed validation.
+#[cfg(target_os = "linux")]
+fn lock_existing_parts<'a>(
+    runs: &'a [ManagedOutputRun],
+    resume: bool,
+    locks: &mut Vec<std::fs::File>,
+) -> OutputResult<Vec<&'a Path>> {
+    let mut missing = Vec::new();
+    for run in runs {
+        let parts = run.paths.parts_directory.as_path();
+        if resume && parts.try_exists().map_err(OutputError::runtime)? {
+            locks.push(lock_directory(parts, "parts")?);
+        } else {
+            missing.push(parts);
+        }
+    }
+    Ok(missing)
 }
 
 impl OutputManager {
@@ -224,7 +248,7 @@ impl OutputManager {
         let mut headers_by_phenotype = self.build_run_headers(current_header_inputs, planned_variant_count)?;
         self.validate_run_manifest_header_coverage(&headers_by_phenotype)?;
         #[cfg(target_os = "linux")]
-        let directory_locks = {
+        let mut directory_locks = {
             if !self.run_plan.output.resume {
                 // Reject newly occupied paths before creating any empty directories.
                 self.refresh_run_manifest_hints()?;
@@ -232,6 +256,8 @@ impl OutputManager {
             lock_run_directories(&self.runs, self.run_plan.output.resume)?
         };
         self.refresh_run_manifest_hints()?;
+        #[cfg(target_os = "linux")]
+        let missing_parts = lock_existing_parts(&self.runs, self.run_plan.output.resume, &mut directory_locks)?;
         let resumed_chunk_commits = if self.run_plan.output.resume {
             self.runs
                 .iter()
@@ -254,9 +280,15 @@ impl OutputManager {
         } else {
             std::iter::repeat_with(|| None).take(self.runs.len()).collect()
         };
-        if self.run_plan.output.resume {
-            remove_validated_staging_files(&self.runs)?;
+        let staging_paths = if self.run_plan.output.resume { validated_staging_files(&self.runs)? } else { Vec::new() };
+        #[cfg(target_os = "linux")]
+        for parts in missing_parts {
+            // Fail if a different writer populated a path we validated as absent.
+            std::fs::create_dir(parts).map_err(OutputError::runtime)?;
+            directory_locks.push(lock_directory(parts, "parts")?);
         }
+        crate::resume::remove_stale_chunk_staging_files(&staging_paths)?;
+        #[cfg(not(target_os = "linux"))]
         for run in &self.runs {
             std::fs::create_dir_all(&run.paths.parts_directory).map_err(OutputError::runtime)?;
         }

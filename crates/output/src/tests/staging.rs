@@ -261,13 +261,15 @@ fn reserved_staging_symlinks_and_directories_reject_resume_without_cleanup() {
     for hidden_staging in [false, true] {
         for symlink_staging in [false, true] {
             let directory = TestDirectory::new("staging-reserved-path");
-            let phenotype_names = [PRIMARY_PHENOTYPE, "trait_beta"];
+            let phenotype_names = [PRIMARY_PHENOTYPE, "trait_beta", "trait_gamma"];
             let inputs = test_inputs(&directory, &phenotype_names);
             let plan = run_plan(&directory, &inputs, &phenotype_names, false, 1);
             let run_directories = planned_run_directories(&plan);
             let planned_ranges = single_chunk_plan(0..1);
             let manager = initialize_manager(plan, &inputs, &phenotype_names, &planned_ranges);
             manager.abort().expect("initial manager closes");
+            let absent_parts = run_directories[2].join("parts");
+            std::fs::remove_dir(&absent_parts).expect("third run has no parts");
             let regular_staging = run_directories[0].join("parts/part_000000000.parquet.tmp");
             std::fs::write(&regular_staging, b"earlier staging").expect("earlier staging is written");
             let target_path = directory.write("external-target", b"external bytes must remain untouched");
@@ -287,6 +289,7 @@ fn reserved_staging_symlinks_and_directories_reject_resume_without_cleanup() {
             assert!(error.to_string().contains("staging path must be a regular file"), "unexpected error: {error}");
             drop(manager);
 
+            assert!(!absent_parts.exists());
             assert_eq!(std::fs::read(regular_staging).expect("earlier staging remains"), b"earlier staging");
             assert_eq!(
                 std::fs::read(target_path).expect("external target remains"),

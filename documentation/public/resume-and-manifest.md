@@ -85,16 +85,21 @@ absent; other directory or manifest inspection errors stop planning.
 
 ## Coordinating Writers
 
-Allow only one process to write each run directory. Serialize overlapping
+Give each run exclusive use of its run directory and its physical `parts`
+directory. This includes targets of symbolic links. Serialize overlapping
 jobs and retries in your scheduler, including jobs on different nodes.
-Before resuming, confirm that the previous process has exited. For independent
-concurrent analyses, use separate output directories.
+Before resuming, confirm that the previous process has exited. Keep the
+directories and links unchanged throughout a run.
 
 On Linux, each writer requests a nonblocking exclusive advisory lock on every
-selected run directory before inspecting recoverable parts or removing
-staging files. An unavailable lock stops initialization. Locks are released
-when the run ends or its process exits. Other platforms and processes that
-ignore advisory locks are outside this check.
+selected run directory and every existing `parts` directory before inspecting
+recoverable parts or removing staging files. This protects a live writer even
+if a second run has a different manifest and points to the same parts. For a
+valid empty resume, a missing `parts` directory is created and locked after
+validation. Fresh runs also lock newly created parts directories. An
+unavailable lock stops initialization. Locks are released when the run ends
+or its process exits. Other platforms and processes that ignore advisory
+locks are outside this check.
 
 The file system must enforce the same lock across all participating clients.
 In a two-node BeeGFS test, both clients acquired an exclusive lock on the
