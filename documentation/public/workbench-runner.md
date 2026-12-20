@@ -279,6 +279,23 @@ against the plan and committed chunks, and compares the complete file with
 the native writer's `part_sha256` entry. Any retained per-part recovery
 receipt must agree with the same entry.
 
+The runner also checks each native plan against the job and the localized
+inputs before creating a bundle. For each phenotype, `alignment.json` records
+`selected_sample_counts` and `selected_sample_fingerprints`. The latter uses
+the native `sample-set-v1` encoding of the selected zero-based Oxford row
+indices and ordered FID and IID strings. Keep these hashes private. A matching
+sample count alone cannot establish that two selections contain the same people.
+An individual variant can still have fewer observations because of missing calls.
+
+The native plan must use per-phenotype selection and the requested covariate
+order with an intercept. The runner verifies the SHA-256 and size of SAMPLE,
+phenotypes, optional covariates, the generated prediction list and each named
+LOCO in the group sharing that exact selection. It checks the opened BGEN's
+paths, size, device, inode and timestamps on the execution host and separately
+verifies the localized file bytes before and after execution. A mismatch
+stops publication. These checks cannot establish that the submitted LOCO
+files were trained on the intended cohorts or assigned correctly in the job.
+
 The runner decodes all columns in batches of at most 65,536 rows. It checks
 the ordered [Step 2 schema](output-files.md), decoded row counts, frequency
 and observation ranges, and consistency between correction labels and

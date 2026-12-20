@@ -4,13 +4,18 @@ from __future__ import annotations
 
 import csv
 import dataclasses
+import hashlib
 import math
 import re
 import shutil
 import struct
+import typing
 from pathlib import Path
 
 from tooling.workbench import manifest, profile, storage
+
+if typing.TYPE_CHECKING:
+    import collections.abc
 
 MISSING_TOKENS = frozenset({"", "NA", "NaN", "nan", "-9"})
 GIBIBYTE = 1024**3
@@ -37,10 +42,11 @@ class CapacityPlan:
 
 @dataclasses.dataclass(frozen=True)
 class AlignmentReport:
-    """Aggregate selected sample counts without reporting participant identifiers."""
+    """Bind each phenotype to its ordered sample selection without reporting identifiers."""
 
     source_sample_count: int
     selected_sample_counts: dict[str, int]
+    selected_sample_fingerprints: dict[str, str]
     prediction_chromosomes: dict[str, tuple[str, ...]]
     statistical_validity_qualified: bool = False
 
@@ -71,6 +77,32 @@ def read_sample_identifiers(path: Path, expected_sample_count: int) -> tuple[pro
     if len({identifier.loco_key() for identifier in result}) != len(result):
         raise ValueError("Distinct sample pairs serialize to ambiguous REGENIE LOCO header keys.")
     return result
+
+
+def fingerprint_sample_set(
+    identifiers: tuple[profile.SampleIdentifier, ...], selected_indices: collections.abc.Sequence[int]
+) -> str:
+    """Match the native sample-set-v1 encoding in crates/input/src/sample/fingerprints.rs."""
+    digest = hashlib.sha256()
+
+    def update_string(value: str) -> None:
+        encoded = value.encode("utf-8")
+        digest.update(f"{len(encoded)}:".encode("ascii"))
+        digest.update(encoded)
+
+    sample_count = len(selected_indices)
+    update_string("sample-set-v1")
+    update_string("int64")
+    update_string(f"({sample_count},)")
+    for index in selected_indices:
+        digest.update(struct.pack("<q", index))
+    update_string(str(sample_count))
+    for index in selected_indices:
+        update_string(identifiers[index].family)
+    update_string(str(sample_count))
+    for index in selected_indices:
+        update_string(identifiers[index].individual)
+    return digest.hexdigest()
 
 
 def parse_table_value(value: str, *, binary: bool = False, compare_with_regenie: bool = False) -> float:
@@ -157,7 +189,7 @@ def ascii_fields(line: str) -> list[str]:
 
 
 def validate_loco(
-    path: Path, selected: set[profile.SampleIdentifier], *, compare_with_regenie: bool = False
+    path: Path, selected: collections.abc.Iterable[profile.SampleIdentifier], *, compare_with_regenie: bool = False
 ) -> tuple[str, ...]:
     """Validate selected LOCO membership and finite values without retaining rows."""
     expected_keys = {identifier.loco_key() for identifier in selected}
@@ -200,28 +232,37 @@ def validate_alignment(
         else None
     )
     selected_counts: dict[str, int] = {}
+    selected_fingerprints: dict[str, str] = {}
     prediction_chromosomes: dict[str, tuple[str, ...]] = {}
     for column_index, phenotype in enumerate(job.analysis.phenotype_columns):
-        selected = {
-            identifier
-            for identifier in identifiers
+        selected_indices = [
+            index
+            for index, identifier in enumerate(identifiers)
             if identifier in phenotypes
             and phenotypes[identifier][column_index] is not None
             and (
                 covariates is None
                 or (identifier in covariates and all(value is not None for value in covariates[identifier]))
             )
-        }
-        if len(selected) <= len(job.analysis.covariate_columns) + 2:
+        ]
+        if len(selected_indices) <= len(job.analysis.covariate_columns) + 2:
             raise ValueError("Selected phenotype has too few aligned nonmissing samples for the covariate design.")
         if (
             job.analysis.trait_type == manifest.TraitType.BINARY
-            and len({phenotypes[identifier][column_index] for identifier in selected}) != 2
+            and len({phenotypes[identifiers[index]][column_index] for index in selected_indices}) != 2
         ):
             raise ValueError("Each selected binary phenotype must contain both controls and cases after alignment.")
-        selected_counts[phenotype] = len(selected)
-        prediction_chromosomes[phenotype] = validate_loco(paths[f"prediction:{phenotype}"], selected)
-    return AlignmentReport(header.sample_count, selected_counts, prediction_chromosomes)
+        selected_counts[phenotype] = len(selected_indices)
+        selected_fingerprints[phenotype] = fingerprint_sample_set(identifiers, selected_indices)
+        prediction_chromosomes[phenotype] = validate_loco(
+            paths[f"prediction:{phenotype}"], (identifiers[index] for index in selected_indices)
+        )
+    return AlignmentReport(
+        source_sample_count=header.sample_count,
+        selected_sample_counts=selected_counts,
+        selected_sample_fingerprints=selected_fingerprints,
+        prediction_chromosomes=prediction_chromosomes,
+    )
 
 
 @dataclasses.dataclass(frozen=True)

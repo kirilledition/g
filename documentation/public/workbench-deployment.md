@@ -145,10 +145,12 @@ Each attempt gets its own localized inputs, native configuration, logs and
 status. Attempts with the same work directory and device share a private
 JAX compilation cache in `trusted-jax-cache/<device>`. Use a fresh private
 work directory for a run that requires an empty cache.
-An output bundle is accepted only after checking completed
-Parquet files and native completion metadata; `COMMITTED.json` is published
-last. A failed attempt does not publish a successful bundle. Retain failed
-attempts and logs in the workspace for diagnosis.
+The runner checks completed Parquet files, native completion metadata and
+each phenotype's ordered sample selection and inputs against the localized
+job. A mismatch stops the run before publication. Keep the
+[alignment report and input fingerprints](workbench-runner.md#evidence-and-remaining-qualification)
+inside the workspace. The runner publishes `COMMITTED.json` last. Retain
+failed attempts and logs in the workspace for diagnosis.
 
 Size persistent disk for the original/localized inputs, the runner's verified
 copies, temporary files, outputs and JAX cache. This first implementation can

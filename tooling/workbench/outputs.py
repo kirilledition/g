@@ -11,6 +11,9 @@ from pathlib import Path
 
 from tooling.workbench import manifest as job_manifest
 
+if typing.TYPE_CHECKING:
+    from tooling.workbench import preflight, storage
+
 
 @dataclass(frozen=True)
 class ManifestFloat:
@@ -274,12 +277,98 @@ def validate_correction_plan(
     return allow_firth
 
 
+@dataclass(frozen=True)
+class ExpectedInputs:
+    """Inputs and sample selections fixed before the native subprocess starts."""
+
+    job: job_manifest.JobManifest
+    alignment: preflight.AlignmentReport
+    bgen_path: Path
+    prediction_list: storage.FileDigest
+
+
+def validate_content_identity(
+    value: object, expected: job_manifest.InputFile | storage.FileDigest, context: str
+) -> None:
+    """Check the native digest and byte count against the localized input contract."""
+    identity = require_json_object(value, context)
+    if (
+        identity.get("content_hash_algorithm") != "sha256"
+        or identity.get("content_sha256") != expected.sha256
+        or require_integer(identity.get("size"), f"{context} size") != expected.size_bytes
+    ):
+        raise ValueError(f"Native {context} differs from the requested input.")
+
+
+def validate_bgen_identity(value: object, path: Path) -> None:
+    """Match the native open file to the local BGEN already rehashed by the runner."""
+    identity = require_json_object(value, "bgen")
+    metadata = path.stat()
+    fields = {
+        "size": metadata.st_size,
+        "device": metadata.st_dev,
+        "inode": metadata.st_ino,
+        "mtime_ns": metadata.st_mtime_ns,
+        "ctime_ns": metadata.st_ctime_ns,
+    }
+    if (
+        identity.get("content_hash_algorithm") != "opened-file-identity"
+        or identity.get("configured_path") != str(path)
+        or identity.get("path") != str(path.resolve(strict=True))
+        or any(require_integer(identity.get(key), f"bgen {key}") != expected for key, expected in fields.items())
+    ):
+        raise ValueError("Native BGEN identity differs from the localized input.")
+
+
+def validate_prediction_inputs(value: object, sample_fingerprint: str, expected: ExpectedInputs) -> None:
+    """Require exactly the named LOCO files for the native group with this selection."""
+    predictions = require_json_object(value, "prediction_inputs")
+    validate_content_identity(predictions.get("prediction_list"), expected.prediction_list, "prediction_list")
+    remaining = {
+        entry.phenotype: entry.file
+        for entry in expected.job.predictions
+        if expected.alignment.selected_sample_fingerprints[entry.phenotype] == sample_fingerprint
+    }
+    files = predictions.get("loco_files")
+    if not isinstance(files, list) or len(files) != len(remaining):
+        raise ValueError("Native LOCO file count differs from the expected sample group.")
+    for entry in files:
+        identity = require_json_object(entry, "loco_files entry")
+        phenotype = identity.get("phenotype")
+        if not isinstance(phenotype, str) or phenotype not in remaining:
+            raise ValueError("Native LOCO file has a duplicate or unexpected phenotype for its sample group.")
+        validate_content_identity(identity, remaining.pop(phenotype), f"LOCO file for {phenotype}")
+
+
+def validate_input_binding(execution_plan: dict[str, object], phenotype: str, expected: ExpectedInputs) -> None:
+    """Compare the output plan to the independent preflight for this phenotype."""
+    fingerprint = expected.alignment.selected_sample_fingerprints[phenotype]
+    if execution_plan.get("multi_phenotype_sample_mode") != "per-phenotype":
+        raise ValueError("Native sample mode differs from the requested per-phenotype selection.")
+    if execution_plan.get("sample_count") != expected.alignment.selected_sample_counts[phenotype]:
+        raise ValueError(f"Native sample_count differs from preflight for {phenotype}.")
+    if execution_plan.get("sample_set_fingerprint") != fingerprint:
+        raise ValueError(f"Native sample_set_fingerprint differs from preflight for {phenotype}.")
+    if execution_plan.get("covariate_names") != ["intercept", *expected.job.analysis.covariate_columns]:
+        raise ValueError("Native covariate_names differ from the requested columns.")
+    inputs = expected.job.inputs
+    validate_bgen_identity(execution_plan.get("bgen"), expected.bgen_path)
+    validate_content_identity(execution_plan.get("sample"), inputs["sample"], "sample")
+    validate_content_identity(execution_plan.get("phenotype_file"), inputs["pheno_file"], "phenotype_file")
+    if "covar_file" in inputs:
+        validate_content_identity(execution_plan.get("covariate_file"), inputs["covar_file"], "covariate_file")
+    elif execution_plan.get("covariate_file") is not None:
+        raise ValueError("Native output has an unexpected covariate_file.")
+    validate_prediction_inputs(execution_plan.get("prediction_inputs"), fingerprint, expected)
+
+
 def validate_completed_outputs(
     output_root: Path,
     phenotype_columns: tuple[str, ...],
     variant_count: int,
     *,
     analysis: job_manifest.Analysis | None = None,
+    expected_inputs: ExpectedInputs | None = None,
 ) -> tuple[OutputFile, ...]:
     """Require complete native results and return content identities for upload.
 
@@ -288,6 +377,7 @@ def validate_completed_outputs(
         phenotype_columns: Exact phenotype names expected from this attempt.
         variant_count: Number of source variants expected in every phenotype output.
         analysis: Requested model and correction policy when checking a Workbench job.
+        expected_inputs: Localized job and independent selection required before publication.
 
     Returns:
         Content identities for every ordinary output file, sorted by relative path.
@@ -301,6 +391,11 @@ def validate_completed_outputs(
         raise ValueError("Expected phenotype names must be nonempty and unique.")
     if isinstance(variant_count, bool) or variant_count <= 0:
         raise ValueError("Expected variant_count must be a positive integer.")
+    if expected_inputs is not None:
+        requested = expected_inputs.job.analysis
+        if phenotype_columns != requested.phenotype_columns or (analysis is not None and analysis != requested):
+            raise ValueError("Expected analysis differs from the localized job.")
+        analysis = requested
     files = collect_output_files(output_root)
     manifests = tuple(path for path in files if path.name == "run_manifest.json")
     if len(manifests) != len(phenotype_columns):
@@ -333,6 +428,8 @@ def validate_completed_outputs(
         sample_count = require_integer(execution_plan.get("sample_count"), "sample_count")
         if sample_count <= 0:
             raise ValueError(f"Invalid native sample_count: {manifest_path}")
+        if expected_inputs is not None:
+            validate_input_binding(execution_plan, phenotype_name, expected_inputs)
         allow_firth = validate_correction_plan(execution_plan, analysis, manifest_path)
         observed_phenotypes.add(phenotype_name)
         commits = read_chunk_commits(manifest.get("committed_chunks"), str(manifest_path))

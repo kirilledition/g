@@ -407,6 +407,9 @@ def run_attempt(arguments: RunnerArguments) -> AttemptResult:
         cache_directory.mkdir(mode=0o700, exist_ok=True)
         validate_private_directory(cache_directory)
         spec = build_engine_spec(job, paths, attempt, cache_directory, capacity, arguments.runner_prefix)
+        expected_inputs = outputs.ExpectedInputs(
+            job, alignment, paths["bgen"], storage.file_digest(spec.inputs.prediction_list_path)
+        )
         config_path = g_regenie.write_regenie_toml(spec, attempt / "engine.toml")
         command = g_regenie.render_g_regenie_command(spec, config_path)
         environment = engine_environment(job, cache_directory)
@@ -418,8 +421,10 @@ def run_attempt(arguments: RunnerArguments) -> AttemptResult:
         )
         execute_engine(command, attempt, environment)
         verify_localized_inputs(localized)
+        if storage.file_digest(spec.inputs.prediction_list_path) != expected_inputs.prediction_list:
+            raise ValueError("Generated prediction list changed during execution.")
         validated_files = outputs.validate_completed_outputs(
-            attempt / "engine", job.analysis.phenotype_columns, header.variant_count, analysis=job.analysis
+            attempt / "engine", job.analysis.phenotype_columns, header.variant_count, expected_inputs=expected_inputs
         )
         bundle = create_bundle(attempt, job, validated_files)
         publishing_started = True

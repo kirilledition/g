@@ -8,6 +8,7 @@ import dataclasses
 import hashlib
 import json
 import os
+import runpy
 import signal
 import struct
 import subprocess
@@ -20,7 +21,7 @@ from pathlib import Path
 import pytest
 
 from tooling.common import g_regenie
-from tooling.workbench import manifest, preflight, runner, storage
+from tooling.workbench import manifest, outputs, preflight, runner, storage
 
 
 def source_record(path: Path) -> dict[str, manifest.JsonValue]:
@@ -92,18 +93,34 @@ def job_arguments(
 def fake_engine(root: Path, mode: str) -> tuple[str, ...]:
     path = root / "fake_engine.py"
     path.write_text(
-        """import hashlib
+        r"""import hashlib
 import json
-import os
-import signal
 import pathlib
+import struct
 import sys
 import tomllib
 import pyarrow
 import pyarrow.parquet
 
+def content(path: pathlib.Path) -> dict[str, object]:
+    data = path.read_bytes()
+    return {"path": str(path.resolve()), "mtime_ns": path.stat().st_mtime_ns, "size": len(data),
+            "content_hash_algorithm": "sha256", "content_sha256": hashlib.sha256(data).hexdigest()}
+
+def sample_fingerprint(indices: list[int]) -> str:
+    # Independent sample-set-v1 encoding for the eight ordered Oxford pairs in this fixture.
+    def encode(value: str) -> bytes:
+        return f"{len(value)}:{value}".encode("ascii")
+
+    data = encode("sample-set-v1") + encode("int64") + encode(str((len(indices),)))
+    data += b"".join(struct.pack("<q", index) for index in indices)
+    for prefix in ("family", "person"):
+        data += encode(str(len(indices))) + b"".join(encode(f"{prefix}{index}") for index in indices)
+    return hashlib.sha256(data).hexdigest()
+
 configuration = tomllib.loads(pathlib.Path(sys.argv[-1]).read_text())
 output = pathlib.Path(configuration["output"]["output_run_directory"])
+inputs = configuration["input"]
 mode = sys.argv[1]
 if mode == "exit_failure":
     output.mkdir()
@@ -113,18 +130,80 @@ if mode == "mutate_input":
     pathlib.Path(configuration["input"]["bgen"]).write_bytes(b"changed")
 if mode == "no_outputs":
     raise SystemExit(0)
-for phenotype in configuration["input"]["pheno_columns"]:
+
+bgen = pathlib.Path(inputs["bgen"])
+identity = bgen.stat()
+predictions = pathlib.Path(inputs["pred"])
+files = {name: content(predictions.parent / filename)
+         for name, filename in (line.split() for line in predictions.read_text().splitlines())}
+header, *rows = pathlib.Path(inputs["pheno_file"]).read_text().splitlines()
+masks = {name: [index for index, row in enumerate(rows) if row.split()[header.split().index(name)] != "NA"]
+         for name in inputs["pheno_columns"]}
+for phenotype, indices in masks.items():
     run = output / (phenotype + ".run")
     parts = run / "parts"
     parts.mkdir(parents=True)
     commits = [{"chunk_identifier": 0, "variant_start_index": 0, "variant_stop_index": 2,
                 "row_count": 2, "chunk_file_name": "part.parquet"}]
-    plan = {"phenotype_name": phenotype, "variant_count": 2, "sample_count": 8,
+    group = [{"phenotype": name, **files[name]} for name in masks if masks[name] == indices]
+    plan = {"phenotype_name": phenotype, "variant_count": 2, "sample_count": len(indices),
+            "sample_set_fingerprint": sample_fingerprint(indices),
+            "multi_phenotype_sample_mode": configuration["compute"]["multi_phenotype_sample_mode"],
+            "sample": content(pathlib.Path(inputs["sample"])),
+            "phenotype_file": content(pathlib.Path(inputs["pheno_file"])),
+            "covariate_file": content(pathlib.Path(inputs["covar_file"])) if "covar_file" in inputs else None,
+            "covariate_names": ["intercept", *inputs.get("covar_columns", [])],
+            "prediction_inputs": {"prediction_list": content(predictions), "loco_files": group},
+            "bgen": {"configured_path": str(bgen), "path": str(bgen.resolve()), "size": identity.st_size,
+                     "device": identity.st_dev, "inode": identity.st_ino, "mtime_ns": identity.st_mtime_ns,
+                     "ctime_ns": identity.st_ctime_ns, "content_hash_algorithm": "opened-file-identity",
+                     "content_sha256": None},
             "association_mode": "regenie2_linear", "binary_correction_plan": {"method": "score_only"},
             "output_writer": {"parquet_part_binding": "execution_plan_hash_sha256_v2"}}
-    plan_hash = hashlib.sha256(json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    # Change one plan before binding the complete output to it.
+    if phenotype == "trait" and mode == "missing_peer":
+        group.pop()
+    if phenotype == "trait" and mode == "duplicate_loco":
+        group[1] = group[0]
+    if phenotype == "other":
+        if mode == "wrong_mask":
+            plan["sample_set_fingerprint"] = sample_fingerprint(masks["trait"])
+        elif mode == "wrong_count":
+            plan["sample_count"] += 1
+        elif mode == "complete_case":
+            plan["multi_phenotype_sample_mode"] = "complete-case"
+        elif mode == "other_loco":
+            group[0]["content_sha256"] = files["trait"]["content_sha256"]
+        elif mode == "extra_loco":
+            group.append({"phenotype": "trait", **files["trait"]})
+        elif mode == "other_group":
+            group[0] = {"phenotype": "twin", **files["twin"]}
+        elif mode == "invalid_loco":
+            group[0] = None
+        elif mode == "prediction_list":
+            plan["prediction_inputs"]["prediction_list"]["size"] += 1
+        elif mode == "reordered_sample":
+            lines = pathlib.Path(inputs["sample"]).read_bytes().splitlines(keepends=True)
+            reordered = b"".join(lines[:2] + lines[2:][::-1])
+            plan["sample"]["content_sha256"] = hashlib.sha256(reordered).hexdigest()
+        elif mode == "wrong_phenotypes":
+            plan["phenotype_file"]["content_sha256"] = plan["covariate_file"]["content_sha256"]
+        elif mode == "wrong_covariates":
+            plan["covariate_file"]["content_sha256"] = plan["phenotype_file"]["content_sha256"]
+        elif mode == "wrong_columns":
+            plan["covariate_names"] = ["intercept", "other_age"]
+        elif mode == "missing_covariates":
+            plan["covariate_file"] = None
+        elif mode.startswith("bgen_"):
+            field = mode.removeprefix("bgen_")
+            if field in {"configured_path", "path"}:
+                plan["bgen"][field] = str(bgen.with_name("different.bgen"))
+            else:
+                plan["bgen"][field] += 1
+    plan_hash = hashlib.sha256(json.dumps(plan, sort_keys=True, separators=(",", ":"),
+                                          ensure_ascii=False).encode()).hexdigest()
     fields = {"CHROM": "22", "GENPOS": 1, "ID": "variant", "ALLELE0": "A", "ALLELE1": "G",
-              "A1FREQ": 0.5, "INFO": 1.0, "N": 8, "BETA": 0.0, "SE": 1.0, "CHISQ": 0.0, "LOG10P": 0.0,
+              "A1FREQ": 0.5, "INFO": 1.0, "N": len(indices), "BETA": 0.0, "SE": 1.0, "CHISQ": 0.0, "LOG10P": 0.0,
               "CORRECTION_METHOD": "score", "CORRECTION_STATUS": "success"}
     column_types = {str: pyarrow.string(), float: pyarrow.float32(), int: pyarrow.int32()}
     schema = pyarrow.schema([pyarrow.field(name, pyarrow.int64() if name == "GENPOS" else column_types[type(value)],
@@ -135,9 +214,12 @@ for phenotype in configuration["input"]["pheno_columns"]:
         table = table.select(["GENPOS"])
     pyarrow.parquet.write_table(table, parts / "part.parquet")
     part_sha256 = {"part.parquet": hashlib.sha256((parts / "part.parquet").read_bytes()).hexdigest()}
+    (parts / ".part.parquet.sha256").write_text(part_sha256["part.parquet"])
     (run / "run_manifest.json").write_text(json.dumps({"status": "completed",
         "part_sha256": part_sha256,
         "execution_plan": plan, "execution_plan_hash": plan_hash, "committed_chunks": commits}))
+if mode == "mutate_prediction_list":
+    predictions.write_text(predictions.read_text().replace("prediction-twin.loco", "prediction-fake.loco"))
 """
     )
     return (sys.executable, str(path), mode)
@@ -283,6 +365,106 @@ def test_local_success_publishes_atomic_complete_bundle(tmp_path: Path) -> None:
     assert "trusted-jax-cache" in config
     prediction_line = (result.attempt_directory / "predictions.list").read_text()
     assert prediction_line == "trait inputs/prediction-trait.loco\n"
+
+
+def grouped_job(root: Path, mode: str, *, covariates: bool = True) -> runner.RunnerArguments:
+    """Use three traits with seven participants each and two distinct selection masks."""
+    payload = job_payload(root)
+    analysis = manifest.mapping(payload["analysis"], "analysis")
+    inputs = manifest.mapping(payload["inputs"], "inputs")
+    if not covariates:
+        del inputs["covar_file"]
+        analysis["covariate_columns"] = []
+    analysis["phenotype_columns"] = ["trait", "twin", "other"]
+    phenotype = root / "phenotype.tsv"
+    rows = ["FID\tIID\ttrait\ttwin\tother"]
+    for index in range(8):
+        shared = "NA" if index == 7 else str(index**2)
+        other = "NA" if index == 0 else str(8 - index)
+        rows.append(f"family{index}\tperson{index}\t{shared}\t{shared}\t{other}")
+    phenotype.write_text("\n".join(rows) + "\n")
+    inputs["pheno_file"] = source_record(phenotype)
+    predictions = typing.cast("list[manifest.JsonValue]", payload["predictions"])
+    for name, value in (("twin", "1"), ("other", "2")):
+        prediction = root / f"{name}.loco"
+        header = (root / "step1.loco").read_text().splitlines()[0]
+        prediction.write_text(header + "\n22 " + " ".join([value] * 8) + "\n")
+        predictions.append({"phenotype": name, **source_record(prediction)})
+    return job_arguments(root, payload, fake_engine(root, mode))
+
+
+@pytest.fixture
+def grouped_engine(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run the same stand-alone fixture in process to avoid repeated Arrow startup."""
+
+    def execute(command: list[str], attempt: Path, environment: dict[str, str]) -> None:
+        del environment
+        (attempt / "engine.stdout.log").touch()
+        (attempt / "engine.stderr.log").touch()
+        with monkeypatch.context() as context:
+            context.setattr(sys, "argv", command[1:])
+            runpy.run_path(command[1])
+
+    monkeypatch.setattr(runner, "execute_engine", execute)
+
+
+@pytest.mark.usefixtures("grouped_engine")
+@pytest.mark.parametrize("covariates", [True, False])
+def test_grouped_plans_publish_with_two_distinct_masks(tmp_path: Path, *, covariates: bool) -> None:
+    result = runner.run_attempt(grouped_job(tmp_path, "success", covariates=covariates))
+    assert result.publication_uri is not None
+    published = Path(result.publication_uri)
+    assert (published / "COMMITTED.json").is_file()
+    plans = {
+        name: json.loads((published / "outputs" / f"{name}.run/run_manifest.json").read_text())["execution_plan"]
+        for name in ("trait", "twin", "other")
+    }
+    assert {plan["sample_count"] for plan in plans.values()} == {7}
+    assert plans["trait"]["sample_set_fingerprint"] == plans["twin"]["sample_set_fingerprint"]
+    assert plans["trait"]["sample_set_fingerprint"] != plans["other"]["sample_set_fingerprint"]
+
+
+@pytest.mark.usefixtures("grouped_engine")
+@pytest.mark.parametrize(
+    ("mode", "reason"),
+    [
+        ("wrong_mask", "sample_set_fingerprint"),
+        ("wrong_count", "sample_count"),
+        ("complete_case", "sample mode"),
+        ("other_loco", "LOCO file for other"),
+        ("missing_peer", "LOCO file count"),
+        ("extra_loco", "LOCO file count"),
+        ("duplicate_loco", "duplicate or unexpected phenotype"),
+        ("other_group", "duplicate or unexpected phenotype"),
+        ("invalid_loco", "loco_files entry"),
+        ("prediction_list", "prediction_list"),
+        ("mutate_prediction_list", "Generated prediction list changed"),
+        ("reordered_sample", "Native sample differs"),
+        ("wrong_phenotypes", "phenotype_file"),
+        ("wrong_covariates", "covariate_file"),
+        ("wrong_columns", "covariate_names"),
+        ("missing_covariates", "covariate_file"),
+        ("bgen_configured_path", "BGEN"),
+        ("bgen_path", "BGEN"),
+        ("bgen_inode", "BGEN"),
+        ("bgen_device", "BGEN"),
+        ("bgen_size", "BGEN"),
+        ("bgen_mtime_ns", "BGEN"),
+        ("bgen_ctime_ns", "BGEN"),
+    ],
+)
+def test_self_consistent_outputs_for_wrong_inputs_are_never_published(tmp_path: Path, mode: str, reason: str) -> None:
+    arguments = grouped_job(tmp_path, mode)
+    with pytest.raises(ValueError, match=reason):
+        runner.run_attempt(arguments)
+    (attempt,) = arguments.work_directory.glob("attempt-*")
+    status = json.loads((attempt / "status.json").read_text())
+    assert status["status"] == "failed"
+    assert status["publication_committed"] is False
+    assert not (attempt / "publication").exists()
+    assert not (tmp_path / "published").exists()
+    # All three plans, Parquet footers, sidecars and part digests agree internally.
+    outputs.validate_completed_outputs(attempt / "engine", ("trait", "twin", "other"), 2)
 
 
 @pytest.mark.parametrize("mode", ["exit_failure", "no_outputs", "mutate_input", "genpos_only"])
