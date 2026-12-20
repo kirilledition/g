@@ -20,6 +20,7 @@ from g import jax_backend, types
 from g.backend import contracts, materialization, transport
 from g.compute.common import compressed_genotype
 from g.compute.common import result as association_result
+from g.compute.regenie2_binary.firth.batch import prepare as regenie2_binary_firth_prepare
 
 if typing.TYPE_CHECKING:
     from g.compute.regenie2_binary import result as regenie2_binary_result
@@ -1052,6 +1053,49 @@ def test_binary_score_backend_matches_independent_oracle() -> None:
     )
 
 
+@pytest.mark.parametrize("trait_count", [1, 2])
+def test_native_oriented_score_preserves_sub_float32_effect_signs(trait_count: int) -> None:
+    """Keep a one-unit 32-bit BGEN perturbation in the final partial score tile."""
+    phenotype = np.tile([1.0, 0.0, 1.0, 0.0], 129)
+    phenotype_matrix = np.stack([phenotype, 1.0 - phenotype])[:trait_count]
+    backend = build_binary_score_backend()
+    group_state = backend.prepare_group(
+        phenotype_matrix=phenotype_matrix,
+        covariate_matrix=np.ones((phenotype.size, 1), dtype=np.float64),
+        source_sample_count=None,
+        selected_sample_count=None,
+        selection_start=None,
+        selected_sample_indices=None,
+    )
+    chromosome_state = backend.prepare_chromosome(
+        group_state=group_state,
+        prediction_matrix=np.zeros_like(phenotype_matrix),
+    )
+    # Cases and controls are balanced at each dosage before changing one control.
+    # Each pair has identical minor-allele rows and opposite reported ALT directions.
+    oriented_dosages = np.zeros((5, phenotype.size), dtype=np.float64)
+    oriented_dosages[:4] = np.tile([0.0, 0.0, 1.0, 1.0], 129)
+    probability_step = 1.0 / (2**32 - 1)
+    oriented_dosages[:2, -1] -= probability_step
+    oriented_dosages[2:4, -1] += probability_step
+    batch = backend.transfer_oriented_dosage(
+        genotype_values=oriented_dosages,
+        genotype_mean=np.asarray([0.5, 1.5, 0.5, 1.5, 0.0], dtype=np.float32),
+        imputed_dosage_square_sum=None,
+        sparse_candidate_mask=None,
+    )
+    assert batch.genotype_values.dtype == jnp.float64
+    assert batch.native_oriented_dosage and not batch.packed8
+    assert batch.sparse_candidate_mask is None
+    observed = backend.compute_batch(chromosome_state=chromosome_state, batch=batch).association
+    assert observed.beta.dtype == jnp.float32
+    expected_signs = np.asarray([[1, -1, -1, 1], [-1, 1, 1, -1]])[:trait_count]
+    np.testing.assert_array_equal(np.sign(observed.beta[:, :4]), expected_signs)
+    assert observed.correction_code is not None
+    np.testing.assert_array_equal(observed.correction_code[:, :4], types.BinaryCorrectionCode.SCORE_SUCCESS)
+    np.testing.assert_array_equal(observed.correction_code[:, 4], types.BinaryCorrectionCode.SCORE_FAILED)
+
+
 def test_binary_score_backend_packed8_route_matches_decoded_route() -> None:
     fixture = tests.test_regenie2_binary.build_binary_fixture()
     packed_probabilities = np.asarray(
@@ -1150,6 +1194,31 @@ def build_firth_backend() -> jax_backend.BinaryFirthJaxBackend:
         null_firth_line_search_maximum_attempts=config.null_firth.line_search_maximum_attempts,
         null_firth_step_halving_scale=config.null_firth.step_halving_scale,
     )
+
+
+def test_native_oriented_firth_preserves_score_precision_and_narrows_candidate_rows() -> None:
+    """Retain the sparse mask and round selected Firth dosages to the existing precision."""
+    probability_step = 1.0 / (2**32 - 1)
+    oriented_dosages = np.asarray([[0.0, 0.0], [1.0 - probability_step, 0.0]], dtype=np.float64)
+    sparse_candidate_mask = np.asarray([False, True], dtype=np.bool_)
+    batch = build_firth_backend().transfer_oriented_dosage(
+        genotype_values=oriented_dosages,
+        genotype_mean=np.asarray([0.0, 1.5], dtype=np.float32),
+        imputed_dosage_square_sum=None,
+        sparse_candidate_mask=sparse_candidate_mask,
+    )
+    np.testing.assert_array_equal(batch.genotype_values, oriented_dosages)
+    np.testing.assert_array_equal(batch.sparse_candidate_mask, sparse_candidate_mask)
+    candidates = regenie2_binary_firth_prepare.select_multi_firth_candidate_rows(
+        genotype_values_by_variant=batch.genotype_values,
+        genotype_is_packed8=batch.packed8,
+        candidate_mask=jnp.asarray([[False, True]]),
+        candidate_capacity=2,
+        firth_batch_size=2,
+    )
+    np.testing.assert_array_equal(candidates.flat_active_mask, [True, False])
+    assert candidates.genotype_matrix_by_variant.dtype == jnp.float32
+    np.testing.assert_array_equal(candidates.genotype_matrix_by_variant[0], oriented_dosages[1].astype(np.float32))
 
 
 def run_firth_backend_fixture(

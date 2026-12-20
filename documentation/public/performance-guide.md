@@ -185,8 +185,8 @@ indexed source identity; observable identity changes cause an error.
 The digest describes the bytes read during indexing. Inputs must remain
 unchanged during a run: metadata checks cannot detect every concurrent edit
 on a filesystem with coarse timestamps, while deferred row digests protect
-the prediction values actually read. Persisted fingerprint values and resume
-compatibility are unchanged for unchanged inputs.
+the prediction values actually read. This indexing strategy preserves the
+LOCO fingerprint.
 Fully committed chromosomes therefore never allocate or parse
 prediction values. A repeated noncontiguous chromosome block alone keeps one
 matrix for safe clones until its final planned use.
@@ -197,9 +197,10 @@ after exact BGEN decode to `min(bsize, input variant count)`; metadata,
 statistics written to output, and result rows retain the logical variant count.
 Chunk grids restart at each chromosome, avoiding the extra boundary fragment
 created by a whole-file grid. This trades bounded tail transfer and compute for
-reuse of that shape's executable. Different aligned sample counts or trait
-counts produce different complete JAX shapes and may compile separate
-executables.
+reuse of that shape's executable. Different sample or trait counts can
+trigger separate compilations. Binary runs that switch between `float32`
+and `float64` dosage chunks may also compile another JAX executable at
+the same shape.
 
 The native association scheduler starts one compute thread, one host-result
 materialization thread, and one bounded channel set for each direct delivery.
@@ -249,14 +250,24 @@ workloads, controls, and measurement limits.
 
 ## Choosing a chunk width
 
-For a group of N samples and a fixed width B, allow at least `4 × N × B`
-bytes per decoded dosage matrix or `2 × N × B` per packed8 pair matrix.
-For example, N = 100,000 and B = 16,384 require 6.10 GiB or 3.05 GiB for
-one matrix. Allow additional space for the other live buffers, compiled
-kernels, the retained state and the allocator. A switch to dosage delivery
-can double the size of the input matrix. If one matrix alone exceeds available
-memory, lower `[trait] bsize` before launching the scan. Verify the route
-and peak memory again after a change in sample count or missingness.
+Let N be the aligned sample count and B the compute width, including any
+padding at a chromosome boundary. Budget each live matrix separately on
+the host and device. The example uses N = 100,000 and B = 16,384.
+
+| Matrix | Bytes per matrix | Example |
+| --- | ---: | ---: |
+| Packed8 probability pairs | `2 × N × B` | 3.05 GiB |
+| All quantitative dosage chunks and binary dosage chunks with at most eight bits per probability | `4 × N × B` | 6.10 GiB |
+| Binary dosage with any 9–32-bit probability record | `8 × N × B` | 12.21 GiB |
+
+One record above eight bits widens the entire dosage chunk for binary
+score and approximate Firth. In mixed chunks, budget one `float32` scratch
+row on the host (`4 × N` bytes) per active decode tile that processes
+records with at most eight bits. Other live buffers, compiled kernels,
+retained state and the allocator also need space. If one matrix alone
+exceeds available memory, lower `[trait] bsize` before the scan. Recheck
+the delivery format and peak memory after changes to sample count,
+missingness or probability width.
 Widths 128 and 400 are useful starting points for a small validation subset.
 These sizes cannot guarantee a fit for all models or devices.
 

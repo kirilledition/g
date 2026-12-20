@@ -143,6 +143,8 @@ pub struct ChunkComputeStatistics {
 pub enum VariantMajorFormat {
     /// Standard alternate-allele dosages.
     Dosage,
+    /// Binary score input. Wide records require native orientation before delivery.
+    BinaryScore,
     /// REGENIE-oriented dosages, with the original ALT mean retained for effect signs.
     OrientedDosage,
     /// Unmodified BGEN probability pairs.
@@ -156,6 +158,8 @@ pub enum OwnedGenotypeBuffer {
     Dosage(Vec<f32>),
     /// Dosages already flipped where the native ALT mean exceeds one.
     OrientedDosage(Vec<f32>),
+    /// Binary dosages oriented before delivery for chunks with probabilities above eight bits.
+    OrientedDosage64(Vec<f64>),
     /// BGEN probability pairs with shape `variants x samples x 2`.
     Packed8(PooledPacked8Buffer),
 }

@@ -113,6 +113,9 @@ pub(crate) fn build_current_run_manifest_header_value_with_cache(
             jax_policy["binary_null_logistic_policy"] = json!("float64_centered_loco_safeguarded_newton_v1");
             jax_policy["binary_covariate_policy"] = json!("centered_scaled_float64_qr_to_float32_v1");
             jax_policy["binary_score_validity_policy"] = json!("reject_uniform_dosages_tiled_float64_score_v2");
+            if input.resolved_gpu_genotype_format == g_plan::GpuGenotypeFormat::Dosage {
+                jax_policy["binary_dosage_precision_policy"] = json!("oriented_float64_above_8_bits_v1");
+            }
         }
     }
     if approximate_firth_pseudo_inner_policy.is_some() {

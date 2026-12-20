@@ -77,11 +77,8 @@ def select_multi_firth_candidate_rows(
         # subtraction and weighted residualization can fuse with decoding.
         selected_genotypes = jax.lax.optimization_barrier(selected_genotypes)
     else:
-        selected_genotypes = jnp.take(
-            jnp.asarray(genotype_values_by_variant, dtype=jnp.float32),
-            flat_variant_indices,
-            axis=0,
-        )
+        # Keep Firth in float32 without narrowing the entire score chunk.
+        selected_genotypes = jnp.take(genotype_values_by_variant, flat_variant_indices, axis=0).astype(jnp.float32)
     return SelectedMultiFirthCandidateRows(
         flat_active_mask=batch_plan.fallback_active_mask_matrix.reshape((-1,)),
         flat_trait_indices=flat_fallback_indices // variant_count,

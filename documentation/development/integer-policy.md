@@ -79,12 +79,13 @@ rejects the resulting timestamp.
 
 ## Typed Buffer Boundaries
 
-`BgenReadSession::decode_variant_major_batch` returns a
-`DecodedGenotypeBatch` whose `OwnedGenotypeBuffer` owns either a `Vec<f32>` or
-`PooledPacked8Buffer` backed by a `Vec<u8>`. The decoder reserves or reuses the
-final capacity, initializes the vector's spare capacity, and sets its length
-only after every requested output position has been written successfully. No
-address or value-count wrapper crosses from `g-genotype` to `g-engine`.
+`BgenReadSession::decode_variant_major_batch_with_format` returns a
+`GenotypeBatch`. The decoded payload owns `Vec<f32>` for ordinary dosage,
+`Vec<f64>` for `OrientedDosage64`, or a `PooledPacked8Buffer` backed by
+`Vec<u8>`. Changing dosage precision leaves JAX indices and counts at `i32`.
+The decoder publishes the vector length only after writing every requested
+position in the reserved storage. No address or value-count wrapper crosses
+from `g-genotype` to `g-engine`.
 
 ## Review Checklist
 

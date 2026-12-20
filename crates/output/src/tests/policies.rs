@@ -3,14 +3,15 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use super::{
-    PRIMARY_PHENOTYPE, TestDirectory, header, initialize_manager, planned_run_directories, read_manifest, run_plan,
-    single_chunk_plan, test_inputs,
+    PRIMARY_PHENOTYPE, TestDirectory, header, planned_run_directories, read_manifest, run_plan, single_chunk_plan,
+    test_inputs,
 };
-use crate::OutputManager;
+use crate::{CurrentRunManifestHeaderInput, OutputManager};
 
 fn assert_legacy_policy_rejected_before_mutation(
     association_mode: g_plan::AssociationMode,
     correction_method: g_plan::BinaryFallbackMethod,
+    resolved_gpu_genotype_format: g_plan::GpuGenotypeFormat,
     policy_parent: &str,
     policy_name: &str,
 ) {
@@ -22,7 +23,10 @@ fn assert_legacy_policy_rejected_before_mutation(
     initial_plan_value.association_mode = association_mode;
     initial_plan_value.correction.method = correction_method;
     let run_directory = planned_run_directories(&initial_plan).remove(0);
-    let manager = initialize_manager(initial_plan, &inputs, &phenotype_names, &single_chunk_plan(0..1));
+    let new_header =
+        || CurrentRunManifestHeaderInput { resolved_gpu_genotype_format, ..header(PRIMARY_PHENOTYPE, &inputs, 1) };
+    let mut manager = OutputManager::open(initial_plan, "# test configuration\n".to_string()).expect("manager opens");
+    manager.initialize(vec![new_header()], &single_chunk_plan(0..1), false).expect("manager initializes");
     manager.abort().expect("initial manager closes");
     let manifest_path = run_directory.join("run_manifest.json");
     let config_path = run_directory.join("effective_config.toml");
@@ -51,7 +55,7 @@ fn assert_legacy_policy_rejected_before_mutation(
         let mut resume_manager = OutputManager::open(resume_plan, "# changed numerical policy\n".to_string())
             .expect("legacy manager opens before compatibility validation");
         let error = resume_manager
-            .initialize(vec![header(PRIMARY_PHENOTYPE, &inputs, 1)], &single_chunk_plan(0..1), false)
+            .initialize(vec![new_header()], &single_chunk_plan(0..1), false)
             .expect_err("missing or mismatched numerical policy rejects legacy resume");
         assert!(error.to_string().contains(policy_name), "unexpected error: {error}");
         drop(resume_manager);
@@ -70,6 +74,7 @@ fn every_association_mode_rejects_legacy_input_and_genotype_policies() {
                 assert_legacy_policy_rejected_before_mutation(
                     association_mode,
                     correction_method,
+                    g_plan::GpuGenotypeFormat::Packed8,
                     "/execution_plan",
                     policy_name,
                 );
@@ -86,6 +91,7 @@ fn linear_resume_rejects_legacy_projection_loco_and_score_status_policies() {
         assert_legacy_policy_rejected_before_mutation(
             g_plan::AssociationMode::Regenie2Linear,
             g_plan::BinaryFallbackMethod::ScoreOnly,
+            g_plan::GpuGenotypeFormat::Packed8,
             "/execution_plan/jax_policy",
             policy_name,
         );
@@ -97,6 +103,7 @@ fn approximate_firth_rejects_legacy_sparsity_policy() {
     assert_legacy_policy_rejected_before_mutation(
         g_plan::AssociationMode::Regenie2Binary,
         g_plan::BinaryFallbackMethod::FirthApproximate,
+        g_plan::GpuGenotypeFormat::Packed8,
         "/execution_plan/jax_policy",
         "approximate_firth_sparsity_policy",
     );
@@ -107,6 +114,7 @@ fn score_only_rejects_unbound_parquet_part_policy() {
     assert_legacy_policy_rejected_before_mutation(
         g_plan::AssociationMode::Regenie2Binary,
         g_plan::BinaryFallbackMethod::ScoreOnly,
+        g_plan::GpuGenotypeFormat::Packed8,
         "/execution_plan/output_writer",
         "parquet_part_binding",
     );
@@ -119,9 +127,59 @@ fn every_binary_correction_rejects_legacy_null_covariate_and_score_policies() {
             assert_legacy_policy_rejected_before_mutation(
                 g_plan::AssociationMode::Regenie2Binary,
                 correction_method,
+                g_plan::GpuGenotypeFormat::Packed8,
                 "/execution_plan/jax_policy",
                 policy_name,
             );
+        }
+    }
+}
+
+#[test]
+fn binary_dosage_resume_rejects_legacy_precision_before_mutation() {
+    for correction_method in [g_plan::BinaryFallbackMethod::ScoreOnly, g_plan::BinaryFallbackMethod::FirthApproximate] {
+        assert_legacy_policy_rejected_before_mutation(
+            g_plan::AssociationMode::Regenie2Binary,
+            correction_method,
+            g_plan::GpuGenotypeFormat::Dosage,
+            "/execution_plan/jax_policy",
+            "binary_dosage_precision_policy",
+        );
+    }
+}
+
+#[test]
+fn only_binary_dosage_manifests_record_oriented_precision() {
+    let directory = TestDirectory::new("dosage-precision");
+    let phenotype_names = [PRIMARY_PHENOTYPE];
+    let inputs = test_inputs(&directory, &phenotype_names);
+    let mut fingerprint_cache = crate::manifest::ManifestFileFingerprintCache::default();
+    for association_mode in [g_plan::AssociationMode::Regenie2Linear, g_plan::AssociationMode::Regenie2Binary] {
+        for correction_method in
+            [g_plan::BinaryFallbackMethod::ScoreOnly, g_plan::BinaryFallbackMethod::FirthApproximate]
+        {
+            let mut plan = run_plan(&directory, &inputs, &phenotype_names, false, 1);
+            let plan = Arc::get_mut(&mut plan).expect("test plan has one owner");
+            plan.association_mode = association_mode;
+            plan.correction.method = correction_method;
+            for format in [g_plan::GpuGenotypeFormat::Packed8, g_plan::GpuGenotypeFormat::Dosage] {
+                let mut input = header(PRIMARY_PHENOTYPE, &inputs, 1);
+                input.resolved_gpu_genotype_format = format;
+                let manifest = crate::manifest::build_current_run_manifest_header_value_with_cache(
+                    plan,
+                    &input,
+                    &mut fingerprint_cache,
+                )
+                .expect("manifest header builds");
+                let policy = manifest["execution_plan"]["jax_policy"].get("binary_dosage_precision_policy");
+                if association_mode == g_plan::AssociationMode::Regenie2Binary
+                    && format == g_plan::GpuGenotypeFormat::Dosage
+                {
+                    assert_eq!(policy, Some(&serde_json::json!("oriented_float64_above_8_bits_v1")));
+                } else {
+                    assert_eq!(policy, None);
+                }
+            }
         }
     }
 }

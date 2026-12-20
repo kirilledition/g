@@ -74,6 +74,12 @@ compute_batch
 materialize_batch
 ```
 
+For decoded batches, the adapter moves the dosage vector into NumPy with
+its original element type. Both `OrientedDosage` (`f32`) and
+`OrientedDosage64` (`f64`) dispatch to the private Python method
+`transfer_oriented_dosage`. The original ALT means travel separately as
+`f32`. The genotype crate owns the choice of dosage width and orientation.
+
 Backend construction receives the canonical `g-plan::Device` separately from
 the mode-specific kernel plan. CPU and host-delivered GPU runs never import or
 initialize nvCOMP. The first compressed packed8 group registers the

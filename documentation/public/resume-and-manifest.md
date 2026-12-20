@@ -248,6 +248,13 @@ Both binary modes record `reject_uniform_dosages_tiled_float64_score_v2` as
 the score validity policy. These changes require fresh runs even when all
 input files are identical.
 
+For binary score and approximate-Firth runs using `jax_dosage`,
+`execution_plan.jax_policy.binary_dosage_precision_policy` is
+`oriented_float64_above_8_bits_v1`. This field records the rule for the
+whole run, even if all records use at most eight bits. If an earlier binary
+dosage manifest lacks this field, start in a new output directory with
+`resume = false`. Quantitative and `jax_packed8` runs omit the field.
+
 Quantitative manifests include the linear kernel settings. Older pre-release
 quantitative manifests without those settings cannot be resumed; start a new
 output directory so that every part uses the same numerical policy.

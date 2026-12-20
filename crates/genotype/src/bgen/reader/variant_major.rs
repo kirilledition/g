@@ -3,8 +3,8 @@ use std::mem::MaybeUninit;
 use rayon::prelude::*;
 
 use crate::bgen::decode::{
-    ThreadScratch, VariantMajorTileDecodeRequest, VariantMajorTileStatsMut, decode_variant_major_dosage_tile,
-    with_worker_thread_scratch,
+    DosageValue, ThreadScratch, VariantMajorTileDecodeRequest, VariantMajorTileStatsMut,
+    decode_variant_major_dosage_tile, with_worker_thread_scratch,
 };
 use crate::bgen::error::BgenError;
 use crate::bgen::packed8;
@@ -176,13 +176,28 @@ impl BgenReadSession<'_> {
         let mut decoded = if format == VariantMajorFormat::Packed8 {
             self.decode_owned_packed8_batch(read_shape, variant_start, compute_variant_count, statistics_policy)?
         } else {
-            self.decode_owned_dosage_batch(
-                read_shape,
-                variant_start,
-                compute_variant_count,
-                statistics_policy,
-                format == VariantMajorFormat::OrientedDosage,
-            )?
+            let orient_dosages = format == VariantMajorFormat::OrientedDosage;
+            let binary = matches!(format, VariantMajorFormat::BinaryScore | VariantMajorFormat::OrientedDosage);
+            let records = &self.reader.variant_records[variant_start..variant_stop];
+            if binary && crate::bgen::index::has_wide_probabilities(records, self.reader.sample_count)? {
+                self.decode_owned_dosage_batch(
+                    read_shape,
+                    variant_start,
+                    compute_variant_count,
+                    statistics_policy,
+                    orient_dosages,
+                    OwnedGenotypeBuffer::OrientedDosage64,
+                )?
+            } else {
+                self.decode_owned_dosage_batch(
+                    read_shape,
+                    variant_start,
+                    compute_variant_count,
+                    statistics_policy,
+                    orient_dosages,
+                    if orient_dosages { OwnedGenotypeBuffer::OrientedDosage } else { OwnedGenotypeBuffer::Dosage },
+                )?
+            }
         };
         pad_compute_statistics(&mut decoded.statistics, compute_variant_count);
 
@@ -195,23 +210,27 @@ impl BgenReadSession<'_> {
         })
     }
 
-    fn decode_owned_dosage_batch(
+    fn decode_owned_dosage_batch<Value: DosageValue>(
         &self,
         read_shape: VariantMajorReadShape,
         variant_start: usize,
         compute_variant_count: usize,
         statistics_policy: ChunkStatisticsPolicy,
         orient_dosages: bool,
+        buffer: fn(Vec<Value>) -> OwnedGenotypeBuffer,
     ) -> Result<OwnedVariantMajorDecode, BgenError> {
         let logical_output_value_count = read_shape.dosage_value_count()?;
         let compute_output_value_count = compute_variant_count
             .checked_mul(read_shape.selected_sample_count)
             .ok_or_else(|| BgenError::Range("Integer overflow while sizing compute dosage BGEN output.".to_string()))?;
-        let mut output_values = Vec::<f32>::with_capacity(compute_output_value_count);
+        let mut output_values = Vec::<Value>::new();
+        output_values
+            .try_reserve_exact(compute_output_value_count)
+            .map_err(|error| BgenError::Range(format!("Could not allocate compute dosage BGEN output: {error}")))?;
         let statistics = {
             let uninitialized_output = &mut output_values.spare_capacity_mut()[..compute_output_value_count];
             let (logical_output, compute_tail) = uninitialized_output.split_at_mut(logical_output_value_count);
-            let statistics = self.reader.read_preprocessed_variant_major_dosage_f32_with_selection(
+            let statistics = self.reader.read_preprocessed_variant_major_dosage_with_selection(
                 &self.sample_selection,
                 variant_start,
                 variant_start + read_shape.selected_variant_count,
@@ -220,7 +239,7 @@ impl BgenReadSession<'_> {
                 orient_dosages,
             )?;
             for dosage in compute_tail {
-                dosage.write(0.0_f32);
+                dosage.write(Value::from(0.0_f32));
             }
             statistics
         };
@@ -229,12 +248,7 @@ impl BgenReadSession<'_> {
             // compute allocation before success is published.
             output_values.set_len(compute_output_value_count);
         }
-        let genotypes = if orient_dosages {
-            OwnedGenotypeBuffer::OrientedDosage(output_values)
-        } else {
-            OwnedGenotypeBuffer::Dosage(output_values)
-        };
-        Ok(OwnedVariantMajorDecode { genotypes, statistics })
+        Ok(OwnedVariantMajorDecode { genotypes: buffer(output_values), statistics })
     }
 
     fn decode_owned_packed8_batch(
@@ -285,12 +299,12 @@ impl BgenReadSession<'_> {
 }
 
 impl BgenReaderCore {
-    fn read_preprocessed_variant_major_dosage_f32_with_selection(
+    fn read_preprocessed_variant_major_dosage_with_selection<Value: DosageValue>(
         &self,
         sample_selection: &SampleSelection,
         variant_start: usize,
         variant_stop: usize,
-        output_values: &mut [MaybeUninit<f32>],
+        output_values: &mut [MaybeUninit<Value>],
         statistics_policy: ChunkStatisticsPolicy,
         orient_dosages: bool,
     ) -> Result<ChunkStats, BgenError> {
@@ -338,10 +352,10 @@ impl BgenReaderCore {
         stats_buffers.into_chunk_stats(read_shape.selected_sample_count, statistics_policy)
     }
 
-    fn decode_preprocessed_variant_major_dosage_tiles(
+    fn decode_preprocessed_variant_major_dosage_tiles<Value: DosageValue>(
         &self,
         request: VariantMajorDecodeRequest<'_>,
-        output_values: &mut [MaybeUninit<f32>],
+        output_values: &mut [MaybeUninit<Value>],
         stats_buffers: &mut VariantMajorStatsBuffers,
         orient_dosages: bool,
     ) -> Result<(), BgenError> {
@@ -350,7 +364,7 @@ impl BgenReaderCore {
         let decode_tile = |thread_scratch: &mut ThreadScratch,
                            tile_index: usize,
                            variant_record_chunk: &[crate::bgen::metadata::VariantRecord],
-                           output_tile: &mut [MaybeUninit<f32>],
+                           output_tile: &mut [MaybeUninit<Value>],
                            tile_stats: &mut VariantMajorTileStatsMut<'_>| {
             decode_variant_major_dosage_tile(
                 VariantMajorTileDecodeRequest {

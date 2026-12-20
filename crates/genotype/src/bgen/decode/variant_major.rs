@@ -1,9 +1,8 @@
 use std::mem::MaybeUninit;
 
-use super::super::metadata::VariantRecord;
+use super::super::BgenError;
 use super::super::sample_selection::SampleSelection;
 use super::super::simd;
-use super::super::{BgenError, CompressionType};
 use super::matrix::{
     ThreadScratch, VariantMajorTileStatsMut, exact_eight_bit_probability_pairs, read_eight_bit_probability_pair,
     selected_sample_count_to_i32, unphased_eight_bit_dosage,
@@ -18,14 +17,36 @@ use crate::common::{DosageSummary, EIGHT_BIT_PROBABILITY_SCALE_RECIPROCAL};
 use crate::preprocess;
 
 #[derive(Clone, Copy)]
-struct DosageDecodePolicy {
+pub(in crate::bgen) struct DosageDecodePolicy {
     collect_sparse_candidate_counts: bool,
     orient_dosages: bool,
 }
 
-pub(in crate::bgen) fn decode_variant_major_dosage_tile(
+/// Storage and orientation for a variant-major dosage row.
+///
+/// # Safety
+///
+/// On success, `decode_row` must initialize every output position. The
+/// reader publishes the whole allocation without a second initialization.
+pub(in crate::bgen) unsafe trait DosageValue: Copy + Send + Into<f64> + From<f32> {
+    type Scratch: Default;
+
+    fn from_dosage(value: f64) -> Self;
+
+    fn imputation(raw_sum: u64, denominator: f64, observation_count: i32) -> Self;
+
+    fn decode_row(
+        block: &ParsedLayoutTwoProbabilityBlock<'_>,
+        selection: &SampleSelection,
+        output: &mut [MaybeUninit<Self>],
+        policy: DosageDecodePolicy,
+        narrow_row: &mut Self::Scratch,
+    ) -> Result<DosageSummary, BgenError>;
+}
+
+pub(in crate::bgen) fn decode_variant_major_dosage_tile<Value: DosageValue>(
     request: VariantMajorTileDecodeRequest<'_>,
-    output_values: &mut [MaybeUninit<f32>],
+    output_values: &mut [MaybeUninit<Value>],
     tile_stats: &mut VariantMajorTileStatsMut<'_>,
     thread_scratch: &mut ThreadScratch,
     orient_dosages: bool,
@@ -62,19 +83,16 @@ pub(in crate::bgen) fn decode_variant_major_dosage_tile(
         collect_sparse_candidate_counts: tile_stats.sparse_candidate_counts.is_some(),
         orient_dosages,
     };
+    let mut narrow_row = Value::Scratch::default();
     for ((tile_variant_index, variant_record), output_row) in
         variant_records.iter().enumerate().zip(output_values.chunks_exact_mut(selected_sample_count))
     {
-        let variant_decode_result = decode_variant_dosages_into_variant_major_row(
-            mmap,
-            compression_type,
-            sample_count,
-            sample_selection,
-            variant_record,
-            output_row,
-            policy,
-            thread_scratch,
-        )
+        let variant_decode_result = (|| {
+            let probability_block = read_probability_block(mmap, compression_type, variant_record, thread_scratch)?;
+            let parsed = parse_layout_two_probability_block(probability_block, sample_count)?;
+            validate_dosage_encoding(&parsed)?;
+            Value::decode_row(&parsed, sample_selection, output_row, policy, &mut narrow_row)
+        })()
         .map_err(|source| VariantDecodeFailure {
             relative_variant_index: Some(tile_variant_start_index + tile_variant_index),
             source,
@@ -103,18 +121,7 @@ pub(in crate::bgen) fn validate_variant_major_tile_stats_lengths(
     Err(BgenError::Range(format!("Variant-major tile stats shape mismatch for {variant_count} variants.")))
 }
 
-fn decode_variant_dosages_into_variant_major_row(
-    mmap: &[u8],
-    compression_type: CompressionType,
-    sample_count: usize,
-    sample_selection: &SampleSelection,
-    variant_record: &VariantRecord,
-    output_row: &mut [MaybeUninit<f32>],
-    policy: DosageDecodePolicy,
-    thread_scratch: &mut ThreadScratch,
-) -> Result<DosageSummary, BgenError> {
-    let probability_block = read_probability_block(mmap, compression_type, variant_record, thread_scratch)?;
-    let parsed_probability_block = parse_layout_two_probability_block(probability_block, sample_count)?;
+fn validate_dosage_encoding(parsed_probability_block: &ParsedLayoutTwoProbabilityBlock<'_>) -> Result<(), BgenError> {
     if parsed_probability_block.minimum_ploidy != 2 || parsed_probability_block.maximum_ploidy != 2 {
         return Err(BgenError::UnsupportedFormat(format!(
             "uses ploidy bounds [{}, {}], but variant-major reads currently support diploid BGEN variants only.",
@@ -134,39 +141,120 @@ fn decode_variant_dosages_into_variant_major_row(
         )));
     }
 
-    let summary = if phased_flag == 0 && probability_bit_count == 8 {
-        decode_unphased_eight_bit_dosages_into_variant_major_row(
-            parsed_probability_block.sample_ploidy_and_missingness,
-            parsed_probability_block.probability_bytes,
-            sample_selection,
-            output_row,
-            policy.collect_sparse_candidate_counts,
-        )?
-    } else {
-        decode_generic_dosages_into_variant_major_row(
-            &parsed_probability_block,
-            sample_selection,
-            output_row,
-            policy.collect_sparse_candidate_counts,
-        )?
-    };
+    Ok(())
+}
 
-    // Match the f32 ALT mean supplied to JAX, including rounding ties at one.
+// This comparison must use the same rounding as the ALT mean supplied to JAX.
+fn flip_dosage(summary: &DosageSummary) -> bool {
     #[allow(clippy::cast_possible_truncation)]
     let native_mean = (summary.dosage_sum / f64::from(summary.observation_count.max(1))) as f32;
-    if policy.orient_dosages && native_mean > 1.0 {
-        write_reference_dosages(&parsed_probability_block, sample_selection, output_row, summary.observation_count)?;
+    native_mean > 1.0
+}
+
+// SAFETY: both decoders write each selected lane, including missing calls.
+unsafe impl DosageValue for f32 {
+    type Scratch = ();
+
+    #[allow(clippy::cast_possible_truncation)]
+    fn from_dosage(value: f64) -> Self {
+        value as Self
     }
-    Ok(summary)
+
+    #[allow(clippy::cast_precision_loss)]
+    fn imputation(raw_sum: u64, denominator: f64, observation_count: i32) -> Self {
+        Self::from_dosage(raw_sum as f64 / denominator / f64::from(observation_count.max(1)))
+    }
+
+    fn decode_row(
+        block: &ParsedLayoutTwoProbabilityBlock<'_>,
+        selection: &SampleSelection,
+        output: &mut [MaybeUninit<Self>],
+        policy: DosageDecodePolicy,
+        _narrow_row: &mut Self::Scratch,
+    ) -> Result<DosageSummary, BgenError> {
+        let summary = if block.phased_flag == 0 && block.probability_bit_count == 8 {
+            decode_unphased_eight_bit_dosages_into_variant_major_row(
+                block.sample_ploidy_and_missingness,
+                block.probability_bytes,
+                selection,
+                output,
+                policy.collect_sparse_candidate_counts,
+            )?
+        } else {
+            decode_generic_dosages_into_variant_major_row(
+                block,
+                selection,
+                output,
+                policy.collect_sparse_candidate_counts,
+            )?
+        };
+        if policy.orient_dosages && flip_dosage(&summary) {
+            write_reference_dosages(block, selection, output, summary.observation_count)?;
+        }
+        Ok(summary)
+    }
+}
+
+// SAFETY: the narrow copy covers the entire row. The generic decoder
+// and reference pass each write every selected lane on success.
+unsafe impl DosageValue for f64 {
+    type Scratch = Vec<MaybeUninit<f32>>;
+
+    fn from_dosage(value: f64) -> Self {
+        value
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    fn imputation(raw_sum: u64, denominator: f64, observation_count: i32) -> Self {
+        let count = u64::from(observation_count.max(1).unsigned_abs());
+        // Scale an integral mean exactly as an observed dosage. Dividing
+        // the rounded sum by N can manufacture variation in a constant row.
+        if raw_sum.is_multiple_of(count) {
+            return (raw_sum / count) as f64 / denominator;
+        }
+        raw_sum as f64 / denominator / f64::from(observation_count)
+    }
+
+    fn decode_row(
+        block: &ParsedLayoutTwoProbabilityBlock<'_>,
+        selection: &SampleSelection,
+        output: &mut [MaybeUninit<Self>],
+        policy: DosageDecodePolicy,
+        narrow_row: &mut Self::Scratch,
+    ) -> Result<DosageSummary, BgenError> {
+        if block.probability_bit_count <= 8 {
+            // A wide neighbour must not change an ordinary row's rounding.
+            // Firth orients before rounding, score-only subtracts in f32 afterwards.
+            narrow_row.resize_with(output.len(), MaybeUninit::uninit);
+            let summary = f32::decode_row(block, selection, narrow_row, policy, &mut ())?;
+            let flip_after_rounding = !policy.orient_dosages && flip_dosage(&summary);
+            for (slot, source) in output.iter_mut().zip(narrow_row) {
+                // SAFETY: successful narrow decoding writes and imputes every selected lane.
+                let value = unsafe { source.assume_init() };
+                slot.write(Self::from(if flip_after_rounding { 2.0_f32 - value } else { value }));
+            }
+            return Ok(summary);
+        }
+        let summary = decode_generic_dosages_into_variant_major_row(
+            block,
+            selection,
+            output,
+            policy.collect_sparse_candidate_counts,
+        )?;
+        if flip_dosage(&summary) {
+            write_reference_dosages(block, selection, output, summary.observation_count)?;
+        }
+        Ok(summary)
+    }
 }
 
 // Reuse the validated, decompressed probabilities only for flipped rows.
 // Subtracting rounded ALT dosages (or the rounded ALT imputation mean) from
 // two can move a rare dosage across the Firth carrier threshold.
-fn write_reference_dosages(
+fn write_reference_dosages<Value: DosageValue>(
     block: &ParsedLayoutTwoProbabilityBlock<'_>,
     sample_selection: &SampleSelection,
-    output_row: &mut [MaybeUninit<f32>],
+    output_row: &mut [MaybeUninit<Value>],
     observation_count: i32,
 ) -> Result<(), BgenError> {
     let bit_count = block.probability_bit_count;
@@ -188,7 +276,7 @@ fn write_reference_dosages(
             continue;
         };
         if flags & MISSING_SAMPLE_FLAG_MASK != 0 {
-            output_row[selected_index].write(f32::NAN);
+            output_row[selected_index].write(Value::from(f32::NAN));
             has_missing = true;
             continue;
         }
@@ -196,23 +284,23 @@ fn write_reference_dosages(
         // In particular, the 8-bit path multiplies by the rounded reciprocal.
         #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
         let dosage = if unphased_eight_bit {
-            raw_reference as f32 * EIGHT_BIT_PROBABILITY_SCALE_RECIPROCAL
+            Value::from(raw_reference as f32 * EIGHT_BIT_PROBABILITY_SCALE_RECIPROCAL)
         } else {
-            (raw_reference as f64 / denominator) as f32
+            Value::from_dosage(raw_reference as f64 / denominator)
         };
         output_row[selected_index].write(dosage);
         raw_sum += raw_reference;
     }
-    #[allow(clippy::cast_precision_loss)]
-    let dosage_sum = raw_sum as f64 / denominator;
-    impute_variant_major_row_if_needed(output_row, dosage_sum, observation_count, has_missing);
+    if has_missing {
+        impute_variant_major_row(output_row, Value::imputation(raw_sum, denominator, observation_count));
+    }
     Ok(())
 }
 
-fn decode_generic_dosages_into_variant_major_row(
+fn decode_generic_dosages_into_variant_major_row<Value: DosageValue>(
     parsed_probability_block: &ParsedLayoutTwoProbabilityBlock<'_>,
     sample_selection: &SampleSelection,
-    output_row: &mut [MaybeUninit<f32>],
+    output_row: &mut [MaybeUninit<Value>],
     collect_sparse_candidate_counts: bool,
 ) -> Result<DosageSummary, BgenError> {
     let sample_ploidy_and_missingness = parsed_probability_block.sample_ploidy_and_missingness;
@@ -258,16 +346,13 @@ fn decode_generic_dosages_into_variant_major_row(
         // Each numerator is at most 2 * u32::MAX, exactly representable in f64.
         #[allow(clippy::cast_precision_loss)]
         let dosage_value_f64 = raw_dosage as f64 / probability_scale_denominator;
-        // A BGEN dosage is bounded to [0, 2]; f32 is the engine's documented
-        // genotype storage contract.
-        #[allow(clippy::cast_possible_truncation)]
-        let dosage_value = dosage_value_f64 as f32;
+        let dosage_value = Value::from_dosage(dosage_value_f64);
 
         let Some(selected_index) = sample_selection.selected_index(file_sample_index) else {
             continue;
         };
 
-        let output_value = if is_missing { f32::NAN } else { dosage_value };
+        let output_value = if is_missing { Value::from(f32::NAN) } else { dosage_value };
         output_row[selected_index].write(output_value);
         if is_missing {
             has_missing_values = true;
@@ -296,7 +381,12 @@ fn decode_generic_dosages_into_variant_major_row(
     // Only the reported moment and imputation require floating-point scaling.
     #[allow(clippy::cast_precision_loss)]
     let dosage_sum = raw_dosage_sum as f64 / probability_scale_denominator;
-    impute_variant_major_row_if_needed(output_row, dosage_sum, observation_count, has_missing_values);
+    if has_missing_values {
+        impute_variant_major_row(
+            output_row,
+            Value::imputation(raw_dosage_sum, probability_scale_denominator, observation_count),
+        );
+    }
     let (zero_count, homozygous_alternate_count) = sparse_candidate_counts.unwrap_or_default();
     Ok(DosageSummary {
         dosage_sum,
@@ -382,7 +472,10 @@ fn decode_unphased_eight_bit_dosages_into_variant_major_row(
     }
 
     let summary = integer_summary.into_decode_summary();
-    impute_variant_major_row_if_needed(output_row, summary.dosage_sum, summary.observation_count, has_missing_values);
+    if has_missing_values {
+        let mean = summary.dosage_sum / f64::from(summary.observation_count.max(1));
+        impute_variant_major_row(output_row, f32::from_dosage(mean));
+    }
     Ok(summary)
 }
 
@@ -436,25 +529,14 @@ fn decode_all_present_unphased_eight_bit_subset(
     Ok(integer_summary.into_decode_summary())
 }
 
-fn impute_variant_major_row_if_needed(
-    output_row: &mut [MaybeUninit<f32>],
-    dosage_sum: f64,
-    observation_count: i32,
-    has_missing_values: bool,
-) {
-    if !has_missing_values {
-        return;
-    }
-    // Compute the observed mean before narrowing to genotype storage.
-    #[allow(clippy::cast_possible_truncation)]
-    let imputed_dosage_value = (dosage_sum / f64::from(observation_count.max(1))) as f32;
+fn impute_variant_major_row<Value: DosageValue>(output_row: &mut [MaybeUninit<Value>], imputed_dosage_value: Value) {
     let initialized_output_row = unsafe {
         // Every selected sample position is written exactly once before this
         // function is called. Decode failures return before reaching this point.
-        std::slice::from_raw_parts_mut(output_row.as_mut_ptr().cast::<f32>(), output_row.len())
+        std::slice::from_raw_parts_mut(output_row.as_mut_ptr().cast::<Value>(), output_row.len())
     };
     for output_value in initialized_output_row {
-        if output_value.is_nan() {
+        if (*output_value).into().is_nan() {
             *output_value = imputed_dosage_value;
         }
     }

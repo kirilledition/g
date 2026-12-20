@@ -217,10 +217,8 @@ where
                     compute_variant_count,
                     if request.settings.gpu_genotype_format == g_plan::GpuGenotypeFormat::Packed8 {
                         g_genotype::VariantMajorFormat::Packed8
-                    } else if request.settings.orient_firth_dosages {
-                        g_genotype::VariantMajorFormat::OrientedDosage
                     } else {
-                        g_genotype::VariantMajorFormat::Dosage
+                        request.settings.dosage_format
                     },
                     request.settings.statistics_policy,
                 )?,

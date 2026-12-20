@@ -77,6 +77,19 @@ pub(super) fn compressed_batch_arrays(
     Ok(CompressedBatchArrays { slab, metadata })
 }
 
+fn into_python_dosages<Value: Element>(
+    py: Python<'_>,
+    values: Vec<Value>,
+    variant_count: usize,
+    sample_count: usize,
+) -> Py<PyAny> {
+    Array2::from_shape_vec((variant_count, sample_count), values)
+        .expect("engine-validated dosage matrix shape")
+        .into_pyarray(py)
+        .into_any()
+        .unbind()
+}
+
 pub(super) fn into_python_genotype_batch(
     py: Python<'_>,
     genotypes: native_genotype::OwnedGenotypeBuffer,
@@ -86,11 +99,10 @@ pub(super) fn into_python_genotype_batch(
     match genotypes {
         native_genotype::OwnedGenotypeBuffer::Dosage(values)
         | native_genotype::OwnedGenotypeBuffer::OrientedDosage(values) => {
-            Ok(Array2::from_shape_vec((variant_count, sample_count), values)
-                .expect("engine-validated dosage matrix shape")
-                .into_pyarray(py)
-                .into_any()
-                .unbind())
+            Ok(into_python_dosages(py, values, variant_count, sample_count))
+        }
+        native_genotype::OwnedGenotypeBuffer::OrientedDosage64(values) => {
+            Ok(into_python_dosages(py, values, variant_count, sample_count))
         }
         native_genotype::OwnedGenotypeBuffer::Packed8(values) => {
             let owner = Bound::new(py, Packed8ArrayOwner { values })?;

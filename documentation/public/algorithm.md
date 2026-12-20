@@ -57,7 +57,7 @@ flowchart TD
     alignment["Align samples and remove incomplete rows"]
     nullModel["Prepare per-phenotype and per-chromosome null state"]
     chunks["Stream BGEN variants in --bsize chunks"]
-    dosage["Decode allele-one dosages; mean-impute missing compute values"]
+    dosage["Decode dosages and impute missing compute values"]
     device["Dispatch chunk to JAX CPU or GPU"]
     linear["Quantitative linear test"]
     score["Binary logistic score test"]
@@ -200,8 +200,9 @@ Using it directly avoids a logit round trip. Varying offsets retain individual
 fitted probabilities.
 The centered offset representation is retained for score and Firth preparation.
 The score residuals, Bernoulli weights and score projection matrix retain
-the null fit's `float64` precision. The score kernel widens genotype tiles
-before multiplication and returns `float32` statistics.
+the null fit's `float64` precision. The score kernel uses `float64` genotype
+tiles for multiplication and returns `float32` statistics. This includes the
+score test used to select approximate-Firth candidates.
 Variants with identical dosage in every selected sample are explicitly invalid
 for the score test. This includes fractional constant dosages; small projection
 roundoff cannot make them eligible for Firth correction.
@@ -347,10 +348,19 @@ Missing genotype dosages are represented as `NaN` during decode. Before the stat
 Native dosage moments remain in `float64` through accumulation, imputation,
 and summary-statistic calculation. Packed probability records retain exact
 integer moments until this conversion, including GPU-produced summaries.
-When native dosage delivery feeds approximate Firth, high-frequency rows
-are oriented before conversion to `float32`. This preserves small dosages
-near the sparse carrier threshold, including imputed values. The allele-one
-mean still controls the effect direction and the reported frequency.
+
+Binary dosage delivery uses `ALLELE0` internally when the original `float32`
+mean dosage of `ALLELE1` exceeds one. Reported effects and frequencies
+still refer to `ALLELE1`. A phased or unphased record with 9–32 bits per
+probability triggers `float64` transfer of the entire chunk. For each such
+record, `g` computes the chosen allele dosage directly from integer codes
+and imputes missing values in `float64`.
+
+Records with at most eight bits retain their rounding order even in a
+mixed chunk. Score-only runs round to `float32` before flipping alleles.
+Approximate-Firth runs flip before rounding. After screening, the correction
+step gathers candidate dosages in `float32` for all probability widths.
+Quantitative analyses and packed8 delivery keep their existing precision.
 
 | Field | Meaning |
 | --- | --- |

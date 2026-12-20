@@ -839,7 +839,9 @@ fn validate_decoded_batch<BackendError>(
         SchedulerError::InvalidBatch { message: "variant and sample counts overflow the host index width".to_string() }
     })?;
     let expected_genotype_value_count = match genotypes {
-        OwnedGenotypeBuffer::Dosage(_) | OwnedGenotypeBuffer::OrientedDosage(_) => genotype_value_count,
+        OwnedGenotypeBuffer::Dosage(_)
+        | OwnedGenotypeBuffer::OrientedDosage(_)
+        | OwnedGenotypeBuffer::OrientedDosage64(_) => genotype_value_count,
         OwnedGenotypeBuffer::Packed8(_) => {
             genotype_value_count.checked_mul(2).ok_or_else(|| SchedulerError::InvalidBatch {
                 message: "packed8 genotype dimensions overflow the host index width".to_string(),
@@ -848,6 +850,7 @@ fn validate_decoded_batch<BackendError>(
     };
     let observed_genotype_value_count = match genotypes {
         OwnedGenotypeBuffer::Dosage(values) | OwnedGenotypeBuffer::OrientedDosage(values) => values.len(),
+        OwnedGenotypeBuffer::OrientedDosage64(values) => values.len(),
         OwnedGenotypeBuffer::Packed8(values) => values.len(),
     };
     if observed_genotype_value_count != expected_genotype_value_count {

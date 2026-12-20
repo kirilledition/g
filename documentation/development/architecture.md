@@ -94,7 +94,7 @@ each registered configured path to its indexed physical identity and fails on
 observable changes. The digest describes the indexing read; coarse filesystem
 timestamps can hide concurrent edits from metadata checks, while deferred row
 hashes still verify consumed prediction bytes. Inputs must remain unchanged
-during execution. The persisted manifest schema and digest recipe are unchanged.
+during execution. This indexing strategy preserves the LOCO fingerprint.
 
 Genotype owns a process-local, single-entry BGEN index cache. It retains shared
 immutable index arrays and an inode-pinning descriptor, with a 256 MiB estimated
@@ -121,6 +121,13 @@ slab and metadata to NumPy and calls the private JAX transfer method. The CUDA
 FFI handler and all raw-DEFLATE validation/finalization live in
 `g-genotype-cuda`; binding code performs only lazy library loading and target
 registration required by PyO3/JAX.
+
+For binary dosage delivery, `g-genotype` selects the buffer width per chunk.
+A phased or unphased record with 9–32 bits per probability selects
+`OrientedDosage64` for the whole chunk. Rust orients and imputes the rows.
+JAX uses the original ALT means to restore effect signs. The
+[precision policy](floating-point-policy.md#binary-dosage) covers mixed
+chunks and Firth candidate selection.
 
 Binary approximate-Firth GPU runs independently probe `g-compute-cuda` and
 register its private component-reduction target once. Compatible runs use the
@@ -178,10 +185,10 @@ manage manifests/resume, select cleanup policy, or own telemetry lifecycle.
 - First SIGINT/SIGTERM preserves resumable output; a second SIGTERM uses the
   operating system default action.
 - Unsupported REGENIE options are rejected, not silently adapted.
-- Rust host scientific buffers, association scores, and persisted public
-  statistics are `f32`. Approximate-Firth state, reductions, objective
-  components, and validation are `f64`; its inner pseudo-logistic elementwise
-  proposal is `f32`.
+- Aligned table inputs, QT projections and binary score reductions use `f64`.
+  Genotype means and public floating-point statistics use `f32`.
+  Approximate Firth gathers candidate dosages in `f32`, evaluates its inner
+  proposal in `f32` and validates updates in `f64`.
 - Production exports are limited to `g._core.cli`.
 
 Detailed contracts:

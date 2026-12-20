@@ -293,6 +293,23 @@ fn shared_text_allocation_bytes(text_byte_count: usize) -> usize {
     unaligned_bytes.saturating_add(padding)
 }
 
+/// Size the binary dosage buffer without decompressing any record twice.
+/// Diploid biallelic Layout 2 stores a flag and two probabilities per
+/// file sample. A ninth bit always needs at least one more byte.
+/// Decoding still checks each block's actual bit count, length and contents.
+pub(super) fn has_wide_probabilities(records: &[VariantRecord], sample_count: usize) -> Result<bool, BgenError> {
+    let eight_bit_length = sample_count
+        .checked_mul(3)
+        .and_then(|length| length.checked_add(LAYOUT_TWO_FIXED_PROBABILITY_BLOCK_LENGTH))
+        .ok_or_else(|| BgenError::Range("Eight-bit probability block length overflows usize.".to_string()))?;
+    for record in records {
+        if u32_to_usize(record.declared_uncompressed_block_length)? > eight_bit_length {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn maximum_supported_probability_block_length(sample_count: usize) -> Result<usize, BgenError> {
     sample_count
         .checked_mul(MAXIMUM_SUPPORTED_PROBABILITY_BLOCK_BYTES_PER_SAMPLE)

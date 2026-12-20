@@ -13,7 +13,7 @@ delivery path.
 
 `BgenReaderCore`, `BgenReadSession`, `BgenError`,
 `GenotypeError`/`GenotypeResult`, chunk and statistics contracts, the canonical
-`GenotypeBatch`/`GenotypeBatchPayload`, `OwnedGenotypeBuffer`,
+`GenotypeBatch`/`GenotypeBatchPayload`, `VariantMajorFormat`, `OwnedGenotypeBuffer`,
 `PooledPacked8Buffer`, and the typed `Packed8Compatibility` negotiation result.
 Compressed delivery exposes `CompressedPacked8Batch`, its opaque run-planned
 layout, one immutable session transfer descriptor with contiguous or indexed
@@ -37,6 +37,16 @@ opened-file identity is also exposed to the engine for strict output-manifest
 compatibility; callers do not restat it from the configured path. The cache
 stores typed compatible and dosage-required outcomes so an incompatible source
 is not rescanned on every run.
+
+For binary dosage, `BgenReadSession::decode_variant_major_batch_with_format`
+accepts `VariantMajorFormat::BinaryScore` or `VariantMajorFormat::OrientedDosage`.
+One record with 9–32 bits per probability selects
+`OwnedGenotypeBuffer::OrientedDosage64(Vec<f64>)` for the entire batch,
+including compute padding. With at most eight bits throughout, the two
+formats return `Dosage` and `OrientedDosage` respectively, both backed by
+`Vec<f32>`. Both oriented buffers use REF for rows whose original `f32`
+ALT mean exceeds one. `Dosage` and the reported statistics retain the ALT
+orientation.
 
 Repeated opens also reuse the last successfully parsed immutable index within
 the process when its estimated allocation is at most 256 MiB. This separate single-entry

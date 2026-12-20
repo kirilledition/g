@@ -166,6 +166,24 @@ class BinaryJaxBackendBase(transport.BackendTransport):
             ),
         )
 
+    def transfer_oriented_dosage(
+        self,
+        genotype_values: npt.NDArray[np.float32] | npt.NDArray[np.float64],
+        genotype_mean: npt.NDArray[np.float32],
+        imputed_dosage_square_sum: None,
+        sparse_candidate_mask: npt.NDArray[np.bool_] | None,
+    ) -> contracts.DeviceGenotypeBatch:
+        """Preserve native dosage precision and retain ALT means for effect signs."""
+        return contracts.DeviceGenotypeBatch(
+            genotype_values=jax.device_put(genotype_values),
+            genotype_mean=jax.device_put(genotype_mean),
+            imputed_dosage_square_sum=imputed_dosage_square_sum,
+            sparse_candidate_mask=None if sparse_candidate_mask is None else jax.device_put(sparse_candidate_mask),
+            packed8=False,
+            native_oriented_dosage=True,
+            raw_packed8_statistics=None,
+        )
+
 
 class BinaryScoreJaxBackend(BinaryJaxBackendBase):
     """Execute binary score kernels without correction dispatch."""
@@ -201,7 +219,12 @@ class BinaryScoreJaxBackend(BinaryJaxBackendBase):
                 native_genotype_mean=batch.genotype_mean,
             )
         else:
-            association = self._binary_score.compute_multi_binary_score_test_variant_major_donating_inputs(
+            compute_dosage_score = (
+                self._binary_score.compute_multi_binary_score_test_oriented_variant_major
+                if batch.native_oriented_dosage
+                else self._binary_score.compute_multi_binary_score_test_variant_major_donating_inputs
+            )
+            association = compute_dosage_score(
                 chromosome_state=chromosome_state,
                 genotype_matrix_by_variant=batch.genotype_values,
                 firth_candidate_p_threshold=None,
@@ -222,24 +245,6 @@ class BinaryFirthJaxBackend(BinaryJaxBackendBase):
 
     retain_compressed_imputed_dosage_square_sum = False
     collect_compressed_sparse_candidate_mask = True
-
-    def transfer_oriented_dosage(
-        self,
-        genotype_values: npt.NDArray[np.float32],
-        genotype_mean: npt.NDArray[np.float32],
-        imputed_dosage_square_sum: None,
-        sparse_candidate_mask: npt.NDArray[np.bool_],
-    ) -> contracts.DeviceGenotypeBatch:
-        """Transfer native Firth dosages while retaining ALT means for effect signs."""
-        return contracts.DeviceGenotypeBatch(
-            genotype_values=jax.device_put(genotype_values),
-            genotype_mean=jax.device_put(genotype_mean),
-            imputed_dosage_square_sum=imputed_dosage_square_sum,
-            sparse_candidate_mask=jax.device_put(sparse_candidate_mask),
-            packed8=False,
-            native_oriented_dosage=True,
-            raw_packed8_statistics=None,
-        )
 
     def __init__(
         self,

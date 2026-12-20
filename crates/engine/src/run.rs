@@ -308,7 +308,13 @@ impl PreparedRun {
                                 .nonconvergence_policy,
                             progress,
                             gpu_genotype_format: resolved_gpu_genotype_format,
-                            orient_firth_dosages: use_firth,
+                            dosage_format: match run_plan.association_mode {
+                                g_plan::AssociationMode::Regenie2Linear => g_genotype::VariantMajorFormat::Dosage,
+                                g_plan::AssociationMode::Regenie2Binary if use_firth => {
+                                    g_genotype::VariantMajorFormat::OrientedDosage
+                                }
+                                g_plan::AssociationMode::Regenie2Binary => g_genotype::VariantMajorFormat::BinaryScore,
+                            },
                             statistics_policy,
                         },
                     };

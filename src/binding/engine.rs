@@ -483,7 +483,8 @@ fn transfer_genotype_batch(
                 sparse_candidate_mask,
             } = statistics.compute;
             let transfer_method = match &genotypes {
-                native_genotype::OwnedGenotypeBuffer::OrientedDosage(_) => "transfer_oriented_dosage",
+                native_genotype::OwnedGenotypeBuffer::OrientedDosage(_)
+                | native_genotype::OwnedGenotypeBuffer::OrientedDosage64(_) => "transfer_oriented_dosage",
                 _ => "transfer_batch",
             };
             let genotype_values =
