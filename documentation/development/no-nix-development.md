@@ -92,8 +92,12 @@ and Cargo home directories. These steps do not guarantee identical binaries acro
 toolchains or compatibility with other Linux distributions.
 
 The root `build.rs` copies five original documents into Cargo's output directory.
-Maturin includes them under `g/provenance/` in a wheel. This leaves the source
-tree unchanged. The package check compares the checkout with the sdist, raw
+Maturin includes them under `g/provenance/` in a wheel. During an editable
+installation such as `uv sync`, Maturin also writes generated copies under
+`src/g/provenance/`. Git ignores this directory. Edit the original files
+listed below and rebuild the package to refresh the copies.
+
+The package check compares the checkout with the sdist, raw
 wheel, prepared wheel and fresh installation. It also verifies both wheel
 inventories and the documented SHA-256 digests of three OpenXLA headers,
 the OpenXLA license and both pairs of CUDA source and PTX files.

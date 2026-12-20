@@ -12,6 +12,7 @@ __pycache__/
 .pytest_cache/
 *.pyc
 src/g/_core*.so
+/src/g/provenance/
 
 # Local REGENIE reference builds.
 /archive/direct_association/regenie/regenie
