@@ -401,6 +401,35 @@ by the analysis. Relative paths resolve from the receipt directory. Select
 the same single phenotype and ordered covariates with `--phenoCol` and
 `--covarCol` or their comma-separated `ColList` forms.
 
+For each single-phenotype fit, record one `--out PREFIX` or `--out=PREFIX`.
+The full path to `PREFIX_pred.list` and its absolute LOCO entry
+`PREFIX_1.loco` must match the recorded prefix. A relative prefix resolves
+from the directory containing `step1-commands.json`. Keep the direct outputs
+of Step 1 in place. When comparing QT and BT together, they must have
+separate prediction lists and separate LOCO files, including when both
+phenotypes are named `Y1`. Hard links to a shared file fail the check.
+Independent files with identical contents are allowed.
+
+Before running Step 2, check the Step 1 commands and outputs and keep the
+SHA-256 of the final `inputs.json` in a separate record. For example,
+run `sha256sum /analysis/inputs.json` at preparation time. For a later
+comparison, set `INPUTS_SHA256` from that record and run
+
+```bash
+uv run --no-sync python -m tooling.benchmark.paper_matrix \
+  --inputs /analysis/inputs.json --strict --inputs-sha256 "$INPUTS_SHA256" \
+  --out /analysis/attempt-02 --regenie "$REGENIE"
+```
+
+The optional `--inputs-sha256` requires strict mode. Supply it once with 64
+lowercase hexadecimal digits. A mismatch exits with code 2 before probing executables
+or creating the output directory. The report records the supplied digest
+as `expected_inputs_sha256`. Even whitespace changes in the manifest require
+a new review. Recomputing the digest from the file being checked defeats
+this safeguard. An internally consistent replacement of both the inputs
+and their receipts can otherwise pass. No digest can detect a model
+assignment error already present when the trusted record was made.
+
 Record the following basenames and lowercase SHA-256 digests in
 `source_sha256` in both the input manifest and the frozen Step 1 receipt.
 
@@ -617,6 +646,8 @@ above. It retains a copy of the requested keys, creates the physical
 Step 2 panel, and trains both traits on the complete original BED,
 BIM and FAM under `training/`. It rechecks the input hashes around each
 training command and issues `inputs.json` only after both succeed.
+The preparation also checks both sets of output paths against their
+Step 1 prefixes and rejects shared output files before issuing the manifest.
 Keep the training files and panel beside the manifest. Review
 `results/comparison/report.json` for all three modes and both devices.
 

@@ -6,6 +6,7 @@ import argparse
 import dataclasses
 import datetime
 import enum
+import hashlib
 import importlib.metadata
 import importlib.util
 import json
@@ -71,6 +72,15 @@ class NativeInputs:
     sample_count: int
     sample_set_fingerprint: str
     files: dict[str, storage.FileDigest]
+    predictions: prepare_open.Step1Outputs
+
+
+@dataclasses.dataclass(frozen=True)
+class Step1Command:
+    """Training sources and output prefix bound by a validated Step 1 command."""
+
+    training_sources: set[str]
+    output_prefix: Path
 
 
 def read_spec(
@@ -157,8 +167,8 @@ def step1_training_sources(arguments: list[str], sources: dict[str, manifest.Jso
 
 def verify_step1_command(
     command: manifest.JsonValue, document: dict[str, manifest.JsonValue], prefix: str, directory: Path
-) -> set[str]:
-    """Check the recorded model and return its required training source names."""
+) -> Step1Command:
+    """Check the recorded model, training source names and output prefix."""
     if not isinstance(command, list) or not command:
         raise ValueError(f"Missing Step 1 command for {prefix}.")
     arguments = [manifest.text(value, "Step 1 argument") for value in command]
@@ -184,7 +194,11 @@ def verify_step1_command(
         if not ((tuple(columns) == expected and not lists) or (not columns and lists == [",".join(expected)])):
             raise ValueError(f"Step 1 {option} column selection does not match the {prefix} analysis.")
 
-    return step1_training_sources(arguments, manifest.mapping(document.get("source_sha256"), "source_sha256"))
+    sources = step1_training_sources(arguments, manifest.mapping(document.get("source_sha256"), "source_sha256"))
+    prefixes = step1_option_values(arguments, "--out")
+    if len(prefixes) != 1 or prefixes[0].rpartition("/")[2] in {"", ".", ".."}:
+        raise ValueError(f"Step 1 requires one --out prefix for {prefix}.")
+    return Step1Command(sources, directory / prefixes[0])
 
 
 def verify_step1_source_files(
@@ -216,8 +230,8 @@ def verify_step1_receipt(
     *,
     strict: bool = False,
     digests: dict[str, str] | None = None,
-) -> None:
-    """Match the declared analysis to one successful preparation of the same trait."""
+) -> Path | None:
+    """Match the analysis to one successful preparation and return its strict output prefix."""
     history = json.loads(path.read_text(), object_pairs_hook=manifest.reject_duplicate_keys)
     if not isinstance(history, list):
         raise ValueError("Step 1 history must contain a list of invocations.")
@@ -249,10 +263,10 @@ def verify_step1_receipt(
         "sample_count",
         "chromosomes",
     }
-    training_sources: set[str] = set()
+    command = None
     if strict:
         required.update(("sample_order_source", "sample_order_sha256"))
-        training_sources = verify_step1_command(matching[0].get("command"), document, prefix, path.parent)
+        command = verify_step1_command(matching[0].get("command"), document, prefix, path.parent)
         executable = manifest.text(frozen.get("step1_executable_sha256"), "step1_executable_sha256")
         sources = manifest.mapping(frozen.get("source_sha256"), "source_sha256")
         if not manifest.SHA256_PATTERN.fullmatch(executable) or not all(
@@ -264,8 +278,13 @@ def verify_step1_receipt(
     frozen_json = json.dumps(frozen, sort_keys=True, allow_nan=False)
     if not required.issubset(frozen) or json.dumps(declared, sort_keys=True, allow_nan=False) != frozen_json:
         raise ValueError(f"Step 1 receipt does not match the {prefix} analysis.")
-    if strict and "step1_source_files" in document:
-        verify_step1_source_files(document, path.parent, training_sources, digests if digests is not None else {})
+    if command is None:
+        return None
+    if "step1_source_files" in document:
+        verify_step1_source_files(
+            document, path.parent, command.training_sources, digests if digests is not None else {}
+        )
+    return command.output_prefix
 
 
 def reject_panel_index(bgen: Path) -> None:
@@ -384,8 +403,14 @@ def validate_inputs(
         verify_digest = has_receipt or prepared_loco or key in document
         if verify_digest and manifest.text(document.get(key), key) != digests[str(source)]:
             raise ValueError(f"{key} mismatch against the preparation manifest.")
+    predictions = prepare_open.Step1Outputs(spec.prediction_list_path, prediction)
     if has_receipt:
-        verify_step1_receipt(sources["step1_receipt"], document, prefix, strict=strict, digests=digests)
+        output_prefix = verify_step1_receipt(sources["step1_receipt"], document, prefix, strict=strict, digests=digests)
+        if output_prefix is not None:
+            predictions.verify_prefix(output_prefix)
+            other = "qt" if binary else "bt"
+            if native_inputs is not None and other in native_inputs:
+                predictions.verify_distinct(native_inputs[other].predictions)
     if "variant_panel" in sources:
         verify_variant_panel(sources["variant_panel"], spec, header, chromosomes, digests)
     elif set(variant_panel.verify_matrix_layout(spec.bgen_path, header, None)) != chromosomes:
@@ -412,6 +437,7 @@ def validate_inputs(
             len(selected_indices),
             preflight.fingerprint_sample_set(samples, selected_indices),
             {key: storage.FileDigest(digests[str(path)], path.stat().st_size) for key, path in paths.items()},
+            predictions,
         )
     return counts
 
@@ -770,6 +796,11 @@ def main() -> int:
     """Run all selected cells, record their outcomes, and fail on incomplete required checks."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--inputs", type=Path, required=True)
+    parser.add_argument(
+        "--inputs-sha256",
+        action="append",
+        help="With --strict, require the exact inputs.json SHA-256 retained independently after preparation.",
+    )
     parser.add_argument("--out", type=Path, required=True, help="New output directory.")
     parser.add_argument("--regenie", default="regenie", help="Official unmodified upstream executable.")
     parser.add_argument("--threads", type=int, default=2)
@@ -805,9 +836,14 @@ def main() -> int:
         parser.error("--strict requires bt_score alongside bt_firth.")
     inputs = args.inputs.resolve()
     directory = args.out.resolve()
-    document = manifest.mapping(
-        json.loads(inputs.read_text(), object_pairs_hook=manifest.reject_duplicate_keys), "inputs"
-    )
+    pins: list[str] = args.inputs_sha256 or []
+    if pins and (not args.strict or len(pins) != 1 or not manifest.SHA256_PATTERN.fullmatch(pins[0])):
+        parser.error("--inputs-sha256 requires --strict and exactly one lowercase SHA-256 digest.")
+    contents = inputs.read_bytes()
+    digest = hashlib.sha256(contents).hexdigest()
+    if pins and digest != pins[0]:
+        parser.error("--inputs-sha256 mismatch against the supplied inputs file.")
+    document = manifest.mapping(json.loads(contents, object_pairs_hook=manifest.reject_duplicate_keys), "inputs")
     expected = manifest.positive_integer(document.get("expected_variant_count"), "expected_variant_count")
     dataset = manifest.text(document.get("dataset"), "dataset")
     chromosomes = document.get("chromosomes")
@@ -820,7 +856,7 @@ def main() -> int:
     directory.mkdir(parents=True, exist_ok=False)
     native = str(Path(sys.executable).with_name("g"))
     provenance = environment(args.regenie, native)
-    hashes: dict[str, str] = {str(inputs): storage.file_digest(inputs).sha256}
+    hashes: dict[str, str] = {str(inputs): digest}
     cohorts: dict[str, dict[str, int]] = {}
     native_inputs: dict[str, NativeInputs] = {}
     cells: list[Cell] = []
@@ -967,6 +1003,8 @@ def main() -> int:
     }
     if args.parity_scratch is not None:
         result["parity_storage"] = "sqlite"
+    if pins:
+        result["expected_inputs_sha256"] = pins[0]
     (directory / "report.json").write_text(json.dumps(result, indent=2, default=str, allow_nan=False) + "\n")
     commands = [shlex.join(cell.command) for cell in cells if cell.return_code is not None]
     (directory / "commands.sh").write_text("#!/bin/sh\nset -eu\n" + "\n".join(commands) + "\n")

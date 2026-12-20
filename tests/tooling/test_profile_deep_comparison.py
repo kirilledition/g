@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import json
+import shutil
 import sys
 import types
 import typing
@@ -213,6 +215,62 @@ def measurements(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[models
     return results
 
 
+def add_warmups(measurements: list[models.AggregateResult], directory: Path) -> None:
+    """Give each arm a separate warmup output and a deliberately longer process time."""
+    directory.mkdir()
+    for index, result in enumerate(measurements):
+        trial = result.trials[0]
+        assert trial.output_path
+        output = Path(trial.output_path)
+        arguments = trial.command_arguments.copy()
+        prefix_index = arguments.index("--out") + 1
+        prefix = Path(arguments[prefix_index])
+        arguments[prefix_index] = str(directory / prefix.name)
+        run_directory = None
+        if trial.application_output_run_directory:
+            source = Path(trial.application_output_run_directory)
+            run_directory = directory / source.name
+            shutil.copytree(source, run_directory)
+            warmup_output = run_directory / output.relative_to(source)
+        else:
+            shutil.copyfile(prefix.with_suffix(".log"), directory / prefix.with_suffix(".log").name)
+            warmup_output = directory / output.name
+            shutil.copyfile(output, warmup_output)
+        warmup = dataclasses.replace(
+            trial,
+            name=f"{result.name}_warmup00",
+            wall_time_seconds=99.0,
+            process_wall_time_seconds=99.0,
+            command_arguments=arguments,
+            output_path=str(warmup_output),
+            application_output_run_directory=str(run_directory) if run_directory else None,
+            device_diagnostics=copy.deepcopy(trial.device_diagnostics),
+        )
+        measurements[index] = dataclasses.replace(result, warmup_count=1, warmup_trials=[warmup])
+
+
+def test_warmup_parity_excludes_warmup_times(tmp_path: Path, measurements: list[models.AggregateResult]) -> None:
+    """A wrong warmup key invalidates the comparison even when all measured rows match."""
+    add_warmups(measurements, tmp_path / "warmup")
+    checks: dict[str, dict[str, object]] = {}
+    comparisons = reports.build_runtime_comparisons(measurements, parity_checks=checks)
+    assert comparisons["headline_g_quantitative_gpu_vs_regenie_quantitative"]["speedup_ratio"] == 2.0
+    native = measurements[1]
+    warmup_name = native.warmup_trials[0].name
+    assert set(checks) == {warmup_name, native.trials[0].name}
+    assert all(check["status"] == "passed" for check in checks.values())
+
+    reference = measurements[0].warmup_trials[0]
+    assert reference.output_path
+    output = Path(reference.output_path)
+    output.write_text(output.read_text().replace("rs1", "rs2"))
+    notes = models.RuntimeComparisonNotes(unsupported=[], failed=[])
+    assert reports.build_runtime_comparisons(measurements, notes=notes, parity_checks=checks) == {}
+    assert f"{warmup_name} failed strict output parity" in notes.failed[0]
+    assert set(checks) == {warmup_name}
+    assert checks[warmup_name]["status"] == "failed"
+
+
 def test_changed_composite_key_blocks_ratio(measurements: list[models.AggregateResult]) -> None:
     """Only matching outputs and complete, uninstrumented process series permit ratios."""
     checks: dict[str, dict[str, object]] = {}
@@ -406,6 +464,15 @@ def test_firth_requires_score_and_matching_counts(tmp_path: Path, measurements: 
     table = pl.read_parquet(trial.output_path)
     table.with_columns(CORRECTION_METHOD=pl.lit("firth_approximate")).write_parquet(trial.output_path)
     assert reports.build_runtime_comparisons(measurements, notes=notes), notes.failed
+    add_warmups(measurements, tmp_path / "warmup")
+    assert reports.build_runtime_comparisons(measurements, notes=notes), notes.failed
+    warmup = measurements[1].warmup_trials[0]
+    assert warmup.device_diagnostics
+    warmup.device_diagnostics["execution"]["firth_candidate_count"] = 2
+    assert reports.build_runtime_comparisons(measurements, notes=notes) == {}
+    assert f"{warmup.name} Firth candidate count" in notes.failed[-1]
+    warmup.device_diagnostics["execution"]["firth_candidate_count"] = 1
+
     measurements[1].trials[0] = dataclasses.replace(trial, command_arguments=["g", "regenie", "--bt"])
     assert reports.build_runtime_comparisons(measurements) == {}
     measurements[1].trials[0] = trial

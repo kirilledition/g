@@ -96,7 +96,12 @@ srun --ntasks=1 --cpus-per-task=8 --cpu-bind=cores \
 ```
 
 The default profiling schedule uses fewer reference trials. Match the measured
-and warmup counts on both sides to request a comparison. Every repetition must
+and warmup counts on both sides to request a comparison. Both sides can use
+zero warmups. The profiler checks each pair of warmups and each pair of
+measured trials for strict output parity. It records the checks separately by
+name (for example, `_warmup00` and `_trial00`) in `headline_parity_checks`.
+A failed warmup suppresses the ratio even if all measured trials agree.
+Only measured trials contribute to the medians. Every repetition must
 succeed with matching CPU affinity, input hashes including LOCO, nonempty
 outputs and a confirmed execution route. The recorded command must use the
 requested mode, including approximate Firth on both timed binary arms and
@@ -110,7 +115,7 @@ For this single-phenotype comparison,
 each committed chunk must have one host decode on CPU (dosage) or one nvCOMP
 decode on GPU (packed8). All four execution counters must be present, including
 zero counts for shared sources and the unused decoder. The Firth candidate count
-must be zero for QT. For timed binary trials it must be positive and match the
+must be zero for QT. For binary warmups and measured trials it must be positive and match the
 number of corrected rows, including failed corrections, verified against the
 REGENIE log. This check does not apply to tiled multi-phenotype workloads.
 A bounded REGENIE extract, resumed

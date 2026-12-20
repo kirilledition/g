@@ -6,6 +6,7 @@ import hashlib
 import json
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -35,6 +36,7 @@ def mock_training(
     panel: bool = True,
     change: Path | None = None,
     invocation: int = 1,
+    reuse_quantitative: bool = False,
 ) -> list[list[str]]:
     """Record real CLI arguments and emit small, finite LOCO tables in the original FAM order."""
     commands: list[list[str]] = []
@@ -53,7 +55,8 @@ def mock_training(
             print("FID_IID", *keys, file=output)
             for chromosome in (1, 2, 3):
                 print(chromosome, *range(len(commands), len(commands) + len(keys)), file=output)
-        Path(f"{prefix}_pred.list").write_text(f"Y1 {locus}\n")
+        prediction = directory / "qt_1.loco" if reuse_quantitative else locus
+        Path(f"{prefix}_pred.list").write_text(f"Y1 {prediction}\n")
         if change is not None and len(commands) == invocation:
             assert change.resolve().is_relative_to(directory.parent)
             content = change.read_bytes()
@@ -127,6 +130,73 @@ def test_panel_is_frozen_before_both_full_bed_fits(
             strict=True,
         )
         assert counts["analysis_samples"] == 500
+
+
+def test_shared_phenotype_name_cannot_reuse_qt_predictions_during_preparation(
+    tmp_path: Path, executable: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    directory = tmp_path / "inputs"
+    commands = mock_training(monkeypatch, directory, panel=False, reuse_quantitative=True)
+    with pytest.raises(ValueError, match="--out"):
+        prepare_open.prepare(directory, executable)
+    assert len(commands) == 2
+    assert not (directory / "inputs.json").exists()
+
+
+@pytest.mark.parametrize(
+    ("alteration", "reason"),
+    [
+        ("list", "--out"),
+        ("loco", "--out"),
+        ("symlink", "--out"),
+        ("hardlink", "distinct Step 1"),
+        ("shared_prefix", "distinct Step 1"),
+    ],
+)
+def test_rehashed_wrong_outputs_stop_all_models_before_launch(
+    tmp_path: Path, executable: str, monkeypatch: pytest.MonkeyPatch, alteration: str, reason: str
+) -> None:
+    directory = tmp_path / "inputs"
+    mock_training(monkeypatch, directory, panel=False)
+    path = prepare_open.prepare(directory, executable)
+    document = json.loads(path.read_text())
+    receipt = directory / "step1-commands.json"
+    history = json.loads(receipt.read_text())
+    quantitative = directory / "qt_1.loco"
+    binary = directory / "bt_1.loco"
+    predictions = directory / "bt_pred.list"
+    if alteration in {"list", "shared_prefix"}:
+        predictions = directory / "qt_pred.list"
+        binary = quantitative
+        if alteration == "shared_prefix":
+            history[1]["command"][-1] = str(directory / "qt")
+    elif alteration == "loco":
+        predictions.write_text(f"Y1 {quantitative}\n")
+        binary = quantitative
+    else:
+        binary.unlink()
+        if alteration == "symlink":
+            binary.symlink_to(quantitative)
+        else:
+            binary.hardlink_to(quantitative)
+    for inputs in (history[1]["inputs"], document):
+        inputs.update(
+            bt_predictions=predictions.name,
+            bt_predictions_sha256=digest(predictions),
+            bt_loco_sha256=digest(binary),
+        )
+    receipt.write_text(json.dumps(history))
+    document["step1_receipt_sha256"] = digest(receipt)
+    path.write_text(json.dumps(document))
+    output = tmp_path / "results"
+    monkeypatch.setattr(sys, "argv", ["matrix", "--strict", "--inputs", str(path), "--out", str(output)])
+    monkeypatch.setattr(paper_matrix, "environment", lambda *args: {})
+    monkeypatch.setattr(paper_matrix, "run_cell", lambda cell: pytest.fail("Unexpected Step 2 launch"))
+    assert paper_matrix.main() == 1
+    report = json.loads((output / "report.json").read_text())
+    assert reason in report["evidence_error"]
+    assert len(report["cells"]) == 9
+    assert all(cell["status"] == "not_run" for cell in report["cells"])
 
 
 def test_no_panel_keeps_the_public_example(tmp_path: Path, executable: str, monkeypatch: pytest.MonkeyPatch) -> None:

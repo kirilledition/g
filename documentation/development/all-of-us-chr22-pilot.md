@@ -279,9 +279,14 @@ Step 2, including when the apps use different paths. For a publication run,
 preserve an independently verified ordered FAM export for the final chr22 BGEN,
 and freeze the 2,000-sample count, hashes and Step 1 receipt as described in the
 [strict comparison protocol](regenie-parity-suite.md#strict-publication-comparison).
-Run the matrix with `--strict` in a new output directory. A changed prediction
-list after relocation requires a new documented preparation record.
-Preserve both prediction lists and their checksum files with the receipt.
+For strict comparisons use the original `step1/ldlc_pred.list` and its
+absolute `step1/ldlc_1.loco` target at the recorded Step 1 output prefix.
+The rewritten `step2/ldlc_pred.list` above is for the exploratory run.
+If the original paths are unavailable after relocation, repeat the preparation
+at the new paths. Retain both records in the authorized workspace. Review
+the final strict manifest and store its SHA-256 separately there. Run the
+matrix with `--strict --inputs-sha256 "$INPUTS_SHA256"` using that recorded
+digest and a new output directory.
 
 For large result tables, the matrix can use
 [SQLite comparisons](regenie-parity-suite.md#comparing-large-result-tables)

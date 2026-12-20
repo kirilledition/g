@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import hashlib
 import json
 import shutil
@@ -27,6 +28,26 @@ SOURCE_DIGESTS = {
 }
 CHROMOSOMES = ["1", "2", "3"]
 COVARIATES = ["V1", "V2", "V3"]
+
+
+@dataclasses.dataclass(frozen=True)
+class Step1Outputs:
+    """Prediction files from one single-phenotype REGENIE fit."""
+
+    predictions: Path
+    loco: Path
+
+    def verify_prefix(self, prefix: Path) -> None:
+        """Require both output files at the paths produced by the recorded --out."""
+        for path, suffix in ((self.predictions, "_pred.list"), (self.loco, "_1.loco")):
+            expected = prefix.parent.resolve() / f"{prefix.name}{suffix}"
+            if path.is_symlink() or path.parent.resolve() / path.name != expected:
+                raise ValueError(f"Step 1 --out requires {expected} as a direct output file.")
+
+    def verify_distinct(self, other: Step1Outputs) -> None:
+        """Reject shared output files even when their directory entries have different names."""
+        if self.predictions.samefile(other.predictions) or self.loco.samefile(other.loco):
+            raise ValueError("QT and BT require distinct Step 1 prediction lists and LOCO files.")
 
 
 def verified_sample_order(samples: tuple[profile.SampleIdentifier, ...], family_file: Path) -> str:
@@ -188,6 +209,7 @@ def prepare(directory: Path, regenie: str, *, variant_keys: Path | None = None) 
     )
     history: list[dict[str, object]] = []
     receipt = directory / "step1-commands.json"
+    previous_outputs: Step1Outputs | None = None
     for trait, name in (("qt", "phenotype.txt"), ("bt", "phenotype_bin.txt")):
         phenotype = directory / f"{trait}.tsv"
         write_selected_table(SOURCE / name, phenotype, ["Y1"], binary=trait == "bt")
@@ -246,6 +268,11 @@ def prepare(directory: Path, regenie: str, *, variant_keys: Path | None = None) 
         verify_inputs(pinned)
         prediction_list = directory / f"{trait}_pred.list"
         loco = preflight.single_prediction_path(prediction_list, "Y1")
+        outputs = Step1Outputs(prediction_list, loco)
+        outputs.verify_prefix(prefix)
+        if previous_outputs is not None:
+            outputs.verify_distinct(previous_outputs)
+        previous_outputs = outputs
         if not set(CHROMOSOMES).issubset(preflight.validate_loco(loco, selected_samples, compare_with_regenie=True)):
             raise ValueError(f"Missing chromosome in {trait} Step 1 predictions.")
         pinned[prediction_list] = storage.file_digest(prediction_list).sha256

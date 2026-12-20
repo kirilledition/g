@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import math
 import os
 import re
@@ -128,7 +129,9 @@ def check_equivalent_work(
     native: profile_deep_models.AggregateResult,
     checks: dict[str, dict[str, object]],
 ) -> None:
-    """Require equal resources, shared inputs and strict paper parity for every timed pair."""
+    """Require equal resources, shared inputs and strict parity for every warmup and measured pair."""
+    for trial in (*native.warmup_trials, *native.trials):
+        checks.pop(trial.name, None)
     check_series(baseline)
     check_series(native)
     if baseline.trait_type != native.trait_type:
@@ -174,7 +177,9 @@ def check_equivalent_work(
         outputs.add(trial.output_path)
         if not trial.output_row_count or trial.output_row_count != reference.output_row_count:
             raise ValueError(f"{trial.name} has a different or empty output")
-    for upstream, observed in zip(baseline.trials, native.trials, strict=True):
+    warmup_pairs = zip(baseline.warmup_trials, native.warmup_trials, strict=True)
+    measured_pairs = zip(baseline.trials, native.trials, strict=True)
+    for upstream, observed in itertools.chain(warmup_pairs, measured_pairs):
         if upstream.output_path is None or observed.application_output_run_directory is None:
             raise ValueError(f"{observed.name} lacks outputs for parity checks")
         prefix = upstream.command_arguments[upstream.command_arguments.index("--out") + 1]

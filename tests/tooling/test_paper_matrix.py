@@ -417,6 +417,10 @@ def strict_inputs(root: Path, *, panel: bool = False) -> Path:
     family = root / "synthetic.fam"
     ordered = [f"family{index:04d}\tsample{index:04d}" for index in range(demo.SAMPLE_COUNT)]
     family.write_text("".join(f"{pair}\t0\t0\t0\t-9\n" for pair in ordered))
+    loco = root / "qt.fit_1.loco"
+    loco.write_bytes((root / "synthetic.loco").read_bytes())
+    predictions = root / "qt.fit_pred.list"
+    predictions.write_text(f"quantitative {loco}\n")
     document = json.loads(path.read_text())
     document.update(
         source_sha256={
@@ -428,7 +432,8 @@ def strict_inputs(root: Path, *, panel: bool = False) -> Path:
         sample_order_sha256=hashlib.sha256("".join(f"{pair}\n" for pair in ordered).encode()).hexdigest(),
         step1_executable_sha256="b" * 64,
         sample_count=demo.SAMPLE_COUNT,
-        qt_loco_sha256=storage.file_digest(root / "synthetic.loco").sha256,
+        qt_predictions=predictions.name,
+        qt_loco_sha256=storage.file_digest(loco).sha256,
     )
     for name in ("qt_phenotypes", "qt_predictions", "covariates", "sample", "bgen"):
         document[f"{name}_sha256"] = storage.file_digest(root / document[name]).sha256
@@ -469,6 +474,8 @@ def strict_inputs(root: Path, *, panel: bool = False) -> Path:
                         "covariates.tsv",
                         "--covarColList",
                         "age",
+                        "--out",
+                        "qt.fit",
                     ],
                     "inputs": frozen,
                 }
@@ -751,7 +758,7 @@ def test_strict_inputs_block_all_execution(
         family = root / "synthetic.fam"
         family.write_text(family.read_text().replace("family0000", "newfamily"))
     elif alteration == "loco":
-        predictions = root / "synthetic.loco"
+        predictions = root / "qt.fit_1.loco"
         predictions.write_text(predictions.read_text().replace("22 0 ", "22 1 "))
     elif alteration == "receipt":
         del document["step1_receipt_sha256"]
@@ -793,6 +800,11 @@ def test_strict_inputs_block_all_execution(
         ("--bed", ["--pgen"], "PGEN panel"),
         ("--bed", ["--bgen"], "BGEN panel"),
         ("synthetic", ["synthetic", "--pgen", "panel"], "one training panel"),
+        ("--out", [], "--out"),
+        ("qt.fit", [], "Missing Step 1 value"),
+        ("qt.fit", ["qt.fit", "--out=qt.fit"], "--out"),
+        ("qt.fit", ["other/qt.fit"], "--out"),
+        ("qt.fit", ["other/"], "--out"),
     ],
 )
 def test_strict_receipt_rejects_inconsistent_command_even_with_updated_digest(
@@ -835,6 +847,7 @@ def test_step1_binary_command_requires_cc12_and_accepts_singleton_column_lists(t
         "--phenoFile",
         str(path.parent / "phenotypes.tsv"),
         "--phenoColList=binary",
+        "--out=bt",
         "--covarFile=covariates.tsv",
         "--covarCol",
         "age",
@@ -967,6 +980,34 @@ def test_strict_rejects_partial_requests(tmp_path: Path, monkeypatch: pytest.Mon
     assert error.value.code == 2
 
 
+@pytest.mark.parametrize("case", ["rehash", "malformed", "without_strict", "repeated"])
+def test_independent_manifest_pin_fails_before_probing_executables(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], case: str
+) -> None:
+    path = strict_inputs(tmp_path / "fixture")
+    digest = storage.file_digest(path).sha256
+    output = tmp_path / "results"
+    if case == "rehash":
+        # A complete replacement may pass every internal digest comparison.
+        path.write_bytes(path.read_bytes() + b"\n")
+    if case == "malformed":
+        digest = "Z" * 64
+    arguments = ["matrix", "--inputs", str(path), "--out", str(output), "--inputs-sha256", digest]
+    if case != "without_strict":
+        arguments.append("--strict")
+    if case == "repeated":
+        arguments[arguments.index(digest)] = "0" * 64
+        arguments.append(f"--inputs-sha256={digest}")
+    monkeypatch.setattr(sys, "argv", arguments)
+    monkeypatch.setattr(paper_matrix, "environment", lambda *args: pytest.fail("Unexpected executable probe"))
+    with pytest.raises(SystemExit) as error:
+        paper_matrix.main()
+    assert error.value.code == 2
+    message = capsys.readouterr().err
+    assert ("--inputs-sha256 mismatch" if case == "rehash" else "--inputs-sha256 requires") in message
+    assert not output.exists()
+
+
 @pytest.mark.parametrize(
     "scenario",
     [
@@ -987,6 +1028,9 @@ def test_strict_comparison_requires_complete_evidence(
     path = mapped_step1_inputs(tmp_path / "fixture") if mapped else strict_inputs(tmp_path / "fixture")
     output = tmp_path / "results"
     arguments = ["matrix", "--strict", "--inputs", str(path), "--out", str(output), "--modes", "qt"]
+    digest = storage.file_digest(path).sha256
+    if mapped:
+        arguments.extend(["--inputs-sha256", digest])
     if scenario == "scratch_error":
         arguments.extend(["--parity-scratch", str(tmp_path)])
     monkeypatch.setattr(sys, "argv", arguments)
@@ -1001,7 +1045,7 @@ def test_strict_comparison_requires_complete_evidence(
             if scenario == "missing_gpu":
                 return
             if scenario == "input_changed":
-                (path.parent / "synthetic.loco").write_text("changed")
+                (path.parent / "qt.fit_1.loco").write_text("changed")
             if scenario == "source_changed":
                 (path.parent / "archive/copy-markers").write_text("changed")
         cell.status = paper_matrix.Status.PASSED
@@ -1025,6 +1069,7 @@ def test_strict_comparison_requires_complete_evidence(
     report = json.loads((output / "report.json").read_text())
     assert report["status"] == ("passed" if success else "failed")
     if mapped:
+        assert report["expected_inputs_sha256"] == report["input_sha256"][str(path)] == digest
         document = json.loads(path.read_text())
         for name, location in document["step1_source_files"].items():
             assert report["input_sha256"][str(path.parent / location)] == document["source_sha256"][name]
@@ -1074,11 +1119,11 @@ def write_native_result(root: Path, directory: Path, device: str, alteration: st
         "phenotype_file": identity(directory / "phenotypes.tsv"),
         "covariate_file": identity(directory / "covariates.tsv"),
         "prediction_inputs": {
-            "prediction_list": identity(directory / ("binary.list" if alteration == "list" else "quantitative.list")),
+            "prediction_list": identity(directory / ("binary.list" if alteration == "list" else "qt.fit_pred.list")),
             "loco_files": [
                 {
                     "phenotype": "quantitative",
-                    **identity(sample if alteration == "loco" else directory / "synthetic.loco"),
+                    **identity(sample if alteration == "loco" else directory / "qt.fit_1.loco"),
                 }
             ],
         },
