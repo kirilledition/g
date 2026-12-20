@@ -109,6 +109,10 @@ references in the dependency graph and the inventory entry in `RECORD`.
 The command prints the SHA-256 of the checked copy. Archive signatures or
 unrecognized input can stop preparation.
 
+Run the [package checks](no-nix-development.md#package-checks) for an
+end-to-end comparison of citation and provenance documents, including the
+installed files. The preparation command preserves these documents unchanged.
+
 Inspect binary paths and build flags separately. Test the prepared file in a
 fresh environment on each supported platform. Confirm licensing, provenance
 and compatibility before signing the final bytes. This command neither

@@ -1,0 +1,115 @@
+"""Check citation and provenance documents from the checkout through a clean wheel installation."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import importlib.metadata
+import tarfile
+import zipfile
+from pathlib import Path
+
+import tooling.release.wheel as wheel
+
+DOCUMENTS = {
+    "CITATION.cff": "CITATION.cff",
+    "vendor/openxla/LICENSE": "OpenXLA-LICENSE.txt",
+    "vendor/openxla/README-provenance.md": "OpenXLA-README.md",
+    "crates/compute-cuda/native/README-kernel-provenance.md": "firth-components.md",
+    "crates/genotype-cuda/native/README-kernel-provenance.md": "packed8.md",
+}
+
+# Keep the files described by each notice together with the notice in the sdist.
+PROVENANCE = {
+    "vendor/openxla/README-provenance.md": {
+        "xla/ffi/api/api.h": "xla/ffi/api/api.h` (",
+        "xla/ffi/api/c_api.h": "xla/ffi/api/c_api.h` (",
+        "xla/ffi/api/ffi.h": "xla/ffi/api/ffi.h` (",
+        "LICENSE": "openxla/xla/blob/main/LICENSE> (",
+    },
+    "crates/compute-cuda/native/README-kernel-provenance.md": {
+        "firth_components_kernel.cu": "source: ",
+        "firth_components_kernel.compute_70.ptx": "PTX: ",
+    },
+    "crates/genotype-cuda/native/README-kernel-provenance.md": {
+        "packed8_kernel.cu": "source: ",
+        "packed8_kernel.compute_70.ptx": "PTX: ",
+    },
+}
+
+
+def verify_source(checkout: Path, source_archive: Path) -> None:
+    """Check the documented digests and compare the original files without extracting the archive."""
+    sources = set(DOCUMENTS)
+    for document, filenames in PROVENANCE.items():
+        notice = " ".join((checkout / document).read_text(encoding="utf-8").split())
+        for filename, label in filenames.items():
+            source = Path(document).parent / filename
+            checksum = hashlib.sha256((checkout / source).read_bytes()).hexdigest()
+            if f"{label}`sha256:{checksum}`" not in notice:
+                raise ValueError(f"Missing SHA-256 for {source} in {document}")
+            sources.add(source.as_posix())
+
+    prefix = source_archive.name.removesuffix(".tar.gz")
+    expected = {f"{prefix}/{source}": source for source in sources}
+    with tarfile.open(source_archive, "r:gz") as archive:
+        seen: set[str] = set()
+        for member in archive:
+            if member.name not in expected:
+                continue
+            if not member.isfile() or member.name in seen:
+                raise ValueError(f"Expected one regular source file for {member.name}")
+            seen.add(member.name)
+            stream = archive.extractfile(member)
+            if stream is None or stream.read() != (checkout / expected[member.name]).read_bytes():
+                raise ValueError(f"Source archive mismatch for {member.name}")
+        if missing := expected.keys() - seen:
+            raise ValueError(f"Missing source files in sdist: {sorted(missing)}")
+
+
+def verify_materials(
+    checkout: Path, source_archive: Path, raw_wheel: Path, prepared_wheel: Path, installed_package: Path
+) -> None:
+    """Require the five original documents in both recorded wheels and the installed package."""
+    verify_source(checkout, source_archive)
+    documents = {name: (checkout / source).read_bytes() for source, name in DOCUMENTS.items()}
+    for path in (raw_wheel, prepared_wheel):
+        with zipfile.ZipFile(path) as archive:
+            metadata = wheel.verify_wheel(archive)
+            for name, payload in documents.items():
+                member = f"g/provenance/{name}"
+                if member not in metadata.lines or archive.read(member) != payload:
+                    raise ValueError(f"Missing or modified {member} in {path}")
+
+    directory = installed_package / "provenance"
+    if installed_package.is_symlink() or directory.is_symlink():
+        raise ValueError("Expected a local provenance directory")
+    for name, payload in documents.items():
+        path = directory / name
+        if path.is_symlink() or not path.is_file() or path.read_bytes() != payload:
+            raise ValueError(f"Missing or modified installed document: {name}")
+
+
+def main() -> int:
+    """Verify a local package build and print SHA-256 values relative to site-packages."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("source_archive", type=Path)
+    parser.add_argument("raw_wheel", type=Path)
+    parser.add_argument("prepared_wheel", type=Path)
+    arguments = parser.parse_args()
+    package = importlib.metadata.distribution("g").locate_file("g")
+    if not isinstance(package, Path):
+        parser.error("Expected a local installation of g")
+    checkout = Path(__file__).resolve().parents[2]
+    try:
+        verify_materials(checkout, arguments.source_archive, arguments.raw_wheel, arguments.prepared_wheel, package)
+    except (OSError, ValueError, tarfile.TarError, zipfile.BadZipFile) as error:
+        parser.error(str(error))
+    for name in DOCUMENTS.values():
+        checksum = hashlib.sha256((package / "provenance" / name).read_bytes()).hexdigest()
+        print(f"{checksum}  g/provenance/{name}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

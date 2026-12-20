@@ -66,12 +66,22 @@ features = ["extension-module"]
 module-name = "g._core"
 python-packages = ["g"]
 python-source = "src"
+include = [
+    { path = "CITATION.cff", from = "out-dir", to = "g/provenance/" },
+    { path = "OpenXLA-LICENSE.txt", from = "out-dir", to = "g/provenance/" },
+    { path = "OpenXLA-README.md", from = "out-dir", to = "g/provenance/" },
+    { path = "firth-components.md", from = "out-dir", to = "g/provenance/" },
+    { path = "packed8.md", from = "out-dir", to = "g/provenance/" },
+]
 
 [tool.uv]
 cache-keys = [
     { file = ".cargo/config.toml" },
     { file = "rust-toolchain.toml" },
     { file = "pyproject.toml" },
+    { file = "build.rs" },
+    { file = "CITATION.cff" },
+    { file = "crates/*/native/README-kernel-provenance.md" },
     { file = "src/**/*.rs" },
     { file = "crates/**/*.rs" },
     { file = "crates/**/build.rs" },

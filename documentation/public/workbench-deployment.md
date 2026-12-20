@@ -94,6 +94,11 @@ support the Hydra runner, but only the Workbench dependencies are installed.
 
 The build context uses an allowlist and excludes local environments, Git
 metadata, results, genomic files, credentials and generated native binaries.
+The build includes the citation file, OpenXLA license and provenance notes
+for the headers and both CUDA kernels. Image CI compares the five installed
+[documents](../development/no-nix-development.md#package-checks) in
+`g/provenance/` against the checkout using SHA-256.
+
 The Workbench image CI builds and checks the Dockerfile on a hosted CPU runner,
 then runs real native quantitative and binary jobs using the participant-free
 demo. It requires committed outputs for all 32 variants and checks exact

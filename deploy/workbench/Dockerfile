@@ -35,7 +35,7 @@ RUN printf '%s\n' \
     && apt-get update \
     && apt-get install --no-install-recommends -y build-essential pkg-config patchelf \
     && rm -rf /var/lib/apt/lists/*
-COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+COPY Cargo.toml Cargo.lock rust-toolchain.toml build.rs CITATION.cff ./
 COPY src ./src
 COPY crates ./crates
 COPY native ./native
@@ -45,7 +45,8 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/build/target \
-    maturin build --release --locked --strip --out /wheels --interpreter /opt/g-venv/bin/python
+    maturin --version \
+    && maturin build --release --locked --strip --out /wheels --interpreter /opt/g-venv/bin/python
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --locked --no-default-groups --group workbench --no-install-project \
     && uv pip install --python /opt/g-venv/bin/python --no-deps /wheels/g-*.whl \

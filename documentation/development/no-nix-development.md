@@ -91,6 +91,26 @@ extension. The installed extension is checked for the absolute build, home
 and Cargo home directories. These steps do not guarantee identical binaries across
 toolchains or compatibility with other Linux distributions.
 
+The root `build.rs` copies five original documents into Cargo's output directory.
+Maturin includes them under `g/provenance/` in a wheel. This leaves the source
+tree unchanged. The package check compares the checkout with the sdist, raw
+wheel, prepared wheel and fresh installation. It also verifies both wheel
+inventories and the documented SHA-256 digests of three OpenXLA headers,
+the OpenXLA license and both pairs of CUDA source and PTX files.
+`artifacts/materials.txt` lists the installed documents and their SHA-256
+values relative to `site-packages`.
+
+| Installed name under `g/provenance/` | Source in the checkout and sdist |
+| --- | --- |
+| `CITATION.cff` | `CITATION.cff` |
+| `OpenXLA-LICENSE.txt` | `vendor/openxla/LICENSE` |
+| `OpenXLA-README.md` | `vendor/openxla/README-provenance.md` |
+| `firth-components.md` | `crates/compute-cuda/native/README-kernel-provenance.md` |
+| `packed8.md` | `crates/genotype-cuda/native/README-kernel-provenance.md` |
+
+The license text covers the vendored OpenXLA files. Check the project's
+own licensing and the terms for each dependency before distribution.
+
 The prepared wheel is installed into a fresh Python 3.14 environment. Outside
 the checkout, the check verifies the installed stub, metadata version, CLI
 help and three CPU scans on the existing synthetic demo. Its 128 samples

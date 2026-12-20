@@ -7,7 +7,13 @@ from pathlib import Path
 import pytest
 
 REPOSITORY = Path(__file__).resolve().parents[2]
-NATIVE_INPUTS = (
+BUILD_INPUTS = (
+    "build.rs",
+    "CITATION.cff",
+    "crates/compute-cuda/native/README-kernel-provenance.md",
+    "crates/genotype-cuda/native/README-kernel-provenance.md",
+    "vendor/openxla/LICENSE",
+    "vendor/openxla/README-provenance.md",
     "src/binding/cli.rs",
     "native/cuda-build/artifact_verification.rs",
     "native/cuda-driver/cuda_driver.h",
@@ -20,7 +26,10 @@ NATIVE_INPUTS = (
 )
 
 
-@pytest.mark.parametrize("changed_file", [*NATIVE_INPUTS, "tooling/common/g_regenie.py", "README.md"])
+@pytest.mark.parametrize(
+    "changed_file",
+    [*BUILD_INPUTS, "tooling/common/g_regenie.py", "tooling/data/all_of_us_inputs.py", "README.md"],
+)
 def test_paper_open_selects_engine_and_comparison_changes(tmp_path: Path, changed_file: str) -> None:
     """Exercise the workflow's Git pathspec on an isolated index without creating commits."""
     subprocess.run(["git", "init", "--quiet"], cwd=tmp_path, check=True)
@@ -38,10 +47,10 @@ def test_paper_open_selects_engine_and_comparison_changes(tmp_path: Path, change
     assert result.stdout == ("" if changed_file == "README.md" else "run=true\n")
 
 
-def test_native_inputs_invalidate_project_cache() -> None:
-    """Keep the shared native build verifier and its inputs in the uv cache keys."""
+def test_build_inputs_invalidate_project_cache() -> None:
+    """Keep native sources and packaged provenance files in the uv cache keys."""
     with (REPOSITORY / "pyproject.toml").open("rb") as project:
         keys = tomllib.load(project)["tool"]["uv"]["cache-keys"]
     patterns = [key["file"] for key in keys if "file" in key]
-    for source in NATIVE_INPUTS:
+    for source in BUILD_INPUTS:
         assert any(Path(source).full_match(pattern) for pattern in patterns), source

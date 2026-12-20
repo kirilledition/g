@@ -14,6 +14,9 @@ on:
       - uv.lock
       - Cargo.toml
       - Cargo.lock
+      - build.rs
+      - CITATION.cff
+      - README.md
       - rust-toolchain.toml
       - .dockerignore
       - .github/workflows/workbench-image.yml
@@ -54,6 +57,20 @@ jobs:
           docker run --rm g-workbench:ci python -m tooling.cli.data --config-name data_all_of_us --help
           docker run --rm --entrypoint python g-workbench:ci -c \
             'import importlib.metadata, g._core; assert importlib.metadata.version("jax") == "0.11.0"; assert importlib.metadata.version("nvidia-libnvcomp-cu12") == "5.3.0.16"; import pyarrow.parquet'
+
+      - name: Match installed provenance files to the checkout
+        run: |
+          docker run --rm -i --entrypoint python g-workbench:ci - <<'PY' > "$RUNNER_TEMP/provenance.sha256"
+          import hashlib
+          import importlib.metadata
+          import tooling.release.materials as materials
+
+          directory = importlib.metadata.distribution("g").locate_file("g/provenance")
+          for source, filename in materials.DOCUMENTS.items():
+              digest = hashlib.sha256((directory / filename).read_bytes()).hexdigest()
+              print(f"{digest}  {source}")
+          PY
+          sha256sum --check --strict "$RUNNER_TEMP/provenance.sha256"
 
       - name: Run native quantitative and binary jobs with missing calls
         run: |

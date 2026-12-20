@@ -7,6 +7,8 @@
 !uv.lock
 !Cargo.toml
 !Cargo.lock
+!build.rs
+!CITATION.cff
 !rust-toolchain.toml
 !src/
 !src/**

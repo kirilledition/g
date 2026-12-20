@@ -24,8 +24,7 @@ source_archive=("$directory"/artifacts/g-*.tar.gz)
 test "${#source_archive[@]}" = 1
 contents="$directory/sdist-files"
 tar -tzf "${source_archive[0]}" | cut -d/ -f2- > "$contents"
-for path in CITATION.cff Cargo.lock uv.lock src/g/_core.pyi \
-    vendor/openxla/LICENSE vendor/openxla/README-provenance.md; do
+for path in build.rs Cargo.lock uv.lock src/g/_core.pyi; do
     grep -Fx "$path" "$contents"
 done
 if grep -Eq '(^|/)(\.cargo|\.git|\.venv|data|reference|results)(/|$)|\.(so|pyc|bgen|parquet)$' "$contents"; then
@@ -68,5 +67,7 @@ test "$(cat g-version.txt)" = "g $version"
 "$console" --help | tee g-help.txt
 "$console" regenie --help | tee g-regenie-help.txt
 cd "$checkout"
+"$python" -B -m tooling.release.materials -- "${source_archive[0]}" \
+    "$directory"/raw/g-*.whl "$directory"/artifacts/g-*.whl | tee "$directory/artifacts/materials.txt"
 "$python" -B -m tooling.release.smoke "$directory/smoke" | tee "$directory/artifacts/smoke.txt"
 (cd "$directory/artifacts" && sha256sum --check SHA256SUMS)

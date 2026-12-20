@@ -8,6 +8,7 @@ publish = false
 # host-specific Cargo flags out of the source distribution.
 include = [
     "/CITATION.cff",
+    "/build.rs",
     "/Cargo.lock",
     "/LICENSE*",
     "/README.md",
