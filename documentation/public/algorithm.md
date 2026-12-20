@@ -208,9 +208,13 @@ so matching rows do not depend on their positions in the factorization.
 The refinement keeps all columns, the original rank decision and the same
 model. It cannot recover a contrast already lost in the input file.
 
-The null fit, score projection and approximate-Firth correction share the
-resulting `float32` basis with a unit intercept. The null
-solver absorbs the mean LOCO offset into the intercept, initializes from the
+For a design with an intercept and one predictor, the engine applies the
+inverse triangular factor to the standardized rows and keeps the scaled
+basis in `float64`. Even a well-conditioned predictor can have small
+differences within groups that disappear when the basis is rounded to
+`float32`. The other designs retain their `float32` basis. The null fit,
+score projection and approximate-Firth correction use the same basis
+with a unit intercept. The null solver absorbs the mean LOCO offset into the intercept, initializes from the
 observed case fraction, fits in `float64`, and safeguards Newton proposals with a finite
 likelihood check and step reduction. A small reduced step alone does not
 establish convergence; the full Newton correction must satisfy tolerance.
@@ -227,6 +231,20 @@ weighted dosage from the weighted dosage sum of squares. A diagonal shift
 in this projection could assign information to a genotype fully explained
 by the covariates. The null solver and the approximate Firth genotype
 transformation retain their own numerical stabilization.
+For the single-predictor design, a nearly cancelling score can require
+a second pass over the sample tiles. For a sample count `N` the trigger
+is an absolute score at most `2 × N² × eps64` on a variable genotype.
+For integer dosages, each product with a binary residual is exact and
+has magnitude at most two. The trigger bounds the potential rounding
+error from accumulation. When triggered, the engine splits the residuals
+into three parts, accumulates their products separately across all tiles
+and combines the sums at the end. It uses this result only for the
+affected trait and variant when every delivered dosage is 0, 1 or 2.
+Rows containing any fractional dosage keep the original dot product.
+This procedure preserves small nonzero scores without an absolute
+cutoff for the reported effect. The variance calculation and criteria for
+validity and Firth selection are unchanged.
+
 Variants with identical dosage in every selected sample are explicitly invalid
 for the score test. This includes fractional constant dosages; small projection
 roundoff cannot make them eligible for Firth correction.

@@ -140,7 +140,7 @@ def build_multi_binary_state(
     covariate_matrix: jax.Array,
     phenotype_matrix: jax.Array,
 ) -> Regenie2MultiBinaryState:
-    """Build a stable shared nuisance basis before float32 materialization.
+    """Build a stable shared nuisance basis for every binary trait.
 
     Float64 centering, scaling, and QR preserve the covariate column span while
     protecting the null fit and weighted projection from covariate units and
@@ -188,7 +188,16 @@ def prepare_multi_binary_state(
     singular_values = jnp.linalg.svd(triangular_factor, compute_uv=False)
     rank_tolerance = max(sample_count, covariate_count) * jnp.finfo(jnp.float64).eps * singular_values[0]
     has_full_column_rank = jnp.all(jnp.isfinite(singular_values) & (singular_values > rank_tolerance))
-    if covariate_count > 2:
+    if covariate_count == 2:
+        # With one predictor, rounding the standardized values to float32 can
+        # erase within-group contrasts even in a well-conditioned design.
+        # Apply the same right transform to every row so duplicates stay equal.
+        orthonormal_covariate_matrix = jax.lax.cond(
+            has_full_column_rank,
+            lambda: conditioned_covariate_matrix @ regenie2_binary_design.invert_triangular_factor(triangular_factor),
+            lambda: orthonormal_covariate_matrix,
+        )
+    elif covariate_count > 2:
         # Refine if the rank-scale perturbation can exceed float32 resolution
         # in the weakest direction. Keep the original rank decision.
         needs_refinement = rank_tolerance > jnp.finfo(jnp.float32).eps * singular_values[-1]
@@ -204,7 +213,9 @@ def prepare_multi_binary_state(
     )
     return PreparedMultiBinaryState(
         state=Regenie2MultiBinaryState(
-            covariate_matrix=jnp.asarray(scaled_covariate_basis, dtype=jnp.float32),
+            covariate_matrix=scaled_covariate_basis
+            if covariate_count == 2
+            else scaled_covariate_basis.astype(jnp.float32),
             phenotype_matrix=jnp.asarray(phenotype_matrix, dtype=jnp.float32),
         ),
         has_full_column_rank=has_full_column_rank,

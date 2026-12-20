@@ -74,7 +74,8 @@ def completed_fixture(
     correction: manifest.FallbackMethod | None = None,
     statistic_types: dict[str, object] | None = None,
     jax_policy: dict[str, object] | None = None,
-    covariate_policy: str | None = "centered_scaled_float64_qr_to_float32_v2",
+    covariate_policy: str | None = "centered_scaled_qr_float64_single_predictor_v3",
+    score_policy: str | None = "weighted_qr_float64_integer_accumulation_v4",
     genotype_format: str = "dosage",
     threshold: object = 0.05,
 ) -> OutputFixture:
@@ -103,7 +104,8 @@ def completed_fixture(
     if jax_policy is None:
         jax_policy = {}
         if binary:
-            jax_policy["binary_score_validity_policy"] = "weighted_qr_float64_score_v3"
+            if score_policy is not None:
+                jax_policy["binary_score_validity_policy"] = score_policy
             if genotype_format == "dosage":
                 jax_policy["binary_dosage_precision_policy"] = "oriented_before_rounding_all_widths_v2"
         if correction == manifest.FallbackMethod.FIRTH_APPROXIMATE:
@@ -293,15 +295,18 @@ def test_inferred_arrow_types_cannot_mask_physical_widths(
         (
             manifest.FallbackMethod.SCORE_ONLY,
             {
-                "binary_score_validity_policy": "weighted_qr_float64_score_v3",
+                "binary_score_validity_policy": "weighted_qr_float64_integer_accumulation_v4",
                 "binary_firth_selection_policy": "strict_float64_log10p_v1",
             },
         ),
-        (manifest.FallbackMethod.FIRTH_APPROXIMATE, {"binary_score_validity_policy": "weighted_qr_float64_score_v3"}),
+        (
+            manifest.FallbackMethod.FIRTH_APPROXIMATE,
+            {"binary_score_validity_policy": "weighted_qr_float64_integer_accumulation_v4"},
+        ),
         (
             manifest.FallbackMethod.FIRTH_APPROXIMATE,
             {
-                "binary_score_validity_policy": "weighted_qr_float64_score_v3",
+                "binary_score_validity_policy": "weighted_qr_float64_integer_accumulation_v4",
                 "binary_firth_selection_policy": "rounded",
             },
         ),
@@ -327,12 +332,27 @@ def test_binary_policy_matches_the_resolved_backend(
 
 @pytest.mark.parametrize("method", list(manifest.FallbackMethod))
 @pytest.mark.parametrize("genotype_format", ["dosage", "packed8"])
-@pytest.mark.parametrize("covariate_policy", [None, "centered_scaled_float64_qr_to_float32_v1"])
+@pytest.mark.parametrize(
+    "covariate_policy", [None, "centered_scaled_float64_qr_to_float32_v1", "centered_scaled_float64_qr_to_float32_v2"]
+)
 def test_binary_policy_rejects_missing_or_stale_covariate_policy_with_valid_digests(
     tmp_path: Path, method: manifest.FallbackMethod, genotype_format: str, covariate_policy: str | None
 ) -> None:
     completed_fixture(tmp_path, correction=method, genotype_format=genotype_format, covariate_policy=covariate_policy)
     with pytest.raises(ValueError, match="Invalid binary_covariate_policy"):
+        outputs.validate_completed_outputs(tmp_path, ("trait_a",), 4)
+
+
+@pytest.mark.parametrize("method", list(manifest.FallbackMethod))
+@pytest.mark.parametrize("genotype_format", ["dosage", "packed8"])
+@pytest.mark.parametrize(
+    "score_policy", [None, "reject_uniform_dosages_tiled_float64_score_v2", "weighted_qr_float64_score_v3"]
+)
+def test_binary_policy_rejects_missing_or_stale_score_policy_with_valid_digests(
+    tmp_path: Path, method: manifest.FallbackMethod, genotype_format: str, score_policy: str | None
+) -> None:
+    completed_fixture(tmp_path, correction=method, genotype_format=genotype_format, score_policy=score_policy)
+    with pytest.raises(ValueError, match="Invalid binary_score_validity_policy"):
         outputs.validate_completed_outputs(tmp_path, ("trait_a",), 4)
 
 
@@ -352,7 +372,7 @@ def test_binary_backend_rejects_stale_dosage_policy(
         tmp_path,
         correction=manifest.FallbackMethod.SCORE_ONLY,
         genotype_format=genotype_format,
-        jax_policy={"binary_score_validity_policy": "weighted_qr_float64_score_v3", **extra},
+        jax_policy={"binary_score_validity_policy": "weighted_qr_float64_integer_accumulation_v4", **extra},
     )
     with pytest.raises(ValueError, match=r"binary_dosage_precision_policy|binary association_backend"):
         outputs.validate_completed_outputs(tmp_path, ("trait_a",), 4)

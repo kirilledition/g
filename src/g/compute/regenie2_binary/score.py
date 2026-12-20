@@ -11,6 +11,7 @@ import jax.numpy as jnp
 from g.compute.common import genotype, linalg, pvalue
 from g.compute.common import result as association_result
 from g.compute.regenie2_binary import correction as regenie2_binary_correction
+from g.compute.regenie2_binary import design as regenie2_binary_design
 from g.compute.regenie2_binary import state as regenie2_binary_state
 
 if typing.TYPE_CHECKING:
@@ -22,6 +23,21 @@ SCORE_STATIC_ARGNAMES = (
     "relative_variance_tolerance",
 )
 DECODED_SCORE_SAMPLE_TILE_SIZE = 256
+
+
+@jax.tree_util.register_dataclass
+@dataclass(frozen=True)
+class IntegerDosageScore:
+    """Residual sums that retain small contrasts across sample tiles.
+
+    Attributes:
+        products: Variant-by-trait products for each of the three residual parts.
+        integer_mask: Variants with only 0, 1 and 2 among all processed dosages.
+
+    """
+
+    products: jax.Array
+    integer_mask: jax.Array
 
 
 @jax.tree_util.register_dataclass
@@ -57,6 +73,27 @@ def reduce_materialized_score_genotypes(
             chromosome_state.bernoulli_weight.astype(jnp.float64),
         ),
         variable_genotype_mask=jnp.any(dosages != dosages[:, :1], axis=1),
+    )
+
+
+def reduce_integer_dosage_score(
+    dosages: jax.Array,
+    residuals: jax.Array,
+    sample_count: int,
+) -> IntegerDosageScore:
+    """Accumulate the same score in parts when dosage multiplication is exact.
+
+    A binary residual is bounded by one. Reserve enough significand bits for
+    2 * sample_count unit contributions on the leading fixed-point grid.
+    Keep the finer parts separate until all tiles have been added. A single
+    fractional dosage anywhere in the row selects the original dot product.
+    """
+    bits = 53 - (2 * sample_count - 1).bit_length()
+    components = regenie2_binary_design.split_matrix(residuals.astype(jnp.float64), bits)
+    parts = jnp.concatenate((components.leading, components.middle, components.remainder), axis=0)
+    return IntegerDosageScore(
+        products=dosages.astype(jnp.float64) @ parts.T,
+        integer_mask=jnp.all((dosages == 0.0) | (dosages == 1.0) | (dosages == 2.0), axis=1),
     )
 
 
@@ -111,7 +148,52 @@ def reduce_tiled_score_genotypes(
         reduction = jax.lax.fori_loop(1, full_tile_count, accumulate_tile, reduction)
     if tail_size:
         reduction = add_tile(reduction, reduce_tile(full_tile_count * sample_tile_size, tail_size))
-    return reduction
+    trait_count = chromosome_state.null_logistic_converged.shape[0]
+    covariate_count = chromosome_state.score_right_hand_matrix.shape[0] // trait_count - 1
+    if covariate_count != 2:
+        return reduction
+
+    # On hard calls, each product is exact and has magnitude at most two.
+    # At most N rounded additions per path give an absolute error bounded
+    # by 2*N**2*eps64 for the supported sample counts. This bound only
+    # schedules recomputation. It never truncates or discards a score.
+    direct = reduction.stacked_product_by_variant[:, -trait_count:]
+    rounding_bound = 2.0 * sample_count**2 * jnp.finfo(jnp.float64).eps
+    uncertain = (jnp.abs(direct) <= rounding_bound) & reduction.variable_genotype_mask[:, None]
+
+    def recompute_scores() -> jax.Array:
+        def integer_tile(start: int | jax.Array, width: int) -> IntegerDosageScore:
+            values = jax.lax.dynamic_slice_in_dim(raw_genotype_matrix_by_variant, start, width, axis=1)
+            residuals = jax.lax.dynamic_slice_in_dim(
+                chromosome_state.score_right_hand_matrix[-trait_count:], start, width, axis=1
+            )
+            return reduce_integer_dosage_score(orient_tile(values), residuals, sample_count)
+
+        def add_parts(total: IntegerDosageScore, tile: IntegerDosageScore) -> IntegerDosageScore:
+            return IntegerDosageScore(
+                products=total.products + tile.products,
+                integer_mask=total.integer_mask & tile.integer_mask,
+            )
+
+        def accumulate_parts(tile_index: jax.Array, total: IntegerDosageScore) -> IntegerDosageScore:
+            return add_parts(total, integer_tile(tile_index * sample_tile_size, sample_tile_size))
+
+        total = integer_tile(0, sample_tile_size)
+        if full_tile_count > 1:
+            total = jax.lax.fori_loop(1, full_tile_count, accumulate_parts, total)
+        if tail_size:
+            total = add_parts(total, integer_tile(full_tile_count * sample_tile_size, tail_size))
+        leading, middle, remainder = jnp.split(total.products, 3, axis=1)
+        return jnp.where(uncertain & total.integer_mask[:, None], (leading + middle) + remainder, direct)
+
+    scores = jax.lax.cond(jnp.any(uncertain), recompute_scores, lambda: direct)
+    return ScoreReduction(
+        stacked_product_by_variant=jnp.concatenate(
+            (reduction.stacked_product_by_variant[:, :-trait_count], scores), axis=1
+        ),
+        weighted_genotype_sum_squares=reduction.weighted_genotype_sum_squares,
+        variable_genotype_mask=reduction.variable_genotype_mask,
+    )
 
 
 def build_multi_binary_score_result(

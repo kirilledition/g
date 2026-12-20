@@ -40,7 +40,13 @@ fn assert_legacy_policy_rejected_before_mutation(
         "binary_score_validity_policy" => "reject_uniform_dosages_tiled_float64_score_v2",
         _ => "previous_numerical_policy",
     };
-    for replacement in [None, Some(previous_policy)] {
+    let mut replacements = vec![None, Some(previous_policy)];
+    match policy_name {
+        "binary_covariate_policy" => replacements.push(Some("centered_scaled_float64_qr_to_float32_v2")),
+        "binary_score_validity_policy" => replacements.push(Some("weighted_qr_float64_score_v3")),
+        _ => {}
+    }
+    for replacement in replacements {
         let mut legacy_manifest = compatible_manifest.clone();
         let policies = legacy_manifest
             .pointer_mut(policy_parent)
@@ -249,11 +255,11 @@ fn dosage_precision_policies_match_association_mode_and_resolved_format() {
                 let firth = binary_mode && correction_method == g_plan::BinaryFallbackMethod::FirthApproximate;
                 assert_eq!(
                     policies.get("binary_covariate_policy"),
-                    binary_mode.then_some(&serde_json::json!("centered_scaled_float64_qr_to_float32_v2")),
+                    binary_mode.then_some(&serde_json::json!("centered_scaled_qr_float64_single_predictor_v3")),
                 );
                 assert_eq!(
                     policies.get("binary_score_validity_policy"),
-                    binary_mode.then_some(&serde_json::json!("weighted_qr_float64_score_v3")),
+                    binary_mode.then_some(&serde_json::json!("weighted_qr_float64_integer_accumulation_v4")),
                 );
                 assert_eq!(
                     policies.get("binary_firth_selection_policy"),

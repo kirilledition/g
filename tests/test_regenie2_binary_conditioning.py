@@ -86,7 +86,7 @@ def test_large_binary_design_matches_independent_float64_reference(
     )
 
     assert bool(trait_state.null_logistic_converged)
-    assert shared_state.covariate_matrix.dtype == jnp.float32
+    assert shared_state.covariate_matrix.dtype == (jnp.float32 if include_correlated_covariate else jnp.float64)
     assert trait_state.null_logistic_coefficients.dtype == jnp.float64
     assert trait_state.score_residual.dtype == jnp.float64
     assert trait_state.score_projection_matrix.dtype == jnp.float64

@@ -345,12 +345,14 @@ def test_resume_preserves_statistic_contract_and_threshold(
     if mode == interruption_tests.BackendMode.QUANTITATIVE:
         # The unused default threshold contributes to the existing QT plan hash.
         assert selection["p_threshold"] == float(np.float32(interruption_tests.P_THRESHOLD))
+        assert "binary_covariate_policy" not in policy
         assert "binary_score_validity_policy" not in policy
         assert "binary_dosage_precision_policy" not in policy
         assert policy["linear_dosage_precision_policy"] == "oriented_float64_above_8_bits_v1"
     else:
         assert selection["p_threshold"] == interruption_tests.P_THRESHOLD
-        assert policy["binary_score_validity_policy"] == "weighted_qr_float64_score_v3"
+        assert policy["binary_covariate_policy"] == "centered_scaled_qr_float64_single_predictor_v3"
+        assert policy["binary_score_validity_policy"] == "weighted_qr_float64_integer_accumulation_v4"
         assert policy["binary_dosage_precision_policy"] == "oriented_before_rounding_all_widths_v2"
     if mode == interruption_tests.BackendMode.BINARY_FIRTH:
         assert policy["binary_firth_selection_policy"] == "strict_float64_log10p_v1"
@@ -366,6 +368,48 @@ def test_resume_preserves_statistic_contract_and_threshold(
     assert not observed.startup_calls
     assert not observed.visited_stages
     assert artifact_signatures(tmp_path, mode) == baseline
+
+
+@pytest.mark.parametrize(
+    "mode", [interruption_tests.BackendMode.BINARY_SCORE, interruption_tests.BackendMode.BINARY_FIRTH]
+)
+@pytest.mark.parametrize(
+    ("field", "previous"),
+    [
+        ("binary_covariate_policy", "centered_scaled_float64_qr_to_float32_v2"),
+        ("binary_score_validity_policy", "weighted_qr_float64_score_v3"),
+    ],
+)
+def test_resume_rejects_each_previous_binary_policy_before_jax(
+    tmp_path: Path, mode: interruption_tests.BackendMode, field: str, previous: str
+) -> None:
+    """Reject either outdated policy before importing JAX or touching output files."""
+    complete_fixture(tmp_path, mode)
+    enable_resume(tmp_path)
+    directory = interruption_tests.native_run_directory(tmp_path, mode)
+    manifest = interruption_tests.read_manifest(tmp_path, mode)
+    plan = typing.cast("dict[str, object]", manifest["execution_plan"])
+    policy = typing.cast("dict[str, object]", plan["jax_policy"])
+    assert policy[field] != previous
+    policy[field] = previous
+    (directory / "run_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    def output_contents() -> dict[Path, bytes]:
+        """Capture the manifest, config, Parquet parts and their recovery receipts."""
+        return {path: path.read_bytes() for path in directory.rglob("*") if path.is_file()}
+
+    before = output_contents()
+
+    observed = observe_startup(
+        StartupScenario(tmp_path, StartupStage.IMPORT, interruption_tests.FailureKind.RUNTIME_ERROR, mode=mode)
+    )
+
+    assert observed.exit_code == 1, observed
+    assert f"Run manifest field 'execution_plan.jax_policy.{field}' is incompatible" in observed.stderr
+    assert not observed.jax_imported
+    assert not observed.startup_calls
+    assert not observed.visited_stages
+    assert output_contents() == before
 
 
 @pytest.mark.parametrize(
