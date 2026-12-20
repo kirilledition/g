@@ -84,6 +84,35 @@ def test_bad_loco_keeps_failed_preflight_and_skipped_cells(tmp_path: Path, monke
     assert all(cell["status"] == "not_run" and "Input validation failed" in cell["reason"] for cell in cells)
 
 
+@pytest.mark.parametrize("defect", ["sparse", "swapped", "blank", "undeclared"])
+def test_matrix_blocks_loco_order_or_chromosome_mismatch_before_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, defect: str
+) -> None:
+    path = synthetic_inputs(tmp_path / "fixture")
+    loco = path.parent / "synthetic.loco"
+    lines = loco.read_text().splitlines()
+    if defect == "sparse":
+        lines = [lines[0], lines[22]]
+    elif defect == "swapped":
+        lines[21], lines[22] = lines[22], lines[21]
+    elif defect == "blank":
+        lines.insert(22, "")
+    else:
+        document = json.loads(path.read_text())
+        document["chromosomes"] = ["1"]
+        path.write_text(json.dumps(document))
+        lines = lines[:2]
+    loco.write_text("\n".join(lines) + "\n")
+    output = tmp_path / "failed"
+    monkeypatch.setattr(sys, "argv", ["matrix", "--inputs", str(path), "--out", str(output), "--modes", "qt"])
+    monkeypatch.setattr(paper_matrix, "environment", lambda *args: {})
+    monkeypatch.setattr(paper_matrix, "run_cell", lambda cell: pytest.fail("Invalid LOCO reached execution"))
+    assert paper_matrix.main() == 1
+    cells = json.loads((output / "report.json").read_text())["cells"]
+    assert len(cells) == 3
+    assert all(cell["status"] == "not_run" and "Input validation failed" in cell["reason"] for cell in cells)
+
+
 @pytest.mark.parametrize(
     ("separator", "expected_exit"),
     [("\t", 0), ("\v", 1), ("\u00a0", 1), ("\f", 0), ("\r", 0), ("\n", 1)],
@@ -400,6 +429,21 @@ def strict_inputs(root: Path, *, panel: bool = False) -> Path:
     )
     for name in ("qt_phenotypes", "qt_predictions", "covariates", "sample", "bgen"):
         document[f"{name}_sha256"] = storage.file_digest(root / document[name]).sha256
+    shared_fields = {
+        "source_sha256",
+        "step1_executable_sha256",
+        "bgen_sha256",
+        "sample_sha256",
+        "sample_order_source",
+        "sample_order_sha256",
+        "covariates_sha256",
+        "covariate_columns",
+        "sample_count",
+        "chromosomes",
+    }
+    if panel:
+        shared_fields.update(("variant_panel", "variant_panel_sha256", "expected_variant_count"))
+    frozen = {name: value for name, value in document.items() if name in shared_fields or name.startswith("qt_")}
     receipt = root / "step1-commands.json"
     receipt.write_text(
         json.dumps(
@@ -423,7 +467,7 @@ def strict_inputs(root: Path, *, panel: bool = False) -> Path:
                         "--covarColList",
                         "age",
                     ],
-                    "inputs": document,
+                    "inputs": frozen,
                 }
             ]
         )
@@ -431,6 +475,113 @@ def strict_inputs(root: Path, *, panel: bool = False) -> Path:
     document["step1_receipt_sha256"] = storage.file_digest(receipt).sha256
     path.write_text(json.dumps(document))
     return path
+
+
+@pytest.mark.parametrize(
+    ("field", "declared", "recorded"),
+    [
+        ("sample_count", 128, 128.0),
+        ("chromosomes", [22], [22.0]),
+        ("chromosomes", [1], [True]),
+        ("case_count", None, None),
+    ],
+)
+def test_step1_receipt_rejects_changed_json_types_and_missing_keys(
+    tmp_path: Path, field: str, declared: manifest.JsonValue, recorded: manifest.JsonValue
+) -> None:
+    path = strict_inputs(tmp_path / "fixture")
+    document = json.loads(path.read_text())
+    if declared is not None:
+        document[field] = declared
+    receipt = path.parent / "step1-commands.json"
+    entries = json.loads(receipt.read_text())
+    entries[0]["inputs"][field] = recorded
+    receipt.write_text(json.dumps(entries))
+    with pytest.raises(ValueError, match="Step 1 receipt does not match"):
+        paper_matrix.verify_step1_receipt(receipt, document, "qt", strict=True)
+
+
+@pytest.mark.parametrize("panel", [False, True])
+def test_step1_receipt_ignores_object_key_order_and_unrecorded_fields(tmp_path: Path, *, panel: bool) -> None:
+    path = strict_inputs(tmp_path / "fixture", panel=panel)
+    document = json.loads(path.read_text())
+    document["source_sha256"] = dict(reversed(document["source_sha256"].items()))
+    document["analysis_note"] = "Recorded after Step 1"
+    paper_matrix.verify_step1_receipt(path.parent / "step1-commands.json", document, "qt", strict=True)
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_panel_added_after_step1_blocks_execution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, strict: bool
+) -> None:
+    path = strict_inputs(tmp_path / "fixture", panel=True)
+    document = json.loads(path.read_text())
+    receipt = path.parent / "step1-commands.json"
+    entries = json.loads(receipt.read_text())
+    for field in ("variant_panel", "variant_panel_sha256", "expected_variant_count"):
+        del entries[0]["inputs"][field]
+    receipt.write_text(json.dumps(entries))
+    document["step1_receipt_sha256"] = storage.file_digest(receipt).sha256
+    path.write_text(json.dumps(document))
+    output = tmp_path / "results"
+    arguments = ["matrix", "--inputs", str(path), "--out", str(output), "--modes", "qt"]
+    if strict:
+        arguments.append("--strict")
+    monkeypatch.setattr(sys, "argv", arguments)
+    monkeypatch.setattr(paper_matrix, "environment", lambda *args: {})
+    monkeypatch.setattr(paper_matrix, "run_cell", lambda cell: pytest.fail("Panel was not frozen at Step 1"))
+    assert paper_matrix.main() == 1
+    report = json.loads((output / "report.json").read_text())
+    assert "Step 1 variant_panel" in report["evidence_error"]
+    assert all(cell["status"] == "not_run" for cell in report["cells"])
+
+
+@pytest.mark.parametrize("change_manifest", [False, True])
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("variant_panel", None),
+        ("variant_panel_sha256", None),
+        ("expected_variant_count", None),
+        ("variant_panel", "other/panel.json"),
+        ("variant_panel_sha256", "a" * 64),
+        ("expected_variant_count", 15),
+        ("expected_variant_count", 16.0),
+        ("expected_variant_count", True),
+    ],
+)
+def test_step1_panel_fields_match_in_both_directions(
+    tmp_path: Path, field: str, value: manifest.JsonValue, *, change_manifest: bool
+) -> None:
+    path = strict_inputs(tmp_path / "fixture", panel=True)
+    document = json.loads(path.read_text())
+    receipt = path.parent / "step1-commands.json"
+    entries = json.loads(receipt.read_text())
+    frozen = entries[0]["inputs"]
+    if value is True:
+        # Numeric equality alone accepts true in place of an integer one.
+        document[field] = frozen[field] = 1
+    changed = document if change_manifest else frozen
+    if value is None:
+        del changed[field]
+    else:
+        changed[field] = value
+    receipt.write_text(json.dumps(entries))
+    with pytest.raises(ValueError, match="Step 1"):
+        paper_matrix.verify_step1_receipt(receipt, document, "qt", strict=True)
+
+
+def test_step1_null_panel_fields_do_not_match_an_absent_panel(tmp_path: Path) -> None:
+    path = strict_inputs(tmp_path / "fixture", panel=True)
+    document = json.loads(path.read_text())
+    receipt = path.parent / "step1-commands.json"
+    entries = json.loads(receipt.read_text())
+    for field in ("variant_panel", "variant_panel_sha256"):
+        del document[field]
+        entries[0]["inputs"][field] = None
+    receipt.write_text(json.dumps(entries))
+    with pytest.raises(ValueError, match="Step 1 variant_panel"):
+        paper_matrix.verify_step1_receipt(receipt, document, "qt", strict=True)
 
 
 def write_panel_reference(cell: paper_matrix.Cell, root: Path, *, mismatch: bool = False) -> None:

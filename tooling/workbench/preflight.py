@@ -238,13 +238,19 @@ def validate_loco(
             raise ValueError("LOCO prediction header is missing selected phenotype samples.")
         selected_indexes = [index for index, key in enumerate(header) if index > 0 and key in expected_keys]
         chromosomes: set[str] = set()
-        for line in source:
+        for position, line in enumerate(source, start=1):
             fields = profile.ascii_fields(line)
             if not fields:
+                # REGENIE reads the first physical row to establish sample eligibility.
+                if compare_with_regenie and position == 1:
+                    raise ValueError("REGENIE requires a nonempty first LOCO prediction row.")
                 continue
             if len(fields) != len(header):
                 raise ValueError("LOCO prediction row has an inconsistent field count.")
             chromosome = normalize_chromosome(fields[0])
+            # For chromosome k, REGENIE skips exactly k - 1 lines after the header.
+            if compare_with_regenie and chromosome != str(position):
+                raise ValueError("REGENIE requires each LOCO chromosome at its physical row after the header.")
             if chromosome in chromosomes:
                 raise ValueError("LOCO prediction file contains duplicate chromosome rows.")
             chromosomes.add(chromosome)

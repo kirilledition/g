@@ -516,11 +516,31 @@ def test_oxford_rows_require_physical_line_breaks(tmp_path: Path) -> None:
 
 def test_regenie_comparisons_reject_missing_prediction_sentinel(tmp_path: Path) -> None:
     path = tmp_path / "predictions.loco"
-    path.write_text("FID_IID family_person\n22 -9.99e2\n")
+    path.write_text("FID_IID family_person\n1 -9.99e2\n")
     selected = {profile.SampleIdentifier("family", "person")}
-    assert preflight.validate_loco(path, selected) == ("22",)
-    with pytest.raises(ValueError, match="REGENIE"):
+    assert preflight.validate_loco(path, selected) == ("1",)
+    with pytest.raises(ValueError, match="REGENIE treats numeric -999"):
         preflight.validate_loco(path, selected, compare_with_regenie=True)
+
+
+@pytest.mark.parametrize("rows", ["22 1", "2 1\n1 2", "1 1\n\n2 2", "\n2 2", "1 1\n3 3"])
+def test_only_regenie_comparisons_require_physical_loco_positions(tmp_path: Path, rows: str) -> None:
+    path = tmp_path / "predictions.loco"
+    path.write_text(f"FID_IID family_person\n{rows}\n")
+    selected = [profile.SampleIdentifier("family", "person")]
+    assert preflight.validate_loco(path, selected)
+    with pytest.raises(ValueError, match=r"REGENIE.*LOCO"):
+        preflight.validate_loco(path, selected, compare_with_regenie=True)
+
+
+@pytest.mark.parametrize("last", ["X", "23", "chrX"])
+def test_regenie_comparisons_accept_ordered_loco_with_x(tmp_path: Path, last: str) -> None:
+    path = tmp_path / "predictions.loco"
+    rows = "".join(f"{number} 1\r\n" for number in range(1, 23))
+    path.write_bytes(f"FID_IID family_person\r\n{rows}{last} 1".encode())
+    selected = [profile.SampleIdentifier("family", "person")]
+    chromosomes = preflight.validate_loco(path, selected, compare_with_regenie=True)
+    assert set(chromosomes) == {str(number) for number in range(1, 24)}
 
 
 def test_import_does_not_load_accelerator_or_native_modules() -> None:

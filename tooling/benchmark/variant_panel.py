@@ -204,8 +204,8 @@ def record_chromosome(chromosomes: list[str], chromosome: str) -> None:
     chromosomes.append(chromosome)
 
 
-def verify_matrix_layout(bgen: Path, header: profile.BgenHeader, receipt: PanelReceipt | None) -> None:
-    """Bind literal keys and chromosome blocks to physical records before running the matrix."""
+def verify_matrix_layout(bgen: Path, header: profile.BgenHeader, receipt: PanelReceipt | None) -> tuple[str, ...]:
+    """Check physical records and return the chromosomes encountered in the BGEN."""
     digest = hashlib.sha256(("\t".join(KEY_COLUMNS) + "\n").encode())
     chromosomes: list[str] = []
     with bgen.open("rb") as stream:
@@ -232,6 +232,7 @@ def verify_matrix_layout(bgen: Path, header: profile.BgenHeader, receipt: PanelR
         tuple(chromosomes) != receipt.chromosomes or digest.hexdigest() != receipt.ordered_keys_sha256
     ):
         raise ValueError("Physical BGEN keys differ from the ordered panel receipt.")
+    return tuple(chromosomes)
 
 
 def copy_bytes(source: typing.BinaryIO, target: typing.BinaryIO, length: int) -> None:

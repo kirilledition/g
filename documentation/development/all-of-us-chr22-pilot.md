@@ -331,6 +331,11 @@ Set `REFERENCE` to the common output prefix of the four reference files below.
 Use the actual paths if the runs used different prefixes. Set `ATTEMPT` to
 the Workbench attempt directory. Provide one line per trait in
 `predictions.list` with the trait name and the absolute path to its LOCO.
+Keep the original genome-wide row order in each prediction file. The
+`--predictions` comparison requires a nonempty first row after the header
+and checks each chromosome against its physical position, counting blank
+lines. Retain chromosome 22 on the 22nd data row. A stand-alone g run
+can locate rows by their labels even when the order differs.
 Rerun this check for each reference version with a fresh output directory.
 
 ```bash

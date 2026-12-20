@@ -214,6 +214,16 @@ def verify_step1_receipt(
     if len(matching) != 1 or type(matching[0].get("return_code")) is not int or matching[0]["return_code"] != 0:
         raise ValueError(f"Missing unique successful Step 1 invocation for {prefix}.")
     frozen = manifest.mapping(matching[0].get("inputs"), "Step 1 inputs")
+    # Legacy preparations can pin a count without a panel. Either panel marker
+    # on either side requires the complete, typed binding before value equality.
+    panel_markers = {"variant_panel", "variant_panel_sha256"}
+    if panel_markers.intersection(document) or panel_markers.intersection(frozen):
+        for inputs in (document, frozen):
+            manifest.text(inputs.get("variant_panel"), "Step 1 variant_panel")
+            digest = manifest.text(inputs.get("variant_panel_sha256"), "Step 1 variant_panel_sha256")
+            if not manifest.SHA256_PATTERN.fullmatch(digest):
+                raise ValueError("Invalid Step 1 variant_panel_sha256.")
+            manifest.positive_integer(inputs.get("expected_variant_count"), "Step 1 expected_variant_count")
     required = {
         f"{prefix}_column",
         f"{prefix}_loco_sha256",
@@ -238,7 +248,10 @@ def verify_step1_receipt(
             isinstance(digest, str) and manifest.SHA256_PATTERN.fullmatch(digest) for digest in sources.values()
         ):
             raise ValueError("Invalid source or executable SHA-256 in Step 1 receipt.")
-    if not required.issubset(frozen) or any(document.get(key) != value for key, value in frozen.items()):
+    # Distinguish missing fields from null and preserve nested JSON scalar types.
+    declared = {key: document[key] for key in frozen if key in document}
+    frozen_json = json.dumps(frozen, sort_keys=True, allow_nan=False)
+    if not required.issubset(frozen) or json.dumps(declared, sort_keys=True, allow_nan=False) != frozen_json:
         raise ValueError(f"Step 1 receipt does not match the {prefix} analysis.")
     if strict and "step1_source_files" in document:
         verify_step1_source_files(document, path.parent, training_sources, digests if digests is not None else {})
@@ -359,8 +372,8 @@ def validate_inputs(
         verify_step1_receipt(sources["step1_receipt"], document, prefix, strict=strict, digests=digests)
     if "variant_panel" in sources:
         verify_variant_panel(sources["variant_panel"], spec, header, chromosomes, digests)
-    else:
-        variant_panel.verify_matrix_layout(spec.bgen_path, header, None)
+    elif set(variant_panel.verify_matrix_layout(spec.bgen_path, header, None)) != chromosomes:
+        raise ValueError("Physical BGEN chromosomes differ from the analysis manifest.")
     counts = {"source_samples": header.sample_count, "analysis_samples": len(selected)}
     if binary:
         cases = sum(traits[sample][0] == 2.0 for sample in selected)

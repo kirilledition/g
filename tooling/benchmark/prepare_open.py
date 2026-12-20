@@ -10,6 +10,7 @@ import subprocess
 import time
 from pathlib import Path
 
+from tooling.benchmark import variant_panel
 from tooling.data import all_of_us_inputs
 from tooling.workbench import preflight, profile, storage
 
@@ -84,21 +85,69 @@ def minimum_fixture_mac(path: Path) -> int:
     return minimum
 
 
-def prepare(directory: Path, regenie: str) -> Path:
+def verify_inputs(pinned: dict[Path, str]) -> None:
+    """Stop if an input or earlier prediction changed during training."""
+    for path, expected in pinned.items():
+        if storage.file_digest(path).sha256 != expected:
+            raise ValueError(f"Unexpected input content: {path.name}")
+
+
+def prepare_panel(directory: Path, keys: Path, pinned: dict[Path, str]) -> variant_panel.PanelReceipt:
+    """Freeze a Step 2 subset while retaining the original three-chromosome Step 1 bed."""
+    training = directory / "training"
+    training.mkdir(mode=0o700)
+    for suffix in ("bed", "bim", "fam"):
+        source = SOURCE / f"example_3chr.{suffix}"
+        destination = training / source.name
+        shutil.copyfile(source, destination)
+        pinned[destination] = pinned[source]
+    requested = directory / "requested.keys.tsv"
+    pinned[keys] = storage.file_digest(keys).sha256
+    shutil.copyfile(keys, requested)
+    pinned[requested] = pinned[keys]
+    panel = directory / "panel"
+    bgen = SOURCE / "example_3chr.bgen"
+    sample = SOURCE / "example_3chr.sample"
+    variant_panel.build_panel(bgen, sample, requested, panel)
+    receipt = panel / "panel.json"
+    pinned[receipt] = storage.file_digest(receipt).sha256
+    selection = variant_panel.read_receipt(receipt)
+    if (
+        selection.source_bgen_sha256 != pinned[bgen]
+        or selection.sample_sha256 != pinned[sample]
+        or selection.keys_sha256 != pinned[keys]
+    ):
+        raise ValueError("The panel was built from unexpected inputs.")
+    pinned[panel / "panel.bgen"] = selection.bgen_sha256
+    pinned[panel / "panel.sample"] = selection.sample_sha256
+    pinned[panel / "panel.keys.tsv"] = selection.ordered_keys_sha256
+    verify_inputs(pinned)
+    return selection
+
+
+def prepare(directory: Path, regenie: str, *, variant_keys: Path | None = None) -> Path:
     """Verify pinned public example bytes and train two upstream LOCO models."""
     executable = shutil.which(regenie)
     if executable is None:
         raise FileNotFoundError(f"Official REGENIE executable unavailable: {regenie}")
     executable = str(Path(executable).resolve())
-    for filename, expected_digest in SOURCE_DIGESTS.items():
-        if storage.file_digest(SOURCE / filename).sha256 != expected_digest:
-            raise ValueError(f"Unexpected upstream example content: {filename}")
+    pinned = {SOURCE / name: digest for name, digest in SOURCE_DIGESTS.items()}
+    verify_inputs(pinned)
+    pinned[Path(executable)] = storage.file_digest(Path(executable)).sha256
     directory = directory.resolve()
-    directory.mkdir(parents=True, exist_ok=False)
+    directory.mkdir(mode=0o700, parents=True, exist_ok=False)
+    training = SOURCE / "example_3chr"
     sample = SOURCE / "example_3chr.sample"
     bgen = SOURCE / "example_3chr.bgen"
+    chromosomes = CHROMOSOMES
+    if variant_keys is not None:
+        selection = prepare_panel(directory, variant_keys.resolve(), pinned)
+        training = directory / "training/example_3chr"
+        sample = directory / "panel/panel.sample"
+        bgen = directory / "panel/panel.bgen"
+        chromosomes = list(selection.chromosomes)
     header = profile.read_header(bgen)
-    family_file = SOURCE / "example_3chr.fam"
+    family_file = training.with_suffix(".fam")
     ordered_samples = preflight.read_sample_identifiers(sample, header.sample_count)
     sample_order = verified_sample_order(ordered_samples, family_file)
     selected_samples = set(ordered_samples)
@@ -107,24 +156,33 @@ def prepare(directory: Path, regenie: str) -> Path:
         raise ValueError("The public example contains a variant below the Step 2 minMAC threshold.")
     covariates = directory / "covariates.tsv"
     write_selected_table(SOURCE / "covariates.txt", covariates, COVARIATES)
+    pinned[covariates] = storage.file_digest(covariates).sha256
     data: dict[str, object] = {
         "dataset": "REGENIE public simulated 3-chromosome example",
         "bgen": str(bgen),
         "sample": str(sample),
         "covariates": covariates.name,
         "covariate_columns": COVARIATES,
-        "chromosomes": CHROMOSOMES,
+        "chromosomes": chromosomes,
         "expected_variant_count": header.variant_count,
         "sample_count": header.sample_count,
         "minimum_observed_mac": minimum_mac,
         "source_sha256": SOURCE_DIGESTS,
-        "step1_executable_sha256": storage.file_digest(Path(executable)).sha256,
-        "bgen_sha256": storage.file_digest(bgen).sha256,
-        "sample_sha256": storage.file_digest(sample).sha256,
+        "step1_executable_sha256": pinned[Path(executable)],
+        "bgen_sha256": pinned[bgen],
+        "sample_sha256": pinned[sample],
         "sample_order_source": str(family_file),
         "sample_order_sha256": sample_order,
-        "covariates_sha256": storage.file_digest(covariates).sha256,
+        "covariates_sha256": pinned[covariates],
     }
+    if variant_keys is not None:
+        data.update(
+            variant_panel="panel/panel.json",
+            variant_panel_sha256=pinned[directory / "panel/panel.json"],
+            step1_source_files={
+                f"example_3chr.{suffix}": f"training/example_3chr.{suffix}" for suffix in ("bed", "bim", "fam")
+            },
+        )
     covariate_values = preflight.read_selected_table(
         covariates, tuple(COVARIATES), binary=False, compare_with_regenie=True
     )
@@ -133,6 +191,7 @@ def prepare(directory: Path, regenie: str) -> Path:
     for trait, name in (("qt", "phenotype.txt"), ("bt", "phenotype_bin.txt")):
         phenotype = directory / f"{trait}.tsv"
         write_selected_table(SOURCE / name, phenotype, ["Y1"], binary=trait == "bt")
+        pinned[phenotype] = storage.file_digest(phenotype).sha256
         observations = preflight.read_selected_table(
             phenotype, ("Y1",), binary=trait == "bt", compare_with_regenie=True
         )
@@ -153,7 +212,7 @@ def prepare(directory: Path, regenie: str) -> Path:
             "--step",
             "1",
             "--bed",
-            str(SOURCE / "example_3chr"),
+            str(training),
             "--phenoFile",
             str(phenotype),
             "--phenoCol",
@@ -176,6 +235,7 @@ def prepare(directory: Path, regenie: str) -> Path:
         entry: dict[str, object] = {"command": command, "log": log_path.name}
         history.append(entry)
         receipt.write_text(json.dumps(history, indent=2) + "\n")
+        verify_inputs(pinned)
         start = time.monotonic()
         with log_path.open("x") as log:
             result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=False)
@@ -183,18 +243,21 @@ def prepare(directory: Path, regenie: str) -> Path:
         receipt.write_text(json.dumps(history, indent=2) + "\n")
         if result.returncode:
             raise RuntimeError(f"Upstream Step 1 exited {result.returncode}; see {log_path}.")
+        verify_inputs(pinned)
         prediction_list = directory / f"{trait}_pred.list"
         loco = preflight.single_prediction_path(prediction_list, "Y1")
         if not set(CHROMOSOMES).issubset(preflight.validate_loco(loco, selected_samples, compare_with_regenie=True)):
             raise ValueError(f"Missing chromosome in {trait} Step 1 predictions.")
+        pinned[prediction_list] = storage.file_digest(prediction_list).sha256
+        pinned[loco] = storage.file_digest(loco).sha256
         data.update(
             {
                 f"{trait}_phenotypes": phenotype.name,
                 f"{trait}_column": "Y1",
                 f"{trait}_predictions": prediction_list.name,
-                f"{trait}_phenotypes_sha256": storage.file_digest(phenotype).sha256,
-                f"{trait}_predictions_sha256": storage.file_digest(prediction_list).sha256,
-                f"{trait}_loco_sha256": storage.file_digest(loco).sha256,
+                f"{trait}_phenotypes_sha256": pinned[phenotype],
+                f"{trait}_predictions_sha256": pinned[prediction_list],
+                f"{trait}_loco_sha256": pinned[loco],
             }
         )
         entry["trait"] = trait
@@ -210,23 +273,29 @@ def prepare(directory: Path, regenie: str) -> Path:
             "sample_count",
             "chromosomes",
         }
+        if variant_keys is not None:
+            shared_inputs.update(
+                ("variant_panel", "variant_panel_sha256", "expected_variant_count", "step1_source_files")
+            )
         entry["inputs"] = {
             key: value for key, value in data.items() if key.startswith(f"{trait}_") or key in shared_inputs
         }
         receipt.write_text(json.dumps(history, indent=2) + "\n")
+    verify_inputs(pinned)
     data["step1_receipt_sha256"] = storage.file_digest(receipt).sha256
     target = directory / "inputs.json"
     target.write_text(json.dumps(data, indent=2) + "\n")
     return target
 
 
-def main() -> None:
+def main(arguments: list[str] | None = None) -> None:
     """Prepare the input manifest from a clean checkout and an upstream binary."""
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--regenie", required=True, help="Path to the official REGENIE executable.")
     parser.add_argument("--out", type=Path, required=True, help="New local output directory.")
-    arguments = parser.parse_args()
-    print(prepare(arguments.out, arguments.regenie))
+    parser.add_argument("--variant-keys", type=Path, help="Exact Step 2 keys TSV in variant_panel format.")
+    options = parser.parse_args(arguments)
+    print(prepare(options.out, options.regenie, variant_keys=options.variant_keys))
 
 
 if __name__ == "__main__":

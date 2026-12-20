@@ -73,6 +73,29 @@ gave 0.200893 and 1.14027. The nominal decision changed even though both
 runs reported `N=144` and `A1FREQ=0.25`. The example demonstrates a possible
 discrepancy. It cannot estimate its frequency.
 
+To repeat the example from the repository root, use the frozen development
+environment with g installed and set `REGENIE` to the official executable
+(4.1.3 for the values above). Choose a new output directory.
+
+```bash
+uv run --no-sync python -m tooling.benchmark.mask_replay \
+  --regenie "$REGENIE" --out results/overlap --device cpu
+```
+
+This command generates synthetic genotypes, phenotypes, covariates and
+predictions. It does not train Step 1. Use `--device gpu` and a different
+output directory for the CUDA check. Compare each trait to its own
+single-trait result. The change in the REGENIE batch decision for the
+first trait at 0.05 is an expected observation for this fixture.
+REGENIE `--strict` selects the 48 complete cases. Its controls are
+single-trait runs with `--keep` on precisely those people. The matrix's
+`--strict` flag below instead enforces the evidence and device requirements.
+
+Inspect `results.tsv` for the measurements, `checks.tsv` for each contrast,
+`commands.json` for the exact invocations and `summary.json` for hashes and
+replay status. A successful replay preserves the observed disagreement in
+`checks.tsv` for the ordinary joint REGENIE run.
+
 When testing a new workload, preserve the individual REGENIE outputs and
 their ordered sample lists. Compare the target trait in `g` against that
 individual reference before comparing grouped reference runs. Record sign
@@ -350,6 +373,9 @@ a single successful Step 1 invocation with its command, trait and frozen
 inputs. These include the selected columns, sample count, test chromosomes,
 source and executable hashes, ordered sample evidence and SHA-256 digests
 of the BGEN, sample, covariates, phenotypes, prediction list and LOCO.
+Every recorded input must be present in the manifest with the same JSON
+type and value, including nested entries. Use integers for counts. An
+omitted field differs from `null`. Object key order is immaterial.
 
 In strict mode the recorded command must specify Step 1 and exactly one
 training panel. Use `--qt` for quantitative traits or `--bt --cc12` for
@@ -507,7 +533,10 @@ In a new matrix manifest, set `bgen`, `sample`, `expected_variant_count` and
 together. Freeze the panel before recording the Step 1 run so that the
 existing provenance checks bind the correct test input. Keep the training
 panel separate. Never edit an earlier Step 1 receipt to describe a new
-test panel.
+test panel. For any panel, include the same `variant_panel`,
+`variant_panel_sha256` and integer `expected_variant_count` in each
+Step 1 entry's `inputs` and the manifest. Older preparations without
+panel fields can still be used for their original inputs.
 
 The matrix verifies the receipt, panel files, counts, physical sequence of
 keys and chromosome blocks before execution. It rechecks input hashes and index absence before comparison
@@ -516,6 +545,63 @@ row order. Missing, extra or duplicate sites block comparison. The existing
 comparison still tests native keys against the reference and applies the
 original numerical criteria. Only a complete `--strict` run qualifies.
 Keep all panels, keys, logs and receipts inside the authorized environment.
+
+### Replaying the public 496-variant panel
+
+Run this small example from the repository root with g installed in the
+frozen development environment. Set `REGENIE` to the path of the official
+REGENIE 4.1.3 executable and use new output directories. The last command
+requires CUDA. The first pass screens all 500 variants using only the
+finite INFO values from g CPU for quantitative trait Y1. It preserves
+physical order and allele case. This retrospective rule demonstrates
+reproducible selection. It does not validate INFO or recommend a cutoff.
+
+```bash
+set -euo pipefail
+uv run --no-sync python -m tooling.benchmark.prepare_open \
+  --regenie "$REGENIE" --out results/original
+uv run --no-sync python -m tooling.benchmark.paper_matrix \
+  --inputs results/original/inputs.json --regenie "$REGENIE" \
+  --out results/screen --modes qt --skip-gpu
+uv run --no-sync python - <<'PY'
+import hashlib
+import math
+from pathlib import Path
+
+import pyarrow.parquet
+
+columns = ["CHROM", "GENPOS", "ID", "ALLELE0", "ALLELE1"]
+directory = Path("results/screen/qt/g_cpu/association")
+lines = ["\t".join(columns)]
+count = 0
+for path in sorted(directory.glob("*.run/parts/*.parquet")):
+    table = pyarrow.parquet.ParquetFile(path).read(columns=[*columns, "INFO"])
+    for row in table.to_pylist():
+        count += 1
+        value = row["INFO"]
+        if value is not None and math.isfinite(value) and value >= 0.9:
+            lines.append("\t".join(str(row[key]) for key in columns))
+content = ("\n".join(lines) + "\n").encode()
+expected = "6865a1b5d693c09fd6aa8f5229ca58262267ff3233fcb6ed7fd792d35589e4aa"
+if count != 500 or len(lines) != 497 or hashlib.sha256(content).hexdigest() != expected:
+    raise SystemExit("Unexpected public selection. Inspect the complete table.")
+with Path("results/selected.tsv").open("xb") as output:
+    output.write(content)
+PY
+uv run --no-sync python -m tooling.benchmark.prepare_open \
+  --regenie "$REGENIE" --variant-keys results/selected.tsv --out results/selected
+uv run --no-sync python -m tooling.benchmark.paper_matrix \
+  --inputs results/selected/inputs.json --regenie "$REGENIE" \
+  --out results/comparison --strict
+```
+
+`prepare_open --variant-keys` accepts the five-column TSV described
+above. It retains a copy of the requested keys, creates the physical
+Step 2 panel, and trains both traits on the complete original BED,
+BIM and FAM under `training/`. It rechecks the input hashes around each
+training command and issues `inputs.json` only after both succeed.
+Keep the training files and panel beside the manifest. Review
+`results/comparison/report.json` for all three modes and both devices.
 
 ### Running on prepared cohorts
 
@@ -534,6 +620,15 @@ In a local test with 500 records, an interleaved input made REGENIE 4.1.3
 report block 4 of 3 and consume about 50 GiB before manual termination.
 Do not retry such an input. Regenerate a grouped BGEN and its provenance.
 This check runs outside the association timers.
+
+The declared test chromosomes must match the actual chromosome blocks
+in the BGEN, including for unfiltered inputs. When comparing with
+REGENIE, use the original Step 1 LOCO layout. The first row after the
+header must be nonempty. Each chromosome number must match its
+physical row after the header. For example, chromosome 22 must be on
+row 22, even when it is the only chromosome being tested. Blank lines
+count towards that position. A file containing just a header and the
+chromosome 22 row can be readable by g alone but fails this comparison.
 
 The manifest requires `dataset`, `bgen`, `sample`, `covariates`, `covariate_columns`
 (an array), `chromosomes` (an array of autosomes), and `expected_variant_count`.
