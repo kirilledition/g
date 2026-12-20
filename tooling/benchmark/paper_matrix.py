@@ -307,6 +307,8 @@ def verify_variant_panel(
     """Bind the pinned receipt to the full panel, its sample order and the ordered key file."""
     reject_panel_index(spec.bgen_path)
     receipt = variant_panel.read_receipt(path)
+    if receipt.selection_sha256 is not None:
+        digests[str(path.with_name("selection.json"))] = receipt.selection_sha256
     if receipt.bgen_sha256 != digests[str(spec.bgen_path)]:
         raise ValueError("Variant panel bgen_sha256 mismatch.")
     if receipt.sample_sha256 != digests[str(spec.sample_path)]:
@@ -929,7 +931,11 @@ def main() -> int:
                     try:
                         inspect_output(cell, trait, expected)
                         if panel_keys is not None and implementation == Implementation.UPSTREAM:
-                            variant_panel.verify_reference_keys(Path(f"{cell.output_root}_{trait}.regenie"), panel_keys)
+                            variant_panel.verify_reference_keys(
+                                Path(f"{cell.output_root}_{trait}.regenie"),
+                                panel_keys,
+                                parity_scratch=args.parity_scratch,
+                            )
                     except (OSError, ValueError, ImportError, sqlite3.Error) as error:
                         cell.status, cell.reason = Status.FAILED, str(error)
                 success &= cell.status == Status.PASSED

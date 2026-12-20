@@ -319,7 +319,10 @@ uv run --no-sync python -m tooling.benchmark.paper_matrix \
 
 The matrix checks that it can create a temporary directory before reading
 the input manifest.
-Each comparison uses a temporary subdirectory there. Reserve space for the
+Each comparison uses a temporary subdirectory there. The SQLite check
+of frozen keys against the REGENIE output also uses this directory
+when specified. Otherwise that check runs beside the reference output.
+Reserve space for the
 SQLite database and indexes as well as the permanent outputs. The database
 can contain variant-level results. Restrict access to the authorized users
 and workspace. After an abrupt termination, remove any leftover temporary
@@ -524,6 +527,70 @@ analysis sample. Report exclusions separately from significance changes on
 shared sites. Filtering each result table independently can change the
 denominator even when both commands specify the same cutoff.
 
+#### Selecting sites from several sample sets
+
+Choose a quality measure and its sample sets before inspecting association
+results. Export one **complete** TSV per sample set from the same unfiltered
+source in the same allele orientation. Use the five key columns below
+followed by `INFO`. Omit phenotypes, effect estimates and significance
+columns. For example, the first two lines could be
+
+```text
+CHROM	GENPOS	ID	ALLELE0	ALLELE1	INFO
+1	12345	rs1	A	C	0.8999999761581421
+```
+
+Write the stored value at full precision, for example with
+`format(float(value), ".17g")`. Printing the example as `0.9` changes
+whether it passes. Both the cutoff and each value must be decimal
+proportions in [0, 1]. The comparison uses binary64 and includes equality.
+Choose one list of participants and one table per distinct analysis sample.
+Use unique labels made of ASCII letters, digits, dots, underscores or
+hyphens. Run the selector under a private, writable parent with space for
+the full SQLite key index.
+
+```bash
+uv run --no-sync python -m tooling.benchmark.info_panel \
+  --bgen /analysis/source.bgen --min-info 0.9 \
+  --quality Y1 /analysis/Y1.keep /analysis/Y1.tsv \
+  --quality Y2 /analysis/Y2.keep /analysis/Y2.tsv \
+  --out /analysis/eligibility
+sha256sum /analysis/eligibility/selection.json
+```
+
+Supply `--quality LABEL SAMPLE_LIST TABLE` once per set. Each input must
+be a distinct file. Lists must contain nonblank data. Check their actual
+membership and the derivation of the INFO columns independently. The
+selector records file hashes and cannot infer which samples were used
+to compute an external column. Each table must contain every source
+key exactly once, including sites failing another set. Table row order
+is immaterial. The selector rejects mixed spellings of the same
+chromosome, an empty intersection or disjoint retained chromosome blocks.
+
+`selected.keys.tsv` contains the intersection in BGEN order.
+`selection.json` records the cutoff, source identity, file digests,
+per-set counts, selected key digest and a histogram. Bin `k` counts
+variants passing in exactly `k` sample sets, starting at zero. Keep the
+receipt hash independently. To bind this decision to a physical panel,
+set `SELECTION_SHA256` to the recorded hash, then run
+
+```bash
+uv run --no-sync python -m tooling.benchmark.variant_panel \
+  --bgen /analysis/source.bgen --sample /analysis/source.sample \
+  --keys /analysis/eligibility/selected.keys.tsv \
+  --selection-sha256 "$SELECTION_SHA256" --out /analysis/frozen
+sha256sum /analysis/frozen/panel.json
+```
+
+This produces a version 3 panel receipt. It binds a copy of the adjacent
+`selection.json` to the source BGEN digest and count, both ordered key
+digests and the retained count. A different export with the same site
+names fails this check. The matrix checks the copied decision again
+alongside the panel. Retain the original tables and sample lists so a
+reviewer can repeat the selection.
+
+#### Freezing an existing list
+
 For a prepared, REF-first Layout 2 BGEN, create a physical Step 2 subset
 in a new directory under a private, writable parent.
 
@@ -544,10 +611,9 @@ CHROM	GENPOS	ID	ALLELE0	ALLELE1
 - Use canonical chromosomes 1 through 22, unsigned 32-bit decimal positions
   without leading zeros, the second BGEN identifier (RSID), and the first
   and second allele strings in their original case and order. The selector
-  accepts BGEN labels 01 through 09 as 1 through 9 for matching. It preserves
-  the original BGEN bytes. The matrix compares literal labels, so it rejects
-  zero-padded labels in a frozen panel before execution. Resolve aliases
-  during source preparation and retain the original mapping for audit.
+  accepts BGEN labels 01 through 09 as 1 through 9 for matching and
+  preserves the original records by default. The matrix compares literal
+  labels and rejects zero-padded labels in a frozen panel before execution.
 - Each source record must have two distinct alleles on an autosome.
   All retained records for one chromosome must form a single block.
   Missing tokens
@@ -563,9 +629,26 @@ CHROM	GENPOS	ID	ALLELE0	ALLELE1
 - Allow private scratch space for a disk-backed SQLite index of all source
   keys and requested keys alongside the new panel. The selector hashes
   the full input, checks record boundaries and copies complete records in
-  source order. It changes only the header variant count and omits unselected
+  source order. By default it changes only the header variant count and omits unselected
   records. Native genotype validation remains necessary. Preparation does
   not decode probabilities or apply INFO, MAC or association filters.
+
+For a source with padded chromosome labels, pass
+`--canonicalize-chromosomes` to `variant_panel`. This changes just the
+two-byte chromosome token length and the token itself for selected
+`01` through `09` records. The genotype blocks, IDs, positions, allele
+strings and Oxford SAMPLE stay byte-identical. Inputs using two
+spellings of one chromosome anywhere in the source fail this mode.
+No other alias or result-table conversion is performed.
+
+Without an INFO receipt, the default panel uses version 1 and this
+explicit conversion uses version 2. With `--selection-sha256`, version 3
+also supports conversion. Each converted panel records the source
+spellings, targets, counts and SHA-256 of the original ordered selected
+keys, including the five-column header and LF line endings. Even when
+no changes are needed, the conversion records an empty list. The
+matrix reconstructs this digest from the physical panel and mapping
+and requires literal canonical keys.
 
 Use `panel.bgen` and the unchanged `panel.sample` for both programs, without
 a second INFO filter or a neighbouring `.bgi`. Retain the ordered
@@ -610,39 +693,42 @@ uv run --no-sync python -m tooling.benchmark.paper_matrix \
   --inputs results/original/inputs.json --regenie "$REGENIE" \
   --out results/screen --modes qt --skip-gpu
 uv run --no-sync python - <<'PY'
-import hashlib
-import math
 from pathlib import Path
 
 import pyarrow.parquet
 
-columns = ["CHROM", "GENPOS", "ID", "ALLELE0", "ALLELE1"]
+columns = ["CHROM", "GENPOS", "ID", "ALLELE0", "ALLELE1", "INFO"]
 directory = Path("results/screen/qt/g_cpu/association")
-lines = ["\t".join(columns)]
-count = 0
-for path in sorted(directory.glob("*.run/parts/*.parquet")):
-    table = pyarrow.parquet.ParquetFile(path).read(columns=[*columns, "INFO"])
-    for row in table.to_pylist():
-        count += 1
-        value = row["INFO"]
-        if value is not None and math.isfinite(value) and value >= 0.9:
-            lines.append("\t".join(str(row[key]) for key in columns))
-content = ("\n".join(lines) + "\n").encode()
-expected = "6865a1b5d693c09fd6aa8f5229ca58262267ff3233fcb6ed7fd792d35589e4aa"
-if count != 500 or len(lines) != 497 or hashlib.sha256(content).hexdigest() != expected:
-    raise SystemExit("Unexpected public selection. Inspect the complete table.")
-with Path("results/selected.tsv").open("xb") as output:
-    output.write(content)
+with Path("results/Y1.tsv").open("x") as output:
+    print(*columns, sep="\t", file=output)
+    for path in sorted(directory.glob("*.run/parts/*.parquet")):
+        table = pyarrow.parquet.ParquetFile(path).read(columns=columns)
+        for row in table.to_pylist():
+            row["INFO"] = format(float(row["INFO"]), ".17g")
+            print(*(row[name] for name in columns), sep="\t", file=output)
 PY
+source=reference/regenie-patched/example/example_3chr
+uv run --no-sync python -m tooling.benchmark.info_panel \
+  --bgen "$source.bgen" --min-info 0.9 \
+  --quality Y1 "$source.fam" results/Y1.tsv --out results/eligibility
+echo "6865a1b5d693c09fd6aa8f5229ca58262267ff3233fcb6ed7fd792d35589e4aa  results/eligibility/selected.keys.tsv" | sha256sum -c
+sha256sum results/eligibility/selection.json > results/selection.sha256
 uv run --no-sync python -m tooling.benchmark.prepare_open \
-  --regenie "$REGENIE" --variant-keys results/selected.tsv --out results/selected
+  --regenie "$REGENIE" --variant-keys results/eligibility/selected.keys.tsv \
+  --selection-sha256 "$(cut -c1-64 results/selection.sha256)" --out results/selected
+sha256sum results/selected/inputs.json > results/inputs.sha256
 uv run --no-sync python -m tooling.benchmark.paper_matrix \
   --inputs results/selected/inputs.json --regenie "$REGENIE" \
+  --inputs-sha256 "$(cut -c1-64 results/inputs.sha256)" \
   --out results/comparison --strict
 ```
 
 `prepare_open --variant-keys` accepts the five-column TSV described
-above. It retains a copy of the requested keys, creates the physical
+above. In this complete public fixture, all 500 people in the verified
+FAM participate in Y1. With `--selection-sha256`, preparation also
+checks the adjacent `selection.json` and its copies during training.
+Omitting this flag leaves the list unbound to a quality decision.
+Preparation retains a copy of the requested keys, creates the physical
 Step 2 panel, and trains both traits on the complete original BED,
 BIM and FAM under `training/`. It rechecks the input hashes around each
 training command and issues `inputs.json` only after both succeed.

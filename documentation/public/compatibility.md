@@ -116,5 +116,10 @@ genotypes, REGENIE 4.1.3 uses the uncertainty in genotype probabilities.
 The two measures can select different variants at the same threshold,
 even if the retained counts match. Define a common variant list externally
 before comparing association statistics. Check the variant keys and both
-alleles for every trait.
+alleles for every trait. The [panel preparation tools](../development/regenie-parity-suite.md#freezing-a-common-variant-panel)
+can select the intersection across specified sample sets and bind the
+selection to one BGEN export. For comparisons requiring identical literal
+keys, the optional preparation flag `--canonicalize-chromosomes` converts
+`01` through `09` in a new panel and records the original spellings.
+The g association CLI retains the original chromosome labels.
 See [column definitions](algorithm.md) and the [public comparison](../development/regenie-parity-suite.md#running-the-comparison).

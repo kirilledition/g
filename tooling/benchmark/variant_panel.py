@@ -1,4 +1,4 @@
-"""Freeze an exact Step 2 site list by copying complete Layout 2 records."""
+"""Freeze an exact Step 2 site list while preserving Layout 2 genotype blocks."""
 
 from __future__ import annotations
 
@@ -14,10 +14,12 @@ import tempfile
 import typing
 from pathlib import Path
 
+from tooling.benchmark import selection_receipt
 from tooling.data import all_of_us_inputs
 from tooling.workbench import manifest, preflight, profile, storage
 
 KEY_COLUMNS = ["CHROM", "GENPOS", "ID", "ALLELE0", "ALLELE1"]
+KEY_HEADER = ("\t".join(KEY_COLUMNS) + "\n").encode()
 AUTOSOMES = frozenset(str(number) for number in range(1, 23))
 PADDED_AUTOSOMES = {f"{number:02}": str(number) for number in range(1, 10)}
 MAX_ALLELE_BYTES = 1 << 20
@@ -38,14 +40,79 @@ class PanelReceipt:
     source_variant_count: int
     expected_variant_count: int
     chromosomes: tuple[str, ...]
+    selection_sha256: str | None = dataclasses.field(default=None, kw_only=True)
+
+    def verify_selection(self, path: Path) -> None:
+        """Check the pinned INFO receipt against both the request and physical output order."""
+        if self.selection_sha256 is None:
+            return
+        if self.keys_sha256 != self.ordered_keys_sha256:
+            raise ValueError("INFO-selected keys must be in physical BGEN order.")
+        selection_receipt.verify_selection(
+            path,
+            expected_sha256=self.selection_sha256,
+            source_bgen_sha256=self.source_bgen_sha256,
+            source_variant_count=self.source_variant_count,
+            ordered_keys_sha256=self.ordered_keys_sha256,
+            selected_variant_count=self.expected_variant_count,
+        )
+
+
+@dataclasses.dataclass(frozen=True)
+class ChromosomeRewrite:
+    """A one-to-one chromosome spelling change among selected physical records."""
+
+    source: str
+    target: str
+    variant_count: int
+
+
+@dataclasses.dataclass(frozen=True)
+class CanonicalPanelReceipt(PanelReceipt):
+    """Additional evidence for an explicit chromosome canonicalization request."""
+
+    source_ordered_keys_sha256: str
+    chromosome_rewrites: tuple[ChromosomeRewrite, ...]
+
+
+def read_rewrites(value: manifest.JsonValue, receipt: PanelReceipt) -> tuple[ChromosomeRewrite, ...]:
+    """Check a unique, ordered subset of the declared autosomal blocks."""
+    if not isinstance(value, list) or len(value) > len(PADDED_AUTOSOMES):
+        raise ValueError("Invalid chromosome rewrite list.")
+    rewrites: list[ChromosomeRewrite] = []
+    for item in value:
+        fields = manifest.mapping(item, "chromosome rewrite")
+        manifest.fields(fields, {"source", "target", "variant_count"}, set(), "chromosome rewrite")
+        source = manifest.text(fields["source"], "source")
+        target = manifest.text(fields["target"], "target")
+        count = manifest.positive_integer(fields["variant_count"], "variant_count")
+        if PADDED_AUTOSOMES.get(source) != target:
+            raise ValueError("Invalid chromosome spelling change.")
+        rewrites.append(ChromosomeRewrite(source, target, count))
+    targets = [rewrite.target for rewrite in rewrites]
+    if targets != [name for name in receipt.chromosomes if name in targets]:
+        raise ValueError("Chromosome rewrites differ from the panel block order.")
+    unchanged_blocks = len(receipt.chromosomes) - len(targets)
+    unchanged_records = receipt.expected_variant_count - sum(rewrite.variant_count for rewrite in rewrites)
+    if unchanged_records < unchanged_blocks or (not unchanged_blocks and unchanged_records):
+        raise ValueError("Chromosome rewrite counts disagree with the selected panel size.")
+    return tuple(rewrites)
 
 
 def read_receipt(path: Path) -> PanelReceipt:
-    """Validate the exact schema independently of file identity checks."""
+    """Validate the exact schema and any pinned INFO selection beside the receipt."""
     document = manifest.mapping(
         json.loads(path.read_bytes(), object_pairs_hook=manifest.reject_duplicate_keys), "panel"
     )
-    manifest.fields(document, {field.name for field in dataclasses.fields(PanelReceipt)}, set(), "panel")
+    version = manifest.positive_integer(document.get("schema_version"), "schema_version")
+    if version not in (1, 2, 3):
+        raise ValueError("Unsupported panel receipt version.")
+    canonical = version == 2 or (version == 3 and "chromosome_rewrites" in document)
+    schema = CanonicalPanelReceipt if canonical else PanelReceipt
+    required = {field.name for field in dataclasses.fields(schema)}
+    if version != 3:
+        required.remove("selection_sha256")
+    manifest.fields(document, required, set(), "panel")
 
     def digest(name: str) -> str:
         value = manifest.text(document[name], name)
@@ -53,9 +120,6 @@ def read_receipt(path: Path) -> PanelReceipt:
             raise ValueError("Invalid panel SHA-256.")
         return value
 
-    version = manifest.positive_integer(document["schema_version"], "schema_version")
-    if version != 1:
-        raise ValueError("Unsupported panel receipt version.")
     source_count = manifest.positive_integer(document["source_variant_count"], "source_variant_count")
     expected = manifest.positive_integer(document["expected_variant_count"], "expected_variant_count")
     sample_count = manifest.positive_integer(document["sample_count"], "sample_count")
@@ -67,7 +131,7 @@ def read_receipt(path: Path) -> PanelReceipt:
     chromosomes = tuple(manifest.text(item, "chromosome") for item in names)
     if len(set(chromosomes)) != len(chromosomes) or not set(chromosomes) <= AUTOSOMES:
         raise ValueError("Expected unique autosomes in panel receipt.")
-    return PanelReceipt(
+    receipt = PanelReceipt(
         version,
         digest("source_bgen_sha256"),
         digest("keys_sha256"),
@@ -78,6 +142,15 @@ def read_receipt(path: Path) -> PanelReceipt:
         source_count,
         expected,
         chromosomes,
+        selection_sha256=digest("selection_sha256") if version == 3 else None,
+    )
+    receipt.verify_selection(path.with_name("selection.json"))
+    if not canonical:
+        return receipt
+    return CanonicalPanelReceipt(
+        **dataclasses.asdict(receipt),
+        source_ordered_keys_sha256=digest("source_ordered_keys_sha256"),
+        chromosome_rewrites=read_rewrites(document["chromosome_rewrites"], receipt),
     )
 
 
@@ -156,10 +229,10 @@ class SiteIndex:
             raise ValueError("Requested variants are missing.")
 
 
-def verify_reference_keys(reference: Path, ordered_keys: Path) -> None:
+def verify_reference_keys(reference: Path, ordered_keys: Path, *, parity_scratch: Path | None = None) -> None:
     """Verify every upstream site against the frozen panel independently of row order."""
     with (
-        tempfile.TemporaryDirectory(dir=reference.parent) as directory,
+        tempfile.TemporaryDirectory(dir=reference.parent if parity_scratch is None else parity_scratch) as directory,
         contextlib.closing(sqlite3.connect(Path(directory) / "sites.db")) as connection,
         reference.open("rb") as stream,
     ):
@@ -180,10 +253,25 @@ def read_token(stream: typing.BinaryIO, width: int) -> str:
     return profile.read_exact(stream, length).decode()
 
 
-def read_key(stream: typing.BinaryIO, header: profile.BgenHeader, *, allow_padding: bool) -> str:
+@dataclasses.dataclass(frozen=True)
+class PhysicalKey:
+    """Validated canonical key and position of the original chromosome token."""
+
+    key: str
+    label: str
+    label_offset: int
+
+    @property
+    def chromosome(self) -> str:
+        """Return the selected chromosome in the canonical key convention."""
+        return PADDED_AUTOSOMES.get(self.label, self.label)
+
+
+def read_key(stream: typing.BinaryIO, header: profile.BgenHeader, *, allow_padding: bool) -> PhysicalKey:
     """Use the second BGEN identifier (RSID) and both allele strings verbatim."""
     profile.skip_string(stream, 2, header.file_size_bytes)
     identifier = read_token(stream, 2)
+    label_offset = stream.tell()
     chromosome = read_token(stream, 2)
     if not allow_padding and chromosome in PADDED_AUTOSOMES:
         raise ValueError("Literal matrix keys require unpadded BGEN chromosome labels. Resolve aliases before export.")
@@ -192,7 +280,8 @@ def read_key(stream: typing.BinaryIO, header: profile.BgenHeader, *, allow_paddi
         raise ValueError("Expected biallelic BGEN records.")
     reference = read_token(stream, 4)
     alternate = read_token(stream, 4)
-    return variant_key([chromosome, str(position), identifier, reference, alternate], allow_padding=allow_padding)
+    key = variant_key([chromosome, str(position), identifier, reference, alternate], allow_padding=allow_padding)
+    return PhysicalKey(key, chromosome, label_offset)
 
 
 def record_chromosome(chromosomes: list[str], chromosome: str) -> None:
@@ -204,9 +293,37 @@ def record_chromosome(chromosomes: list[str], chromosome: str) -> None:
     chromosomes.append(chromosome)
 
 
+class ChromosomeAudit:
+    """Record original selected keys without storing a second site list."""
+
+    def __init__(self, rewrites: tuple[ChromosomeRewrite, ...] = ()) -> None:
+        """Start a fresh scan or recover the source spellings from a receipt."""
+        self.labels = {rewrite.target: rewrite.source for rewrite in rewrites}
+        self.counts: dict[str, int] = {}
+        self.digest = hashlib.sha256(KEY_HEADER)
+
+    def observe(self, record: PhysicalKey) -> None:
+        """Ensure the source has only one spelling per canonical chromosome."""
+        if self.labels.setdefault(record.chromosome, record.label) != record.label:
+            raise ValueError("Mixed chromosome spellings in source BGEN.")
+
+    def record_selected(self, record: PhysicalKey) -> None:
+        """Reconstruct the literal source key, including any leading zero."""
+        chromosome = record.chromosome
+        if self.labels.get(chromosome, chromosome) != chromosome:
+            self.digest.update(b"0")
+            self.counts[chromosome] = self.counts.get(chromosome, 0) + 1
+        self.digest.update((record.key + "\n").encode())
+
+    def rewrites(self) -> tuple[ChromosomeRewrite, ...]:
+        """List only changed records, grouped in physical chromosome order."""
+        return tuple(ChromosomeRewrite(self.labels[name], name, count) for name, count in self.counts.items())
+
+
 def verify_matrix_layout(bgen: Path, header: profile.BgenHeader, receipt: PanelReceipt | None) -> tuple[str, ...]:
     """Check physical records and return the chromosomes encountered in the BGEN."""
-    digest = hashlib.sha256(("\t".join(KEY_COLUMNS) + "\n").encode())
+    digest = hashlib.sha256(KEY_HEADER)
+    audit = ChromosomeAudit(receipt.chromosome_rewrites) if isinstance(receipt, CanonicalPanelReceipt) else None
     chromosomes: list[str] = []
     with bgen.open("rb") as stream:
         stream.seek(header.first_variant_offset)
@@ -222,9 +339,11 @@ def verify_matrix_layout(bgen: Path, header: profile.BgenHeader, receipt: PanelR
                 record_chromosome(chromosomes, chromosome)
                 stream.seek(profile.read_variant_after_chromosome(stream, header).end_offset)
                 continue
-            key = read_key(stream, header, allow_padding=False)
-            record_chromosome(chromosomes, key.partition("\t")[0])
-            digest.update((key + "\n").encode())
+            record = read_key(stream, header, allow_padding=False)
+            record_chromosome(chromosomes, record.chromosome)
+            digest.update((record.key + "\n").encode())
+            if audit is not None:
+                audit.record_selected(record)
             stream.seek(profile.read_genotype_extent(stream, header, 2).end_offset)
         if stream.tell() != header.file_size_bytes:
             raise ValueError("Unexpected trailing panel bytes.")
@@ -232,6 +351,15 @@ def verify_matrix_layout(bgen: Path, header: profile.BgenHeader, receipt: PanelR
         tuple(chromosomes) != receipt.chromosomes or digest.hexdigest() != receipt.ordered_keys_sha256
     ):
         raise ValueError("Physical BGEN keys differ from the ordered panel receipt.")
+    if (
+        audit is not None
+        and isinstance(receipt, CanonicalPanelReceipt)
+        and (
+            audit.rewrites() != receipt.chromosome_rewrites
+            or audit.digest.hexdigest() != receipt.source_ordered_keys_sha256
+        )
+    ):
+        raise ValueError("Physical BGEN keys differ from the declared source chromosome mapping.")
     return tuple(chromosomes)
 
 
@@ -244,12 +372,16 @@ def copy_bytes(source: typing.BinaryIO, target: typing.BinaryIO, length: int) ->
 
 
 def copy_panel(
-    source: typing.BinaryIO, directory: Path, header: profile.BgenHeader, sites: SiteIndex
+    source: typing.BinaryIO,
+    directory: Path,
+    header: profile.BgenHeader,
+    sites: SiteIndex,
+    audit: ChromosomeAudit | None,
 ) -> tuple[str, ...]:
-    """Rewrite only the variant count and retain matching records in source order."""
+    """Retain source order and copy all genotype blocks without decoding."""
     chromosomes: list[str] = []
     with (directory / "panel.bgen").open("xb") as target, (directory / "panel.keys.tsv").open("xb") as ordered:
-        ordered.write(("\t".join(KEY_COLUMNS) + "\n").encode())
+        ordered.write(KEY_HEADER)
         source.seek(0)
         copy_bytes(source, target, 8)
         target.write(sites.expected.to_bytes(4, "little"))
@@ -257,15 +389,25 @@ def copy_panel(
         copy_bytes(source, target, header.first_variant_offset - 12)
         for _ in range(header.variant_count):
             start = source.tell()
-            key = read_key(source, header, allow_padding=True)
+            record = read_key(source, header, allow_padding=True)
             extent = profile.read_genotype_extent(source, header, 2)
-            if sites.select(key):
-                source.seek(start)
-                copy_bytes(source, target, extent.end_offset - start)
-                ordered.write((key + "\n").encode())
-                record_chromosome(chromosomes, key.partition("\t")[0])
-            else:
+            if audit is not None:
+                audit.observe(record)
+            if not sites.select(record.key):
                 source.seek(extent.end_offset)
+                continue
+            record_chromosome(chromosomes, record.chromosome)
+            source.seek(start)
+            if audit is not None:
+                audit.record_selected(record)
+                if record.label != record.chromosome:
+                    copy_bytes(source, target, record.label_offset - start)
+                    # Replace just the uint16 length and the original ASCII token.
+                    source.seek(2 + len(record.label), os.SEEK_CUR)
+                    label = record.chromosome.encode("ascii")
+                    target.write(len(label).to_bytes(2, "little") + label)
+            copy_bytes(source, target, extent.end_offset - source.tell())
+            ordered.write((record.key + "\n").encode())
         if source.tell() != header.file_size_bytes:
             raise ValueError("Unexpected trailing BGEN bytes.")
         sites.check_complete()
@@ -297,7 +439,9 @@ def check_sample_order(stream: typing.BinaryIO, header: profile.BgenHeader, samp
     profile.validate_embedded_order(stream, header, identifiers)
 
 
-def prepare_panel(bgen: Path, sample: Path, keys: Path, directory: Path) -> PanelReceipt:
+def prepare_panel(
+    bgen: Path, sample: Path, keys: Path, directory: Path, *, canonicalize_chromosomes: bool = False
+) -> PanelReceipt:
     """Check both input formats and bind all artifacts to the same input snapshot."""
     identities = {path: input_identity(path) for path in (bgen, sample, keys)}
     source_digest = storage.file_digest(bgen)
@@ -311,13 +455,14 @@ def prepare_panel(bgen: Path, sample: Path, keys: Path, directory: Path) -> Pane
         header = profile.parse_header(stream, source_digest.size_bytes)
         check_sample_order(stream, header, sample_copy)
         sites = SiteIndex(connection, keys)
-        chromosomes = copy_panel(stream, directory, header, sites)
+        audit = ChromosomeAudit() if canonicalize_chromosomes else None
+        chromosomes = copy_panel(stream, directory, header, sites, audit)
     if any(input_identity(path) != before for path, before in identities.items()):
         raise ValueError("Inputs changed during panel preparation.")
     output = directory / "panel.bgen"
-    profile.validate_record_boundaries(output)
-    return PanelReceipt(
-        schema_version=1,
+    output_header = profile.validate_record_boundaries(output)
+    receipt = PanelReceipt(
+        schema_version=2 if canonicalize_chromosomes else 1,
         source_bgen_sha256=source_digest.sha256,
         keys_sha256=keys_digest.sha256,
         sample_sha256=sample_digest.sha256,
@@ -328,18 +473,48 @@ def prepare_panel(bgen: Path, sample: Path, keys: Path, directory: Path) -> Pane
         expected_variant_count=sites.expected,
         chromosomes=chromosomes,
     )
+    if audit is None:
+        return receipt
+    canonical = CanonicalPanelReceipt(
+        **dataclasses.asdict(receipt),
+        source_ordered_keys_sha256=audit.digest.hexdigest(),
+        chromosome_rewrites=audit.rewrites(),
+    )
+    verify_matrix_layout(output, output_header, canonical)
+    return canonical
 
 
-def build_panel(bgen: Path, sample: Path, keys: Path, output: Path) -> None:
+def build_panel(
+    bgen: Path,
+    sample: Path,
+    keys: Path,
+    output: Path,
+    *,
+    canonicalize_chromosomes: bool = False,
+    selection_sha256: str | None = None,
+) -> None:
     """Stage private artifacts, reserving a fresh directory and publishing the receipt last."""
     if os.path.lexists(output):
         raise ValueError("Output already exists.")
+    original = keys.with_name("selection.json")
+    if selection_sha256 is not None and storage.file_digest(original).sha256 != selection_sha256:
+        raise ValueError("Selection receipt SHA-256 differs.")
     with tempfile.TemporaryDirectory(dir=output.parent) as temporary:
         directory = Path(temporary)
-        receipt = prepare_panel(bgen, sample, keys, directory)
-        (directory / "panel.json").write_text(json.dumps(dataclasses.asdict(receipt), indent=2, sort_keys=True) + "\n")
+        receipt = prepare_panel(bgen, sample, keys, directory, canonicalize_chromosomes=canonicalize_chromosomes)
+        files = ["panel.bgen", "panel.sample", "panel.keys.tsv"]
+        if selection_sha256 is not None:
+            selection = directory / "selection.json"
+            shutil.copyfile(original, selection)
+            receipt = dataclasses.replace(receipt, schema_version=3, selection_sha256=selection_sha256)
+            receipt.verify_selection(selection)
+            files.append(selection.name)
+        document = dataclasses.asdict(receipt)
+        if selection_sha256 is None:
+            del document["selection_sha256"]
+        (directory / "panel.json").write_text(json.dumps(document, indent=2, sort_keys=True) + "\n")
         output.mkdir(mode=0o700)
-        for name in ("panel.bgen", "panel.sample", "panel.keys.tsv", "panel.json"):
+        for name in (*files, "panel.json"):
             path = directory / name
             path.chmod(0o600)
             path.rename(output / name)
@@ -348,13 +523,38 @@ def build_panel(bgen: Path, sample: Path, keys: Path, output: Path) -> None:
 def main(arguments: list[str] | None = None) -> None:
     """Select an exact list of biallelic autosomal sites without genotype conversion."""
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--bgen", type=Path, required=True, help="Source Layout 2 BGEN in REF-first order")
-    parser.add_argument("--sample", type=Path, required=True, help="Matching Oxford SAMPLE")
-    parser.add_argument("--keys", type=Path, required=True, help="Tab-separated CHROM GENPOS ID ALLELE0 ALLELE1")
-    parser.add_argument("--out", type=Path, required=True, help="New private panel directory")
+    parser.add_argument(
+        "--bgen", type=Path, action="append", required=True, help="Source Layout 2 BGEN in REF-first order"
+    )
+    parser.add_argument("--sample", type=Path, action="append", required=True, help="Matching Oxford SAMPLE")
+    parser.add_argument(
+        "--keys", type=Path, action="append", required=True, help="Tab-separated CHROM GENPOS ID ALLELE0 ALLELE1"
+    )
+    parser.add_argument("--out", type=Path, action="append", required=True, help="New private panel directory")
+    parser.add_argument(
+        "--selection-sha256",
+        action="append",
+        help="Pin and copy the INFO selection.json next to --keys and require exact BGEN order.",
+    )
+    parser.add_argument(
+        "--canonicalize-chromosomes",
+        action="store_true",
+        help="Rewrite selected BGEN chromosome labels 01 through 09 to 1 through 9 and record the mapping.",
+    )
     options = parser.parse_args(arguments)
+    if any(len(values) != 1 for values in (options.bgen, options.sample, options.keys, options.out)):
+        parser.error("Specify --bgen, --sample, --keys and --out exactly once.")
+    if options.selection_sha256 is not None and len(options.selection_sha256) != 1:
+        parser.error("Pass --selection-sha256 at most once.")
     try:
-        build_panel(options.bgen, options.sample, options.keys, options.out)
+        build_panel(
+            options.bgen[0],
+            options.sample[0],
+            options.keys[0],
+            options.out[0],
+            canonicalize_chromosomes=options.canonicalize_chromosomes,
+            selection_sha256=options.selection_sha256[0] if options.selection_sha256 else None,
+        )
     except OSError, ValueError, sqlite3.Error, OverflowError:
         parser.error("Cannot freeze panel. Check BGEN, SAMPLE, unique complete site keys and a new output directory.")
 

@@ -13,7 +13,7 @@ from pathlib import Path
 
 from tooling.benchmark import variant_panel
 from tooling.data import all_of_us_inputs
-from tooling.workbench import preflight, profile, storage
+from tooling.workbench import manifest, preflight, profile, storage
 
 SOURCE = Path(__file__).resolve().parents[2] / "reference/regenie-patched/example"
 SOURCE_DIGESTS = {
@@ -113,7 +113,9 @@ def verify_inputs(pinned: dict[Path, str]) -> None:
             raise ValueError(f"Unexpected input content: {path.name}")
 
 
-def prepare_panel(directory: Path, keys: Path, pinned: dict[Path, str]) -> variant_panel.PanelReceipt:
+def prepare_panel(
+    directory: Path, keys: Path, pinned: dict[Path, str], *, selection_sha256: str | None = None
+) -> variant_panel.PanelReceipt:
     """Freeze a Step 2 subset while retaining the original three-chromosome Step 1 bed."""
     training = directory / "training"
     training.mkdir(mode=0o700)
@@ -129,7 +131,16 @@ def prepare_panel(directory: Path, keys: Path, pinned: dict[Path, str]) -> varia
     panel = directory / "panel"
     bgen = SOURCE / "example_3chr.bgen"
     sample = SOURCE / "example_3chr.sample"
-    variant_panel.build_panel(bgen, sample, requested, panel)
+    if selection_sha256 is not None:
+        original = keys.with_name("selection.json")
+        if storage.file_digest(original).sha256 != selection_sha256:
+            raise ValueError("Selection receipt SHA-256 differs.")
+        staged = requested.with_name(original.name)
+        shutil.copyfile(original, staged)
+        staged.chmod(0o600)
+        for path in (original, staged, panel / original.name):
+            pinned[path] = selection_sha256
+    variant_panel.build_panel(bgen, sample, requested, panel, selection_sha256=selection_sha256)
     receipt = panel / "panel.json"
     pinned[receipt] = storage.file_digest(receipt).sha256
     selection = variant_panel.read_receipt(receipt)
@@ -137,6 +148,7 @@ def prepare_panel(directory: Path, keys: Path, pinned: dict[Path, str]) -> varia
         selection.source_bgen_sha256 != pinned[bgen]
         or selection.sample_sha256 != pinned[sample]
         or selection.keys_sha256 != pinned[keys]
+        or selection.selection_sha256 != selection_sha256
     ):
         raise ValueError("The panel was built from unexpected inputs.")
     pinned[panel / "panel.bgen"] = selection.bgen_sha256
@@ -146,8 +158,12 @@ def prepare_panel(directory: Path, keys: Path, pinned: dict[Path, str]) -> varia
     return selection
 
 
-def prepare(directory: Path, regenie: str, *, variant_keys: Path | None = None) -> Path:
+def prepare(
+    directory: Path, regenie: str, *, variant_keys: Path | None = None, selection_sha256: str | None = None
+) -> Path:
     """Verify pinned public example bytes and train two upstream LOCO models."""
+    if selection_sha256 is not None and variant_keys is None:
+        raise ValueError("--selection-sha256 requires --variant-keys.")
     executable = shutil.which(regenie)
     if executable is None:
         raise FileNotFoundError(f"Official REGENIE executable unavailable: {regenie}")
@@ -162,7 +178,9 @@ def prepare(directory: Path, regenie: str, *, variant_keys: Path | None = None) 
     bgen = SOURCE / "example_3chr.bgen"
     chromosomes = CHROMOSOMES
     if variant_keys is not None:
-        selection = prepare_panel(directory, variant_keys.resolve(), pinned)
+        # The selection receipt lives beside the requested key path, even when that path is a symlink.
+        keys = variant_keys.absolute() if selection_sha256 is not None else variant_keys.resolve()
+        selection = prepare_panel(directory, keys, pinned, selection_sha256=selection_sha256)
         training = directory / "training/example_3chr"
         sample = directory / "panel/panel.sample"
         bgen = directory / "panel/panel.bgen"
@@ -321,8 +339,22 @@ def main(arguments: list[str] | None = None) -> None:
     parser.add_argument("--regenie", required=True, help="Path to the official REGENIE executable.")
     parser.add_argument("--out", type=Path, required=True, help="New local output directory.")
     parser.add_argument("--variant-keys", type=Path, help="Exact Step 2 keys TSV in variant_panel format.")
+    parser.add_argument(
+        "--selection-sha256",
+        action="append",
+        help="Pin the INFO selection.json next to --variant-keys and require exact BGEN order.",
+    )
     options = parser.parse_args(arguments)
-    print(prepare(options.out, options.regenie, variant_keys=options.variant_keys))
+    selection_sha256 = None
+    if options.selection_sha256 is not None:
+        if options.variant_keys is None:
+            parser.error("--selection-sha256 requires --variant-keys.")
+        if len(options.selection_sha256) != 1:
+            parser.error("Pass --selection-sha256 at most once.")
+        selection_sha256 = options.selection_sha256[0]
+        if not manifest.SHA256_PATTERN.fullmatch(selection_sha256):
+            parser.error("Invalid selection SHA-256.")
+    print(prepare(options.out, options.regenie, variant_keys=options.variant_keys, selection_sha256=selection_sha256))
 
 
 if __name__ == "__main__":

@@ -14,7 +14,7 @@ import pyarrow as pa
 import pyarrow.parquet
 import pytest
 
-from tooling.benchmark import paper_matrix, regenie_step2, variant_panel
+from tooling.benchmark import info_panel, paper_matrix, regenie_step2, variant_panel
 from tooling.workbench import association_rows, demo, manifest, outputs, preflight, storage
 
 
@@ -302,15 +302,30 @@ def test_matrix_blocks_split_chromosome_without_panel(tmp_path: Path, monkeypatc
     assert all(cell["status"] == "not_run" for cell in report["cells"])
 
 
-def panel_inputs(root: Path) -> Path:
-    """Prepare a real subset with request order opposite to physical BGEN order."""
+def panel_inputs(root: Path, *, pin_selection: bool = False) -> Path:
+    """Prepare the even sites from an INFO selection or a reverse-order key request."""
     path = synthetic_inputs(root)
-    requested = root / "requested.tsv"
     selected = range(0, demo.VARIANT_COUNT, 2)
-    requested.write_text(
-        "CHROM\tGENPOS\tID\tALLELE0\tALLELE1\n"
-        + "".join(f"22\t{100_000 + index}\tsynthetic_{index:04d}\tA\tG\n" for index in reversed(selected))
-    )
+    options: list[str] = []
+    if pin_selection:
+        table = root / "quality.tsv"
+        table.write_text(
+            "CHROM\tGENPOS\tID\tALLELE0\tALLELE1\tINFO\n"
+            + "".join(
+                f"22\t{100_000 + index}\tsynthetic_{index:04d}\tA\tG\t{int(index in selected)}\n"
+                for index in range(demo.VARIANT_COUNT)
+            )
+        )
+        source = info_panel.QualitySource("qt", root / "synthetic.sample", table)
+        info_panel.select_keys(root / "synthetic.bgen", [source], 0.9, root / "selection")
+        requested = root / "selection/selected.keys.tsv"
+        options = ["--selection-sha256", storage.file_digest(root / "selection/selection.json").sha256]
+    else:
+        requested = root / "requested.tsv"
+        requested.write_text(
+            "CHROM\tGENPOS\tID\tALLELE0\tALLELE1\n"
+            + "".join(f"22\t{100_000 + index}\tsynthetic_{index:04d}\tA\tG\n" for index in reversed(selected))
+        )
     panel = root / "panel"
     variant_panel.main(
         [
@@ -320,6 +335,7 @@ def panel_inputs(root: Path) -> Path:
             str(root / "synthetic.sample"),
             "--keys",
             str(requested),
+            *options,
             "--out",
             str(panel),
         ]
@@ -411,9 +427,9 @@ def test_invalid_variant_panel_blocks_all_execution(
     assert all(cell["status"] == "not_run" for cell in report["cells"])
 
 
-def strict_inputs(root: Path, *, panel: bool = False) -> Path:
+def strict_inputs(root: Path, *, panel: bool = False, pin_selection: bool = False) -> Path:
     """Create a pinned fixture with ordered FAM identities and a synthetic Step 1 receipt."""
-    path = panel_inputs(root) if panel else synthetic_inputs(root)
+    path = panel_inputs(root, pin_selection=pin_selection) if panel else synthetic_inputs(root)
     family = root / "synthetic.fam"
     ordered = [f"family{index:04d}\tsample{index:04d}" for index in range(demo.SAMPLE_COUNT)]
     family.write_text("".join(f"{pair}\t0\t0\t0\t-9\n" for pair in ordered))
@@ -646,13 +662,26 @@ def write_panel_reference(cell: paper_matrix.Cell, root: Path, *, mismatch: bool
     cell.output_root.with_suffix(".log").touch()
 
 
+@pytest.mark.parametrize("scratch_name", [None, "private scratch"])
 @pytest.mark.parametrize("bad_mode", list(regenie_step2.AssociationMode))
 def test_variant_panel_checks_each_reference_key_before_comparison(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad_mode: regenie_step2.AssociationMode
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad_mode: regenie_step2.AssociationMode, scratch_name: str | None
 ) -> None:
     path = panel_inputs(tmp_path / "fixture")
     output = tmp_path / "results"
+    arguments = ["matrix", "--inputs", str(path), "--out", str(output)]
+    scratch = None
+    if scratch_name is not None:
+        scratch = tmp_path / scratch_name
+        scratch.mkdir(mode=0o700)
+        arguments.extend(["--parity-scratch", str(scratch)])
     inspect_output = paper_matrix.inspect_output
+    connect = sqlite3.connect
+    directories: list[Path] = []
+
+    def open_index(database: Path) -> sqlite3.Connection:
+        directories.append(database.parent)
+        return connect(database)
 
     def run(cell: paper_matrix.Cell) -> None:
         if cell.implementation == paper_matrix.Implementation.UPSTREAM:
@@ -664,7 +693,8 @@ def test_variant_panel_checks_each_reference_key_before_comparison(
         if cell.implementation == paper_matrix.Implementation.UPSTREAM:
             inspect_output(cell, trait, expected)
 
-    monkeypatch.setattr(sys, "argv", ["matrix", "--inputs", str(path), "--out", str(output)])
+    monkeypatch.setattr(sys, "argv", arguments)
+    monkeypatch.setattr(sqlite3, "connect", open_index)
     monkeypatch.setattr(paper_matrix, "environment", lambda *args: {})
     monkeypatch.setattr(paper_matrix, "run_cell", run)
     monkeypatch.setattr(paper_matrix, "inspect_output", inspect)
@@ -678,14 +708,20 @@ def test_variant_panel_checks_each_reference_key_before_comparison(
     assert failed[0]["mode"] == bad_mode and failed[0]["implementation"] == "regenie_cpu"
     assert failed[0]["variant_rows"] == demo.VARIANT_COUNT // 2
     assert "Unverified variant panel" in report["evidence_error"]
+    assert [directory.parent for directory in directories] == [
+        scratch or output / mode / paper_matrix.Implementation.UPSTREAM for mode in regenie_step2.AssociationMode
+    ]
+    assert all(not directory.exists() for directory in directories)
 
 
 @pytest.mark.parametrize("strict", [False, True])
-@pytest.mark.parametrize("changed_file", [None, "panel.json", "panel.keys.tsv", "panel.bgen.bgi", "storage_failure"])
+@pytest.mark.parametrize(
+    "changed_file", [None, "panel.json", "panel.keys.tsv", "selection.json", "panel.bgen.bgi", "storage_failure"]
+)
 def test_variant_panel_rechecked_before_comparison(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, changed_file: str | None, *, strict: bool
 ) -> None:
-    path = strict_inputs(tmp_path / "fixture", panel=True)
+    path = strict_inputs(tmp_path / "fixture", panel=True, pin_selection=changed_file == "selection.json")
     output = tmp_path / "results"
     arguments = ["matrix", "--inputs", str(path), "--out", str(output), "--modes", "qt"]
     if strict:
@@ -707,7 +743,7 @@ def test_variant_panel_rechecked_before_comparison(
         assert changed_file is None and options["strict"] is strict
         return {"status": "passed"}
 
-    def fail_storage(reference: Path, ordered_keys: Path) -> None:
+    def fail_storage(database: Path) -> sqlite3.Connection:
         raise sqlite3.OperationalError("storage_failure")
 
     monkeypatch.setattr(sys, "argv", arguments)
@@ -717,7 +753,7 @@ def test_variant_panel_rechecked_before_comparison(
     monkeypatch.setattr(paper_matrix, "verify_native_output", lambda *args: None)
     monkeypatch.setattr("tooling.benchmark.paper_parity.compare_outputs", compare)
     if changed_file == "storage_failure":
-        monkeypatch.setattr(variant_panel, "verify_reference_keys", fail_storage)
+        monkeypatch.setattr(sqlite3, "connect", fail_storage)
     assert paper_matrix.main() == (0 if changed_file is None else 1)
     report = json.loads((output / "report.json").read_text())
     if changed_file is None:
@@ -728,6 +764,9 @@ def test_variant_panel_rechecked_before_comparison(
     else:
         assert all(cell["status"] == "passed" for cell in report["cells"])
         assert changed_file in report["evidence_error"]
+        if changed_file == "selection.json":
+            original = storage.file_digest(path.parent / "selection/selection.json").sha256
+            assert report["input_sha256"][str(path.parent / "panel/selection.json")] == original
 
 
 @pytest.mark.parametrize(
