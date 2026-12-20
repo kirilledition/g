@@ -6,6 +6,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+import tests.numerical
 import tests.test_regenie2_binary_pipeline as pipeline
 from g import types
 from g.backend import contracts, materialization
@@ -46,8 +47,8 @@ def test_firth_capacity_and_host_rejection(candidate_counts: tuple[int, ...], lo
     scores = association_result.AssociationResult(
         beta=jnp.zeros(selected.shape, dtype=jnp.float32),
         standard_error=jnp.ones(selected.shape, dtype=jnp.float32),
-        chi_squared=jnp.zeros(selected.shape, dtype=jnp.float32),
-        log10_p_value=jnp.zeros(selected.shape, dtype=jnp.float32),
+        chi_squared=jnp.zeros(selected.shape, dtype=jnp.float64),
+        log10_p_value=jnp.zeros(selected.shape, dtype=jnp.float64),
         correction_code=jnp.asarray(codes, dtype=jnp.uint8),
     )
     corrected = dispatch.apply_static_capacity_corrections_multi_firth_variant_major_donating_result(
@@ -82,12 +83,24 @@ def test_firth_capacity_and_host_rejection(candidate_counts: tuple[int, ...], lo
         device_batch, active_trait_indices=None, logical_variant_count=logical_width
     )
     assert output.association.correction_code is not None
+    pipeline.assert_binary_result_precision(output.association)
     np.testing.assert_array_equal(output.association.correction_code, codes[:, :logical_width])
     expected_beta = np.zeros((trait_count, logical_width), dtype=np.float64)
+    expected_chi_squared = np.zeros_like(expected_beta)
+    expected_log10_p_value = np.zeros_like(expected_beta)
     for trait_index, selected_count in enumerate(candidate_counts):
-        expected_beta[trait_index, :selected_count] = pipeline.compute_firth_reference(
+        reference = pipeline.compute_firth_reference(
             prepared=prepared, trait_index=trait_index, variant_index=0, sparse_correction=False
-        ).beta
+        )
+        expected_beta[trait_index, :selected_count] = reference.beta
+        expected_chi_squared[trait_index, :selected_count] = reference.chi_squared
+        expected_log10_p_value[trait_index, :selected_count] = reference.log10_p_value
     np.testing.assert_allclose(
         output.association.beta, expected_beta, rtol=0.0, atol=pipeline.FIRTH_BETA_ABSOLUTE_TOLERANCE
+    )
+    tests.numerical.assert_absolute_difference_less_than(
+        output.association.chi_squared, expected_chi_squared, pipeline.FIRTH_CHI_SQUARED_ABSOLUTE_TOLERANCE
+    )
+    tests.numerical.assert_absolute_difference_less_than(
+        output.association.log10_p_value, expected_log10_p_value, pipeline.FIRTH_LOG10_P_VALUE_ABSOLUTE_TOLERANCE
     )

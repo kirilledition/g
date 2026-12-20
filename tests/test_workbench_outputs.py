@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import subprocess
 import sys
 import typing
@@ -18,7 +19,7 @@ from tooling.workbench import association_rows, manifest, outputs
 if typing.TYPE_CHECKING:
     from pathlib import Path
 
-QUANTITATIVE_TYPES = {"BETA": "float32", "SE": "float32", "CHISQ": "float64", "LOG10P": "float64"}
+STATISTIC_TYPES = {"BETA": "float32", "SE": "float32", "CHISQ": "float64", "LOG10P": "float64"}
 
 
 @dataclass(frozen=True)
@@ -37,7 +38,7 @@ def write_part(
     execution_plan_hash: str | None,
     row_count: int = 4,
     *,
-    schema: pa.Schema = association_rows.QUANTITATIVE_SCHEMA,
+    schema: pa.Schema = association_rows.STEP2_SCHEMA,
 ) -> None:
     metadata = {b"g.output.chunk_commits": json.dumps(commits).encode("utf-8")}
     if execution_plan_hash is not None:
@@ -72,6 +73,9 @@ def completed_fixture(
     *,
     correction: manifest.FallbackMethod | None = None,
     statistic_types: dict[str, object] | None = None,
+    jax_policy: dict[str, object] | None = None,
+    genotype_format: str = "dosage",
+    threshold: object = 0.05,
 ) -> OutputFixture:
     run_directory = output_root / f"{phenotype_name}.run"
     parts_directory = run_directory / "parts"
@@ -94,18 +98,26 @@ def completed_fixture(
     ]
     binary = correction is not None
     if statistic_types is None:
-        statistic_types = (
-            {"result_statistic_dtype": "float32"} if binary else {"result_statistic_dtypes": QUANTITATIVE_TYPES}
-        )
+        statistic_types = {"result_statistic_dtypes": STATISTIC_TYPES}
+    if jax_policy is None:
+        jax_policy = {}
+        if binary:
+            jax_policy["binary_score_validity_policy"] = "weighted_qr_float64_score_v3"
+            if genotype_format == "dosage":
+                jax_policy["binary_dosage_precision_policy"] = "oriented_before_rounding_all_widths_v2"
+        if correction == manifest.FallbackMethod.FIRTH_APPROXIMATE:
+            jax_policy["binary_firth_selection_policy"] = "strict_float64_log10p_v1"
     execution_plan = {
         "phenotype_name": phenotype_name,
         "variant_count": 4,
         "sample_count": 8,
         "association_mode": "regenie2_binary" if binary else "regenie2_linear",
+        "association_backend": {"kind": f"jax_{genotype_format}", "genotype_format": genotype_format},
         "binary_correction_plan": {
             "method": correction or "score_only",
-            "p_threshold": 0.05000000074505806,
+            "p_threshold": threshold if binary else 0.05000000074505806,
         },
+        "jax_policy": jax_policy,
         "output_writer": {"parquet_part_binding": "execution_plan_hash_sha256_v2", **statistic_types},
     }
     plan_bytes = json.dumps(execution_plan, separators=(",", ":"), sort_keys=True).encode("utf-8")
@@ -123,8 +135,7 @@ def completed_fixture(
         execution_plan_hash=execution_plan_hash,
         commits=commits,
     )
-    schema = association_rows.BINARY_SCHEMA if binary else association_rows.QUANTITATIVE_SCHEMA
-    write_part(fixture.part_path, fixture.commits, execution_plan_hash, schema=schema)
+    write_part(fixture.part_path, fixture.commits, execution_plan_hash)
     record_part_digest(fixture)
     return fixture
 
@@ -191,9 +202,9 @@ def test_statistic_precision_is_bound_to_model_even_with_matching_hashes(
     fixture = completed_fixture(tmp_path, correction=correction)
     outputs.validate_completed_outputs(tmp_path, ("trait_a",), 4)
     table = pyarrow.parquet.read_table(fixture.part_path)
-    quantitative_test = correction is None and name in ("CHISQ", "LOG10P")
-    assert table.schema.field(name).type == (pa.float64() if quantitative_test else pa.float32())
-    replacement = pa.field(name, pa.float32() if quantitative_test else pa.float64(), nullable=False)
+    double_precision = name in ("CHISQ", "LOG10P")
+    assert table.schema.field(name).type == (pa.float64() if double_precision else pa.float32())
+    replacement = pa.field(name, pa.float32() if double_precision else pa.float64(), nullable=False)
     changed = table.cast(table.schema.set(table.schema.get_field_index(name), replacement))
     pyarrow.parquet.write_table(changed, fixture.part_path)
     record_part_digest(fixture)
@@ -206,9 +217,18 @@ def test_statistic_precision_is_bound_to_model_even_with_matching_hashes(
     [
         (None, {}),
         (None, {"result_statistic_dtype": "float32"}),
-        (None, {"result_statistic_dtypes": {**QUANTITATIVE_TYPES, "CHISQ": "float32"}}),
-        (None, {"result_statistic_dtypes": QUANTITATIVE_TYPES, "result_statistic_dtype": "float32"}),
-        (manifest.FallbackMethod.SCORE_ONLY, {"result_statistic_dtypes": QUANTITATIVE_TYPES}),
+        (None, {"result_statistic_dtypes": {**STATISTIC_TYPES, "CHISQ": "float32"}}),
+        (None, {"result_statistic_dtypes": STATISTIC_TYPES, "result_statistic_dtype": "float32"}),
+        (manifest.FallbackMethod.SCORE_ONLY, {"result_statistic_dtype": "float32"}),
+        (manifest.FallbackMethod.FIRTH_APPROXIMATE, {"result_statistic_dtype": "float32"}),
+        (
+            manifest.FallbackMethod.FIRTH_APPROXIMATE,
+            {"result_statistic_dtypes": {**STATISTIC_TYPES, "LOG10P": "float32"}},
+        ),
+        (
+            manifest.FallbackMethod.SCORE_ONLY,
+            {"result_statistic_dtype": "float32", "result_statistic_dtypes": STATISTIC_TYPES},
+        ),
         (manifest.FallbackMethod.FIRTH_APPROXIMATE, {"result_statistic_dtype": "float64"}),
         (manifest.FallbackMethod.SCORE_ONLY, {"result_statistic_dtype": "float32", "result_statistic_dtypes": None}),
     ],
@@ -226,7 +246,9 @@ def test_legacy_quantitative_parts_are_for_read_only_audits(tmp_path: Path) -> N
     analysis = manifest.Analysis(manifest.TraitType.QUANTITATIVE, ("trait_a",), (), None, None)
     with pytest.raises(ValueError, match="Parquet schema"):
         outputs.validate_completed_outputs(tmp_path, ("trait_a",), 4, analysis=analysis, allow_legacy_quantitative=True)
-    write_part(fixture.part_path, fixture.commits, fixture.execution_plan_hash, schema=association_rows.BINARY_SCHEMA)
+    write_part(
+        fixture.part_path, fixture.commits, fixture.execution_plan_hash, schema=association_rows.LEGACY_STEP2_SCHEMA
+    )
     record_part_digest(fixture)
     outputs.validate_completed_outputs(tmp_path, ("trait_a",), 4, analysis=analysis, allow_legacy_quantitative=True)
     with pytest.raises(ValueError, match="result_statistic_dtypes"):
@@ -240,12 +262,85 @@ def test_mixed_score_models_require_separate_runs(tmp_path: Path) -> None:
         outputs.validate_completed_outputs(tmp_path, ("trait_a", "trait_b"), 4)
 
 
-def test_inferred_arrow_types_cannot_mask_physical_widths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    fixture = completed_fixture(tmp_path)
-    write_part(fixture.part_path, fixture.commits, fixture.execution_plan_hash, schema=association_rows.BINARY_SCHEMA)
+@pytest.mark.parametrize(
+    "correction", [None, manifest.FallbackMethod.SCORE_ONLY, manifest.FallbackMethod.FIRTH_APPROXIMATE]
+)
+@pytest.mark.parametrize("name", ["CHISQ", "LOG10P"])
+def test_inferred_arrow_types_cannot_mask_physical_widths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, correction: manifest.FallbackMethod | None, name: str
+) -> None:
+    fixture = completed_fixture(tmp_path, correction=correction)
+    schema = association_rows.STEP2_SCHEMA
+    narrower = schema.set(schema.get_field_index(name), pa.field(name, pa.float32(), nullable=False))
+    write_part(fixture.part_path, fixture.commits, fixture.execution_plan_hash, schema=narrower)
     record_part_digest(fixture)
-    monkeypatch.setattr(pyarrow.parquet.ParquetFile, "schema_arrow", association_rows.QUANTITATIVE_SCHEMA)
-    with pytest.raises(ValueError, match="physical Parquet type for CHISQ"):
+    monkeypatch.setattr(pyarrow.parquet.ParquetFile, "schema_arrow", schema)
+    with pytest.raises(ValueError, match=f"physical Parquet type for {name}"):
+        outputs.validate_completed_outputs(tmp_path, ("trait_a",), 4)
+
+
+@pytest.mark.parametrize(
+    ("method", "policy"),
+    [
+        (manifest.FallbackMethod.SCORE_ONLY, {}),
+        (
+            manifest.FallbackMethod.SCORE_ONLY,
+            {"binary_score_validity_policy": "reject_uniform_dosages_tiled_float64_score_v2"},
+        ),
+        (
+            manifest.FallbackMethod.SCORE_ONLY,
+            {
+                "binary_score_validity_policy": "weighted_qr_float64_score_v3",
+                "binary_firth_selection_policy": "strict_float64_log10p_v1",
+            },
+        ),
+        (manifest.FallbackMethod.FIRTH_APPROXIMATE, {"binary_score_validity_policy": "weighted_qr_float64_score_v3"}),
+        (
+            manifest.FallbackMethod.FIRTH_APPROXIMATE,
+            {
+                "binary_score_validity_policy": "weighted_qr_float64_score_v3",
+                "binary_firth_selection_policy": "rounded",
+            },
+        ),
+        (manifest.FallbackMethod.FIRTH_APPROXIMATE, {"binary_firth_selection_policy": "strict_float64_log10p_v1"}),
+    ],
+)
+def test_binary_execution_policy_rejects_stale_selection_with_valid_digests(
+    tmp_path: Path, method: manifest.FallbackMethod, policy: dict[str, object]
+) -> None:
+    completed_fixture(tmp_path, correction=method, jax_policy=policy, genotype_format="packed8")
+    with pytest.raises(ValueError, match=r"^(Invalid|Unexpected) binary_(score_validity|firth_selection)_policy"):
+        outputs.validate_completed_outputs(tmp_path, ("trait_a",), 4)
+
+
+@pytest.mark.parametrize("method", list(manifest.FallbackMethod))
+@pytest.mark.parametrize("genotype_format", ["dosage", "packed8"])
+def test_binary_policy_matches_the_resolved_backend(
+    tmp_path: Path, method: manifest.FallbackMethod, genotype_format: str
+) -> None:
+    completed_fixture(tmp_path, correction=method, genotype_format=genotype_format)
+    outputs.validate_completed_outputs(tmp_path, ("trait_a",), 4)
+
+
+@pytest.mark.parametrize(
+    ("genotype_format", "extra"),
+    [
+        ("dosage", {}),
+        ("dosage", {"binary_dosage_precision_policy": "oriented_float64_above_8_bits_v1"}),
+        ("packed8", {"binary_dosage_precision_policy": "oriented_before_rounding_all_widths_v2"}),
+        ("unknown", {}),
+    ],
+)
+def test_binary_backend_rejects_stale_dosage_policy(
+    tmp_path: Path, genotype_format: str, extra: dict[str, object]
+) -> None:
+    completed_fixture(
+        tmp_path,
+        correction=manifest.FallbackMethod.SCORE_ONLY,
+        genotype_format=genotype_format,
+        jax_policy={"binary_score_validity_policy": "weighted_qr_float64_score_v3", **extra},
+    )
+    with pytest.raises(ValueError, match=r"binary_dosage_precision_policy|binary association_backend"):
         outputs.validate_completed_outputs(tmp_path, ("trait_a",), 4)
 
 
@@ -268,8 +363,9 @@ def test_plan_hash_preserves_native_float_spellings(tmp_path: Path) -> None:
     assert compact == '{"path":"é a","settings":[0.0001,0.00005,9.999999974752427e-7,true],"tiny":9.99999993922529e-9}'
 
 
-def test_firth_threshold_must_match_native_float32_exactly(tmp_path: Path) -> None:
-    completed_fixture(tmp_path, correction=manifest.FallbackMethod.FIRTH_APPROXIMATE)
+@pytest.mark.parametrize("requested", [0.05, 5e-8, 1e-100, 0.999999999])
+def test_firth_threshold_must_match_native_float64_exactly(tmp_path: Path, requested: float) -> None:
+    completed_fixture(tmp_path, correction=manifest.FallbackMethod.FIRTH_APPROXIMATE, threshold=requested)
 
     def analysis(threshold: float) -> manifest.Analysis:
         return manifest.parse_analysis(
@@ -281,9 +377,34 @@ def test_firth_threshold_must_match_native_float32_exactly(tmp_path: Path) -> No
             }
         )
 
-    outputs.validate_completed_outputs(tmp_path, ("trait_a",), 4, analysis=analysis(0.05))
+    outputs.validate_completed_outputs(tmp_path, ("trait_a",), 4, analysis=analysis(requested))
     with pytest.raises(ValueError, match="Firth threshold"):
-        outputs.validate_completed_outputs(tmp_path, ("trait_a",), 4, analysis=analysis(0.050000004))
+        outputs.validate_completed_outputs(tmp_path, ("trait_a",), 4, analysis=analysis(math.nextafter(requested, 0.0)))
+
+
+@pytest.mark.parametrize("invalid", [None, True, "0.05", 0.0, 1.0, -0.001])
+def test_firth_threshold_must_be_valid_without_an_explicit_analysis(tmp_path: Path, invalid: object) -> None:
+    completed_fixture(tmp_path, correction=manifest.FallbackMethod.FIRTH_APPROXIMATE, threshold=invalid)
+    with pytest.raises(ValueError, match="Firth threshold"):
+        outputs.validate_completed_outputs(tmp_path, ("trait_a",), 4)
+
+
+def test_firth_threshold_must_match_across_traits(tmp_path: Path) -> None:
+    completed_fixture(tmp_path, correction=manifest.FallbackMethod.FIRTH_APPROXIMATE)
+    completed_fixture(
+        tmp_path, "trait_b", correction=manifest.FallbackMethod.FIRTH_APPROXIMATE, threshold=0.05000000074505806
+    )
+    with pytest.raises(ValueError, match="result policies differ"):
+        outputs.validate_completed_outputs(tmp_path, ("trait_a", "trait_b"), 4)
+
+
+def test_score_only_uses_the_native_inactive_float64_threshold(tmp_path: Path) -> None:
+    analysis = manifest.Analysis(manifest.TraitType.BINARY, ("trait_a",), (), manifest.FallbackMethod.SCORE_ONLY, 0.01)
+    completed_fixture(tmp_path / "current", correction=manifest.FallbackMethod.SCORE_ONLY)
+    outputs.validate_completed_outputs(tmp_path / "current", ("trait_a",), 4, analysis=analysis)
+    completed_fixture(tmp_path / "legacy", correction=manifest.FallbackMethod.SCORE_ONLY, threshold=0.05000000074505806)
+    with pytest.raises(ValueError, match="Firth threshold"):
+        outputs.validate_completed_outputs(tmp_path / "legacy", ("trait_a",), 4, analysis=analysis)
 
 
 @pytest.mark.parametrize("digests", [None, {}, {"unexpected.parquet": "a" * 64}])
@@ -345,7 +466,7 @@ def test_corrupted_page_with_intact_footer_is_rejected(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("name", "value"),
     [
-        ("CORRECTION_METHOD", "firth_approximate"),
+        ("CORRECTION_METHOD", "unknown"),
         ("CORRECTION_STATUS", "unknown"),
         ("CORRECTION_STATUS", "failed"),
         ("N", 9),
@@ -359,8 +480,13 @@ def test_corrupted_page_with_intact_footer_is_rejected(tmp_path: Path) -> None:
         ("LOG10P", float("nan")),
     ],
 )
-def test_invalid_value_in_later_row_group_is_rejected(tmp_path: Path, name: str, value: object) -> None:
-    fixture = completed_fixture(tmp_path)
+@pytest.mark.parametrize(
+    "correction", [None, manifest.FallbackMethod.SCORE_ONLY, manifest.FallbackMethod.FIRTH_APPROXIMATE]
+)
+def test_invalid_value_in_later_row_group_is_rejected(
+    tmp_path: Path, name: str, value: object, correction: manifest.FallbackMethod | None
+) -> None:
+    fixture = completed_fixture(tmp_path, correction=correction)
     table = pyarrow.parquet.read_table(fixture.part_path)
     rows = table.to_pylist()
     rows[-1][name] = value
@@ -370,21 +496,81 @@ def test_invalid_value_in_later_row_group_is_rejected(tmp_path: Path, name: str,
         outputs.validate_completed_outputs(tmp_path, ("trait_a",), 4)
 
 
+@pytest.mark.parametrize("correction", [None, manifest.FallbackMethod.SCORE_ONLY])
+def test_score_runs_reject_firth_rows(tmp_path: Path, correction: manifest.FallbackMethod | None) -> None:
+    fixture = completed_fixture(tmp_path, correction=correction)
+    table = pyarrow.parquet.read_table(fixture.part_path)
+    rows = table.to_pylist()
+    rows[-1]["CORRECTION_METHOD"] = "firth_approximate"
+    pyarrow.parquet.write_table(pa.Table.from_pylist(rows, schema=table.schema), fixture.part_path, row_group_size=2)
+    record_part_digest(fixture)
+    with pytest.raises(ValueError, match="CORRECTION_METHOD"):
+        outputs.validate_completed_outputs(tmp_path, ("trait_a",), 4)
+
+
 def test_failed_scores_and_firth_failures_are_preserved(tmp_path: Path) -> None:
     fixture = completed_fixture(tmp_path, correction=manifest.FallbackMethod.FIRTH_APPROXIMATE)
     table = pyarrow.parquet.read_table(fixture.part_path)
     rows = table.to_pylist()
     rows[0].update(CORRECTION_METHOD="firth_approximate")
-    rows[1].update(CORRECTION_METHOD="firth_approximate", BETA=float("nan"))
-    rows[2].update(N=0, A1FREQ=0.0, INFO=None, BETA=float("nan"))
+    rows[1].update(CORRECTION_METHOD="firth_approximate")
+    rows[2].update(N=0, A1FREQ=0.0, INFO=None)
     for row in rows[1:]:
-        row.update(CORRECTION_STATUS="failed", SE=float("nan"), CHISQ=float("nan"), LOG10P=float("nan"))
+        row.update(CORRECTION_STATUS="failed", BETA=math.nan, SE=math.nan, CHISQ=math.nan, LOG10P=math.nan)
     pyarrow.parquet.write_table(pa.Table.from_pylist(rows, schema=table.schema), fixture.part_path)
     record_part_digest(fixture)
     outputs.validate_completed_outputs(tmp_path, ("trait_a",), 4)
     analysis = manifest.Analysis(manifest.TraitType.QUANTITATIVE, ("trait_a",), (), None, None)
     with pytest.raises(ValueError, match="requested analysis"):
         outputs.validate_completed_outputs(tmp_path, ("trait_a",), 4, analysis=analysis)
+
+
+@pytest.mark.parametrize(
+    ("correction", "method"),
+    [
+        (None, "score"),
+        (manifest.FallbackMethod.SCORE_ONLY, "score"),
+        (manifest.FallbackMethod.FIRTH_APPROXIMATE, "score"),
+        (manifest.FallbackMethod.FIRTH_APPROXIMATE, "firth_approximate"),
+    ],
+)
+def test_only_failed_quantitative_scores_can_retain_a_finite_effect(
+    tmp_path: Path, correction: manifest.FallbackMethod | None, method: str
+) -> None:
+    fixture = completed_fixture(tmp_path, correction=correction)
+    table = pyarrow.parquet.read_table(fixture.part_path)
+    rows = table.to_pylist()
+    rows[-1].update(CORRECTION_METHOD=method, CORRECTION_STATUS="failed", SE=math.nan, CHISQ=math.nan, LOG10P=math.nan)
+    pyarrow.parquet.write_table(pa.Table.from_pylist(rows, schema=table.schema), fixture.part_path, row_group_size=2)
+    record_part_digest(fixture)
+    if correction is None:
+        outputs.validate_completed_outputs(tmp_path, ("trait_a",), 4)
+    else:
+        with pytest.raises(ValueError, match="Invalid BETA"):
+            outputs.validate_completed_outputs(tmp_path, ("trait_a",), 4)
+
+
+@pytest.mark.parametrize("threshold", [0.05, 5e-8, 1e-100, math.nextafter(1.0, 0.0)])
+def test_firth_run_rejects_uncorrected_scores_strictly_above_the_log10p_cutoff(
+    tmp_path: Path, threshold: float
+) -> None:
+    fixture = completed_fixture(tmp_path, correction=manifest.FallbackMethod.FIRTH_APPROXIMATE, threshold=threshold)
+    table = pyarrow.parquet.read_table(fixture.part_path)
+    rows = table.to_pylist()
+    cutoff = -math.log10(threshold)
+    rows[0]["LOG10P"] = math.nextafter(cutoff, -math.inf)
+    rows[1]["LOG10P"] = cutoff
+    rows[2].update(CORRECTION_METHOD="firth_approximate", LOG10P=math.nextafter(cutoff, math.inf))
+    rows[3].update(CORRECTION_METHOD="firth_approximate", LOG10P=0.0)
+    pyarrow.parquet.write_table(pa.Table.from_pylist(rows, schema=table.schema), fixture.part_path, row_group_size=2)
+    record_part_digest(fixture)
+    outputs.validate_completed_outputs(tmp_path, ("trait_a",), 4)
+
+    rows[2]["CORRECTION_METHOD"] = "score"
+    pyarrow.parquet.write_table(pa.Table.from_pylist(rows, schema=table.schema), fixture.part_path, row_group_size=2)
+    record_part_digest(fixture)
+    with pytest.raises(ValueError, match="uncorrected score above Firth threshold"):
+        outputs.validate_completed_outputs(tmp_path, ("trait_a",), 4)
 
 
 def test_missing_trait_manifest_is_rejected(tmp_path: Path) -> None:

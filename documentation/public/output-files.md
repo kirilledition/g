@@ -122,20 +122,32 @@ recognized stale temporary part files are removed before writing resumes.
 | `N` | `Int32` | No | sample count | Number of observed genotypes used in statistics. |
 | `BETA` | `Float32` | No | effect size | Estimated effect for `ALLELE1`. |
 | `SE` | `Float32` | No | effect size standard error | Standard error for `BETA`. |
-| `CHISQ` | QT `Float64`, BT `Float32` | No | chi-squared statistic | Score statistic or equivalent Step 2 metric. |
-| `LOG10P` | QT `Float64`, BT `Float32` | No | -log10(p) | Association significance. |
+| `CHISQ` | `Float64` | No | chi-squared statistic | Score statistic or equivalent Step 2 metric. |
+| `LOG10P` | `Float64` | No | -log10(p) | Association significance. |
 | `CORRECTION_METHOD` | `Utf8` | No | - | Diagnostic correction method label. |
 | `CORRECTION_STATUS` | `Utf8` | No | - | Diagnostic correction status label. |
 
-QT (`regenie2_linear`) uses double precision for the two test statistics on
-both devices, for dosage and packed8 inputs. BT (`regenie2_binary`) uses
-single precision for these columns for both score and approximate Firth.
+QT, binary score and approximate Firth use double precision for the two
+test statistics on both devices, for dosage and packed8 inputs. Apply a
+strict p-value cutoff to successful rows with finite `LOG10P`. For example,
+select results in Polars using the following filter.
 
-When testing a significance threshold, compare the stored `LOG10P` directly
-with `-log10(threshold)` in double precision. Keep the strict `>` comparison
-for a strict p-value cutoff. Converting the QT column to single precision can
-merge values on opposite sides of a cutoff. Reconstructing `CHISQ` from the
-rounded `BETA` and `SE` can also change the result.
+```python
+import math
+
+import polars as pl
+
+threshold = 5e-8
+significant = (
+    (pl.col("CORRECTION_STATUS") == "success")
+    & pl.col("LOG10P").is_finite()
+    & (pl.col("LOG10P") > pl.lit(-math.log10(threshold), dtype=pl.Float64))
+)
+```
+
+Rounding `LOG10P` to single precision can merge values on opposite sides
+of a cutoff. Reconstructing `CHISQ` from the rounded `BETA` and `SE` can
+also change the result.
 
 ### Comparing results across tools
 
@@ -168,6 +180,11 @@ phenotype variance after LOCO adjustment, or numerical overflow gives
 Filter on `CORRECTION_STATUS = 'success'` before interpreting associations.
 A valid zero score has `CHISQ = 0`, `LOG10P = 0` and status `success`.
 
+Binary rows with status `failed` have `NaN` in all four statistics. For
+a Firth run, use the method label to identify attempted corrections,
+including failures. Use a separate [score-only run](algorithm.md#binary-approximate-firth-fallback)
+to check the original decision.
+
 The `firth_approximate` label describes the current experimental correction
 diagnostic path. It does not imply exact Firth support. SPA correction labels
 are reserved for future support and are not emitted by current runs.
@@ -179,7 +196,7 @@ Current schema properties:
 - Invalid association statistics are stored as `NaN`. Undefined `INFO` values
   use Arrow nulls because the genotype has no valid expected-variance denominator.
 - `A1FREQ`, `INFO`, `BETA` and `SE` use `Float32` in both modes.
-- The association mode determines the types of `CHISQ` and `LOG10P`. All
+- `CHISQ` and `LOG10P` use `Float64` in both modes. All
   parts within a run must have the same ordered schema.
 
 Compatibility policy:
@@ -193,9 +210,9 @@ Compatibility policy:
 - Additional correction labels or diagnostic meanings require a documented
   schema policy change before release.
 
-Earlier pre-release QT parts used `Float32` for all four statistics.
+Earlier pre-release QT and BT parts used `Float32` for all four statistics.
 Read those datasets separately. Widening an old column cannot recover lost
-digits. To obtain the current precision, rerun QT in a new directory with
+digits or change the selected corrections. Rerun those analyses in a new directory with
 `resume = false`. See [Resume and Manifest](resume-and-manifest.md) for the
 fields that identify the format.
 

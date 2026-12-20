@@ -7,7 +7,6 @@ import enum
 import json
 import math
 import re
-import struct
 import typing
 import urllib.parse
 from pathlib import Path
@@ -219,9 +218,6 @@ def parse_analysis(value: JsonValue) -> Analysis:
         p_threshold = positive_float(binary["p_threshold"], "analysis.binary.p_threshold")
         if p_threshold >= 1:
             raise ValueError("analysis.binary.p_threshold must lie strictly between 0 and 1.")
-        p_threshold = float(struct.unpack("<f", struct.pack("<f", p_threshold))[0])
-        if not 0 < p_threshold < 1:
-            raise ValueError("analysis.binary.p_threshold must remain strictly between 0 and 1 after float32 rounding.")
     elif "binary" in values:
         raise ValueError("Quantitative analyses must not contain binary correction settings.")
     return Analysis(

@@ -147,6 +147,8 @@ pub enum VariantMajorFormat {
     LinearScore,
     /// Binary score input. Wide records require native orientation before delivery.
     BinaryScore,
+    /// Binary score and Firth input. Orient and scale integer probabilities in f64 at every bit depth.
+    BinaryScore64,
     /// REGENIE-oriented dosages, with the original ALT mean retained for effect signs.
     OrientedDosage,
     /// Unmodified BGEN probability pairs.
@@ -160,7 +162,7 @@ pub enum OwnedGenotypeBuffer {
     Dosage(Vec<f32>),
     /// Dosages already flipped where the native ALT mean exceeds one.
     OrientedDosage(Vec<f32>),
-    /// Dosages oriented before delivery for chunks with probabilities above eight bits.
+    /// Dosages oriented before delivery for wide probabilities or full-precision binary association.
     OrientedDosage64(Vec<f64>),
     /// BGEN probability pairs with shape `variants x samples x 2`.
     Packed8(PooledPacked8Buffer),

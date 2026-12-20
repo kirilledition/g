@@ -62,14 +62,32 @@ fn dosage_threshold_enforces_its_half_open_interval() {
 
 #[test]
 fn probability_enforces_its_open_unit_interval() {
-    let smallest_value = Probability::try_from(f32::MIN_POSITIVE).expect("positive lower interior should be accepted");
-    let largest_value =
-        Probability::try_from(f32::from_bits(1.0_f32.to_bits() - 1)).expect("upper interior should be accepted");
-    assert_f32_within_tolerance(smallest_value.get(), f32::MIN_POSITIVE);
-    assert!(largest_value.get() < 1.0);
+    for value in [f64::from_bits(1), f64::MIN_POSITIVE, 1.0_f64.next_down()] {
+        let probability = Probability::try_from(value).expect("interior probability should be accepted");
+        assert_eq!(probability.get().to_bits(), value.to_bits());
+    }
 
-    for invalid_value in [0.0, -0.0, -0.25, 1.0, 1.25, f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+    for invalid_value in [0.0, -0.0, -0.25, 1.0, 1.25, f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
         assert!(Probability::try_from(invalid_value).is_err());
+    }
+}
+
+#[test]
+fn probability_preserves_adjacent_values_across_json_round_trips() {
+    for value in [
+        0.05_f64.next_down(),
+        0.05,
+        0.05_f64.next_up(),
+        5.0e-8_f64.next_down(),
+        5.0e-8,
+        5.0e-8_f64.next_up(),
+        f64::from_bits(1),
+        1.0_f64.next_down(),
+    ] {
+        let probability = Probability::try_from(value).expect("interior probability should be accepted");
+        let decoded = round_trip_json(&probability);
+        assert_eq!(decoded.get().to_bits(), value.to_bits());
+        assert_eq!(round_trip_json(&decoded), decoded);
     }
 }
 
@@ -110,7 +128,7 @@ fn numeric_wrappers_parse_display_and_round_trip_as_json_numbers() {
     let decoded_step_scale = round_trip_json(&step_scale);
     let decoded_dosage_threshold = round_trip_json(&dosage_threshold);
     assert_f32_within_tolerance(decoded_positive_f32.get(), 0.25);
-    assert_f32_within_tolerance(decoded_probability.get(), 0.125);
+    assert_eq!(decoded_probability.get().to_bits(), 0.125_f64.to_bits());
     assert_f32_within_tolerance(decoded_probability_floor.get(), 0.0625);
     assert_f64_within_tolerance(decoded_positive_f64.get(), 1.25);
     assert_f64_within_tolerance(decoded_step_scale.get(), 0.5);

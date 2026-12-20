@@ -353,10 +353,12 @@ def plan_capacity(job: manifest.JobManifest, sample_count: int, variant_count: i
     phenotype_count = len(job.analysis.phenotype_columns)
     covariate_count = len(job.analysis.covariate_columns) + 1
     fixed_memory = GIBIBYTE + sample_count * 8 * (covariate_count * (3 + phenotype_count) + phenotype_count * 6 + 16)
-    bytes_per_variant = sample_count * 4 * (8 + 2 * phenotype_count)
-    if job.analysis.trait_type == manifest.TraitType.QUANTITATIVE:
-        # QT retains CHISQ and LOG10P as Float64 instead of Float32 for each output row.
-        bytes_per_variant += phenotype_count * 2 * (8 - 4)
+    # Budget for decoded BT dosage even when a GPU run might resolve to packed8.
+    # The two per-trait matrices and Firth preparation remain Float32.
+    shared_value_bytes = 8 if job.analysis.trait_type == manifest.TraitType.BINARY else 4
+    bytes_per_variant = sample_count * (8 * shared_value_bytes + 2 * phenotype_count * 4)
+    # CHISQ and LOG10P each need four extra bytes per output row in every mode.
+    bytes_per_variant += phenotype_count * 2 * (8 - 4)
     firth_batch_size = None
     if job.analysis.fallback_method == manifest.FallbackMethod.FIRTH_APPROXIMATE:
         firth_batch_size = resources.firth_batch_size

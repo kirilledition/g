@@ -68,9 +68,15 @@ pub(crate) fn build_current_run_manifest_header_value_with_cache(
         "prediction_list": prediction_list_fingerprint,
         "loco_files": prediction_loco_files,
     });
+    let p_threshold = match run_plan.association_mode {
+        // QT never selects Firth. Keep the historical promoted f32 default in its
+        // execution plan so existing QT parts retain their original plan hash.
+        g_plan::AssociationMode::Regenie2Linear => f64::from(0.05_f32),
+        g_plan::AssociationMode::Regenie2Binary => run_plan.correction.p_threshold.get(),
+    };
     let mut binary_correction_plan = json!({
         "method": run_plan.correction.method.as_str(),
-        "p_threshold": run_plan.correction.p_threshold.get(),
+        "p_threshold": p_threshold,
         "firth_se": run_plan.correction.firth_se,
     });
     if run_plan.association_mode == g_plan::AssociationMode::Regenie2Binary {
@@ -115,17 +121,18 @@ pub(crate) fn build_current_run_manifest_header_value_with_cache(
         g_plan::AssociationMode::Regenie2Binary => {
             jax_policy["binary_null_logistic_policy"] = json!("float64_centered_loco_safeguarded_newton_v1");
             jax_policy["binary_covariate_policy"] = json!("centered_scaled_float64_qr_to_float32_v1");
-            jax_policy["binary_score_validity_policy"] = json!("reject_uniform_dosages_tiled_float64_score_v2");
+            jax_policy["binary_score_validity_policy"] = json!("weighted_qr_float64_score_v3");
             if input.resolved_gpu_genotype_format == g_plan::GpuGenotypeFormat::Dosage {
-                jax_policy["binary_dosage_precision_policy"] = json!("oriented_float64_above_8_bits_v1");
+                jax_policy["binary_dosage_precision_policy"] = json!("oriented_before_rounding_all_widths_v2");
             }
         }
     }
     if approximate_firth_pseudo_inner_policy.is_some() {
+        jax_policy["binary_firth_selection_policy"] = json!("strict_float64_log10p_v1");
         jax_policy["null_firth_initial_convergence_policy"] = json!("finite_initial_state_converged_score_v1");
         jax_policy["approximate_firth_sparsity_policy"] = json!("orient_before_float32_carriers_v2");
     }
-    let mut output_writer = json!({
+    let output_writer = json!({
         "writer_thread_count": run_plan.output.writer_thread_count,
         "writer_queue_depth": crate::WRITER_QUEUE_DEPTH,
         "chunks_per_parquet_file": crate::CHUNKS_PER_PARQUET_FILE,
@@ -135,20 +142,13 @@ pub(crate) fn build_current_run_manifest_header_value_with_cache(
         "parquet_max_row_group_size": crate::writer::REGENIE_STEP2_PARQUET_MAX_ROW_GROUP_SIZE,
         "parquet_float_column_encoding": crate::writer::REGENIE_STEP2_PARQUET_FLOAT_ENCODING.to_string(),
         "parquet_part_binding": "execution_plan_hash_sha256_v2",
+        "result_statistic_dtypes": {
+            "BETA": "float32",
+            "SE": "float32",
+            "CHISQ": "float64",
+            "LOG10P": "float64",
+        },
     });
-    match run_plan.association_mode {
-        g_plan::AssociationMode::Regenie2Linear => {
-            output_writer["result_statistic_dtypes"] = json!({
-                "BETA": "float32",
-                "SE": "float32",
-                "CHISQ": "float64",
-                "LOG10P": "float64",
-            });
-        }
-        g_plan::AssociationMode::Regenie2Binary => {
-            output_writer["result_statistic_dtype"] = json!("float32");
-        }
-    }
     let sample_count = i64::try_from(input.sample_count)
         .map_err(|_| OutputError::InvalidInput("Sample count does not fit manifest int64.".to_string()))?;
     let variant_count = i64::try_from(input.variant_count)

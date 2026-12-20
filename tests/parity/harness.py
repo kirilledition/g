@@ -41,7 +41,7 @@ REQUIRED_WORKFLOW_IDENTIFIERS = frozenset(
 )
 SIGNIFICANCE_P_VALUE_THRESHOLDS = (0.05, 5.0e-8)
 FIRTH_P_VALUE_THRESHOLD = 0.05
-# Six significant digits in v4.1's text output near -log10(0.05).
+# Six significant digits in v4.1's text output near both release thresholds.
 SCORE_LOG10P_ROUNDING_RADIUS = 0.5e-5
 REGENIE_CORRECTION_COUNT_PATTERN = re.compile(
     r"^\s*Number of tests with Firth correction\s*:\s*(\d+)\s*$",
@@ -376,45 +376,76 @@ def upstream_failure_mask(reference: pl.DataFrame) -> pl.Series:
     )
 
 
-def align_firth_scores(results: pl.DataFrame, scores: pl.DataFrame) -> pl.DataFrame:
+def invalid_native_scores(scores: pl.DataFrame) -> bool:
+    """Require successful score-only rows throughout the paired native scan."""
+    valid = (scores.get_column("CORRECTION_METHOD") == "score") & (scores.get_column("CORRECTION_STATUS") == "success")
+    return not valid.fill_null(value=False).all()
+
+
+def align_firth_scores(results: pl.DataFrame, scores: pl.DataFrame, *, native: bool = False) -> pl.DataFrame:
     """Validate score-only evidence against all Firth keys and sample counts."""
     keys = list(VARIANT_KEY_COLUMNS)
     scores = cast_variant_key_columns(scores)
-    assert_unique_variant_keys(scores, label="REGENIE score-only")
+    assert_unique_variant_keys(scores, label="Native score-only" if native else "REGENIE score-only")
+    label = "Native score-only" if native else "Score-only"
     if scores.height != results.height or not scores.height:
-        raise AssertionError("Score-only and Firth row counts differ or are empty")
-    if scores.get_column("TEST").null_count() or (scores.get_column("TEST") != "ADD").any():
-        raise AssertionError("Score-only evidence must contain only ADD tests")
-    if upstream_failure_mask(scores).any():
-        raise AssertionError("Score-only evidence contains failed tests")
+        raise AssertionError(f"{label} and Firth row counts differ or are empty")
+    if native:
+        if any(scores.schema[column] != pl.Float64 for column in ("CHISQ", "LOG10P")):
+            raise AssertionError("Native score-only CHISQ and LOG10P must be Float64")
+        if invalid_native_scores(scores):
+            raise AssertionError("Native score-only evidence requires successful score tests")
+    else:
+        if scores.get_column("TEST").null_count() or (scores.get_column("TEST") != "ADD").any():
+            raise AssertionError("Score-only evidence must contain only ADD tests")
+        if upstream_failure_mask(scores).any():
+            raise AssertionError("Score-only evidence contains failed tests")
+    score_column = "native_score_log10p" if native else "score_log10p"
+    count_column = "native_score_count" if native else "score_count"
     aligned = cast_variant_key_columns(results).join(
-        scores.select(*keys, pl.col("LOG10P").alias("score_log10p"), pl.col("N").alias("score_count")),
+        scores.select(*keys, pl.col("LOG10P").alias(score_column), pl.col("N").alias(count_column)),
         on=keys,
         how="inner",
         validate="1:1",
         maintain_order="left",
     )
     if aligned.height != results.height:
-        raise AssertionError("Score-only and Firth variant keys differ")
-    if (aligned.get_column("N") != aligned.get_column("score_count")).fill_null(value=True).any():
-        raise AssertionError("Score-only and Firth sample counts differ")
-    score = aligned.get_column("score_log10p")
+        raise AssertionError(f"{label} and Firth variant keys differ")
+    sample_count = aligned.get_column("N_native" if native and "N_native" in results.columns else "N")
+    if (sample_count != aligned.get_column(count_column)).fill_null(value=True).any():
+        raise AssertionError(f"{label} and Firth sample counts differ")
+    score = aligned.get_column(score_column)
     if (~score.is_finite() | (score < 0)).fill_null(value=True).any():
-        raise AssertionError("Score-only LOG10P must be finite and nonnegative")
+        raise AssertionError(f"{label} LOG10P must be finite and nonnegative")
     return aligned
 
 
-def compare_firth_candidates(results: pl.DataFrame, scores: pl.DataFrame) -> pl.DataFrame:
+def compare_firth_candidates(
+    results: pl.DataFrame, scores: pl.DataFrame, *, p_threshold: float = FIRTH_P_VALUE_THRESHOLD
+) -> pl.DataFrame:
     """Align additive score-only evidence and flag unambiguous Firth method discrepancies."""
     aligned = align_firth_scores(results, scores)
     score = aligned.get_column("score_log10p")
-    threshold = -math.log10(FIRTH_P_VALUE_THRESHOLD)
+    threshold = -math.log10(p_threshold)
     ambiguous = (score - threshold).abs() <= SCORE_LOG10P_ROUNDING_RADIUS
     selected = aligned.get_column("CORRECTION_METHOD") == "firth_approximate"
     mismatch = ~ambiguous & (selected != (score > threshold))
     return aligned.with_columns(
         ambiguous.alias("ambiguous_candidate"),
         mismatch.fill_null(value=True).alias("candidate_mismatch"),
+    )
+
+
+def compare_native_firth_candidates(
+    results: pl.DataFrame, scores: pl.DataFrame, *, p_threshold: float = FIRTH_P_VALUE_THRESHOLD
+) -> pl.DataFrame:
+    """Compare native Firth attempts, including failed fits, to unrounded score-only evidence."""
+    aligned = align_firth_scores(results, scores, native=True)
+    expected = aligned.get_column("native_score_log10p") > -math.log10(p_threshold)
+    selected = aligned.get_column("CORRECTION_METHOD") == "firth_approximate"
+    return aligned.with_columns(
+        expected.alias("native_candidate"),
+        (selected != expected).fill_null(value=True).alias("native_candidate_mismatch"),
     )
 
 

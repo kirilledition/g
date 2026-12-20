@@ -47,6 +47,8 @@ def compare(
     log: str = "",
     scores: pl.DataFrame | None = None,
     *,
+    native_scores: pl.DataFrame | None = None,
+    firth_p_threshold: float = 0.05,
     strict: bool = False,
 ) -> dict[str, object]:
     upstream.write_csv(tmp_path / "upstream.regenie", separator=" ", null_value="NA")
@@ -60,16 +62,31 @@ def compare(
     observed.drop("TEST").write_parquet(parts / "part0.parquet")
     if scores is not None:
         scores.write_csv(tmp_path / "scores.regenie", separator=" ", null_value="NA")
+    native_score_root = None
+    if native_scores is not None:
+        native_score_root = tmp_path / "score"
+        directory = native_score_root / "trait.run" / "parts"
+        directory.mkdir(parents=True, exist_ok=True)
+        native_scores.write_parquet(directory / "part0.parquet")
     return compare_saved(
         tmp_path,
         mode,
         scores=tmp_path / "scores.regenie" if scores is not None else None,
+        native_score_root=native_score_root,
+        firth_p_threshold=firth_p_threshold,
         strict=strict,
     )
 
 
 def run_saved(
-    tmp_path: Path, scratch: Path | None, mode: str = "qt", *, scores: Path | None = None, strict: bool = False
+    tmp_path: Path,
+    scratch: Path | None,
+    mode: str = "qt",
+    *,
+    scores: Path | None = None,
+    native_score_root: Path | None = None,
+    firth_p_threshold: float = 0.05,
+    strict: bool = False,
 ) -> dict[str, object]:
     output = tmp_path / "native"
     for path in output.glob("parity-*.tsv"):
@@ -80,12 +97,22 @@ def run_saved(
         native_output_root=output,
         mode=mode,
         upstream_score_table=scores,
+        native_score_root=native_score_root,
+        firth_p_threshold=firth_p_threshold,
         strict=strict,
         parity_scratch=scratch,
     )
 
 
-def compare_saved(tmp_path: Path, mode: str, *, scores: Path | None = None, strict: bool = False) -> dict[str, object]:
+def compare_saved(
+    tmp_path: Path,
+    mode: str,
+    *,
+    scores: Path | None = None,
+    native_score_root: Path | None = None,
+    firth_p_threshold: float = 0.05,
+    strict: bool = False,
+) -> dict[str, object]:
     """Compare both backends on identical input paths, including hashes and ordered TSV bytes."""
     scratch = tmp_path / "scratch"
     scratch.mkdir(exist_ok=True)
@@ -95,10 +122,21 @@ def compare_saved(tmp_path: Path, mode: str, *, scores: Path | None = None, stri
     def evidence() -> dict[str, bytes]:
         return {path.name: path.read_bytes() for path in (tmp_path / "native").glob("parity-*.tsv")}
 
-    memory = run_saved(tmp_path, None, mode, scores=scores, strict=strict)
+    def run(directory: Path | None) -> dict[str, object]:
+        return run_saved(
+            tmp_path,
+            directory,
+            mode,
+            scores=scores,
+            native_score_root=native_score_root,
+            firth_p_threshold=firth_p_threshold,
+            strict=strict,
+        )
+
+    memory = run(None)
     expected = json.dumps(memory, sort_keys=True, allow_nan=False)
     expected_files = evidence()
-    report = run_saved(tmp_path, scratch, mode, scores=scores, strict=strict)
+    report = run(scratch)
     assert list(scratch.iterdir()) == [marker]
     assert marker.read_bytes() == b"unrelated"
     assert json.dumps(report, sort_keys=True, allow_nan=False) == expected
@@ -333,8 +371,16 @@ def test_failure_locations_checked_by_key_even_if_log_totals_match(tmp_path: Pat
     assert matched["failure_status"] == {"upstream": 1, "native": 1, "mismatched": 0}
     assert typing.cast("dict[str, str]", matched["firth_candidates"])["status"] == "not_checked"
     scores = table.with_columns(LOG10P=pl.Series([1.3, 7.2, 2.0]))
-    strict = compare(tmp_path, upstream, observed.reverse(), "bt_firth", log, scores, strict=True)
+    native_scores = scores.drop("TEST").with_columns(
+        CORRECTION_METHOD=pl.lit("score"), CORRECTION_STATUS=pl.lit("success")
+    )
+    strict = compare(
+        tmp_path, upstream, observed.reverse(), "bt_firth", log, scores, native_scores=native_scores, strict=True
+    )
     assert strict["status"] == "passed"
+    decisions = pl.read_csv(str(strict["decision_table"]), separator="\t")
+    assert decisions.get_column("native_candidate").to_list() == [False, True, True]
+    assert decisions.get_column("native_significant_0.05").to_list() == [False, None, False]
     assert typing.cast("dict[str, comparison.StatisticSummary]", strict["statistics"])["BETA"]["finite_pairs"] == 2
     retained = upstream.with_columns(table.get_column("BETA"), table.get_column("SE"))
     raw_difference = compare(tmp_path, retained, observed, "bt_firth", log)
@@ -436,6 +482,7 @@ def test_strict_firth_requires_unambiguous_matched_scores(tmp_path: Path, table:
     assert decisions.get_column("upstream_candidate").to_list() == [False, True, None]
     complete = compare(tmp_path, table, observed.reverse(), "bt_firth", log, table, strict=True)
     assert complete["status"] == "passed"
+    assert complete["native_firth_candidates"] == {"status": "not_checked", "reason": "No native score-only table"}
     assert len(typing.cast("dict[str, str]", complete["output_sha256"])) == 4
 
 
@@ -598,3 +645,134 @@ def test_scratch_database_cleaned_after_write_error(
         run_saved(tmp_path, scratch)
     assert list(scratch.iterdir()) == [scratch / "keep"]
     assert (scratch / "keep").read_bytes() == b"unrelated"
+
+
+@pytest.mark.parametrize("threshold", [0.05, 5e-8])
+def test_native_firth_membership_requires_exact_score_on_each_key(
+    tmp_path: Path, table: pl.DataFrame, threshold: float
+) -> None:
+    """Swapping selections preserves counts and upstream parity but breaks the native pair."""
+    log = "Number of tests with Firth correction : 1\nNumber of failed tests : (0/1)\n"
+    boundary = -math.log10(threshold)
+    values = [math.nextafter(boundary, -math.inf), boundary, math.nextafter(boundary, math.inf)]
+    assert len(set(np.asarray(values, dtype=np.float32))) == 1
+    observed = table.with_columns(CORRECTION_METHOD=pl.Series(["score", "score", "firth_approximate"]))
+    scores = table.drop("TEST").with_columns(
+        LOG10P=pl.Series(values), CORRECTION_METHOD=pl.lit("score"), CORRECTION_STATUS=pl.lit("success")
+    )
+    reference = table.with_columns(LOG10P=pl.Series([boundary - 0.01, boundary - 0.02, boundary + 0.01]))
+
+    def compare_pair(native_scores: pl.DataFrame, upstream_scores: pl.DataFrame) -> dict[str, object]:
+        return compare(
+            tmp_path,
+            table,
+            observed.reverse(),
+            "bt_firth",
+            log,
+            upstream_scores,
+            native_scores=native_scores.reverse(),
+            firth_p_threshold=threshold,
+            strict=True,
+        )
+
+    passed = compare_pair(scores, reference)
+    assert passed["status"] == "passed"
+    assert passed["native_firth_candidates"] == {
+        "status": "consistent",
+        "p_threshold": threshold,
+        "checked": 3,
+        "mismatched": 0,
+    }
+    hashes = typing.cast("dict[str, str]", passed["output_sha256"])
+    assert str(tmp_path / "score/trait.run/parts/part0.parquet") in hashes
+    decisions = pl.read_csv(str(passed["decision_table"]), separator="\t")
+    assert decisions.get_column("native_score_log10p").to_list() == values
+    assert decisions.get_column("native_candidate").to_list() == [False, False, True]
+    assert decisions.get_column("native_candidate_mismatch").to_list() == [False] * 3
+    swapped = scores.with_columns(LOG10P=pl.Series([values[0], values[2], values[1]]))
+    failed = compare_pair(swapped, reference)
+    assert failed["status"] == "failed"
+    assert failed["issues"] == ["native_firth_candidate: 2 rows"]
+    assert typing.cast("dict[str, object]", failed["native_firth_candidates"])["mismatched"] == 2
+    assert typing.cast("dict[str, object]", failed["firth_candidates"])["status"] == "consistent"
+    details = pl.read_csv(str(failed["statistic_differences"]), separator="\t")
+    assert details.get_column("GENPOS").to_list() == [20, 30]
+    assert details.get_column("mismatch_native_firth_candidate").all()
+    ambiguous = compare_pair(scores, reference.with_columns(LOG10P=pl.Series(values)))
+    assert ambiguous["status"] == "failed"
+    assert ambiguous["native_firth_candidates"] == passed["native_firth_candidates"]
+    assert typing.cast("dict[str, object]", ambiguous["firth_candidates"])["ambiguous"] == 3
+
+
+@pytest.mark.parametrize(
+    "alteration",
+    [
+        "Float32 LOG10P",
+        "Float32 CHISQ",
+        "omit",
+        "duplicate",
+        "reverse",
+        "N",
+        "method",
+        "failed",
+        "null",
+        "unknown",
+        "NaN",
+        "inf",
+        "negative",
+        "missing",
+    ],
+)
+def test_native_firth_rejects_incomplete_or_invalid_score_evidence(
+    tmp_path: Path, table: pl.DataFrame, alteration: str
+) -> None:
+    log = "Number of tests with Firth correction : 1\nNumber of failed tests : (0/1)\n"
+    observed = table.with_columns(CORRECTION_METHOD=pl.Series(["score", "firth_approximate", "score"]))
+    scores = table.drop("TEST").with_columns(CORRECTION_METHOD=pl.lit("score"), CORRECTION_STATUS=pl.lit("success"))
+    if alteration.startswith("Float32"):
+        scores = scores.with_columns(pl.col(alteration.split()[1]).cast(pl.Float32))
+    elif alteration == "omit":
+        scores = scores.head(2)
+    elif alteration == "duplicate":
+        scores = pl.concat([scores.head(2), scores.slice(1, 1)])
+    elif alteration == "reverse":
+        scores = scores.with_columns(ALLELE0=pl.col("ALLELE1"), ALLELE1=pl.col("ALLELE0"))
+    elif alteration == "N":
+        scores = scores.with_columns(N=pl.Series([100, 99, 101]))
+    elif alteration == "method":
+        scores = scores.with_columns(CORRECTION_METHOD=pl.Series(["score", "score", "firth_approximate"]))
+    elif alteration in {"failed", "null", "unknown"}:
+        scores = scores.with_columns(
+            CORRECTION_STATUS=pl.Series(["success", "success", None if alteration == "null" else alteration])
+        )
+    else:
+        value = {"missing": None, "inf": math.inf, "negative": -1.0, "NaN": math.nan}[alteration]
+        scores = scores.with_columns(LOG10P=pl.Series([1.3, 7.2, value]))
+    report = compare(tmp_path, table, observed, "bt_firth", log, table, native_scores=scores, strict=True)
+    assert report["status"] == "failed"
+    assert typing.cast("dict[str, object]", report["native_firth_candidates"])["status"] == "failed"
+    assert typing.cast("dict[str, object]", report["firth_candidates"])["status"] == "consistent"
+    decisions = pl.read_csv(str(report["decision_table"]), separator="\t")
+    assert "native_candidate" not in decisions.columns
+    assert decisions.get_column("upstream_candidate").to_list() == [False, True, False]
+
+
+@pytest.mark.parametrize("status", ["failed", "unknown", None])
+def test_failed_or_invalid_tests_cannot_be_significant(tmp_path: Path, table: pl.DataFrame, status: str | None) -> None:
+    """Reject invalid inputs while preserving counts and details of the eligible population."""
+    log = "Number of tests with Firth correction : 1\nNumber of failed tests : (1/1)\n"
+    reference = table.with_columns(LOG10P=pl.Series([1.0, 8.0, 8.0]), EXTRA=pl.Series([None, None, "TEST_FAIL"]))
+    observed = reference.drop("EXTRA").with_columns(
+        CORRECTION_METHOD=pl.Series(["score", "score", "firth_approximate"]),
+        CORRECTION_STATUS=pl.Series(["success", "success", status]),
+    )
+    scores = table.with_columns(LOG10P=pl.Series([1.0, 1.0, 8.0]))
+    report = compare(tmp_path, reference, observed, "bt_firth", log, scores, strict=True)
+    assert report["status"] == "failed"
+    assert typing.cast("dict[str, str]", report["gates"])["validity"] == "failed"
+    totals = typing.cast("dict[str, dict[str, int]]", report["significance_decisions"])
+    decisions = pl.read_csv(str(report["decision_table"]), separator="\t")
+    for threshold in ("0.05", "5e-08"):
+        assert totals[threshold] == {"upstream": 1, "native": 1, "ambiguous_upstream": 0, "mismatched": 0}
+        for source in ("native", "upstream"):
+            assert decisions.get_column(f"{source}_significant_{threshold}").to_list() == [False, True, None]

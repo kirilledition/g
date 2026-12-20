@@ -9,10 +9,11 @@ Output run preparation, manifest compatibility, resume validation, and chunked P
 `OutputManager`, `OutputDeliveryState`, `CompletedOutputRun`, opaque output
 writer sessions, native chunk handles, typed manifest inputs/fingerprints,
 `ManifestFileFingerprintCache`,
-trait-major statistic batches, and `OutputError`. `Regenie2TestStatistics`
-groups CHISQ and LOG10P as `Linear` (`f64`) or `Binary` (`f32`). The mode
-of each output session fixes the required variant. BETA and SE use `f32`
-in both modes. This crate owns strict on-disk reconciliation.
+trait-major statistic batches, and `OutputError`. The
+`Regenie2TestStatistics` struct owns CHISQ and LOG10P as two `Vec<f64>`
+fields. The enclosing `Regenie2StatisticBatch` owns BETA and SE as
+`Vec<f32>`. QT, binary score and approximate Firth share these types
+through Arrow staging and Parquet output.
 
 ## Public functions
 
@@ -27,6 +28,12 @@ accepts a path, metadata, and exact SHA-256 captured by one verified indexing
 read. It rechecks source identity before storing the fingerprint.
 `build_prediction_loco_file_fingerprint` reuses registered fingerprints only
 while the configured path still resolves to the registered source.
+
+Resume checks the hashed execution plan, Arrow fields and physical Parquet
+types. CHISQ and LOG10P require `DOUBLE`. BETA and SE require `FLOAT`.
+Parts from earlier binary runs with single-precision test columns
+fail validation. The QT plan retains its historical unused binary threshold
+so compatible QT parts keep their original plan hash.
 
 ## This crate must not expose
 

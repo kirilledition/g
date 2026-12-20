@@ -11,17 +11,18 @@ stability.
 ## Contract
 
 1. Phenotypes, covariates and LOCO predictions reach the JAX boundary as
-   `f64`. Host-decoded [QT dosage](#quantitative-dosage) and
-   [BT dosage](#binary-dosage) use `f32` or `f64` per chunk on CPU and GPU.
-   Floating-point genotype summaries remain `f32`.
+   `f64`. Host-decoded [QT dosage](#quantitative-dosage) uses `f32` or
+   `f64` per chunk on CPU and GPU. [BT dosage](#binary-dosage) uses
+   `f64` for every host-decoded chunk. Floating-point genotype summaries
+   remain `f32`.
 2. QT projection and BT score reductions use bounded tiles in `float64`.
    BT retains the score projection, residuals and Bernoulli weights in
    `float64`. Rounding the projection before a precise dot product can
    dominate a nearly collinear genotype's remaining variance.
-   For QT, CHISQ and LOG10P remain `float64` through selection, transfer,
-   writing and reading. The original `float32` finite-range checks still
-   determine score eligibility. Effects, standard errors and the two BT
-   test statistics are persisted as `float32`.
+   QT, BT score and approximate Firth retain CHISQ and LOG10P in
+   `float64` through selection, transfer, writing and reading. BETA and
+   SE use `float32` at output. QT retains its original `float32` finite-range
+   checks for score eligibility.
 3. Null Firth, approximate-Firth outer components, convergence checks,
    likelihood, information, corrected statistics, and fallback Newton-Raphson
    use JAX `float64`.
@@ -29,9 +30,10 @@ stability.
    score products, and information products in `float32`, widens products
    before `float64` reductions, and only proposes coefficients for subsequent
    `float64` validation.
-5. Corrected Firth values are narrowed once when merged into float32 score results.
-6. `firth_dtype` does not exist. Firth width is an algorithm invariant, not a
-   user option.
+5. At the Firth merge, narrow BETA and SE once to `float32`. Check all four
+   results for finiteness at their output widths. A successful correction
+   requires positive SE and nonnegative CHISQ and LOG10P.
+6. Firth width is fixed by the algorithm. There is no `firth_dtype` option.
 7. Epsilon is derived from the active array dtype with `jnp.finfo(dtype).eps`.
    A float64 epsilon must never be cast down and used as a float32 tolerance.
 
@@ -66,24 +68,47 @@ delivery has its own representation.
 
 ## Binary dosage
 
-In score-only and approximate-Firth runs, one phased or unphased BGEN
-record with 9–32 bits per probability selects `OrientedDosage64` for the
-entire dosage chunk. Rust and JAX use the same orientation test on the
-original `f32` ALT mean. A value strictly above one selects REF dosage.
-JAX restores the effect sign for ALT output.
+Score-only and approximate-Firth runs use the same dosage precision for
+the score test. The original `f32` ALT mean determines the orientation.
+A value strictly above one selects REF dosage. JAX restores the effect
+sign for ALT output.
 
-- For 9–32-bit records, Rust forms the selected ALT or REF dosage directly
-  from integer probability codes and mean-imputes missing values in `f64`.
-  The values stay in `f64` through transfer and score reduction, including
-  the score test that screens candidates for approximate Firth.
-- For records with at most eight bits, score-only runs round to `f32`
-  before flipping. Approximate-Firth runs flip before rounding to `f32`.
-  Mixed chunks preserve this order before widening these rows for transfer.
+- For host-decoded dosage on CPU and GPU, the engine requests
+  `VariantMajorFormat::BinaryScore64`. Rust forms the selected ALT or
+  REF dosage directly from integer probability codes and mean-imputes
+  missing values in `f64`. All phased and unphased records from 1 to 32
+  bits use `OrientedDosage64(Vec<f64>)` through transfer. This includes
+  eight-bit rows in both uniform and mixed-width chunks.
+- For packed8, the BT score kernel computes the selected allele's dosage
+  numerator within each sample tile. The integer values from 0 to 510
+  are exact in `float32`. The kernel widens the numerator to `float64`
+  before dividing by 255.
 - The correction kernel gathers selected Firth dosages in `float32`.
   The solver follows the precision rules above.
 
-Chunks with at most eight bits per probability keep their `f32` dosage
-buffer.
+The genotype crate also supports the low-level `BinaryScore` and
+`OrientedDosage` requests. Both retain their original `f32` rounding
+rules for rows with at most eight bits. `BinaryScore` rounds ALT first.
+`OrientedDosage` rounds the selected allele dosage.
+
+## Binary projection and candidate selection
+
+After fitting each logistic null, form the weighted design by scaling
+the covariate rows with the square roots of the Bernoulli weights.
+A reduced QR factorization in `float64` gives the orthonormal basis `Q`.
+The score kernel uses `Q.T * sqrt(weight)` to project dosage tiles.
+This projection has no diagonal shift. The null IRLS solve and the
+Cholesky transformation of approximate-Firth genotypes retain their
+diagonal shift by the configured minimum variance.
+
+Both BT modes require a converged null, variable dosage and residual
+variance that passes the configured checks. The score must have finite
+BETA and SE in `float32`, positive SE and finite CHISQ and LOG10P in
+`float64`. For a valid score, approximate Firth compares the same LOG10P
+reported by score-only output with `-log10(p_threshold)` in `float64`.
+Only a strictly greater value selects correction. Equality retains the
+score. A failed score or correction produces four NaNs with the
+corresponding failure code.
 
 ## Quantitative projection
 
@@ -101,12 +126,19 @@ relative variance checks are identical on both paths.
 
 ## Configuration Values
 
-Rust configuration thresholds are finite validated `f64` newtypes:
+Rust validates finite thresholds at their configured widths.
 
-- positive tolerances and variance floors are greater than zero;
-- probabilities are in `(0, 1)` and probability floors in `(0, 0.5)`;
-- step-halving scales are in `(0, 1)`;
-- sparse carrier dosage thresholds are in `(0, 2]`.
+| Values | Rust width | Valid range |
+| --- | --- | --- |
+| `binary.p_threshold` and null-Firth step-halving scale | `f64` | `(0, 1)` |
+| Sparse carrier dosage threshold | `f64` | `(0, 2]` |
+| Firth and null-Firth tolerances, step limits and fallback step divisor | `f64` | Positive |
+| QT and BT variance floors and relative tolerances, null logistic coefficient tolerance | `f32` | Positive |
+| Null logistic probability floor | `f32` | `(0, 0.5)` |
+
+The CLI, TOML, run plan and BT execution manifest preserve the same
+`f64` candidate threshold. The `float_roundtrip` feature of `serde_json`
+keeps adjacent representable values distinct when reopening a manifest.
 
 The PyO3 boundary extracts the validated scalar with `.get()` and passes a
 Python `float` into the typed JAX configuration. Kernels cast the scalar to the
@@ -122,6 +154,7 @@ array dtype at the point of use.
 - New convergence constants derive from the operand dtype.
 - No configuration or manifest field reintroduces `firth_dtype`.
 - Materialization preserves each output type, including for reordered traits
-  and the final padded chunk. Test both sides of each significance cutoff on
-  stored QT results. Inner-proposal products widen before every `float64`
-  reduction.
+  and the final padded chunk. Test both sides of each significance cutoff
+  on stored QT and BT results. Check equality and adjacent `float64` values
+  at the Firth cutoff.
+- Inner-proposal products widen before every `float64` reduction.

@@ -123,7 +123,6 @@ pub(crate) fn reconcile_output_run_resume(
     manifest_json: &str,
     current_header: &Value,
     planned_chunk_stops_by_start: &BTreeMap<usize, usize>,
-    expected_schema: &arrow::datatypes::Schema,
 ) -> Result<Vec<RunManifestChunkCommit>, OutputError> {
     validate_run_manifest_compatibility(manifest_json, current_header)?;
     let commits = resume::repair_strict_manifest_chunk_commits(
@@ -131,7 +130,6 @@ pub(crate) fn reconcile_output_run_resume(
         manifest_json,
         planned_chunk_stops_by_start,
         execution_plan_hash(current_header)?,
-        expected_schema,
     )?;
     let manifest = parse_run_manifest_text(manifest_json, None)?;
     super::parts::verify_resume(parts_directory, &manifest, &commits)?;

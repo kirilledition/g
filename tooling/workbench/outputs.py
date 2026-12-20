@@ -76,7 +76,7 @@ class ResultPolicy:
     """Checked native model, correction labels and CHISQ/LOG10P precision for one run."""
 
     trait_type: job_manifest.TraitType
-    allow_firth: bool
+    firth_threshold: float | None
     double_precision_tests: bool
 
 
@@ -261,6 +261,45 @@ def hash_output_file(path: Path, output_root: Path) -> OutputFile:
     return OutputFile(relative_path=path.relative_to(output_root).as_posix(), sha256=digest, size_bytes=after.st_size)
 
 
+def validate_binary_backend(execution_plan: dict[str, object], policy: dict[str, object], path: Path) -> None:
+    """Require the dosage orientation policy only for the decoded binary backend."""
+    backend = require_json_object(execution_plan.get("association_backend"), "association_backend")
+    genotype_format = backend.get("genotype_format")
+    if genotype_format == "dosage" and backend.get("kind") == "jax_dosage":
+        if policy.get("binary_dosage_precision_policy") != "oriented_before_rounding_all_widths_v2":
+            raise ValueError(f"Invalid binary_dosage_precision_policy: {path}")
+    elif genotype_format == "packed8" and backend.get("kind") == "jax_packed8":
+        if "binary_dosage_precision_policy" in policy:
+            raise ValueError(f"Unexpected binary_dosage_precision_policy for packed8: {path}")
+    else:
+        raise ValueError(f"Invalid binary association_backend: {path}")
+
+
+def validate_binary_policy(
+    execution_plan: dict[str, object], correction: dict[str, object], path: Path, *, allow_firth: bool
+) -> float | None:
+    """Validate the binary score and selection rules and return the active threshold."""
+    policy = require_json_object(execution_plan.get("jax_policy"), "jax_policy")
+    validate_binary_backend(execution_plan, policy, path)
+    if policy.get("binary_score_validity_policy") != "weighted_qr_float64_score_v3":
+        raise ValueError(f"Invalid binary_score_validity_policy: {path}")
+    if allow_firth:
+        if policy.get("binary_firth_selection_policy") != "strict_float64_log10p_v1":
+            raise ValueError(f"Invalid binary_firth_selection_policy: {path}")
+    elif "binary_firth_selection_policy" in policy:
+        raise ValueError(f"Unexpected binary_firth_selection_policy for score-only analysis: {path}")
+    token = correction.get("p_threshold")
+    threshold = float(token.text) if isinstance(token, ManifestFloat) else None
+    if threshold is None or not 0 < threshold < 1:
+        raise ValueError(f"Invalid native Firth threshold: {path}")
+    if allow_firth:
+        return threshold
+    # Score-only runs omit p_threshold in TOML and must use the native default.
+    if threshold != 0.05:
+        raise ValueError(f"Unexpected inactive Firth threshold for score-only analysis: {path}")
+    return None
+
+
 def validate_result_policy(
     execution_plan: dict[str, object],
     writer: dict[str, object],
@@ -279,32 +318,27 @@ def validate_result_policy(
     allow_firth = binary and method == job_manifest.FallbackMethod.FIRTH_APPROXIMATE
     if not allow_firth and method != job_manifest.FallbackMethod.SCORE_ONLY:
         raise ValueError(f"Invalid native correction method: {path}")
-    if analysis is not None:
-        if binary != (analysis.trait_type == job_manifest.TraitType.BINARY) or (
-            binary and method != analysis.fallback_method
-        ):
-            raise ValueError(f"Native association or correction method differs from requested analysis: {path}")
-        threshold = correction.get("p_threshold")
-        if allow_firth and (not isinstance(threshold, ManifestFloat) or float(threshold.text) != analysis.p_threshold):
-            raise ValueError(f"Native Firth threshold differs from requested analysis: {path}")
+    trait_type = job_manifest.TraitType.BINARY if binary else job_manifest.TraitType.QUANTITATIVE
+    if analysis is not None and (trait_type != analysis.trait_type or (binary and method != analysis.fallback_method)):
+        raise ValueError(f"Native association or correction method differs from requested analysis: {path}")
+    firth_threshold = (
+        validate_binary_policy(execution_plan, correction, path, allow_firth=allow_firth) if binary else None
+    )
+    if analysis is not None and allow_firth and firth_threshold != analysis.p_threshold:
+        raise ValueError(f"Native Firth threshold differs from requested analysis: {path}")
     scalar = "result_statistic_dtype"
     per_column = "result_statistic_dtypes"
     uniform_float32 = writer.get(scalar) == "float32" and per_column not in writer
-    if binary:
-        if not uniform_float32:
-            raise ValueError(f"Invalid binary result_statistic_dtype: {path}")
-        return ResultPolicy(job_manifest.TraitType.BINARY, allow_firth=allow_firth, double_precision_tests=False)
-
-    if allow_legacy_quantitative and uniform_float32:
-        return ResultPolicy(job_manifest.TraitType.QUANTITATIVE, allow_firth=False, double_precision_tests=False)
+    if not binary and allow_legacy_quantitative and uniform_float32:
+        return ResultPolicy(trait_type, firth_threshold=None, double_precision_tests=False)
     if scalar in writer or writer.get(per_column) != {
         "BETA": "float32",
         "SE": "float32",
         "CHISQ": "float64",
         "LOG10P": "float64",
     }:
-        raise ValueError(f"Invalid quantitative result_statistic_dtypes: {path}")
-    return ResultPolicy(job_manifest.TraitType.QUANTITATIVE, allow_firth=False, double_precision_tests=True)
+        raise ValueError(f"Invalid result_statistic_dtypes: {path}")
+    return ResultPolicy(trait_type, firth_threshold=firth_threshold, double_precision_tests=True)
 
 
 @dataclass(frozen=True)

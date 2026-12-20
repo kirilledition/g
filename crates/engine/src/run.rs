@@ -260,8 +260,6 @@ impl PreparedRun {
         Hooks: RunHooks<BackendError = Backend::Error>,
     {
         let PreparedRun { run_plan, resolved_gpu_genotype_format, genotype_input, groups, output_manager, .. } = self;
-        let use_firth = run_plan.association_mode == g_plan::AssociationMode::Regenie2Binary
-            && run_plan.correction.method == g_plan::BinaryFallbackMethod::FirthApproximate;
         let statistics_policy = match run_plan.association_mode {
             g_plan::AssociationMode::Regenie2Linear => g_genotype::ChunkStatisticsPolicy {
                 retain_imputed_dosage_square_sum: true,
@@ -269,7 +267,8 @@ impl PreparedRun {
             },
             g_plan::AssociationMode::Regenie2Binary => g_genotype::ChunkStatisticsPolicy {
                 retain_imputed_dosage_square_sum: false,
-                collect_sparse_candidate_mask: use_firth,
+                collect_sparse_candidate_mask: run_plan.correction.method
+                    == g_plan::BinaryFallbackMethod::FirthApproximate,
             },
         };
         let delivery_result: Result<Vec<AssociationDeliveryReport>, DeliveryError<Backend::Error, Hooks::Error>> =
@@ -310,10 +309,10 @@ impl PreparedRun {
                             gpu_genotype_format: resolved_gpu_genotype_format,
                             dosage_format: match run_plan.association_mode {
                                 g_plan::AssociationMode::Regenie2Linear => g_genotype::VariantMajorFormat::LinearScore,
-                                g_plan::AssociationMode::Regenie2Binary if use_firth => {
-                                    g_genotype::VariantMajorFormat::OrientedDosage
+                                // Score and Firth both need the oriented numerator before scaling to float64.
+                                g_plan::AssociationMode::Regenie2Binary => {
+                                    g_genotype::VariantMajorFormat::BinaryScore64
                                 }
-                                g_plan::AssociationMode::Regenie2Binary => g_genotype::VariantMajorFormat::BinaryScore,
                             },
                             statistics_policy,
                         },

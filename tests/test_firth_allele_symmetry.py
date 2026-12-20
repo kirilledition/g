@@ -19,8 +19,23 @@ if typing.TYPE_CHECKING:
     import collections.abc
     from pathlib import Path
 
+    import polars as pl
+
 
 SAMPLE_COUNT = 200
+
+
+def assert_successful_binary_statistics(observed: pl.DataFrame) -> None:
+    """Check stored precision before comparing successful rows with thresholds."""
+    for column_name, expected_dtype in (
+        ("BETA", np.float32),
+        ("SE", np.float32),
+        ("CHISQ", np.float64),
+        ("LOG10P", np.float64),
+    ):
+        values = observed.get_column(column_name).to_numpy()
+        assert values.dtype == expected_dtype, column_name
+        assert np.all(np.isfinite(values)), column_name
 
 
 def encode_variant(
@@ -150,6 +165,7 @@ def test_approximate_firth_is_invariant_to_allele_reversal(
     assert observed.get_column("N").to_list() == [SAMPLE_COUNT, SAMPLE_COUNT]
     assert observed.get_column("CORRECTION_METHOD").to_list() == ["firth_approximate"] * 2
     assert observed.get_column("CORRECTION_STATUS").to_list() == ["success"] * 2
+    assert_successful_binary_statistics(observed)
     np.testing.assert_allclose(observed.get_column("A1FREQ").to_numpy(), [0.06, 0.94], atol=1e-6, rtol=0)
     # The default stopping tolerance is 2.5e-4 on the gradient. The smaller
     # information at these optima is approximately 0.39.
@@ -159,7 +175,7 @@ def test_approximate_firth_is_invariant_to_allele_reversal(
     log10_p_value = observed.get_column("LOG10P").to_numpy()
     expected_log10_p_value = -math.log10(math.erfc(math.sqrt(chi_squared / 2)))
     np.testing.assert_allclose(log10_p_value, expected_log10_p_value, atol=1e-4, rtol=0)
-    assert np.all(log10_p_value > -math.log10(threshold))
+    assert np.all(log10_p_value > np.float64(-math.log10(threshold)))
 
 
 def test_approximate_firth_uses_observed_mac_and_imputed_sparsity(tmp_path: Path) -> None:
@@ -193,6 +209,7 @@ def test_approximate_firth_uses_observed_mac_and_imputed_sparsity(tmp_path: Path
     assert observed.get_column("N").to_list() == [200, 198, 198, 198]
     assert observed.get_column("CORRECTION_METHOD").to_list() == ["firth_approximate"] * 4
     assert observed.get_column("CORRECTION_STATUS").to_list() == ["success"] * 4
+    assert_successful_binary_statistics(observed)
     frequencies = [0.05, 0.05, (50 - 2 / 255) / 396, 50 / 396]
     np.testing.assert_allclose(observed.get_column("A1FREQ").to_numpy(), frequencies, atol=1e-6, rtol=0)
     expected_beta = [7.005821590, 7.120513352, 0.754710461, 0.727564124]

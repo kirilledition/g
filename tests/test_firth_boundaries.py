@@ -143,6 +143,7 @@ def test_late_firth_overflow_rejects_chunk_and_fresh_run_recovers_all_rows(tmp_p
     recovered = parity.read_direct_parquet_dataset(recovered_root).sort("GENPOS")
     assert recovered["ID"].to_list() == identifiers
     assert recovered["CORRECTION_STATUS"].to_list() == ["success"] * len(selected)
+    symmetry.assert_successful_binary_statistics(recovered)
     assert recovered["CORRECTION_METHOD"].to_list() == [
         "firth_approximate" if chosen else "score" for chosen in selected
     ]

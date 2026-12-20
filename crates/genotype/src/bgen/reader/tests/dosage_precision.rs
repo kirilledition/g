@@ -58,7 +58,10 @@ fn decode(
             format,
             VariantMajorFormat::Dosage | VariantMajorFormat::LinearScore
         ),
-        collect_sparse_candidate_mask: format == VariantMajorFormat::OrientedDosage,
+        collect_sparse_candidate_mask: matches!(
+            format,
+            VariantMajorFormat::OrientedDosage | VariantMajorFormat::BinaryScore64
+        ),
     };
     session
         .decode_variant_major_batch_with_format(start, stop, compute_count, format, policy)
@@ -178,9 +181,12 @@ fn orientation_uses_selected_native_f32_mean_even_when_exact_mean_exceeds_one() 
         block(32, false, [2; 3], [0, maximum, maximum, 0, 0, 1]),
     ];
     with_session(&blocks, 3, &[2, 0], |session| {
-        for format in
-            [VariantMajorFormat::LinearScore, VariantMajorFormat::BinaryScore, VariantMajorFormat::OrientedDosage]
-        {
+        for format in [
+            VariantMajorFormat::LinearScore,
+            VariantMajorFormat::BinaryScore,
+            VariantMajorFormat::OrientedDosage,
+            VariantMajorFormat::BinaryScore64,
+        ] {
             let GenotypeBatchPayload::Decoded { genotypes, statistics } =
                 decode(session, 0, 2, 2, format).expect("subset should decode")
             else {
@@ -352,10 +358,100 @@ fn linear_score_flips_after_widening_narrow_alt_and_uses_the_native_mean_boundar
 fn wide_score_records_reject_invalid_probabilities_in_unselected_samples() {
     let blocks = [block(32, false, [2; 3], [0, 0, u32::MAX, 1, 0, 0])];
     with_session(&blocks, 3, &[2, 0], |session| {
-        for format in
-            [VariantMajorFormat::LinearScore, VariantMajorFormat::BinaryScore, VariantMajorFormat::OrientedDosage]
-        {
+        for format in [
+            VariantMajorFormat::LinearScore,
+            VariantMajorFormat::BinaryScore,
+            VariantMajorFormat::OrientedDosage,
+            VariantMajorFormat::BinaryScore64,
+        ] {
             assert!(matches!(decode(session, 0, 1, 1, format), Err(BgenError::InvalidFormat(_))));
+        }
+    });
+}
+
+fn assert_binary64(session: &BgenReadSession<'_>, start: usize, stop: usize, compute_count: usize, expected: &[f64]) {
+    let GenotypeBatchPayload::Decoded { genotypes: OwnedGenotypeBuffer::OrientedDosage64(values), statistics } =
+        decode(session, start, stop, compute_count, VariantMajorFormat::BinaryScore64)
+            .expect("binary64 records should decode")
+    else {
+        panic!("binary64 must produce oriented doubles regardless of probability width");
+    };
+    assert_eq!(values, expected, "binary64 rows {start}..{stop}");
+    let GenotypeBatchPayload::Decoded { statistics: legacy_statistics, .. } =
+        decode(session, start, stop, compute_count, VariantMajorFormat::OrientedDosage)
+            .expect("legacy records should decode")
+    else {
+        panic!("oriented dosages should be decoded on the host");
+    };
+    assert_eq!(statistics, legacy_statistics, "ALT summaries and sparse carrier masks must be unchanged");
+}
+
+#[test]
+fn binary64_orients_and_imputes_integer_probabilities_at_every_width_in_isolation_and_mixed() {
+    let mut blocks = Vec::new();
+    let mut expected = Vec::new();
+    let flags = [2, 2, 0x82, 2];
+    for bits in 1..=32 {
+        let maximum = u32::MAX >> (32 - bits);
+        let denominator = f64::from(maximum);
+        // Each successive pair describes the same calls with REF and ALT swapped.
+        blocks.extend([
+            block(bits, false, flags, [maximum, 0, maximum - 1, 1, 0, 0, 0, maximum]),
+            block(bits, false, flags, [0, 0, 0, 1, 0, 0, 0, maximum]),
+            block(bits, true, flags, [maximum, maximum, maximum, maximum - 1, 0, 0, maximum, 0]),
+            block(bits, true, flags, [0, 0, 0, 1, 0, 0, 0, maximum]),
+        ]);
+        let imputed = (denominator + 1.0) / (3.0 * denominator);
+        expected.extend([1.0, imputed, 1.0 / denominator, 0.0].repeat(4));
+    }
+    blocks.push(block(8, false, [0x82; 4], [0; 8]));
+    expected.extend([0.0; 8]); // All missing and compute-only padding.
+    with_session(&blocks, 4, &[3, 2, 1, 0], |session| {
+        for index in 0..32 {
+            let start = 4 * index;
+            assert_binary64(session, start, start + 4, 4, &expected[4 * start..4 * (start + 4)]);
+        }
+        assert_binary64(session, 0, blocks.len(), blocks.len() + 1, &expected);
+    });
+}
+
+#[test]
+fn binary64_eight_bit_identity_and_subsets_divide_directly_for_both_alleles() {
+    let blocks = [
+        block(8, false, [2; 4], [254, 1, 1, 254, 0, 255, 255, 0]),
+        block(8, false, [2; 4], [0, 1, 0, 254, 0, 255, 0, 0]),
+    ];
+    let oriented = [1.0 / 255.0, 254.0 / 255.0, 1.0, 0.0];
+    for selection in [&[0, 1, 2, 3][..], &[1, 2, 3], &[3, 0, 2]] {
+        let expected = selection.iter().map(|&index| oriented[index]).collect::<Vec<_>>().repeat(2);
+        with_session(&blocks, 4, selection, |session| {
+            assert_binary64(session, 0, 2, 2, &expected);
+        });
+    }
+}
+
+#[test]
+fn binary64_validates_unselected_eight_bit_pairs_before_returning_a_row() {
+    let blocks = [block(8, false, [2; 3], [0, 0, 255, 1, 0, 0])];
+    with_session(&blocks, 3, &[2, 0], |session| {
+        assert!(matches!(
+            decode(session, 0, 1, 1, VariantMajorFormat::BinaryScore64),
+            Err(BgenError::InvalidFormat(_))
+        ));
+    });
+}
+
+#[test]
+fn binary64_eight_bit_identity_requires_exact_probability_byte_count() {
+    let valid = block(8, false, [2; 3], [0, 0, 1, 0, 0, 0]);
+    let mut truncated = valid.clone();
+    truncated.truncate(valid.len() - 2);
+    let mut extended = valid;
+    extended.push(0);
+    with_session(&[truncated, extended], 3, &[0, 1, 2], |session| {
+        for start in 0..2 {
+            let result = decode(session, start, start + 1, 1, VariantMajorFormat::BinaryScore64);
+            assert!(matches!(result, Err(BgenError::InvalidFormat(_))));
         }
     });
 }

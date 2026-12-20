@@ -331,7 +331,9 @@ fn explicit_threshold_requires_firth_after_config_precedence() {
     assert_eq!(one_compiled_run(&replay).run_plan, score_only.run_plan);
 
     let threshold_config = fixture.directory.write("threshold.toml", "[binary]\np_threshold = 0.01\n");
-    for (option, value, expected) in [("--pThresh", "0.05", 0.05), ("--config", path_text(&threshold_config), 0.01)] {
+    for (option, value, expected) in
+        [("--pThresh", "0.05", 0.05_f64), ("--config", path_text(&threshold_config), 0.01_f64)]
+    {
         let mut with_threshold = arguments.clone();
         with_threshold.extend([option, value].map(str::to_string));
         match dispatch_cli(&with_threshold) {
@@ -344,10 +346,63 @@ fn explicit_threshold_requires_firth_after_config_precedence() {
         with_threshold.extend(["--binary-fallback", "firth_approximate"].map(str::to_string));
         let firth = one_compiled_run(&with_threshold);
         assert_eq!(firth.run_plan.correction.method, g_plan::BinaryFallbackMethod::FirthApproximate);
-        assert!((firth.run_plan.correction.p_threshold.get() - expected).abs() < f32::EPSILON);
+        assert_eq!(firth.run_plan.correction.p_threshold.get().to_bits(), expected.to_bits());
         let effective = fixture.directory.write("firth.toml", &firth.effective_config_toml);
         let replay = ["regenie", "--config", path_text(&effective)].map(str::to_string);
         assert_eq!(one_compiled_run(&replay).run_plan, firth.run_plan);
+    }
+}
+
+#[test]
+fn firth_threshold_preserves_adjacent_values_through_cli_toml_and_replay() {
+    let fixture = CliFixture::new("firth-threshold-precision");
+    let mut arguments = fixture.valid_cli_arguments(&["trait-a"], "output");
+    arguments.retain(|argument| argument != "--qt");
+    arguments.extend(["--bt", "--binary-fallback", "firth_approximate"].map(str::to_string));
+    assert_eq!(one_compiled_run(&arguments).run_plan.correction.p_threshold.get().to_bits(), 0.05_f64.to_bits());
+
+    for threshold in [
+        0.05_f64.next_down(),
+        0.05,
+        0.05_f64.next_up(),
+        5.0e-8_f64.next_down(),
+        5.0e-8,
+        5.0e-8_f64.next_up(),
+        1.0e-100,
+        1.0_f64.next_down(),
+    ] {
+        let literal = format!("{threshold:e}");
+        let config = fixture.directory.write("threshold.toml", &format!("[binary]\np_threshold = {literal}\n"));
+        for (option, value) in [("--pThresh", literal.as_str()), ("--config", path_text(&config))] {
+            let mut with_threshold = arguments.clone();
+            with_threshold.extend([option, value].map(str::to_string));
+            let compiled = one_compiled_run(&with_threshold);
+            assert_eq!(compiled.run_plan.correction.p_threshold.get().to_bits(), threshold.to_bits());
+            let effective = fixture.directory.write("effective.toml", &compiled.effective_config_toml);
+            let replay = ["regenie", "--config", path_text(&effective)].map(str::to_string);
+            assert_eq!(one_compiled_run(&replay).run_plan, compiled.run_plan);
+        }
+    }
+}
+
+#[test]
+fn firth_threshold_rejects_invalid_cli_and_toml_values() {
+    let fixture = CliFixture::new("firth-threshold-invalid");
+    let mut arguments = fixture.valid_cli_arguments(&["trait-a"], "output");
+    arguments.retain(|argument| argument != "--qt");
+    arguments.extend(["--bt", "--binary-fallback", "firth_approximate"].map(str::to_string));
+    for literal in ["0.0", "1.0", "1.0000000000000002", "1e-400", "inf", "nan"] {
+        let config = fixture.directory.write("threshold.toml", &format!("[binary]\np_threshold = {literal}\n"));
+        for (option, value) in [("--pThresh", literal), ("--config", path_text(&config))] {
+            let mut with_threshold = arguments.clone();
+            with_threshold.extend([option, value].map(str::to_string));
+            match dispatch_cli(&with_threshold) {
+                CliDispatch::Exit { exit_code: 1, stderr, .. } => {
+                    assert!(stderr.contains("p_threshold") || stderr.contains("--pThresh"), "{stderr}");
+                }
+                dispatch => panic!("expected invalid threshold {literal} via {option}, observed {dispatch:?}"),
+            }
+        }
     }
 }
 

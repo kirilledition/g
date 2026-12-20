@@ -26,11 +26,12 @@ DIFFERENCE_SCHEMA = {
 
 
 class TableName(enum.StrEnum):
-    """Names reserved for the three independent parity inputs."""
+    """Names reserved for independent parity inputs."""
 
     UPSTREAM = "upstream"
     NATIVE = "native"
     SCORES = "scores"
+    NATIVE_SCORES = "native_scores"
 
 
 def reference_batches(path: Path) -> collections.abc.Iterator[pl.DataFrame]:
@@ -55,8 +56,15 @@ def native_batches(paths: tuple[Path, ...]) -> collections.abc.Iterator[pl.DataF
     """Decode Parquet in part order and retain the schema of empty parts."""
     import pyarrow.parquet
 
+    schema = None
     for path in paths:
         with pyarrow.parquet.ParquetFile(path) as reader:
+            # Compare raw schemas before canonicalization, just like vertical concat.
+            current = pl.DataFrame(reader.schema_arrow.empty_table()).schema
+            if schema is None:
+                schema = current
+            elif current != schema:
+                raise ValueError("Inconsistent schema across native Parquet parts")
             if not reader.metadata.num_rows:
                 yield pl.DataFrame(reader.schema_arrow.empty_table())
                 continue
@@ -149,9 +157,7 @@ def reversed_allele_pairs(connection: sqlite3.Connection) -> int:
     return int(result.fetchone()[0])
 
 
-def scores_duplicate_keys(connection: sqlite3.Connection) -> int:
+def scores_duplicate_keys(connection: sqlite3.Connection, table: TableName = TableName.SCORES) -> int:
     """Count distinct score-only keys with multiplicity greater than one."""
-    result = connection.execute(
-        f"SELECT COUNT(*) FROM (SELECT 1 FROM {TableName.SCORES} GROUP BY {KEY_LIST} HAVING COUNT(*) > 1)"
-    )
+    result = connection.execute(f"SELECT COUNT(*) FROM (SELECT 1 FROM {table} GROUP BY {KEY_LIST} HAVING COUNT(*) > 1)")
     return int(result.fetchone()[0])

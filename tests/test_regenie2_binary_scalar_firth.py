@@ -329,8 +329,8 @@ def test_scalar_newton_solver_converges_on_regular_dense_lane() -> None:
 
     assert bool(np.asarray(terminal.valid_mask))
     assert float(np.abs(np.asarray(terminal_components.score))) < 1.0e-8
-    assert float(np.asarray(terminal.chi_squared)) >= 0.0
-    assert float(np.asarray(terminal.standard_error)) > 0.0
+    assert 0.0 <= float(np.asarray(terminal.chi_squared)) < math.inf
+    assert 0.0 < float(np.asarray(terminal.standard_error)) < math.inf
 
 
 @pytest.mark.parametrize("maximum_iterations", [30, 60])
@@ -425,6 +425,8 @@ def test_mixed_scalar_batch_preserves_independent_solver_results(
     np.testing.assert_array_equal(observed.valid_mask, np.asarray([True, True, False, False]))
     for field_name in ("beta", "standard_error", "chi_squared", "log10_p_value"):
         observed_values = np.asarray(getattr(observed, field_name))
+        assert observed_values.dtype == np.float64
+        assert np.all(np.isfinite(observed_values[:2]))
         tests.numerical.assert_absolute_difference_less_than(
             observed_values[:2],
             np.asarray(getattr(reference, field_name)),

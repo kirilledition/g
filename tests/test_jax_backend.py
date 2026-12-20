@@ -88,7 +88,7 @@ def build_device_association(
                 [11.0, 12.0, 13.0, 9.0],
                 [21.0, 22.0, 23.0, 9.0],
             ],
-            dtype=jnp.float32,
+            dtype=jnp.float64,
         ),
         log10_p_value=jnp.asarray(
             [
@@ -96,7 +96,7 @@ def build_device_association(
                 [1.5, 1.6, 1.7, 9.0],
                 [2.5, 2.6, 2.7, 9.0],
             ],
-            dtype=jnp.float32,
+            dtype=jnp.float64,
         ),
         correction_code=(
             jnp.asarray(
@@ -129,8 +129,8 @@ def assert_host_association_statistics(
     *,
     beta: npt.NDArray[np.float32],
     standard_error: npt.NDArray[np.float32],
-    chi_squared: npt.NDArray[np.float32],
-    log10_p_value: npt.NDArray[np.float32],
+    chi_squared: npt.NDArray[np.float64],
+    log10_p_value: npt.NDArray[np.float64],
 ) -> None:
     """Assert every host statistic with its strict application tolerance."""
     tests.numerical.assert_absolute_difference_less_than(
@@ -155,8 +155,8 @@ def assert_host_association_statistics(
     )
     assert association.beta.dtype == np.dtype(np.float32)
     assert association.standard_error.dtype == np.dtype(np.float32)
-    assert association.chi_squared.dtype == np.dtype(np.float32)
-    assert association.log10_p_value.dtype == np.dtype(np.float32)
+    assert association.chi_squared.dtype == np.dtype(np.float64)
+    assert association.log10_p_value.dtype == np.dtype(np.float64)
 
 
 def test_resolve_contiguous_compressed_selection_accepts_exact_tail() -> None:
@@ -635,8 +635,8 @@ def test_materialize_batch_reorders_traits_and_truncates_padded_variants() -> No
         observed.association,
         beta=np.asarray([[2.1, 2.2, 2.3], [0.1, 0.2, 0.3]], dtype=np.float32),
         standard_error=np.asarray([[0.21, 0.22, 0.23], [0.01, 0.02, 0.03]], dtype=np.float32),
-        chi_squared=np.asarray([[21.0, 22.0, 23.0], [1.0, 2.0, 3.0]], dtype=np.float32),
-        log10_p_value=np.asarray([[2.5, 2.6, 2.7], [0.5, 0.6, 0.7]], dtype=np.float32),
+        chi_squared=np.asarray([[21.0, 22.0, 23.0], [1.0, 2.0, 3.0]], dtype=np.float64),
+        log10_p_value=np.asarray([[2.5, 2.6, 2.7], [0.5, 0.6, 0.7]], dtype=np.float64),
     )
     assert observed.association.correction_code is not None
     assert observed.association.correction_code.dtype == np.dtype(np.uint8)
@@ -703,7 +703,7 @@ def test_materialize_batch_supports_uncorrected_full_batch() -> None:
                 [11.0, 12.0, 13.0, 9.0],
                 [21.0, 22.0, 23.0, 9.0],
             ],
-            dtype=np.float32,
+            dtype=np.float64,
         ),
         log10_p_value=np.asarray(
             [
@@ -711,7 +711,7 @@ def test_materialize_batch_supports_uncorrected_full_batch() -> None:
                 [1.5, 1.6, 1.7, 9.0],
                 [2.5, 2.6, 2.7, 9.0],
             ],
-            dtype=np.float32,
+            dtype=np.float64,
         ),
     )
     assert observed.association.correction_code is None
@@ -768,8 +768,8 @@ def test_materialize_batch_truncates_uncorrected_association_without_raw_statist
         observed.association,
         beta=np.asarray([[0.1, 0.2], [1.1, 1.2], [2.1, 2.2]], dtype=np.float32),
         standard_error=np.asarray([[0.01, 0.02], [0.11, 0.12], [0.21, 0.22]], dtype=np.float32),
-        chi_squared=np.asarray([[1.0, 2.0], [11.0, 12.0], [21.0, 22.0]], dtype=np.float32),
-        log10_p_value=np.asarray([[0.5, 0.6], [1.5, 1.6], [2.5, 2.6]], dtype=np.float32),
+        chi_squared=np.asarray([[1.0, 2.0], [11.0, 12.0], [21.0, 22.0]], dtype=np.float64),
+        log10_p_value=np.asarray([[0.5, 0.6], [1.5, 1.6], [2.5, 2.6]], dtype=np.float64),
     )
     assert observed.association.correction_code is None
     assert observed.raw_packed8_statistics is None
@@ -824,11 +824,13 @@ def build_linear_backend() -> jax_backend.LinearJaxBackend:
     )
 
 
-def assert_linear_materialization_preserves_bits(batch: contracts.DeviceAssociationBatch) -> None:
+def assert_materialization_preserves_bits(batch: contracts.DeviceAssociationBatch) -> None:
     """Check both full and sliced device-to-host paths against the computed buffers."""
     source = batch.association
     variant_count = source.beta.shape[1]
-    for selected in (None, np.asarray([1, 0], dtype=np.int32), np.asarray([1], dtype=np.int32)):
+    trait_count = source.beta.shape[0]
+    reversed_traits = np.arange(trait_count - 1, -1, -1, dtype=np.int32)
+    for selected in (None, reversed_traits, reversed_traits[:1]):
         for logical_count in (variant_count, variant_count - 1):
             host = materialization.materialize_batch(
                 device_result=batch,
@@ -885,7 +887,7 @@ def test_linear_backend_runs_decoded_batch_against_independent_oracle() -> None:
 
     observed = backend.compute_batch(chromosome_state=chromosome_state, batch=batch)
 
-    assert_linear_materialization_preserves_bits(observed)
+    assert_materialization_preserves_bits(observed)
     tests.numerical.assert_absolute_difference_less_than(
         observed.association.beta,
         reference.beta,
@@ -963,7 +965,7 @@ def test_linear_backend_runs_packed8_batch_equivalent_to_decoded_probabilities()
 
     observed = backend.compute_batch(chromosome_state=chromosome_state, batch=batch)
 
-    assert_linear_materialization_preserves_bits(observed)
+    assert_materialization_preserves_bits(observed)
     tests.numerical.assert_absolute_difference_less_than(
         observed.association.beta,
         reference.beta,
@@ -1057,6 +1059,7 @@ def test_binary_score_backend_matches_independent_oracle() -> None:
     )
 
     observed = backend.compute_batch(chromosome_state=chromosome_state, batch=batch)
+    assert_materialization_preserves_bits(observed)
 
     tests.numerical.assert_absolute_difference_less_than(
         observed.association.beta,
@@ -1119,7 +1122,9 @@ def test_native_oriented_score_preserves_sub_float32_effect_signs(trait_count: i
     assert batch.genotype_values.dtype == jnp.float64
     assert batch.native_oriented_dosage and not batch.packed8
     assert batch.sparse_candidate_mask is None
-    observed = backend.compute_batch(chromosome_state=chromosome_state, batch=batch).association
+    result = backend.compute_batch(chromosome_state=chromosome_state, batch=batch)
+    assert_materialization_preserves_bits(result)
+    observed = result.association
     assert observed.beta.dtype == jnp.float32
     expected_signs = np.asarray([[1, -1, -1, 1], [-1, 1, 1, -1]])[:trait_count]
     np.testing.assert_array_equal(np.sign(observed.beta[:, :4]), expected_signs)
@@ -1170,6 +1175,8 @@ def test_binary_score_backend_packed8_route_matches_decoded_route() -> None:
 
     packed_result = backend.compute_batch(chromosome_state=chromosome_state, batch=packed_batch)
     decoded_result = backend.compute_batch(chromosome_state=chromosome_state, batch=decoded_batch)
+    assert_materialization_preserves_bits(packed_result)
+    assert_materialization_preserves_bits(decoded_result)
 
     tests.numerical.assert_absolute_difference_less_than(
         packed_result.association.beta,
@@ -1326,6 +1333,7 @@ def test_firth_backend_matches_independent_dense_and_sparse_oracles(*, packed8: 
     ]
 
     observed = run_firth_backend_fixture(fixture, packed8=packed8)
+    assert_materialization_preserves_bits(observed)
 
     assert int(np.asarray(observed.firth_candidate_count)) == 2
     assert observed.firth_candidate_capacity == 2

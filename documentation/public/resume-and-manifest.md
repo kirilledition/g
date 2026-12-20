@@ -247,21 +247,24 @@ statistics, inspect `execution_plan.output_writer`.
 
 | Mode | Field | Value |
 | --- | --- | --- |
-| QT | `result_statistic_dtypes` | `{"BETA":"float32","SE":"float32","CHISQ":"float64","LOG10P":"float64"}` |
-| BT score and approximate Firth | `result_statistic_dtype` | `"float32"` |
+| QT, BT score and approximate Firth | `result_statistic_dtypes` | `{"BETA":"float32","SE":"float32","CHISQ":"float64","LOG10P":"float64"}` |
 
-The QT mapping is part of the execution plan hash for both dosage and
-packed8. Resume checks each part against the schema for the requested mode.
-Earlier all-single-precision QT runs require a fresh output directory with
-`resume = false`, even for 8-bit input or a completed run. Keep old parts
-and receipts together in their original directory. The BT writer contract
-is unchanged. See [Output Files](output-files.md#result-schema).
+This mapping participates in the execution plan hash for both dosage and
+packed8. Resume checks each part against the expected physical schema.
+Earlier all-single-precision QT or BT runs require a fresh output directory
+with `resume = false`, even for 8-bit input or a completed run. Keep old
+parts and receipts together. See [Output Files](output-files.md#result-schema).
 
-QT records
-`centered_scaled_float64_qr_tiled_score_v2` as the linear projection policy.
-Both binary modes record `reject_uniform_dosages_tiled_float64_score_v2` as
-the score validity policy. These changes require fresh runs even when all
-input files are identical.
+QT keeps the `centered_scaled_float64_qr_tiled_score_v2` projection policy
+and its historical inactive threshold in the plan. Existing QT runs with
+matching policies, schema and inputs remain eligible for resume.
+
+Both binary modes require `binary_score_validity_policy` set to
+`weighted_qr_float64_score_v3` in `execution_plan.jax_policy`. Approximate
+Firth also records `binary_firth_selection_policy` as
+`strict_float64_log10p_v1`. The binary threshold participates in the plan
+as a double. Changing it can invalidate resume even when both values round
+to the same single-precision number.
 
 When the resolved backend is `jax_dosage`, CPU and GPU runs record
 one precision policy under `execution_plan.jax_policy`.
@@ -269,13 +272,13 @@ one precision policy under `execution_plan.jax_policy`.
 | Mode | Field | Value |
 | --- | --- | --- |
 | Quantitative | `linear_dosage_precision_policy` | `oriented_float64_above_8_bits_v1` |
-| Binary score and approximate Firth | `binary_dosage_precision_policy` | `oriented_float64_above_8_bits_v1` |
+| Binary score and approximate Firth | `binary_dosage_precision_policy` | `oriented_before_rounding_all_widths_v2` |
 
 The policy applies to the whole run, even if every record uses at most
 eight bits. If an earlier dosage manifest lacks the field for its mode
 or records a different value, start a fresh run in a new output
 directory with `resume = false`. This includes QT dosage runs from
-before the oriented policy. The binary policy is unchanged. Runs using
+before the oriented policy. Runs using
 `jax_packed8` omit both fields.
 
 Quantitative manifests include the linear kernel settings. Older pre-release

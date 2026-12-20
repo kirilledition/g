@@ -46,6 +46,7 @@ both phased and unphased records and applies to zero-filled compute padding.
 | --- | --- | --- |
 | `Dosage` | `Dosage(Vec<f32>)` | `Dosage(Vec<f32>)` |
 | `LinearScore` | `Dosage(Vec<f32>)` | `OrientedDosage64(Vec<f64>)` |
+| `BinaryScore64` | `OrientedDosage64(Vec<f64>)` | `OrientedDosage64(Vec<f64>)` |
 | `BinaryScore` | `Dosage(Vec<f32>)` | `OrientedDosage64(Vec<f64>)` |
 | `OrientedDosage` | `OrientedDosage(Vec<f32>)` | `OrientedDosage64(Vec<f64>)` |
 
@@ -55,6 +56,18 @@ and ALT elsewhere. In `LinearScore` batches with `OrientedDosage64`,
 9–32-bit rows use the integer probability codes for the selected allele.
 Rows with at most eight bits retain the usual `f32` ALT rounding before
 widening to `f64` and, for REF rows, subtracting that value from two.
+
+The engine requests `BinaryScore64` for both binary score-only and
+approximate-Firth runs with host-decoded dosage. For every probability
+width from 1 to 32 bits, Rust computes the selected allele dosage from
+the integer codes and imputes missing values in `f64`. An eight-bit
+row therefore follows the same double-precision path in every chunk.
+
+The low-level `BinaryScore` and `OrientedDosage` requests retain their
+original rounding rules. For rows with at most eight bits, `BinaryScore`
+returns rounded ALT in a narrow chunk. In a mixed-width chunk it computes
+REF as `2.0_f32 - alt` on flipped rows before widening. `OrientedDosage`
+rounds the selected allele dosage to `f32` and widens it for mixed chunks.
 
 Repeated opens also reuse the last successfully parsed immutable index within
 the process when its estimated allocation is at most 256 MiB. This separate single-entry

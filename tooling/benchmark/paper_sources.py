@@ -114,11 +114,18 @@ class Sources:
     reference: Table
     observed: Table
     scores: Table | None
+    native_scores: Table | None
     inventory: Inventory
     connection: sqlite3.Connection | None
 
     @classmethod
-    def in_memory(cls, reference: pl.DataFrame, observed: pl.DataFrame, scores: pl.DataFrame | None) -> Sources:
+    def in_memory(
+        cls,
+        reference: pl.DataFrame,
+        observed: pl.DataFrame,
+        scores: pl.DataFrame | None,
+        native_scores: pl.DataFrame | None,
+    ) -> Sources:
         """Inspect the resident input tables without a trip through SQLite."""
         inventory = Inventory()
         inventory.count_upstream(reference)
@@ -127,13 +134,19 @@ class Sources:
             parity.cast_variant_key_columns(reference),
             parity.cast_variant_key_columns(observed),
             scores,
+            native_scores,
             inventory,
             None,
         )
 
     @classmethod
     def on_disk(
-        cls, connection: sqlite3.Connection, upstream: Path, native: tuple[Path, ...], scores: Path | None
+        cls,
+        connection: sqlite3.Connection,
+        upstream: Path,
+        native: tuple[Path, ...],
+        scores: Path | None,
+        native_scores: tuple[Path, ...] | None,
     ) -> Sources:
         """Index every source by full key, retaining duplicates and native dtypes."""
         inventory = Inventory()
@@ -142,13 +155,7 @@ class Sources:
         for frame in storage.reference_batches(upstream):
             inventory.count_upstream(frame)
             reference.append(parity.cast_variant_key_columns(frame))
-        schema = None
         for frame in storage.native_batches(native):
-            # Compare raw schemas before canonicalization, just like vertical concat.
-            if schema is None:
-                schema = frame.schema
-            elif frame.schema != schema:
-                raise ValueError("Inconsistent schema across native Parquet parts")
             inventory.count_native(frame)
             statistics = ["N", "A1FREQ", "BETA", "SE", "CHISQ", "LOG10P"]
             if "INFO" in frame.columns:
@@ -160,7 +167,13 @@ class Sources:
             candidates = storage.DiskTable(connection, storage.TableName.SCORES)
             for frame in storage.reference_batches(scores):
                 candidates.append(parity.cast_variant_key_columns(frame))
-        return cls(reference, observed, candidates, inventory, connection)
+        native_candidates = None
+        if native_scores is not None:
+            native_candidates = storage.DiskTable(connection, storage.TableName.NATIVE_SCORES)
+            for frame in storage.native_batches(native_scores):
+                selected = frame.select(*KEYS, "N", "CHISQ", "LOG10P", "CORRECTION_METHOD", "CORRECTION_STATUS")
+                native_candidates.append(parity.cast_variant_key_columns(selected))
+        return cls(reference, observed, candidates, native_candidates, inventory, connection)
 
     def audit_keys(self, path: Path) -> dict[str, int]:
         """Emit globally sorted, full-key multiplicities for unequal or duplicate keys."""
@@ -202,18 +215,20 @@ class Sources:
             counts["reversed_allele_pairs"] = storage.reversed_allele_pairs(self.connection)
         return counts
 
-    def score_error(self) -> str | None:
+    def score_error(self, *, native: bool = False) -> str | None:
         """Preflight the entire score population before retaining any candidate flags.
 
         The harness checks an in-memory score table in a single call. For disk
         inputs the checks must keep the same precedence even when the offending
         row is in a later block, or the score table has a different length.
         """
-        if self.scores is None:
-            return "No upstream score-only table"
-        if isinstance(self.reference, pl.DataFrame) and isinstance(self.scores, pl.DataFrame):
+        scores = self.native_scores if native else self.scores
+        results = self.observed if native else self.reference
+        if scores is None:
+            return "No native score-only table" if native else "No upstream score-only table"
+        if isinstance(results, pl.DataFrame) and isinstance(scores, pl.DataFrame):
             try:
-                parity.align_firth_scores(self.reference.select(*KEYS, "N"), self.scores)
+                parity.align_firth_scores(results.select(*KEYS, "N"), scores, native=native)
             except AssertionError as error:
                 return str(error)
             return None
@@ -221,13 +236,18 @@ class Sources:
             raise ValueError("Missing score database")
         count = 0
         null_keys = invalid_test = failed = different_keys = different_counts = invalid_score = False
-        references = blocks(self.reference)
-        for frame in blocks(self.scores):
+        invalid_precision = False
+        references = blocks(results)
+        for frame in blocks(scores):
             count += frame.height
             null_keys |= any(frame.get_column(key).null_count() for key in KEYS)
-            tests = frame.get_column("TEST")
-            invalid_test |= bool(tests.null_count() or (tests != "ADD").any())
-            failed |= bool(parity.upstream_failure_mask(frame).any())
+            if native:
+                invalid_precision |= any(frame.schema[column] != pl.Float64 for column in ("CHISQ", "LOG10P"))
+                invalid_test |= parity.invalid_native_scores(frame)
+            else:
+                tests = frame.get_column("TEST")
+                invalid_test |= bool(tests.null_count() or (tests != "ADD").any())
+                failed |= bool(parity.upstream_failure_mask(frame).any())
             score = frame.get_column("LOG10P")
             invalid_score |= bool((~score.is_finite() | (score < 0)).fill_null(value=True).any())
             reference = next(references, None)
@@ -237,28 +257,45 @@ class Sources:
                 different_counts |= bool(
                     (reference.get_column("N") != frame.get_column("N")).fill_null(value=True).any()
                 )
+        source = "Native" if native else "REGENIE"
+        label = "Native score-only" if native else "Score-only"
         if null_keys:
-            return "REGENIE score-only results contain null variant keys"
-        duplicates = storage.scores_duplicate_keys(self.connection)
+            return f"{source} score-only results contain null variant keys"
+        table = storage.TableName.NATIVE_SCORES if native else storage.TableName.SCORES
+        duplicates = storage.scores_duplicate_keys(self.connection, table)
         if duplicates:
-            return f"REGENIE score-only results contain {duplicates} duplicate composite variant keys"
-        if count != self.inventory.upstream or not count:
-            return "Score-only and Firth row counts differ or are empty"
+            return f"{source} score-only results contain {duplicates} duplicate composite variant keys"
+        if count != (self.inventory.native if native else self.inventory.upstream) or not count:
+            return f"{label} and Firth row counts differ or are empty"
+        if invalid_precision:
+            return "Native score-only CHISQ and LOG10P must be Float64"
         if invalid_test:
+            if native:
+                return "Native score-only evidence requires successful score tests"
             return "Score-only evidence must contain only ADD tests"
         if failed:
             return "Score-only evidence contains failed tests"
         if different_keys:
-            return "Score-only and Firth variant keys differ"
+            return f"{label} and Firth variant keys differ"
         if different_counts:
-            return "Score-only and Firth sample counts differ"
+            return f"{label} and Firth sample counts differ"
         if invalid_score:
-            return "Score-only LOG10P must be finite and nonnegative"
+            return f"{label} LOG10P must be finite and nonnegative"
         return None
 
-    def aligned(self, statistics: list[str], *, include_scores: bool) -> Iterator[pl.DataFrame]:
+    def aligned(
+        self,
+        statistics: list[str],
+        *,
+        include_scores: bool,
+        include_native_scores: bool,
+        firth_p_threshold: float,
+    ) -> Iterator[pl.DataFrame]:
         """Produce matched blocks only after global identity and score checks."""
         candidates = blocks(self.scores) if include_scores and self.scores is not None else None
+        native_candidates = (
+            blocks(self.native_scores) if include_native_scores and self.native_scores is not None else None
+        )
         for reference, observed in zip(blocks(self.reference), blocks(self.observed), strict=True):
             columns = ["N", *statistics]
             if "INFO" in reference.columns and "INFO" in observed.columns:
@@ -274,5 +311,9 @@ class Sources:
             if aligned.height != reference.height or aligned.height != observed.height:
                 raise ValueError("Incomplete parity block after key validation")
             if candidates is not None:
-                aligned = parity.compare_firth_candidates(aligned, next(candidates))
+                aligned = parity.compare_firth_candidates(aligned, next(candidates), p_threshold=firth_p_threshold)
+            if native_candidates is not None:
+                aligned = parity.compare_native_firth_candidates(
+                    aligned, next(native_candidates), p_threshold=firth_p_threshold
+                )
             yield aligned

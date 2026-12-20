@@ -101,7 +101,6 @@ impl ManagedOutputRun {
         &self,
         headers_by_phenotype: &BTreeMap<String, serde_json::Value>,
         planned_stops: &BTreeMap<usize, usize>,
-        expected_schema: &arrow::datatypes::Schema,
     ) -> OutputResult<Vec<crate::manifest::RunManifestChunkCommit>> {
         let header = headers_by_phenotype.get(&self.phenotype_name).ok_or_else(|| {
             OutputError::InvalidInput(format!("Missing output initialization for phenotype '{}'.", self.phenotype_name))
@@ -109,7 +108,7 @@ impl ManagedOutputRun {
         let manifest = self.existing_manifest_json.as_deref().ok_or_else(|| {
             OutputError::InvalidInput(format!("Resume output for phenotype '{}' has no manifest.", self.phenotype_name))
         })?;
-        reconcile_output_run_resume(&self.paths.parts_directory, manifest, header, planned_stops, expected_schema)
+        reconcile_output_run_resume(&self.paths.parts_directory, manifest, header, planned_stops)
     }
 }
 
@@ -275,11 +274,10 @@ impl OutputManager {
         self.refresh_run_manifest_hints()?;
         #[cfg(target_os = "linux")]
         let missing_parts = lock_existing_parts(&self.runs, self.run_plan.output.resume, &mut directory_locks)?;
-        let schemas = crate::schema::result_schemas(self.run_plan.association_mode);
         let resumed_chunk_commits = if self.run_plan.output.resume {
             self.runs
                 .iter()
-                .map(|run| run.reconcile_resume(&headers_by_phenotype, &planned_stops, &schemas.chunk).map(Some))
+                .map(|run| run.reconcile_resume(&headers_by_phenotype, &planned_stops).map(Some))
                 .collect::<OutputResult<Vec<_>>>()?
         } else {
             std::iter::repeat_with(|| None).take(self.runs.len()).collect()
@@ -325,7 +323,6 @@ impl OutputManager {
             std::fs::write(&run.effective_config_path, &self.effective_config_toml).map_err(OutputError::runtime)?;
             extend_manifest_from_plan(&self.run_plan, run)?;
             writer_configs.push(OutputWriterConfig {
-                schemas,
                 run_directory: run.paths.run_directory.clone(),
                 parts_directory: run.paths.parts_directory.clone(),
                 execution_plan_hash: execution_plan_hash(&current_header)?.to_string(),

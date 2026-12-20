@@ -1058,3 +1058,14 @@ fn generic_variant_major_decode_covers_phased_values_and_corrupt_blocks() {
         );
     }
 }
+
+#[test]
+fn binary64_imputes_integral_means_before_converting_large_raw_totals() {
+    let count = 4_194_305_i32;
+    let numerator = u32::MAX - 2;
+    let raw_sum = u64::from(numerator) * u64::from(count.unsigned_abs());
+    assert!(raw_sum > (1_u64 << 53));
+    let denominator = f64::from(u32::MAX);
+    let imputed = f64::imputation(raw_sum, denominator, count, VariantMajorFormat::BinaryScore64);
+    assert_eq!(imputed.to_bits(), (f64::from(numerator) / denominator).to_bits());
+}

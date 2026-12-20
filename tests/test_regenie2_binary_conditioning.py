@@ -103,7 +103,7 @@ def test_large_binary_design_matches_independent_float64_reference(
         null_reference.weight,
         5.0e-7,
     )
-    # The conditioned design and final statistics remain float32.
+    # Effect estimates and standard errors are delivered in float32.
     tests.numerical.assert_absolute_difference_less_than(observed.beta, score_reference.beta, 2.0e-6)
     tests.numerical.assert_absolute_difference_less_than(
         observed.standard_error,
@@ -115,7 +115,7 @@ def test_large_binary_design_matches_independent_float64_reference(
 
 
 def test_binary_score_preserves_small_variance_after_projection() -> None:
-    """Check near-collinear dyadic dosages against the regularized null projection."""
+    """Check near-collinear dyadic dosages against the exact score information."""
     sample_count = 98_304
     covariate = np.tile([-1.0, 1.0], sample_count // 2)
     contrast = np.tile([1.0, 1.0, -1.0, -1.0], sample_count // 4)
@@ -139,12 +139,9 @@ def test_binary_score_preserves_small_variance_after_projection() -> None:
         relative_variance_tolerance=kernel_config.numerical.relative_variance_tolerance,
         native_genotype_mean=None,
     )
-    # The three balanced, orthogonal columns have norm squared N. The null
-    # probability is 1/2. A ridge on the two covariate diagonals leaves
-    # ridge / (N/4 + ridge) of the projected dosage energy in the variance.
-    ridge = kernel_config.numerical.minimum_variance
-    remaining_energy = ((7 / 8) ** 2 + (3 / 8) ** 2) * ridge / (sample_count / 4 + ridge)
-    expected = sample_count * amplitudes**2 / (amplitudes**2 + remaining_energy)
+    # Only the orthogonal contrast survives projection. For amplitude a,
+    # the score is N*a/2 and the residual information is N*a²/4.
+    expected = np.full_like(amplitudes, sample_count)
     tests.numerical.assert_absolute_difference_less_than(observed.chi_squared[0], expected, 0.02)
 
 

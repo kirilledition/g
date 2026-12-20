@@ -16,12 +16,9 @@ type DeviceAssociationResult = (
     association_result.AssociationResult[jax.Array, jax.Array, jax.Array]
     | association_result.AssociationResult[jax.Array, jax.Array, None]
 )
-type HostAssociationColumns[StatisticArray] = (
-    association_result.AssociationResult[npt.NDArray[np.float32], StatisticArray, npt.NDArray[np.uint8]]
-    | association_result.AssociationResult[npt.NDArray[np.float32], StatisticArray, None]
-)
 type HostAssociationResult = (
-    HostAssociationColumns[npt.NDArray[np.float32]] | HostAssociationColumns[npt.NDArray[np.float64]]
+    association_result.AssociationResult[npt.NDArray[np.float32], npt.NDArray[np.float64], npt.NDArray[np.uint8]]
+    | association_result.AssociationResult[npt.NDArray[np.float32], npt.NDArray[np.float64], None]
 )
 type DevicePacked8RawStatistics = compressed_genotype.Packed8RawStatistics[jax.Array, jax.Array]
 type HostPacked8RawStatistics = compressed_genotype.Packed8RawStatistics[npt.NDArray[np.uint64], npt.NDArray[np.uint32]]

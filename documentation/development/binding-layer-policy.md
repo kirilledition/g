@@ -75,11 +75,13 @@ materialize_batch
 ```
 
 For decoded batches, the adapter moves the dosage vector into NumPy with
-its original element type. The ALT buffer `Dosage` (`f32`) uses
-`transfer_batch`. Both QT and BT use `transfer_oriented_dosage` for
-`OrientedDosage64` (`f64`). BT also uses it for `OrientedDosage` (`f32`).
-The original ALT means travel separately as `f32`. The genotype crate
-owns the choice of dosage width and orientation.
+its original element type. QT uses `transfer_batch` for the ALT buffer
+`Dosage` (`f32`) and `transfer_oriented_dosage` for `OrientedDosage64`
+(`f64`). In both BT modes the engine requests `BinaryScore64`, so every
+host-decoded chunk uses `transfer_oriented_dosage` with `OrientedDosage64`,
+including eight-bit input. The original ALT means travel separately as
+`f32`. Packed8 transfer preserves the probability pairs for decoding
+inside the score kernel.
 
 Backend construction receives the canonical `g-plan::Device` separately from
 the mode-specific kernel plan. CPU and host-delivered GPU runs never import or
@@ -138,11 +140,11 @@ forwarding adapter.
 
 ## Materialized Result Ownership
 
-The backend kind determines the required NumPy arrays. Both modes use
-`float32` for BETA and SE. QT requires `float64` for CHISQ and LOG10P
-and BT requires `float32` for both. The binding checks each type and
-shape. A single `Regenie2TestStatistics` variant owns the two test columns
-to keep their precision consistent throughout output delivery.
+QT, BT score and approximate Firth share one NumPy result contract.
+The binding checks each array's shape and requires `float32` for BETA
+and SE and `float64` for CHISQ and LOG10P. The `Regenie2TestStatistics`
+struct owns both double-precision test columns through handoff to the
+writer.
 
 Materialized association columns are copied once from NumPy into Rust-owned
 vectors before the asynchronous output pipeline accepts them. Output then
@@ -161,9 +163,14 @@ the row-major contiguous fast path and logical iteration for other layouts.
 Current conversion tests check independent result ownership after the source
 storage changes, along with row-major, Fortran-contiguous, and strided ordering.
 
-The following measurements use the four-single-precision layout still used
-for BT. Current QT batches add eight bytes per variant and trait to the copied
-statistics. An allocation-and-copy microbenchmark on Leibniz on 2026-10-06 covered 26 full
+### Historical copy measurements
+
+The benchmark below used four `float32` association columns, or 16 bytes
+per variant and trait. The current layout uses 24 bytes for these columns
+in both QT and BT. Widening CHISQ and LOG10P adds eight bytes per variant
+and trait. The timings apply only to the historical layout.
+
+An allocation-and-copy microbenchmark on Leibniz on 2026-10-06 covered 26 full
 chunks of 16,384 variants, or 425,984 variant rows. Each chunk copied four
 float32 association columns and uint8 correction codes with shape
 `(trait_count, 16384)`, plus two uint64 and one uint32 packed8 statistic columns
@@ -171,9 +178,7 @@ with shape `(16384,)`. The raw genotype statistics are copied once per variant,
 independent of trait count. All copied columns remain owned simultaneously until the end of each chunk.
 Median times over 21 runs were 8.31 ms for one trait (15.76 MB), 83.18 ms for
 16 traits (124.39 MB), and 250.33 ms for 64 traits
-(471.99 MB). These measure the isolated ownership copy, not an end-to-end
-application speedup; the probe uses a full final chunk and includes correction
-codes even when an analysis would omit them. Larger trait counts make allocation
-and buffer reuse worth investigating, but these measurements do not establish
-an end-to-end benefit from sharing JAX allocations. The explicit ownership
-boundary remains until a safe shared-buffer contract is qualified.
+(471.99 MB). The probe measured the isolated ownership copy with a full
+final chunk and included correction codes for every trait. Evaluating
+buffer reuse would require new end-to-end timings and a safe contract for
+sharing JAX allocations.

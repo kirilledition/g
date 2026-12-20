@@ -56,7 +56,9 @@ in `float32`, persistent storage grows by approximately
 conditioning arrays. Binary preparation stores its final conditioned design
 in `float32` and pays the QR cost during group preparation.
 Its chromosome-level null fit uses `float64` safeguarded Newton arithmetic.
-The score projection, residuals and weights remain in `float64`. Compared with
+Each trait and chromosome also requires a reduced QR factorization of the
+weighted design after the null fit. The score projection, residuals and
+weights remain in `float64`. Compared with
 `float32`, their additional storage is approximately
 `4 × samples × active traits × (covariate parameters + 2)` bytes.
 Binary scoring uses `float64` accumulation in tiles of 256 samples. The cost
@@ -257,21 +259,20 @@ the host and device. The example uses N = 100,000 and B = 16,384.
 | Matrix | Bytes per matrix | Example |
 | --- | ---: | ---: |
 | Packed8 probability pairs | `2 × N × B` | 3.05 GiB |
-| QT or BT dosage, all records at most 8 bits per probability | `4 × N × B` | 6.10 GiB |
-| QT or BT dosage, any record at 9–32 bits per probability | `8 × N × B` | 12.21 GiB |
+| QT dosage, all records at most 8 bits per probability | `4 × N × B` | 6.10 GiB |
+| QT dosage with any 9–32-bit record, or BT dosage at any width | `8 × N × B` | 12.21 GiB |
 
-For T traits, each live QT result block uses `24 × B × T` bytes for
+For T traits, each live QT or BT result block uses `24 × B × T` bytes for
 the four statistics before compression. Each row has `float32` BETA and
 SE and `float64` CHISQ and LOG10P. Compared
 with an all-single-precision block, allow an extra `8 × B × T` bytes
-per live copy, including any copies queued for writing. BT still uses
-`16 × B × T` bytes for those four arrays. These figures exclude status
+per live copy, including any copies queued for writing. These figures exclude status
 codes, genotype summaries, metadata and writer scratch space.
 
-One record above eight bits doubles the dosage matrix size, including
-zero padding. Budget the extra `4 × N × B` bytes for each live copy,
-including the host buffer and the GPU input when both are resident.
-In mixed chunks, budget one `float32` scratch row on the host (`4 × N`
+For QT, one record above eight bits doubles the dosage matrix size,
+including zero padding. For BT, always budget eight bytes per dosage.
+Include both the host buffer and the GPU input when both are resident.
+In mixed QT chunks, budget one `float32` scratch row on the host (`4 × N`
 bytes) per active decode tile that processes records with at most eight
 bits. Other live buffers, compiled kernels, retained state and the
 allocator also need space. If one matrix alone

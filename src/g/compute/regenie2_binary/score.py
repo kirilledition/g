@@ -166,23 +166,28 @@ def build_multi_binary_score_result(
         pvalue.chi_squared_to_log10_p_value(chi_squared),
         jnp.nan,
     )
-    # Keep the association payload and correction threshold comparisons on
-    # the public float32 scale after completing the float64 score arithmetic.
+    # Validate effects at their output precision. Selection and the paired
+    # score-only output must use the same unrounded log probability.
     beta = beta.astype(jnp.float32)
     standard_error = standard_error.astype(jnp.float32)
-    chi_squared = chi_squared.astype(jnp.float32)
-    log10_p_value = log10_p_value.astype(jnp.float32)
-    valid_mask = null_logistic_converged & jnp.isfinite(beta) & jnp.isfinite(standard_error) & (standard_error > 0.0)
+    valid_mask = (
+        statistic_mask
+        & jnp.isfinite(beta)
+        & jnp.isfinite(standard_error)
+        & (standard_error > 0.0)
+        & jnp.isfinite(chi_squared)
+        & jnp.isfinite(log10_p_value)
+    )
     correction_code = regenie2_binary_correction.build_correction_code(
         log10_p_value,
         valid_mask,
         firth_candidate_p_threshold,
     )
     return association_result.AssociationResult(
-        beta=beta,
-        standard_error=standard_error,
-        chi_squared=chi_squared,
-        log10_p_value=log10_p_value,
+        beta=jnp.where(valid_mask, beta, jnp.nan),
+        standard_error=jnp.where(valid_mask, standard_error, jnp.nan),
+        chi_squared=jnp.where(valid_mask, chi_squared, jnp.nan),
+        log10_p_value=jnp.where(valid_mask, log10_p_value, jnp.nan),
         correction_code=correction_code,
     )
 

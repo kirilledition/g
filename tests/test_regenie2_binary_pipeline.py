@@ -36,8 +36,8 @@ FIRTH_BETA_ABSOLUTE_TOLERANCE = 1.6e-3
 FIRTH_STANDARD_ERROR_ABSOLUTE_TOLERANCE = 1.2e-3
 FIRTH_CHI_SQUARED_ABSOLUTE_TOLERANCE = 9.0e-7
 FIRTH_LOG10_P_VALUE_ABSOLUTE_TOLERANCE = 3.0e-7
-# The API computes the LRT standard error before float32 result materialization;
-# recomputing from materialized beta and chi-square differs by at most one
+# The API computes the LRT standard error before rounding beta and SE to float32.
+# Recomputing from materialized beta and chi-square differs by at most one
 # observed float32 ulp (1.20e-7), so retain two ulps of headroom.
 FIRTH_SE_TRANSFORMATION_ABSOLUTE_TOLERANCE = 2.5e-7
 
@@ -730,11 +730,22 @@ def compute_firth_reference(
     )
 
 
+def assert_binary_result_precision(
+    association: contracts.DeviceAssociationResult | contracts.HostAssociationResult,
+) -> None:
+    """Check mixed result precision before any conversion for oracle comparisons."""
+    assert association.beta.dtype == np.float32
+    assert association.standard_error.dtype == np.float32
+    assert association.chi_squared.dtype == np.float64
+    assert association.log10_p_value.dtype == np.float64
+
+
 def assert_firth_association_matches_references(
     association: regenie2_binary_result.Regenie2MultiBinaryScoreChunkResult,
     references: list[list[FirthReferenceResult]],
 ) -> None:
     """Compare every reported statistic with a trait-major oracle matrix."""
+    assert_binary_result_precision(association)
     tests.numerical.assert_absolute_difference_less_than(
         association.beta,
         np.asarray([[reference.beta for reference in trait_references] for trait_references in references]),
@@ -782,26 +793,7 @@ def test_production_approximate_firth_matches_independent_dense_and_sparse_oracl
         np.full((1, 2), types.BinaryCorrectionCode.FIRTH_SUCCESS.value, dtype=np.uint8),
     )
     assert abs(references[1].beta - dense_reference_for_sparse_variant.beta) > 1.0e-2
-    tests.numerical.assert_absolute_difference_less_than(
-        association.beta,
-        np.asarray([[reference.beta for reference in references]]),
-        FIRTH_BETA_ABSOLUTE_TOLERANCE,
-    )
-    tests.numerical.assert_absolute_difference_less_than(
-        association.standard_error,
-        np.asarray([[reference.standard_error for reference in references]]),
-        FIRTH_STANDARD_ERROR_ABSOLUTE_TOLERANCE,
-    )
-    tests.numerical.assert_absolute_difference_less_than(
-        association.chi_squared,
-        np.asarray([[reference.chi_squared for reference in references]]),
-        FIRTH_CHI_SQUARED_ABSOLUTE_TOLERANCE,
-    )
-    tests.numerical.assert_absolute_difference_less_than(
-        association.log10_p_value,
-        np.asarray([[reference.log10_p_value for reference in references]]),
-        FIRTH_LOG10_P_VALUE_ABSOLUTE_TOLERANCE,
-    )
+    assert_firth_association_matches_references(association, [references])
 
 
 def test_packed8_pipeline_uses_native_mean_and_restores_flipped_alleles() -> None:
@@ -929,6 +921,21 @@ def test_zero_candidate_pipeline_retains_score_results(*, include_untestable_var
     )
 
     assert int(np.asarray(observed.firth_candidate_count)) == 0
+    assert_binary_result_precision(score_result)
+    assert_binary_result_precision(observed.association)
+    expected_codes = [types.BinaryCorrectionCode.SCORE_SUCCESS.value] * 2
+    if include_untestable_variant:
+        expected_codes.append(types.BinaryCorrectionCode.SCORE_FAILED.value)
+    np.testing.assert_array_equal(score_result.correction_code, [expected_codes])
+    for values in (
+        score_result.beta,
+        score_result.standard_error,
+        score_result.chi_squared,
+        score_result.log10_p_value,
+    ):
+        assert np.all(np.isfinite(np.asarray(values)[:, :2]))
+        if include_untestable_variant:
+            assert np.all(np.isnan(np.asarray(values)[:, 2:]))
     np.testing.assert_array_equal(observed.association.beta, score_result.beta)
     np.testing.assert_array_equal(observed.association.standard_error, score_result.standard_error)
     np.testing.assert_array_equal(observed.association.chi_squared, score_result.chi_squared)
@@ -1001,6 +1008,7 @@ def test_firth_se_uses_likelihood_ratio_standard_error(
     """Change only standard error to absolute beta divided by square-root LRT."""
     information_result = successful_firth_pipeline.information_standard_error_result.association
     likelihood_ratio_result = successful_firth_pipeline.likelihood_ratio_standard_error_result.association
+    assert_binary_result_precision(likelihood_ratio_result)
     expected_standard_error = np.abs(np.asarray(information_result.beta)) / np.sqrt(
         np.asarray(information_result.chi_squared)
     )
@@ -1034,8 +1042,10 @@ def test_firth_se_uses_likelihood_ratio_standard_error(
     np.testing.assert_array_equal(likelihood_ratio_result.correction_code, information_result.correction_code)
 
 
+@pytest.mark.parametrize("failed_likelihood", [math.nan, math.inf, -math.inf])
 def test_null_firth_failure_propagates_through_production_pipeline(
     successful_firth_pipeline: SuccessfulFirthPipeline,
+    failed_likelihood: float,
 ) -> None:
     """Turn a failed null fit into explicit failed correction rows and NaNs."""
     prepared = successful_firth_pipeline.prepared
@@ -1043,7 +1053,7 @@ def test_null_firth_failure_propagates_through_production_pipeline(
         prepared.chromosome_state,
         null_firth_penalized_log_likelihood=jnp.full_like(
             prepared.chromosome_state.null_firth_penalized_log_likelihood,
-            jnp.nan,
+            failed_likelihood,
         ),
     )
     observed = run_production_firth_pipeline(
@@ -1055,6 +1065,7 @@ def test_null_firth_failure_propagates_through_production_pipeline(
     )
 
     assert int(np.asarray(observed.firth_candidate_count)) == 2
+    assert_binary_result_precision(observed.association)
     np.testing.assert_array_equal(
         np.asarray(observed.association.correction_code),
         np.full((1, 2), types.BinaryCorrectionCode.FIRTH_FAILED.value, dtype=np.uint8),
@@ -1132,6 +1143,7 @@ def test_packed_fractional_corrections_match_materialized_dosages(*, use_native_
         native_genotype_mean=native_mean,
     )
     assert int(np.asarray(expected.firth_candidate_count)) == 3
+    assert_binary_result_precision(observed.association)
     for field_name in ("beta", "standard_error", "chi_squared", "log10_p_value", "correction_code"):
         expected_values = np.asarray(getattr(expected.association, field_name))
         observed_values = np.asarray(getattr(observed.association, field_name))
@@ -1196,11 +1208,15 @@ def test_fixed_capacity_selection_and_merge_preserve_flat_candidate_order() -> N
         flat_active_mask=selected_rows.flat_active_mask,
         phenotype_matrix=jnp.zeros((2, 2), dtype=jnp.float32),
     )
+    # Distinguish native float64 statistics from values widened after a float32 round trip.
+    score_chi_squared = math.nextafter(50.0, math.inf)
+    score_log10_p_value = math.nextafter(70.0, math.inf)
+    firth_chi_squared = math.nextafter(1.0, math.inf)
     score_result = association_result.AssociationResult(
         beta=jnp.asarray([[10.0, 11.0, 12.0], [20.0, 21.0, 22.0]], dtype=jnp.float32),
         standard_error=jnp.asarray([[30.0, 31.0, 32.0], [40.0, 41.0, 42.0]], dtype=jnp.float32),
-        chi_squared=jnp.asarray([[50.0, 51.0, 52.0], [60.0, 61.0, 62.0]], dtype=jnp.float32),
-        log10_p_value=jnp.asarray([[70.0, 71.0, 72.0], [80.0, 81.0, 82.0]], dtype=jnp.float32),
+        chi_squared=jnp.asarray([[score_chi_squared, 51.0, 52.0], [60.0, 61.0, 62.0]], dtype=jnp.float64),
+        log10_p_value=jnp.asarray([[score_log10_p_value, 71.0, 72.0], [80.0, 81.0, 82.0]], dtype=jnp.float64),
         correction_code=jnp.asarray(
             [
                 [
@@ -1220,7 +1236,7 @@ def test_fixed_capacity_selection_and_merge_preserve_flat_candidate_order() -> N
     firth_result = regenie2_binary_firth_types.FirthVariantResult(
         beta=jnp.asarray([1.0, 2.0, 3.0, 999.0], dtype=jnp.float64),
         standard_error=jnp.asarray([0.1, 0.2, 0.3, 999.0], dtype=jnp.float64),
-        chi_squared=jnp.asarray([1.0, 4.0, 9.0, 999.0], dtype=jnp.float64),
+        chi_squared=jnp.asarray([firth_chi_squared, 4.0, 9.0, 999.0], dtype=jnp.float64),
         log10_p_value=jnp.asarray([0.2, 0.7, 1.2, 999.0], dtype=jnp.float64),
         valid_mask=jnp.asarray([True, True, False, True]),
     )
@@ -1252,6 +1268,13 @@ def test_fixed_capacity_selection_and_merge_preserve_flat_candidate_order() -> N
         np.asarray([[30.0, 0.1, 0.2], [np.nan, 41.0, 42.0]]),
         1.0e-6,
     )
+    assert_binary_result_precision(observed)
+    np.testing.assert_array_equal(
+        observed.chi_squared, np.asarray([[score_chi_squared, firth_chi_squared, 4.0], [np.nan, 61.0, 62.0]])
+    )
+    np.testing.assert_array_equal(
+        observed.log10_p_value, np.asarray([[score_log10_p_value, 0.2, 0.7], [np.nan, 81.0, 82.0]])
+    )
     np.testing.assert_array_equal(
         np.asarray(observed.correction_code),
         np.asarray(
@@ -1270,6 +1293,50 @@ def test_fixed_capacity_selection_and_merge_preserve_flat_candidate_order() -> N
             dtype=np.uint8,
         ),
     )
+
+
+@pytest.mark.parametrize("firth_se", [False, True])
+def test_merge_rejects_nonfinite_statistics_and_unrepresentable_effects(*, firth_se: bool) -> None:
+    """Reject invalid solver payloads lane by lane, including overflow of the reported SE."""
+    # All lanes claim convergence. The first four have invalid test statistics,
+    # the next two overflow beta or SE at output precision, and the last is valid.
+    candidate_count = 7
+    lanes = regenie2_binary_candidates.FirthCandidateLaneInputs(
+        flat_trait_indices=jnp.zeros(candidate_count, dtype=jnp.int32),
+        flat_variant_indices=jnp.arange(candidate_count, dtype=jnp.int32),
+        flat_active_mask=jnp.ones(candidate_count, dtype=jnp.bool_),
+        phenotype_matrix=jnp.zeros((1, 2), dtype=jnp.float32),
+    )
+    shape = (1, candidate_count)
+    scores = association_result.AssociationResult(
+        beta=jnp.ones(shape, dtype=jnp.float32),
+        standard_error=jnp.ones(shape, dtype=jnp.float32),
+        chi_squared=jnp.ones(shape, dtype=jnp.float64),
+        log10_p_value=jnp.ones(shape, dtype=jnp.float64),
+        correction_code=jnp.full(shape, types.BinaryCorrectionCode.FIRTH_SUCCESS.value, dtype=jnp.uint8),
+    )
+    firth_result = regenie2_binary_firth_types.FirthVariantResult(
+        beta=jnp.asarray([1.0, 1.0, 1.0, 1.0, 1.0e40, 1.0, 1.0], dtype=jnp.float64),
+        standard_error=jnp.asarray([0.5, 0.5, 0.5, 0.5, 0.5, 1.0e40, 0.5], dtype=jnp.float64),
+        chi_squared=jnp.asarray([math.nan, math.inf, 4.0, 4.0, 4.0, 1.0e-80, 4.0], dtype=jnp.float64),
+        log10_p_value=jnp.asarray([1.0, 1.0, math.nan, math.inf, 1.0, 0.0, 1.0], dtype=jnp.float64),
+        valid_mask=jnp.ones(candidate_count, dtype=jnp.bool_),
+    )
+    observed = fixed_capacity.merge_fixed_capacity_firth_result(
+        result=scores,
+        firth_result=firth_result,
+        lanes=lanes,
+        genotype_flip_mask=jnp.zeros(candidate_count, dtype=jnp.bool_),
+        candidate_capacity=candidate_count,
+        firth_se=firth_se,
+    )
+    assert_binary_result_precision(observed)
+    expected_codes = [types.BinaryCorrectionCode.FIRTH_FAILED.value] * 6
+    expected_codes.append(types.BinaryCorrectionCode.FIRTH_SUCCESS.value)
+    np.testing.assert_array_equal(observed.correction_code, [expected_codes])
+    for values in (observed.beta, observed.standard_error, observed.chi_squared, observed.log10_p_value):
+        assert np.all(np.isnan(np.asarray(values)[0, :-1]))
+        assert np.isfinite(np.asarray(values)[0, -1])
 
 
 def test_host_materialization_rejects_production_fixed_capacity_overflow(

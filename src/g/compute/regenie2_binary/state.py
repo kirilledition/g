@@ -56,7 +56,7 @@ class PreparedBinaryTraitState:
         square_root_weight: Square root of Bernoulli variance.
         bernoulli_weight: Bernoulli variance.
         weighted_genotype_projection_matrix: Cholesky-whitened weighted covariate transpose.
-        score_projection_matrix: Cholesky-whitened score projection matrix.
+        score_projection_matrix: Orthonormal score basis transpose scaled by square root weights.
         null_logistic_converged: Whether null logistic IRLS converged.
 
     """
@@ -237,6 +237,11 @@ def prepare_binary_trait_state(
     square_root_weight_float64 = jnp.sqrt(bernoulli_weight_float64)
     square_root_weight = jnp.asarray(square_root_weight_float64, dtype=jnp.float32)
     weighted_covariate_matrix = square_root_weight_float64[:, None] * covariate_matrix.astype(jnp.float64)
+    # Project scores onto the full weighted design. Adding the solver's
+    # diagonal shift here leaves spurious information in its column span.
+    score_basis, _ = jnp.linalg.qr(weighted_covariate_matrix, mode="reduced")
+
+    # Preserve the existing approximate Firth genotype transformation.
     weighted_covariate_transpose = weighted_covariate_matrix.T
     weighted_covariate_crossproduct = weighted_covariate_transpose @ weighted_covariate_matrix
     cholesky_factor = jnp.linalg.cholesky(
@@ -250,8 +255,6 @@ def prepare_binary_trait_state(
         left_side=True,
         lower=True,
     )
-    # A float32 projection can lose a small but identifiable variance before
-    # the score kernel sees it. Keep both terms in the null fit's precision.
     score_residual = phenotype_vector - fitted_probability
     return PreparedBinaryTraitState(
         phenotype_vector=phenotype_vector,
@@ -261,7 +264,7 @@ def prepare_binary_trait_state(
         square_root_weight=square_root_weight,
         bernoulli_weight=bernoulli_weight_float64,
         weighted_genotype_projection_matrix=jnp.asarray(weighted_genotype_projection_matrix_float64, dtype=jnp.float32),
-        score_projection_matrix=weighted_genotype_projection_matrix_float64 * square_root_weight_float64[None, :],
+        score_projection_matrix=score_basis.T * square_root_weight_float64[None, :],
         null_logistic_converged=null_logistic_fit_state.converged,
     )
 

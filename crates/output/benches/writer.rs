@@ -314,7 +314,7 @@ fn benchmark_statistic_batch(
         let variant_index = variant_start_index + row_index;
         let beta_value = (benchmark_unit_interval_value(variant_index, 0x42b7_1ce9_a85f_630d) - 0.5) * 0.1;
         let standard_error_value = 0.005 + 0.045 * benchmark_unit_interval_value(variant_index, 0x7e14_d3a9_5b62_c8f0);
-        let chi_squared_value = (beta_value / standard_error_value).powi(2);
+        let chi_squared_value = (f64::from(beta_value) / f64::from(standard_error_value)).powi(2);
         beta.push(beta_value);
         standard_error.push(standard_error_value);
         chi_squared.push(chi_squared_value);
@@ -328,7 +328,7 @@ fn benchmark_statistic_batch(
         variant_count: row_count,
         beta,
         standard_error,
-        test_statistics: Regenie2TestStatistics::Binary { chi_squared, log10_p_value },
+        test_statistics: Regenie2TestStatistics { chi_squared, log10_p_value },
         correction_code,
     }
 }

@@ -129,6 +129,7 @@ def assert_native_pairs(output: Path, first_position: int, pairs: list[Reference
     observed = tests.parity.harness.read_direct_parquet_dataset(output)
     workflow = tests.parity.harness.load_golden_metadata().workflow_by_identifier("binary_approximate_firth")
     assert observed.height == 2 * len(pairs)
+    symmetry.assert_successful_binary_statistics(observed)
     for index, pair in enumerate(pairs):
         rows = observed.slice(2 * index, 2)
         position = first_position + 2 * index
@@ -138,11 +139,12 @@ def assert_native_pairs(output: Path, first_position: int, pairs: list[Reference
         assert rows.get_column("ALLELE0").to_list() == ["A", "G"]
         assert rows.get_column("ALLELE1").to_list() == ["G", "A"]
         assert rows.get_column("N").to_list() == [pair.observed] * 2
+        assert math.isfinite(pair.score_log10_p_value) and math.isfinite(pair.log10_p_value)
         selected = pair.score_log10_p_value > -math.log10(tests.parity.harness.FIRTH_P_VALUE_THRESHOLD)
         assert rows.get_column("CORRECTION_METHOD").to_list() == ["firth_approximate" if selected else "score"] * 2
         assert rows.get_column("CORRECTION_STATUS").to_list() == ["success", "success"]
         for threshold in tests.parity.harness.SIGNIFICANCE_P_VALUE_THRESHOLDS:
-            boundary = -math.log10(threshold)
+            boundary = np.float64(-math.log10(threshold))
             decisions = rows.get_column("LOG10P").to_numpy() > boundary
             assert decisions.tolist() == [pair.log10_p_value > boundary] * 2, (pair.label, threshold)
         expected = {

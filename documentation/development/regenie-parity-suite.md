@@ -294,6 +294,16 @@ Strict comparisons fail if the paired score table is absent or if its rounded
 output leaves any Firth membership unresolved. The count of ambiguous rows
 is separate from the count of demonstrably different decisions.
 
+The strict matrix also pairs each native Firth output with the score-only
+output from the same implementation. It checks full keys and sample counts
+and uses the successful, finite double-precision score `LOG10P` to predict
+each method, including failed corrections. The native check applies strict
+`>` at the configured log-scale cutoff. It leaves the upstream ambiguity
+check in force. Inspect `native_firth_candidates` for the threshold,
+status and counts, and `parity-decisions.tsv` for individual decisions.
+A standalone comparison without the native pair reports `not_checked`
+for this check.
+
 Duplicate or one-sided composite keys are written to `parity-key-differences.tsv`
 inside the native output directory, with the row multiplicity on each side.
 The report counts reversed allele pairs among one-sided keys. Other discrepancies

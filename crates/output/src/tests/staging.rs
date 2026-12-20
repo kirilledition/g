@@ -3,7 +3,7 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
-use arrow::array::{Float32Array, StringArray, UInt8Array};
+use arrow::array::{Float32Array, Float64Array, StringArray, UInt8Array};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde_json::Value;
 
@@ -26,16 +26,13 @@ fn chunk_write_batch(chunk_ranges: &[Range<usize>]) -> writer::RegenieStep2Chunk
             .iter()
             .map(|chunk_range| {
                 let chunk = test_chunk(&store, chunk_range.clone(), 1);
-                let Regenie2TestStatistics::Binary { chi_squared, log10_p_value } = chunk.statistics.test_statistics
-                else {
-                    panic!("staging fixture requires binary statistics");
-                };
+                let Regenie2TestStatistics { chi_squared, log10_p_value } = chunk.statistics.test_statistics;
                 writer::RegenieStep2ChunkJob {
                     chunk_handle: chunk.handle,
                     beta: Arc::new(Float32Array::from(chunk.statistics.beta)),
                     se: Arc::new(Float32Array::from(chunk.statistics.standard_error)),
-                    chisq: Arc::new(Float32Array::from(chi_squared)),
-                    log10p: Arc::new(Float32Array::from(log10_p_value)),
+                    chisq: Arc::new(Float64Array::from(chi_squared)),
+                    log10p: Arc::new(Float64Array::from(log10_p_value)),
                     correction_code: chunk
                         .statistics
                         .correction_code
@@ -85,15 +82,9 @@ fn failed_part_publication_leaves_hidden_staging_outside_dataset_discovery() {
     let legacy_path = directory.path.join(format!("{}.tmp", batch.chunk_file_name));
     std::fs::create_dir(&final_path).expect("directory prevents atomic publication");
 
-    writer::write_regenie_step2_chunk_job(
-        &directory.path,
-        "test-plan",
-        crate::schema::result_schemas(g_plan::AssociationMode::Regenie2Binary),
-        batch,
-        false,
-    )
-    .err()
-    .expect("publication fails after staging file closes");
+    writer::write_regenie_step2_chunk_job(&directory.path, "test-plan", batch, false)
+        .err()
+        .expect("publication fails after staging file closes");
 
     assert!(staging_path.is_file());
     assert!(!legacy_path.exists());
@@ -122,14 +113,8 @@ fn resume_removes_crashed_tail_before_regrouping_chunks() {
             let part_path = parts_directory.join(&batch.chunk_file_name);
             let prefix = if hidden_staging { "." } else { "" };
             let staging_path = parts_directory.join(format!("{prefix}{}.tmp", batch.chunk_file_name));
-            writer::write_regenie_step2_chunk_job(
-                &parts_directory,
-                "test-plan",
-                crate::schema::result_schemas(g_plan::AssociationMode::Regenie2Binary),
-                batch,
-                false,
-            )
-            .expect("tail fixture writes");
+            writer::write_regenie_step2_chunk_job(&parts_directory, "test-plan", batch, false)
+                .expect("tail fixture writes");
             std::fs::rename(&part_path, &staging_path).expect("crash leaves only unpublished tail staging");
             if !complete_staging {
                 std::fs::write(&staging_path, b"PAR1 interrupted before footer").expect("tail fixture is truncated");

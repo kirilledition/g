@@ -32,10 +32,11 @@ fn assert_legacy_policy_rejected_before_mutation(
     let config_path = run_directory.join("effective_config.toml");
     let original_config_bytes = std::fs::read(&config_path).expect("configuration is readable");
     let compatible_manifest = read_manifest(&run_directory);
-    let previous_policy = if policy_name == "linear_dosage_precision_policy" {
-        "alt_float64_above_8_bits_v1"
-    } else {
-        "previous_numerical_policy"
+    let previous_policy = match policy_name {
+        "linear_dosage_precision_policy" => "alt_float64_above_8_bits_v1",
+        "binary_dosage_precision_policy" => "oriented_float64_above_8_bits_v1",
+        "binary_score_validity_policy" => "reject_uniform_dosages_tiled_float64_score_v2",
+        _ => "previous_numerical_policy",
     };
     for replacement in [None, Some(previous_policy)] {
         let mut legacy_manifest = compatible_manifest.clone();
@@ -45,7 +46,7 @@ fn assert_legacy_policy_rejected_before_mutation(
             .expect("policy parent is an object");
         policies.remove(policy_name).expect("new manifests fingerprint the numerical policy");
         let expected_mismatch = if policy_name == "result_statistic_dtypes" && replacement.is_none() {
-            // Legacy QT and current BT declare one scalar type for all four fields.
+            // Legacy QT and BT declare one scalar type for all four fields.
             policies.insert("result_statistic_dtype".to_string(), Value::String("float32".to_string()));
             "result_statistic_dtype"
         } else {
@@ -111,27 +112,35 @@ fn linear_resume_rejects_legacy_projection_loco_and_score_status_policies() {
 }
 
 #[test]
-fn linear_output_rejects_legacy_or_incompatible_statistic_types_before_mutation() {
-    for format in [g_plan::GpuGenotypeFormat::Packed8, g_plan::GpuGenotypeFormat::Dosage] {
-        assert_legacy_policy_rejected_before_mutation(
-            g_plan::AssociationMode::Regenie2Linear,
-            g_plan::BinaryFallbackMethod::ScoreOnly,
-            format,
-            "/execution_plan/output_writer",
-            "result_statistic_dtypes",
-        );
+fn every_output_rejects_legacy_or_incompatible_statistic_types_before_mutation() {
+    for (mode, method) in [
+        (g_plan::AssociationMode::Regenie2Linear, g_plan::BinaryFallbackMethod::ScoreOnly),
+        (g_plan::AssociationMode::Regenie2Binary, g_plan::BinaryFallbackMethod::ScoreOnly),
+        (g_plan::AssociationMode::Regenie2Binary, g_plan::BinaryFallbackMethod::FirthApproximate),
+    ] {
+        for format in [g_plan::GpuGenotypeFormat::Packed8, g_plan::GpuGenotypeFormat::Dosage] {
+            assert_legacy_policy_rejected_before_mutation(
+                mode,
+                method,
+                format,
+                "/execution_plan/output_writer",
+                "result_statistic_dtypes",
+            );
+        }
     }
 }
 
 #[test]
-fn approximate_firth_rejects_legacy_sparsity_policy() {
-    assert_legacy_policy_rejected_before_mutation(
-        g_plan::AssociationMode::Regenie2Binary,
-        g_plan::BinaryFallbackMethod::FirthApproximate,
-        g_plan::GpuGenotypeFormat::Packed8,
-        "/execution_plan/jax_policy",
-        "approximate_firth_sparsity_policy",
-    );
+fn approximate_firth_rejects_legacy_sparsity_and_selection_policies() {
+    for policy in ["approximate_firth_sparsity_policy", "binary_firth_selection_policy"] {
+        assert_legacy_policy_rejected_before_mutation(
+            g_plan::AssociationMode::Regenie2Binary,
+            g_plan::BinaryFallbackMethod::FirthApproximate,
+            g_plan::GpuGenotypeFormat::Packed8,
+            "/execution_plan/jax_policy",
+            policy,
+        );
+    }
 }
 
 #[test]
@@ -213,22 +222,24 @@ fn dosage_precision_policies_match_association_mode_and_resolved_format() {
                 )
                 .expect("manifest header builds");
                 let writer = &manifest["execution_plan"]["output_writer"];
-                match association_mode {
-                    g_plan::AssociationMode::Regenie2Linear => {
-                        assert!(writer.get("result_statistic_dtype").is_none());
-                        assert_eq!(
-                            writer["result_statistic_dtypes"],
-                            serde_json::json!({
-                                "BETA": "float32", "SE": "float32", "CHISQ": "float64", "LOG10P": "float64",
-                            })
-                        );
-                    }
-                    g_plan::AssociationMode::Regenie2Binary => {
-                        assert_eq!(writer["result_statistic_dtype"], "float32");
-                        assert!(writer.get("result_statistic_dtypes").is_none());
-                    }
-                }
+                assert!(writer.get("result_statistic_dtype").is_none());
+                assert_eq!(
+                    writer["result_statistic_dtypes"],
+                    serde_json::json!({
+                        "BETA": "float32", "SE": "float32", "CHISQ": "float64", "LOG10P": "float64",
+                    })
+                );
                 let policies = &manifest["execution_plan"]["jax_policy"];
+                let binary_mode = association_mode == g_plan::AssociationMode::Regenie2Binary;
+                let firth = binary_mode && correction_method == g_plan::BinaryFallbackMethod::FirthApproximate;
+                assert_eq!(
+                    policies.get("binary_score_validity_policy"),
+                    binary_mode.then_some(&serde_json::json!("weighted_qr_float64_score_v3")),
+                );
+                assert_eq!(
+                    policies.get("binary_firth_selection_policy"),
+                    firth.then_some(&serde_json::json!("strict_float64_log10p_v1")),
+                );
                 let linear = policies.get("linear_dosage_precision_policy");
                 let binary = policies.get("binary_dosage_precision_policy");
                 match (association_mode, format) {
@@ -238,7 +249,7 @@ fn dosage_precision_policies_match_association_mode_and_resolved_format() {
                     }
                     (g_plan::AssociationMode::Regenie2Binary, g_plan::GpuGenotypeFormat::Dosage) => {
                         assert!(linear.is_none());
-                        assert_eq!(binary, Some(&serde_json::json!("oriented_float64_above_8_bits_v1")));
+                        assert_eq!(binary, Some(&serde_json::json!("oriented_before_rounding_all_widths_v2")));
                     }
                     (_, g_plan::GpuGenotypeFormat::Packed8) => {
                         assert!(linear.is_none());
@@ -246,6 +257,48 @@ fn dosage_precision_policies_match_association_mode_and_resolved_format() {
                     }
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn plan_hash_preserves_inactive_linear_threshold_and_distinguishes_adjacent_binary_thresholds() {
+    let directory = TestDirectory::new("threshold-precision");
+    let phenotype_names = [PRIMARY_PHENOTYPE];
+    let inputs = test_inputs(&directory, &phenotype_names);
+    let mut fingerprint_cache = crate::manifest::ManifestFileFingerprintCache::default();
+    let mut build = |mode, method, threshold: f64| {
+        let mut plan = run_plan(&directory, &inputs, &phenotype_names, false, 1);
+        let plan = Arc::get_mut(&mut plan).expect("test plan has one owner");
+        plan.association_mode = mode;
+        plan.correction.method = method;
+        plan.correction.p_threshold = g_plan::Probability::try_from(threshold).expect("valid test threshold");
+        let manifest = crate::manifest::build_current_run_manifest_header_value_with_cache(
+            plan,
+            &header(PRIMARY_PHENOTYPE, &inputs, 1),
+            &mut fingerprint_cache,
+        )
+        .expect("manifest header builds");
+        let serialized = serde_json::to_vec(&manifest).expect("manifest serializes");
+        let parsed: Value = serde_json::from_slice(&serialized).expect("manifest parses");
+        let execution_plan = &parsed["execution_plan"];
+        let expected = match mode {
+            g_plan::AssociationMode::Regenie2Linear => f64::from(0.05_f32),
+            g_plan::AssociationMode::Regenie2Binary => threshold,
+        };
+        let stored = execution_plan["binary_correction_plan"]["p_threshold"].as_f64().expect("threshold is numeric");
+        assert_eq!(stored.to_bits(), expected.to_bits());
+        let hash = crate::manifest::build_manifest_value_sha256(execution_plan).expect("parsed plan hashes");
+        assert_eq!(parsed["execution_plan_hash"], hash);
+        hash
+    };
+    let linear = g_plan::AssociationMode::Regenie2Linear;
+    let score = g_plan::BinaryFallbackMethod::ScoreOnly;
+    assert_eq!(build(linear, score, 0.05), build(linear, score, 0.05_f64.next_up()));
+    for method in [score, g_plan::BinaryFallbackMethod::FirthApproximate] {
+        let binary = g_plan::AssociationMode::Regenie2Binary;
+        for threshold in [0.05_f64, 5.0e-8] {
+            assert_ne!(build(binary, method, threshold), build(binary, method, threshold.next_up()));
         }
     }
 }

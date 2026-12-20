@@ -358,7 +358,7 @@ impl AssociationBackend for SharedBackend {
                 variant_count: logical_variant_count,
                 beta: vec![1.0; value_count],
                 standard_error: vec![1.0; value_count],
-                test_statistics: Regenie2TestStatistics::Linear {
+                test_statistics: Regenie2TestStatistics {
                     chi_squared: vec![2.0; value_count],
                     log10_p_value: vec![3.0; value_count],
                 },
@@ -772,10 +772,7 @@ fn seed_committed_chunks(plan: g_plan::RunPlan, committed_chunks: &[&[usize]]) {
                     variant_count: 1,
                     beta: vec![1.0],
                     standard_error: vec![1.0],
-                    test_statistics: Regenie2TestStatistics::Linear {
-                        chi_squared: vec![2.0],
-                        log10_p_value: vec![3.0],
-                    },
+                    test_statistics: Regenie2TestStatistics { chi_squared: vec![2.0], log10_p_value: vec![3.0] },
                     correction_code: None,
                 },
             )

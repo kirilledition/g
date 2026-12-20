@@ -92,7 +92,7 @@ impl AssociationBackend for MockBackend {
                 variant_count: logical_variant_count,
                 beta: Vec::new(),
                 standard_error: Vec::new(),
-                test_statistics: Regenie2TestStatistics::Linear { chi_squared: Vec::new(), log10_p_value: Vec::new() },
+                test_statistics: Regenie2TestStatistics { chi_squared: Vec::new(), log10_p_value: Vec::new() },
                 correction_code: None,
             },
             genotype_statistics: MaterializedGenotypeStatistics::Ready(result),

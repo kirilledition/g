@@ -202,9 +202,13 @@ Using it directly avoids a logit round trip. Varying offsets retain individual
 fitted probabilities.
 The centered offset representation is retained for score and Firth preparation.
 The score residuals, Bernoulli weights and score projection matrix retain
-the null fit's `float64` precision. The score kernel uses `float64` genotype
-tiles for multiplication and returns `float32` statistics. This includes the
-score test used to select approximate-Firth candidates.
+the null fit's `float64` precision. After fitting, the kernel builds an
+orthonormal basis from the covariates scaled by the square roots of the
+weights using reduced QR. It subtracts the squared norm of the projected
+weighted dosage from the weighted dosage sum of squares. A diagonal shift
+in this projection could assign information to a genotype fully explained
+by the covariates. The null solver and the approximate Firth genotype
+transformation retain their own numerical stabilization.
 Variants with identical dosage in every selected sample are explicitly invalid
 for the score test. This includes fractional constant dosages; small projection
 roundoff cannot make them eligible for Firth correction.
@@ -244,7 +248,7 @@ For score-test rows, `BETA` is a score-test effect estimate at the null model. S
 Numerical policy:
 
 - Fitted probabilities are clipped by `[compute].binary_minimum_probability`.
-- Bernoulli variances and information matrices use `[compute].binary_minimum_variance`.
+- `[compute].binary_minimum_variance` sets a floor for Bernoulli weights and an absolute threshold for score information.
 - A score row is invalid when the information is too close to zero under `[compute].binary_relative_variance_tolerance`.
 - High-frequency allele-one variants may be internally flipped; successful output is restored to `ALLELE1` orientation.
 
@@ -256,11 +260,18 @@ For `--bt --binary-fallback firth_approximate`, every variant first receives the
 score p-value < pThreshold
 ```
 
-Because output stores `LOG10P`, this is equivalent to:
+A valid row becomes a candidate when the following condition holds in
+double precision. Equality stays on the score path.
 
 ```text
-LOG10P > -log10(pThreshold)
+score LOG10P > -log10(pThreshold)
 ```
+
+To reproduce the decision, run binary score-only with the same data,
+sample selection, device, input representation and compute settings.
+Compare the resulting `LOG10P` with the threshold above. A corrected row
+contains the new statistic, so its final p-value can lie on either side of
+the threshold. A failed correction still counts as a candidate.
 
 Firth correction maximizes a bias-reduced logistic objective:
 
@@ -351,13 +362,12 @@ Native dosage moments remain in `float64` through accumulation, imputation,
 and summary-statistic calculation. Packed probability records retain exact
 integer moments until this conversion, including GPU-produced summaries.
 
-For dosage delivery on CPU and GPU, a single phased or unphased record
-with 9–32 bits per probability selects `float64` for the whole chunk.
-For each such record, `g` computes dosage from the integer probability
-codes and imputes missing calls in `float64`. A chunk with at most eight
-bits throughout uses `float32`. Packed8 delivery is unchanged.
+The dosage representation depends on the statistical model. Both CPU and
+GPU use the following rules for host-decoded data.
 
-- **Quantitative traits.** In a `float64` chunk, the decoder supplies
+- **Quantitative traits.** A phased or unphased record with 9–32 bits
+  per probability selects `float64` for the whole chunk. Otherwise the
+  chunk uses `float32`. In a `float64` chunk, the decoder supplies
   `ALLELE0` dosage when the original `float32` mean dosage of `ALLELE1`
   exceeds one. Other rows retain `ALLELE1` dosage. With a leading
   intercept, the projection negates the `ALLELE0` dosage. This avoids
@@ -367,11 +377,14 @@ bits throughout uses `float32`. Packed8 delivery is unchanged.
   their usual `float32` rounding before widening and any allele flip.
   The variance thresholds are unchanged.
 - **Binary traits.** When the original `float32` mean dosage of `ALLELE1`
-  exceeds one, the test uses `ALLELE0` internally. For rows with at most
-  eight bits, score-only runs round to `float32` before flipping alleles.
-  Approximate-Firth runs flip before rounding. Mixed chunks preserve that
-  order. After screening, the correction step gathers candidate dosages
-  in `float32` at every probability width.
+  exceeds one, the test uses `ALLELE0` internally. Both binary modes select
+  the allele from the integer probability codes and compute dosages and
+  imputation means in `float64` at every width from 1 to 32 bits.
+
+For packed8, the binary score kernel selects the allele from the byte
+pair and divides its dosage numerator by 255 in `float64` within each
+sample tile. The input stays packed. After screening, approximate Firth
+uses `float32` dosages for the selected variants in both delivery modes.
 
 Reported effects and frequencies refer to `ALLELE1`.
 
@@ -404,11 +417,10 @@ Multiple phenotypes are requested with repeated `--phenoCol` options.
 | `--firth-se` | Changes reported `SE` for successful Firth rows only. |
 
 The QT projection and BT score reductions use `float64` arithmetic on
-bounded tiles. QT retains `float64` for `CHISQ` and `LOG10P` through Parquet
-to distinguish close values near significance thresholds. Its original
-finite-range checks still apply, including the check for overflow when
-converted to `float32`. QT effects and standard errors and all four BT
-statistics use `float32` in the [output files](output-files.md#result-schema).
+bounded tiles. Both modes retain `float64` for `CHISQ` and `LOG10P` through
+Parquet. The original QT finite-range checks still apply, including the
+check for overflow when converted to `float32`. Both modes use `float32`
+for effects and standard errors in the [output files](output-files.md#result-schema).
 Approximate Firth follows the mixed inner-proposal and `float64` validation
 policy above before conversion to the BT output types.
 

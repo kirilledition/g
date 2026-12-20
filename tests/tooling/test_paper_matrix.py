@@ -1182,7 +1182,7 @@ def write_native_result(root: Path, directory: Path, device: str, alteration: st
         }
     ]
     row = ["22", 1, "marker", "A", "G", 0.5, 1.0, demo.SAMPLE_COUNT, 0.0, 1.0, 0.0, 0.0, "score", "success"]
-    table = pa.table([[value] * demo.VARIANT_COUNT for value in row], schema=association_rows.QUANTITATIVE_SCHEMA)
+    table = pa.table([[value] * demo.VARIANT_COUNT for value in row], schema=association_rows.STEP2_SCHEMA)
     pyarrow.parquet.write_table(
         table.replace_schema_metadata(
             {
@@ -1273,3 +1273,51 @@ def test_strict_matrix_binds_complete_native_results_before_comparison(
             gpu["native_evidence"]["sample_set_fingerprint"]
             == report["cells"][1]["native_evidence"]["sample_set_fingerprint"]
         )
+
+
+def test_strict_firth_matches_native_score_from_same_implementation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Supply distinct native score directories even when Firth was requested first."""
+    path = strict_inputs(tmp_path / "fixture")
+    document = json.loads(path.read_text())
+    for label in ("bt_predictions", "bt_phenotypes"):
+        document[f"{label}_sha256"] = storage.file_digest(path.parent / document[label]).sha256
+    document["bt_loco_sha256"] = storage.file_digest(path.parent / "synthetic.loco").sha256
+    path.write_text(json.dumps(document))
+    output = tmp_path / "results"
+    arguments = ["matrix", "--strict", "--inputs", str(path), "--out", str(output), "--modes", "bt_firth", "bt_score"]
+    monkeypatch.setattr(sys, "argv", arguments)
+    pairs: dict[Path, Path | None] = {}
+
+    def run(cell: paper_matrix.Cell) -> None:
+        cell.status = paper_matrix.Status.PASSED
+        cell.return_code = 0
+
+    def record(*, native_output_root: Path, native_score_root: Path | None, **options: object) -> dict[str, object]:
+        pairs[native_output_root] = native_score_root
+        assert options["strict"] and options["firth_p_threshold"] == 0.05
+        return {"status": "passed", "issues": []}
+
+    monkeypatch.setattr(paper_matrix, "environment", lambda *args: {})
+    monkeypatch.setattr(paper_matrix, "verify_step1_receipt", lambda *args, **kwargs: None)
+    monkeypatch.setattr(paper_matrix, "run_cell", run)
+    monkeypatch.setattr(paper_matrix, "inspect_output", lambda *args: None)
+    monkeypatch.setattr(paper_matrix, "verify_execution_evidence", lambda *args: None)
+    monkeypatch.setattr(paper_matrix, "verify_native_output", lambda *args: None)
+    monkeypatch.setattr("tooling.benchmark.paper_parity.compare_outputs", record)
+    assert paper_matrix.main() == 0
+    assert pairs == {
+        output / "bt_score/g_cpu/association": None,
+        output / "bt_score/g_gpu/association": None,
+        output / "bt_firth/g_cpu/association": output / "bt_score/g_cpu/association",
+        output / "bt_firth/g_gpu/association": output / "bt_score/g_gpu/association",
+    }
+    mode = regenie_step2.AssociationMode.BINARY_FIRTH
+    reference = paper_matrix.Cell(mode, paper_matrix.Implementation.UPSTREAM, [], output / "reference")
+    native = paper_matrix.Cell(mode, paper_matrix.Implementation.CPU, [], output / "native")
+    run(reference)
+    run(native)
+    paper_matrix.compare(native, reference, "binary", strict=True, upstream_score_table=output / "scores")
+    assert native.comparison["status"] == "failed"
+    assert "native score-only" in str(native.comparison["issues"])

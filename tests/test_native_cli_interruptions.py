@@ -15,8 +15,17 @@ from pathlib import Path
 
 import numpy as np
 import numpy.typing as npt
+import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+
+
+class BackendMode(enum.StrEnum):
+    """Association backends exposed by the native frontend."""
+
+    QUANTITATIVE = "qt"
+    BINARY_SCORE = "score"
+    BINARY_FIRTH = "firth"
 
 
 class CallbackStage(enum.StrEnum):
@@ -41,6 +50,7 @@ class FailureKind(enum.StrEnum):
     XLA_ALLOCATION = "xla-allocation"
     XLA_THREADS = "xla-threads"
     QUOTED_FAILURE = "quoted-failure"
+    FLAT_BETA = "flat-beta"
     WIDE_BETA = "wide-beta"
     WIDE_STANDARD_ERROR = "wide-standard-error"
     NARROW_CHI_SQUARED = "narrow-chi-squared"
@@ -63,11 +73,14 @@ class CallbackScenario:
     stage: CallbackStage
     failure: FailureKind
     occurrence: int
+    mode: BackendMode = BackendMode.QUANTITATIVE
+    variants_per_chromosome: int = 1
 
 
-# These two QT values would round away from the original numbers in float32.
+# These two test values would round away from the original numbers in float32.
 CHI_SQUARED = 3.841458820694124
 LOG10_P_VALUE = 1.3010299904783393
+P_THRESHOLD = 0.05
 type StubStatistic = npt.NDArray[np.float32] | npt.NDArray[np.float64]
 
 
@@ -77,17 +90,17 @@ class StubAssociation:
     standard_error: StubStatistic
     chi_squared: StubStatistic
     log10_p_value: StubStatistic
-    correction_code: None
+    correction_code: npt.NDArray[np.uint8] | None
 
 
 @dataclass(frozen=True)
 class StubMaterializedBatch:
     association: StubAssociation
     raw_packed8_statistics: None
-    firth_candidate_count: None
+    firth_candidate_count: int | None
 
 
-class StubLinearBackend:
+class StubBackend:
     """Produce fixed host statistics while preserving the native callback lifecycle."""
 
     def __init__(self, scenario: CallbackScenario) -> None:
@@ -122,9 +135,15 @@ class StubLinearBackend:
         assert covariates.dtype == np.float64
         self.checkpoint(CallbackStage.PREPARE_GROUP)
 
-    def prepare_chromosome(self, group: None, predictions: npt.NDArray[np.float64]) -> None:
+    def prepare_chromosome(self, group: None, predictions: npt.NDArray[np.float64]) -> types.SimpleNamespace:
         assert predictions.dtype == np.float64
         self.checkpoint(CallbackStage.PREPARE_CHROMOSOME)
+        converged = np.ones(1, dtype=np.bool_)
+        return types.SimpleNamespace(
+            null_logistic_converged=converged,
+            score_state=types.SimpleNamespace(null_logistic_converged=converged),
+            null_firth_converged=converged,
+        )
 
     def transfer_batch(
         self,
@@ -133,41 +152,70 @@ class StubLinearBackend:
         imputed_dosage_square_sum: npt.NDArray[np.float32] | None,
         sparse_candidate_mask: npt.NDArray[np.bool_] | None,
     ) -> npt.NDArray[np.float32]:
+        assert self.scenario.mode == BackendMode.QUANTITATIVE
+        assert genotype_values.dtype == np.float32
         self.checkpoint(CallbackStage.TRANSFER_BATCH)
         return genotype_values
 
-    def compute_batch(self, chromosome: None, genotype_values: npt.NDArray[np.float32]) -> npt.NDArray[np.float32]:
+    def transfer_oriented_dosage(
+        self,
+        genotype_values: npt.NDArray[np.float64],
+        genotype_mean: npt.NDArray[np.float32],
+        imputed_dosage_square_sum: npt.NDArray[np.float32] | None,
+        sparse_candidate_mask: npt.NDArray[np.bool_] | None,
+    ) -> npt.NDArray[np.float64]:
+        """Require the oriented binary route even for eight-bit unphased probabilities."""
+        assert self.scenario.mode != BackendMode.QUANTITATIVE
+        assert genotype_values.dtype == np.float64
+        # Both allele orders yield the same oriented values. A rounded reciprocal changes the final dosage.
+        np.testing.assert_array_equal(genotype_values[0], [2.0, 0.0, 1.0, 254.0 / 255.0])
+        self.checkpoint(CallbackStage.TRANSFER_BATCH)
+        return genotype_values
+
+    def compute_batch(self, chromosome: types.SimpleNamespace, genotype_values: StubStatistic) -> StubStatistic:
         self.checkpoint(CallbackStage.COMPUTE_BATCH)
         return genotype_values
 
     def materialize_batch(
         self,
-        result: npt.NDArray[np.float32],
+        result: StubStatistic,
         active_trait_indices: npt.NDArray[np.int32] | None,
         logical_variant_count: int,
     ) -> StubMaterializedBatch:
         self.checkpoint(CallbackStage.MATERIALIZE_BATCH)
         shape = (1, logical_variant_count)
-        effect = np.full(shape, 0.25, dtype=np.float32)
-        chi_squared = np.full(shape, CHI_SQUARED, dtype=np.float64)
-        log10_p_value = np.full(shape, LOG10_P_VALUE, dtype=np.float64)
+        assert logical_variant_count == self.scenario.variants_per_chromosome
+        offsets = np.arange(logical_variant_count, dtype=np.float64).reshape(shape)
+        beta = np.repeat((offsets + 0.25).astype(np.float32), 2, axis=1)[:, ::2]
+        standard_error = (offsets + 0.125).astype(np.float32)[:, ::-1]
+        # Keep adjacent entries distinguishable only in float64 and exercise both stride directions.
+        chi_squared = np.repeat(CHI_SQUARED + 1e-8 * offsets, 2, axis=1)[:, ::2]
+        log10_p_value = (LOG10_P_VALUE + 1e-8 * offsets)[:, ::-1]
+        use_firth = self.scenario.mode == BackendMode.BINARY_FIRTH
+        correction_code = None
+        if self.scenario.mode != BackendMode.QUANTITATIVE:
+            correction_code = np.full(shape, 2 if use_firth else 0, dtype=np.uint8)
         failure = self.scenario.failure
+        if failure == FailureKind.FLAT_BETA:
+            beta = beta.reshape(-1)
         if failure == FailureKind.SHORT_LOG10_P_VALUE:
             log10_p_value = log10_p_value[:, :0]
         return StubMaterializedBatch(
             association=StubAssociation(
-                beta=effect.astype(np.float64) if failure == FailureKind.WIDE_BETA else effect,
-                standard_error=effect.astype(np.float64) if failure == FailureKind.WIDE_STANDARD_ERROR else effect,
+                beta=beta.astype(np.float64) if failure == FailureKind.WIDE_BETA else beta,
+                standard_error=standard_error.astype(np.float64)
+                if failure == FailureKind.WIDE_STANDARD_ERROR
+                else standard_error,
                 chi_squared=chi_squared.astype(np.float32)
                 if failure == FailureKind.NARROW_CHI_SQUARED
                 else chi_squared,
                 log10_p_value=log10_p_value.astype(np.float32)
                 if failure == FailureKind.NARROW_LOG10_P_VALUE
                 else log10_p_value,
-                correction_code=None,
+                correction_code=correction_code,
             ),
             raw_packed8_statistics=None,
-            firth_candidate_count=None,
+            firth_candidate_count=logical_variant_count if use_firth else None,
         )
 
 
@@ -191,34 +239,54 @@ class StubJaxlibModule(types.ModuleType):
 
 
 class StubBackendModule(types.ModuleType):
-    def __init__(self, backend: StubLinearBackend) -> None:
+    def __init__(self, backend: StubBackend) -> None:
         super().__init__("g.jax_backend")
         self.backend = backend
-        self.LinearJaxBackend = self.create_linear_backend
+        if backend.scenario.mode == BackendMode.QUANTITATIVE:
+            self.LinearJaxBackend = self.create_backend
+        elif backend.scenario.mode == BackendMode.BINARY_SCORE:
+            self.BinaryScoreJaxBackend = self.create_backend
+        else:
+            self.BinaryFirthJaxBackend = self.create_backend
 
-    def create_linear_backend(
-        self, *, minimum_variance: float, relative_variance_tolerance: float
-    ) -> StubLinearBackend:
+    def create_backend(
+        self, *, minimum_variance: float, relative_variance_tolerance: float, **options: object
+    ) -> StubBackend:
+        if self.backend.scenario.mode == BackendMode.BINARY_FIRTH:
+            assert options["p_threshold"] == P_THRESHOLD
+        else:
+            assert "p_threshold" not in options
         return self.backend
 
 
-def encode_bgen_variant(chromosome: str) -> bytes:
+def encode_bgen_variant(chromosome: str, position: int = 1, *, flip: bool = False) -> bytes:
     """Encode one uncompressed layout-2 diploid variant with four samples."""
     metadata = b"".join(
         struct.pack("<H", len(value)) + value for value in (b"variant", b"rs", chromosome.encode("ascii"))
     )
-    metadata += struct.pack("<IH", 1, 2) + struct.pack("<I", 1) + b"A" + struct.pack("<I", 1) + b"G"
-    probabilities = struct.pack("<IH", 4, 2) + bytes([2, 2, 2, 2, 2, 2, 0, 8, 0, 0, 255, 0, 0, 255, 128, 0])
+    metadata += struct.pack("<IH", position, 2) + struct.pack("<I", 1) + b"A" + struct.pack("<I", 1) + b"G"
+    # Swapping the homozygote probabilities moves ALT frequency across 0.5 by one probability unit.
+    pairs = [255, 0, 0, 0, 0, 255, 127, 0] if flip else [0, 0, 255, 0, 0, 255, 128, 0]
+    probabilities = struct.pack("<IH", 4, 2) + bytes([2, 2, 2, 2, 2, 2, 0, 8, *pairs])
     return metadata + struct.pack("<I", len(probabilities)) + probabilities
 
 
-def write_native_inputs(directory: Path) -> Path:
+def write_native_inputs(
+    directory: Path, mode: BackendMode = BackendMode.QUANTITATIVE, variants_per_chromosome: int = 1
+) -> Path:
     """Write two chromosomes so a later interruption can flush earlier results."""
-    header = struct.pack("<IIII4sI", 20, 20, 2, 4, b"bgen", 8)
-    (directory / "input.bgen").write_bytes(header + encode_bgen_variant("22") + encode_bgen_variant("23"))
+    header = struct.pack("<IIII4sI", 20, 20, 2 * variants_per_chromosome, 4, b"bgen", 8)
+    records = b"".join(
+        encode_bgen_variant(chromosome, position, flip=mode != BackendMode.QUANTITATIVE and chromosome == "23")
+        for chromosome in ("22", "23")
+        for position in range(1, variants_per_chromosome + 1)
+    )
+    (directory / "input.bgen").write_bytes(header + records)
     (directory / "input.sample").write_text("ID_1 ID_2\n0 0\nf1 i1\nf2 i2\nf3 i3\nf4 i4\n", encoding="utf-8")
     (directory / "phenotypes.tsv").write_text(
-        "FID\tIID\ttrait\nf1\ti1\t0\nf2\ti2\t1\nf3\ti3\t3\nf4\ti4\t6\n",
+        "FID\tIID\ttrait\nf1\ti1\t0\nf2\ti2\t1\nf3\ti3\t3\nf4\ti4\t6\n"
+        if mode == BackendMode.QUANTITATIVE
+        else "FID\tIID\ttrait\nf1\ti1\t1\nf2\ti2\t2\nf3\ti3\t1\nf4\ti4\t2\n",
         encoding="utf-8",
     )
     (directory / "covariates.tsv").write_text(
@@ -238,43 +306,57 @@ def write_native_inputs(directory: Path) -> Path:
     return config_path
 
 
-def native_run_directory(directory: Path) -> Path:
-    return directory / "output.g" / "trait_0001_trait.regenie2_linear.run"
+def native_run_directory(directory: Path, mode: BackendMode = BackendMode.QUANTITATIVE) -> Path:
+    association = "linear" if mode == BackendMode.QUANTITATIVE else "binary"
+    return directory / "output.g" / f"trait_0001_trait.regenie2_{association}.run"
+
+
+def native_arguments(
+    directory: Path,
+    mode: BackendMode = BackendMode.QUANTITATIVE,
+    variants_per_chromosome: int = 1,
+    p_threshold: float = P_THRESHOLD,
+) -> list[str]:
+    """Build the same scan for interruption and resume tests."""
+    arguments = [
+        "regenie",
+        "--config",
+        str(directory / "run.toml"),
+        "--qt" if mode == BackendMode.QUANTITATIVE else "--bt",
+        "--bsize",
+        str(variants_per_chromosome),
+        "--bgen",
+        str(directory / "input.bgen"),
+        "--sample",
+        str(directory / "input.sample"),
+        "--phenoFile",
+        str(directory / "phenotypes.tsv"),
+        "--phenoCol",
+        "trait",
+        "--covarFile",
+        str(directory / "covariates.tsv"),
+        "--covarCol",
+        "age",
+        "--pred",
+        str(directory / "predictions.list"),
+        "--out",
+        str(directory / "output"),
+    ]
+    if mode == BackendMode.BINARY_FIRTH:
+        arguments.extend(["--binary-fallback", "firth_approximate", "--pThresh", str(p_threshold)])
+    return arguments
 
 
 def run_child_scenario(scenario: CallbackScenario) -> None:
     """Run the real frontend, engine, and writers against host-only callback stubs."""
     import g._core
 
-    backend = StubLinearBackend(scenario)
+    backend = StubBackend(scenario)
     sys.modules["jax"] = StubJaxModule("jax")
     sys.modules["jaxlib"] = StubJaxlibModule("jaxlib")
     sys.modules["g.jax_backend"] = StubBackendModule(backend)
-    config_path = write_native_inputs(scenario.directory)
-    arguments = [
-        "regenie",
-        "--config",
-        str(config_path),
-        "--qt",
-        "--bsize",
-        "1",
-        "--bgen",
-        str(scenario.directory / "input.bgen"),
-        "--sample",
-        str(scenario.directory / "input.sample"),
-        "--phenoFile",
-        str(scenario.directory / "phenotypes.tsv"),
-        "--phenoCol",
-        "trait",
-        "--covarFile",
-        str(scenario.directory / "covariates.tsv"),
-        "--covarCol",
-        "age",
-        "--pred",
-        str(scenario.directory / "predictions.list"),
-        "--out",
-        str(scenario.directory / "output"),
-    ]
+    write_native_inputs(scenario.directory, scenario.mode, scenario.variants_per_chromosome)
+    arguments = native_arguments(scenario.directory, scenario.mode, scenario.variants_per_chromosome)
     result = g._core.cli.run(arguments)
     print(
         json.dumps(
@@ -297,6 +379,8 @@ def observe_scenario(scenario: CallbackScenario) -> dict[str, object]:
             scenario.stage.value,
             scenario.failure.value,
             str(scenario.occurrence),
+            scenario.mode.value,
+            str(scenario.variants_per_chromosome),
         ],
         capture_output=True,
         text=True,
@@ -309,10 +393,10 @@ def observe_scenario(scenario: CallbackScenario) -> dict[str, object]:
     return observation
 
 
-def read_manifest(directory: Path) -> dict[str, object]:
+def read_manifest(directory: Path, mode: BackendMode = BackendMode.QUANTITATIVE) -> dict[str, object]:
     return typing.cast(
         "dict[str, object]",
-        json.loads((native_run_directory(directory) / "run_manifest.json").read_text(encoding="utf-8")),
+        json.loads((native_run_directory(directory, mode) / "run_manifest.json").read_text(encoding="utf-8")),
     )
 
 
@@ -360,6 +444,7 @@ def test_backend_interrupt_flushes_buffered_chromosome_output(tmp_path: Path) ->
 @pytest.mark.parametrize(
     ("failure", "expected_error"),
     [
+        (FailureKind.FLAT_BETA, "beta must be a two-dimensional matrix, got shape [1]."),
         (FailureKind.WIDE_BETA, "beta must use float32 dtype"),
         (FailureKind.WIDE_STANDARD_ERROR, "standard_error must use float32 dtype"),
         (FailureKind.NARROW_CHI_SQUARED, "chi_squared must use float64 dtype"),
@@ -367,16 +452,17 @@ def test_backend_interrupt_flushes_buffered_chromosome_output(tmp_path: Path) ->
         (FailureKind.SHORT_LOG10_P_VALUE, "log10_p_value shape [1, 0] does not match beta shape [1, 1]"),
     ],
 )
-def test_native_bridge_rejects_invalid_quantitative_statistics(
-    tmp_path: Path, failure: FailureKind, expected_error: str
+@pytest.mark.parametrize("mode", list(BackendMode))
+def test_native_bridge_rejects_invalid_statistics(
+    tmp_path: Path, mode: BackendMode, failure: FailureKind, expected_error: str
 ) -> None:
     """Reject incorrect backend arrays before committing any output."""
-    observed = observe_scenario(CallbackScenario(tmp_path, CallbackStage.MATERIALIZE_BATCH, failure, 1))
+    observed = observe_scenario(CallbackScenario(tmp_path, CallbackStage.MATERIALIZE_BATCH, failure, 1, mode))
 
     assert observed["exit_code"] == 1, observed
     assert expected_error in typing.cast("str", observed["stderr"])
-    assert read_manifest(tmp_path)["committed_chunks"] == []
-    assert not list((native_run_directory(tmp_path) / "parts").glob("*.parquet"))
+    assert read_manifest(tmp_path, mode)["committed_chunks"] == []
+    assert not list((native_run_directory(tmp_path, mode) / "parts").glob("*.parquet"))
 
 
 def test_runtime_error_text_does_not_become_an_interruption(tmp_path: Path) -> None:
@@ -426,23 +512,43 @@ def test_non_memory_failure_preserves_error_without_allocation_advice(tmp_path: 
     assert "--bsize" not in stderr
 
 
-def test_callback_fixture_completes_without_an_injected_failure(tmp_path: Path) -> None:
-    observed = observe_scenario(CallbackScenario(tmp_path, CallbackStage.MATERIALIZE_BATCH, FailureKind.NONE, 1))
+@pytest.mark.parametrize("mode", list(BackendMode))
+def test_native_bridge_preserves_strided_statistics(tmp_path: Path, mode: BackendMode) -> None:
+    """Inspect the physical types and logical row order of both chromosome chunks."""
+    observed = observe_scenario(
+        CallbackScenario(
+            tmp_path, CallbackStage.MATERIALIZE_BATCH, FailureKind.NONE, 1, mode, variants_per_chromosome=3
+        )
+    )
 
     assert observed["exit_code"] == 0, observed
-    manifest = read_manifest(tmp_path)
+    manifest = read_manifest(tmp_path, mode)
     assert manifest["status"] == "completed"
     assert len(typing.cast("list[object]", manifest["committed_chunks"])) == 2
-    part_files = list((native_run_directory(tmp_path) / "parts").glob("*.parquet"))
+    part_files = list((native_run_directory(tmp_path, mode) / "parts").glob("*.parquet"))
     assert len(part_files) == 1
     output_table = pq.read_table(part_files[0])
-    assert output_table.num_rows == 2
-    assert output_table.column("CHROM").to_pylist() == ["22", "23"]
-    assert output_table.column("CHISQ").to_pylist() == [CHI_SQUARED, CHI_SQUARED]
-    assert output_table.column("LOG10P").to_pylist() == [LOG10_P_VALUE, LOG10_P_VALUE]
+    assert output_table.num_rows == 6
+    assert output_table.column("CHROM").to_pylist() == ["22"] * 3 + ["23"] * 3
+    assert output_table.schema.field("BETA").type == output_table.schema.field("SE").type == pa.float32()
+    assert output_table.schema.field("CHISQ").type == output_table.schema.field("LOG10P").type == pa.float64()
+    assert output_table.column("BETA").to_pylist() == [0.25, 1.25, 2.25] * 2
+    assert output_table.column("SE").to_pylist() == [2.125, 1.125, 0.125] * 2
+    assert output_table.column("CHISQ").to_pylist() == [CHI_SQUARED, CHI_SQUARED + 1e-8, CHI_SQUARED + 2e-8] * 2
+    assert output_table.column("LOG10P").to_pylist() == [LOG10_P_VALUE + 2e-8, LOG10_P_VALUE + 1e-8, LOG10_P_VALUE] * 2
+    method = "firth_approximate" if mode == BackendMode.BINARY_FIRTH else "score"
+    assert output_table.column("CORRECTION_METHOD").to_pylist() == [method] * 6
+    assert output_table.column("CORRECTION_STATUS").to_pylist() == ["success"] * 6
 
 
 if __name__ == "__main__":
     run_child_scenario(
-        CallbackScenario(Path(sys.argv[1]), CallbackStage(sys.argv[2]), FailureKind(sys.argv[3]), int(sys.argv[4])),
+        CallbackScenario(
+            Path(sys.argv[1]),
+            CallbackStage(sys.argv[2]),
+            FailureKind(sys.argv[3]),
+            int(sys.argv[4]),
+            BackendMode(sys.argv[5]),
+            int(sys.argv[6]),
+        ),
     )

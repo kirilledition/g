@@ -122,19 +122,21 @@ FFI handler and all raw-DEFLATE validation/finalization live in
 `g-genotype-cuda`; binding code performs only lazy library loading and target
 registration required by PyO3/JAX.
 
-For host-decoded dosage on CPU and GPU, `g-genotype` selects the buffer
-width per chunk. A phased or unphased record with 9–32 bits per probability
-selects `f64` for the whole chunk. Other dosage chunks use `f32`.
-
-Both modes use `OrientedDosage64` for `f64` chunks. Rust supplies REF
-dosage where the original `f32` ALT mean exceeds one and ALT elsewhere.
-The binding passes these means alongside the dosages.
+For host-decoded dosage on CPU and GPU, the engine requests a format
+from `g-genotype`. Both modes use `OrientedDosage64` for `f64` chunks.
+Rust supplies REF dosage where the original `f32` ALT mean exceeds one
+and ALT elsewhere. The binding passes these means alongside the dosages.
 
 - [QT](floating-point-policy.md#quantitative-dosage) requests `LinearScore`.
+  A phased or unphased record with 9–32 bits per probability selects
+  `f64` for the whole chunk. Other chunks deliver ALT in `Dosage` (`f32`).
   For REF rows, JAX projects `-REF` with a leading intercept and `2 - REF`
-  without one. The `f32` path continues to deliver ALT in `Dosage`.
-- [BT](floating-point-policy.md#binary-dosage) uses the original ALT
-  means to restore effect signs.
+  without one.
+- [BT](floating-point-policy.md#binary-dosage) requests `BinaryScore64`
+  for both score-only and approximate-Firth runs. Every probability width
+  from 1 to 32 bits uses `f64` dosage. JAX uses the original ALT means
+  to restore effect signs. With packed8 delivery the score kernel decodes
+  each tile by dividing the exact dosage numerator by 255 in `float64`.
 
 Binary approximate-Firth GPU runs independently probe `g-compute-cuda` and
 register its private component-reduction target once. Compatible runs use the
@@ -193,10 +195,12 @@ manage manifests/resume, select cleanup policy, or own telemetry lifecycle.
   operating system default action.
 - Unsupported REGENIE options are rejected, not silently adapted.
 - Aligned table inputs, QT projections and binary score reductions use `f64`.
-  Genotype means, BETA, SE and binary test statistics use `f32`.
-  QT keeps CHISQ and LOG10P in `f64` through Parquet.
-  Approximate Firth gathers candidate dosages in `f32`, evaluates its inner
-  proposal in `f32` and validates updates in `f64`.
+  After the logistic null fit, BT uses a weighted QR decomposition for
+  score projection. Approximate Firth screens valid scores with a strict
+  `f64` LOG10P comparison, gathers candidate dosages in `f32`, evaluates
+  its inner proposal in `f32` and validates updates in `f64`.
+- Genotype means use `f32`. QT, BT score and approximate Firth keep CHISQ
+  and LOG10P in `f64` through Parquet and emit BETA and SE in `f32`.
 - Production exports are limited to `g._core.cli`.
 
 Detailed contracts:

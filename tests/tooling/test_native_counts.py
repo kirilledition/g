@@ -119,7 +119,7 @@ def write_output(
             b"g.output.chunk_commits": json.dumps(part_commits).encode(),
             b"g.output.execution_plan_hash": plan_hash.encode(),
         }
-        schema = association_rows.BINARY_SCHEMA if legacy else association_rows.QUANTITATIVE_SCHEMA
+        schema = association_rows.LEGACY_STEP2_SCHEMA if legacy else association_rows.STEP2_SCHEMA
         table = pa.table(fields, schema=schema).replace_schema_metadata(metadata)
         path = directory / "parts" / name
         pyarrow.parquet.write_table(table, path, row_group_size=1, write_page_checksum=True)

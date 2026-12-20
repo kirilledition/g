@@ -59,6 +59,26 @@ Binary kernels implement:
 - Firth and null-Firth solver diagnostics;
 - correction method and status labels for successful and failed rows.
 
+Both BT modes receive host-decoded dosage in `float64` at every BGEN
+probability width. For packed8 input the score kernel selects the exact
+integer-valued dosage numerator and divides by 255 in `float64` inside
+each sample tile. Only the dosages gathered for selected Firth candidates
+use `float32`.
+
+After fitting the logistic null, each trait uses a reduced QR decomposition
+of the weighted covariate matrix in `float64`. The score projection uses
+the orthonormal basis directly. The diagonal shift by the minimum variance
+remains in the null IRLS solve and the approximate-Firth genotype
+transformation. Adding that shift to the score projection can leave
+spurious residual variance for genotypes in the covariate span.
+
+Both BT modes compute the same `float64` score LOG10P. Approximate Firth
+selects a valid score only when `LOG10P > -log10(p_threshold)` in
+`float64`. Equality keeps the score result. At the merge, the kernel
+checks the corrected values at their output precision. A successful row
+requires finite values in all four columns, positive SE and nonnegative
+CHISQ and LOG10P. A failed correction emits four NaNs and `FIRTH_FAILED`.
+
 Changing binary correction behavior requires tests for score-only, approximate
 Firth, diagnostics, failure-code mapping, and public documentation updates when
 user-visible statistics or tuning semantics change.
@@ -76,16 +96,15 @@ Examples:
 - null logistic nonconvergence policy;
 - Firth iteration, tolerance, and line-search limits.
 
-QT projection and BT score reductions use `float64` tiles. QT returns
-`float64` CHISQ and LOG10P and `float32` BETA and SE. The four BT result
-columns use `float32`. Approximate-Firth outer components, reductions,
-solver state, convergence, likelihood, corrected statistics, and Newton
-fallback use `float64`; only the inner pseudo-logistic elementwise proposal
-uses `float32` before widening its products for `float64` reductions. JAX x64
-is enabled, and JAX matmul precision is `float32`. These are fixed
-implementation policies, not configuration fields. Do not add module-level
-runtime constants for configurable numerical behavior or expose fixed
-width/runtime policy as configuration.
+QT projection and BT score reductions use `float64` tiles. QT, BT score
+and approximate Firth return `float64` CHISQ and LOG10P and `float32` BETA
+and SE. Approximate-Firth outer components, reductions, solver state,
+convergence, likelihood, corrected statistics and Newton fallback use
+`float64`. The inner pseudo-logistic elementwise proposal uses `float32`
+and widens its products for `float64` reductions. JAX x64 is enabled,
+and JAX matmul precision is `float32`. These are fixed implementation
+policies. Keep configurable thresholds in the typed kernel configuration
+and fixed precision rules in the implementation.
 
 ## JAX Runtime
 
@@ -117,13 +136,14 @@ progress logging must not add synchronization only for observability.
 
 ## Testing
 
-Relevant tests include:
-
-- `tests/test_regenie2_linear.py`;
-- `tests/test_regenie2_binary.py`;
-- `tests/test_regenie2_binary_firth_null.py`;
-- `tests/test_regenie2_binary_scalar_firth.py`;
-- `tests/test_regenie2_parity.py`;
-- `tests/parity/`.
+- `tests/test_regenie2_linear.py`
+- `tests/test_regenie2_binary.py`
+- `tests/test_regenie2_binary_conditioning.py`
+- `tests/test_firth_selection.py`
+- `tests/test_firth_boundaries.py`
+- `tests/test_regenie2_binary_firth_null.py`
+- `tests/test_regenie2_binary_scalar_firth.py`
+- `tests/test_regenie2_parity.py`
+- `tests/parity/`
 
 Use [Testing and Parity](testing-and-parity.md) for validation tier selection.

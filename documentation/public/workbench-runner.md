@@ -120,9 +120,10 @@ For a binary job use `"trait_type": "binary"` and add this analysis setting:
 ```
 
 The version-one JSON manifest requires a threshold for both binary modes.
-It must remain strictly between zero and one after float32 rounding.
-The runner writes the rounded value to the generated TOML only for
-`firth_approximate`. A `score_only` run uses no candidate threshold. Optional
+The value must be finite and strictly between zero and one in double
+precision. The runner writes it to the generated TOML only for
+`firth_approximate` and checks the exact threshold in the output plan.
+A `score_only` run uses no candidate threshold. Optional
 `resources.firth_batch_size` is a positive integer for binary jobs. When
 approximate Firth is selected, the default uses a power-of-two batch no greater than 256 or
 `max_chunk_variants`, reduced further when necessary to fit the declared
@@ -189,10 +190,13 @@ those checks as pending rather than claiming success at validation.
 
 The chunk estimator preserves the full cohort and reduces variant width. It
 reserves one GiB for backend/compiler state, float64 design and per-trait arrays,
-eight float32 chunk matrices plus two per selected trait, and additional Firth
-workspace. QT also reserves eight extra bytes per variant and trait for
-double-precision `CHISQ` and `LOG10P`. For Firth, it models all grouped
-candidate lanes up to the native
+eight shared chunk matrices (`float32` for QT and `float64` for BT), two
+`float32` matrices per selected trait and additional Firth workspace.
+The estimator covers dense binary dosage on CPU and GPU because the
+delivery format can remain unknown until native preflight.
+Both modes reserve eight extra bytes per variant and trait for
+double-precision `CHISQ` and `LOG10P`. For Firth, the estimator models all
+grouped candidate lanes up to the native
 per-trait capacity of 1024 (also explicitly set in generated TOML), padded to
 the solver batch width, including
 covariate-dependent gathered projection arrays and separate solver batch state. The native engine pads final or chromosome-tail chunks to this chosen width,
@@ -329,12 +333,21 @@ files were trained on the intended cohorts or assigned correctly in the job.
 The runner decodes all columns in batches of at most 65,536 rows. It checks
 the ordered [Step 2 schema](output-files.md), decoded row counts, frequency
 and observation ranges, and consistency between correction labels and
-statistics. The verified analysis mode determines the required writer
-policy and physical types. QT requires `Float64` for `CHISQ` and `LOG10P`
-in every part. BT requires `Float32` for both. Recompute earlier QT output
-with the current engine before publication.
-Failed tests are valid output rows when their statistics follow
-the documented missing-value convention. A damaged page, a missing column
+statistics. Both modes require `Float64` for `CHISQ` and `LOG10P` and
+`Float32` for `BETA` and `SE` in every part. Recompute earlier outputs
+with four single-precision statistics before publication. The runner
+checks the [binary plan policies](resume-and-manifest.md), including
+`oriented_before_rounding_all_widths_v2` for BT dosage. Packed8 plans
+omit this dosage field.
+
+Failed binary rows must have `NaN` in all four statistics. A failed QT
+row can retain a finite `BETA`. When approximate Firth is requested,
+a successful score row above the log-scale cutoff is inconsistent with
+the requested threshold. Equality is allowed. Corrected statistics can
+fall on either side of the cutoff. Verifying every selection requires
+paired score-only results.
+
+A damaged page, a missing column
 or an inconsistent result prevents publication. These checks establish
 structural integrity. Numerical agreement with REGENIE needs a separate run.
 Budget for a full read of the results during validation and another read for

@@ -175,7 +175,6 @@ fn run_output_write_task(output_write_task: OutputWriteTask) {
     let write_result = write_regenie_step2_chunk_job(
         &output_write_task.config.parts_directory,
         &output_write_task.config.execution_plan_hash,
-        output_write_task.config.schemas,
         output_write_task.write_batch,
         output_write_task.config.collect_stage_timings,
     );

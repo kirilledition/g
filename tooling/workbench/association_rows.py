@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import math
 import typing
 
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet
+
+from tooling.workbench import manifest
 
 if typing.TYPE_CHECKING:
     from pathlib import Path
@@ -38,8 +41,8 @@ def association_schema(test_statistic_type: pa.DataType) -> pa.Schema:
     )
 
 
-QUANTITATIVE_SCHEMA = association_schema(pa.float64())
-BINARY_SCHEMA = association_schema(pa.float32())
+STEP2_SCHEMA = association_schema(pa.float64())
+LEGACY_STEP2_SCHEMA = association_schema(pa.float32())
 
 
 def require_all_rows(condition: npt.NDArray[np.bool_], field: str, path: Path) -> None:
@@ -49,7 +52,7 @@ def require_all_rows(condition: npt.NDArray[np.bool_], field: str, path: Path) -
 
 
 def validate_batch(
-    batch: pa.RecordBatch, path: Path, sample_count: int, expected_schema: pa.Schema, *, allow_firth: bool
+    batch: pa.RecordBatch, path: Path, sample_count: int, expected_schema: pa.Schema, policy: outputs.ResultPolicy
 ) -> None:
     """Validate all decoded columns, including the status-specific NaN contract."""
     batch.validate(full=True)
@@ -65,7 +68,7 @@ def validate_batch(
     require_all_rows((counts >= 0) & (counts <= sample_count), "N", path)
     method = batch.column("CORRECTION_METHOD").to_numpy(zero_copy_only=False)
     score = method == "score"
-    valid_method = score | (method == "firth_approximate") if allow_firth else score
+    valid_method = score | (method == "firth_approximate") if policy.firth_threshold is not None else score
     require_all_rows(valid_method, "CORRECTION_METHOD", path)
     status = batch.column("CORRECTION_STATUS").to_numpy(zero_copy_only=False)
     success = status == "success"
@@ -76,19 +79,23 @@ def validate_batch(
         values = batch.column(name).to_numpy()
         valid_success = np.isfinite(values)
         valid_failure = np.isnan(values)
-        if name == "BETA":
-            # A failed score can retain a finite effect estimate.
-            valid_failure |= score & valid_success
-        else:
+        if name == "BETA" and policy.trait_type == manifest.TraitType.QUANTITATIVE:
+            # Only a failed quantitative score can retain a finite effect estimate.
+            valid_failure |= valid_success
+        elif name != "BETA":
             valid_success &= (values > 0) if name == "SE" else (values >= 0)
         require_all_rows(np.where(success, valid_success, valid_failure), name, path)
+        if name == "LOG10P" and policy.firth_threshold is not None:
+            # Corrected rows no longer contain the score used for selection.
+            selected = values > -math.log10(policy.firth_threshold)
+            require_all_rows(~(score & success & selected), "uncorrected score above Firth threshold", path)
 
 
 def validate_association_rows(
     reader: pyarrow.parquet.ParquetFile, path: Path, sample_count: int, policy: outputs.ResultPolicy
 ) -> None:
     """Check the ordered schema, decode every data page and reconcile the physical row count."""
-    expected_schema = QUANTITATIVE_SCHEMA if policy.double_precision_tests else BINARY_SCHEMA
+    expected_schema = STEP2_SCHEMA if policy.double_precision_tests else LEGACY_STEP2_SCHEMA
     physical_schema = reader.schema
     if len(physical_schema) != len(expected_schema) or not reader.schema_arrow.equals(
         expected_schema, check_metadata=False
@@ -102,7 +109,7 @@ def validate_association_rows(
     decoded_rows = 0
     for batch in reader.iter_batches(batch_size=65_536, use_threads=False):
         if batch.num_rows:
-            validate_batch(batch, path, sample_count, expected_schema, allow_firth=policy.allow_firth)
+            validate_batch(batch, path, sample_count, expected_schema, policy)
             decoded_rows += batch.num_rows
     if decoded_rows != reader.metadata.num_rows:
         raise ValueError(f"Parquet decoded row count differs from the footer: {path}")

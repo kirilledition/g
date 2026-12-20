@@ -689,6 +689,7 @@ def compare(
     phenotype: str,
     *,
     upstream_score_table: Path | None = None,
+    native_score_root: Path | None = None,
     strict: bool = False,
     parity_scratch: Path | None = None,
 ) -> None:
@@ -705,9 +706,15 @@ def compare(
             upstream_log=reference.output_root.with_suffix(".log"),
             native_output_root=cell.output_root,
             upstream_score_table=upstream_score_table,
+            native_score_root=native_score_root,
+            firth_p_threshold=FIRTH_THRESHOLD,
             strict=strict,
             parity_scratch=parity_scratch,
         )
+        if strict and cell.mode == regenie_step2.AssociationMode.BINARY_FIRTH and native_score_root is None:
+            cell.comparison["status"] = Status.FAILED
+            issues = typing.cast("list[str]", cell.comparison.setdefault("issues", []))
+            issues.append("Strict Firth comparison requires native score-only output from the same device.")
         if cell.status != Status.PASSED or reference.status != Status.PASSED:
             cell.comparison["status"] = Status.FAILED
             issues = typing.cast("list[str]", cell.comparison["issues"])
@@ -755,6 +762,13 @@ def render_report(
                 f"- {cell.implementation} candidate membership {candidates['status']}. "
                 f"Checked {candidates.get('checked', '-')}, ambiguous {candidates.get('ambiguous', '-')}, "
                 f"mismatched {candidates.get('mismatched', '-')}."
+            )
+        if "native_firth_candidates" in cell.comparison:
+            native_candidates = typing.cast("dict[str, object]", cell.comparison["native_firth_candidates"])
+            lines.append(
+                f"- {cell.implementation} native score-only membership {native_candidates['status']}. "
+                f"Checked {native_candidates.get('checked', '-')}, "
+                f"mismatched {native_candidates.get('mismatched', '-')}."
             )
         totals = typing.cast("dict[str, dict[str, int] | None]", cell.comparison["corrections"])
         for source, counts in totals.items():
@@ -969,6 +983,13 @@ def main() -> int:
             evidence_error = str(error)
             success = False
     if not evidence_error:
+        native_scores = {
+            cell.implementation: cell.output_root
+            for cell in cells
+            if cell.mode == score_mode
+            and cell.implementation != Implementation.UPSTREAM
+            and cell.status == Status.PASSED
+        }
         for cell in cells:
             if cell.implementation == Implementation.UPSTREAM:
                 continue
@@ -982,6 +1003,7 @@ def main() -> int:
                 references[cell.mode],
                 trait,
                 upstream_score_table=score_table,
+                native_score_root=native_scores.get(cell.implementation) if cell.mode == firth_mode else None,
                 strict=args.strict,
                 parity_scratch=args.parity_scratch,
             )

@@ -267,27 +267,32 @@ def check_decisions(
         pl.col("BETA_native").sign().alias("native_sign"),
     ]
     actual_significance, expected_significance = values(aligned, "LOG10P_native"), values(aligned, "LOG10P")
+    upstream_valid = ~aligned.get_column("upstream_failed").to_numpy() & np.isfinite(expected_significance)
+    native_success = (aligned.get_column("CORRECTION_STATUS") == "success").fill_null(value=False).to_numpy()
+    native_valid = native_success & np.isfinite(actual_significance)
     for threshold in parity.SIGNIFICANCE_P_VALUE_THRESHOLDS:
         boundary = -math.log10(threshold)
         # Compare in float64 once. Comparing the original Float32 column with a
         # scalar in Polars can round the boundary up to the stored value.
-        upstream_significant = np.isfinite(expected_significance) & (expected_significance > boundary)
-        native_significant = np.isfinite(actual_significance) & (actual_significance > boundary)
+        upstream_significant = upstream_valid & (expected_significance > boundary)
+        native_significant = native_valid & (actual_significance > boundary)
         mask = native_significant != upstream_significant
         # Both thresholds are between 1 and 10 on the LOG10P scale. REGENIE v4.1
         # prints six significant digits, leaving up to half a unit in the last place.
-        ambiguous_significance = np.abs(expected_significance - boundary) <= parity.SCORE_LOG10P_ROUNDING_RADIUS
+        ambiguous_significance = upstream_valid & (
+            np.abs(expected_significance - boundary) <= parity.SCORE_LOG10P_ROUNDING_RADIUS
+        )
         totals = decisions[str(threshold)]
         totals["upstream"] += int(np.count_nonzero(upstream_significant))
         totals["native"] += int(np.count_nonzero(native_significant))
         totals["ambiguous_upstream"] += int(ambiguous_significance.sum())
         totals["mismatched"] += int(mask.sum())
-        for column, source, significant in (
-            ("LOG10P", "upstream", upstream_significant),
-            ("LOG10P_native", "native", native_significant),
+        for valid, source, significant in (
+            (upstream_valid, "upstream", upstream_significant),
+            (native_valid, "native", native_significant),
         ):
             decision_columns.append(
-                pl.when(pl.col(column).is_finite())
+                pl.when(pl.lit(pl.Series(valid)))
                 .then(pl.lit(pl.Series(significant)))
                 .alias(f"{source}_significant_{threshold}")
             )
@@ -303,8 +308,11 @@ def compare_sources(
     upstream_log: Path,
     evidence: Evidence,
     strict: bool,
+    firth_p_threshold: float,
 ) -> dict[str, object]:
     """Apply identical checks and generate equivalent evidence for either storage backend."""
+    if mode == "bt_firth" and firth_p_threshold not in parity.SIGNIFICANCE_P_VALUE_THRESHOLDS:
+        raise ValueError("Firth comparison requires one of the two release thresholds")
     workflow = parity.load_golden_metadata().workflow_by_identifier(WORKFLOWS[mode])
     findings = Findings()
     inventory = sources.inventory
@@ -335,6 +343,7 @@ def compare_sources(
         checks["status"] = "failed"
         return checks
     include_scores = False
+    include_native_scores = False
     if mode == "bt_firth":
         reason = sources.score_error()
         if sources.scores is None:
@@ -348,6 +357,15 @@ def compare_sources(
             findings.issues.append(reason)
         else:
             include_scores = True
+        native_reason = sources.score_error(native=True)
+        if sources.native_scores is None:
+            checks["native_firth_candidates"] = {"status": "not_checked", "reason": native_reason}
+        elif native_reason:
+            checks["native_firth_candidates"] = {"status": "failed", "reason": native_reason}
+            findings.gates["decisions"] = "failed"
+            findings.issues.append(native_reason)
+        else:
+            include_native_scores = True
 
     information = Information()
     distributions = {
@@ -362,7 +380,12 @@ def compare_sources(
     }
     ambiguous = 0
     compared = 0
-    for frame in sources.aligned(list(distributions), include_scores=include_scores):
+    for frame in sources.aligned(
+        list(distributions),
+        include_scores=include_scores,
+        include_native_scores=include_native_scores,
+        firth_p_threshold=firth_p_threshold,
+    ):
         findings.flags.clear()
         compared += frame.height
         if include_scores:
@@ -371,9 +394,13 @@ def compare_sources(
             if strict:
                 frame = frame.with_columns(
                     pl.when(~pl.col("ambiguous_candidate"))
-                    .then(pl.col("score_log10p") > -math.log10(parity.FIRTH_P_VALUE_THRESHOLD))
+                    .then(pl.col("score_log10p") > -math.log10(firth_p_threshold))
                     .alias("upstream_candidate")
                 )
+        if include_native_scores:
+            findings.flag(
+                "decisions", "native_firth_candidate", frame.get_column("native_candidate_mismatch").to_numpy()
+            )
         check_statistics(frame, findings, workflow, distributions)
         columns = check_decisions(frame, findings, decisions)
         columns.extend(information.add(frame))
@@ -388,9 +415,17 @@ def compare_sources(
             findings.issues.append("No unambiguous score-only Firth candidates to compare")
         checks["firth_candidates"] = {
             "status": "failed" if mismatched or not checked or (strict and ambiguous) else "consistent",
-            "p_threshold": parity.FIRTH_P_VALUE_THRESHOLD,
+            "p_threshold": firth_p_threshold,
             "checked": checked,
             "ambiguous": ambiguous,
+            "mismatched": mismatched,
+        }
+    if include_native_scores:
+        mismatched = findings.counts["native_firth_candidate"]
+        checks["native_firth_candidates"] = {
+            "status": "failed" if mismatched else "consistent",
+            "p_threshold": firth_p_threshold,
+            "checked": compared,
             "mismatched": mismatched,
         }
     checks["failure_status"] = {
@@ -418,13 +453,24 @@ def compare_frames(
     upstream_log: Path,
     native_output_root: Path,
     upstream_scores: pl.DataFrame | None = None,
+    native_scores: pl.DataFrame | None = None,
+    firth_p_threshold: float = parity.FIRTH_P_VALUE_THRESHOLD,
     strict: bool = False,
 ) -> dict[str, object]:
     """Compare resident tables with the same whole-population gates as the disk route."""
-    sources = inputs.Sources.in_memory(reference, observed, upstream_scores)
+    if native_scores is not None and mode != "bt_firth":
+        raise ValueError("A score-only candidate table is only valid for bt_firth")
+    sources = inputs.Sources.in_memory(reference, observed, upstream_scores, native_scores)
     with tempfile.TemporaryDirectory(dir=native_output_root, prefix=".parity-") as directory:
         evidence = Evidence(Path(directory), Path(directory))
-        report = compare_sources(sources, mode=mode, upstream_log=upstream_log, evidence=evidence, strict=strict)
+        report = compare_sources(
+            sources,
+            mode=mode,
+            upstream_log=upstream_log,
+            evidence=evidence,
+            strict=strict,
+            firth_p_threshold=firth_p_threshold,
+        )
         evidence.publish(native_output_root, report)
         return report
 
@@ -436,6 +482,8 @@ def compare_outputs(
     upstream_log: Path,
     native_output_root: Path,
     upstream_score_table: Path | None = None,
+    native_score_root: Path | None = None,
+    firth_p_threshold: float = parity.FIRTH_P_VALUE_THRESHOLD,
     strict: bool = False,
     parity_scratch: Path | None = None,
 ) -> dict[str, object]:
@@ -447,7 +495,9 @@ def compare_outputs(
         upstream_log: Log from the same upstream invocation.
         native_output_root: Directory containing exactly one native phenotype run.
         upstream_score_table: Matched upstream score-only table for the Firth candidate check.
-        strict: Require complete Firth evidence and retain decisions for every key.
+        native_score_root: Paired score-only output of the same native implementation, when available.
+        firth_p_threshold: Release threshold used for both Firth candidate checks.
+        strict: Require complete upstream Firth evidence and retain decisions for every key.
         parity_scratch: Optional existing scratch directory for ordered, disk-backed comparison.
 
     Returns:
@@ -460,12 +510,13 @@ def compare_outputs(
     """
     if mode not in WORKFLOWS:
         raise ValueError(f"Unknown paper benchmark mode: {mode}")
-    if upstream_score_table is not None and mode != "bt_firth":
+    if (upstream_score_table is not None or native_score_root is not None) and mode != "bt_firth":
         raise ValueError("A score-only candidate table is only valid for bt_firth")
     if parity_scratch is not None and not parity_scratch.is_dir():
         raise ValueError(f"Parity scratch directory does not exist or is not a directory: {parity_scratch}")
     try:
         paths = parity.direct_parquet_paths(native_output_root)
+        score_paths = parity.direct_parquet_paths(native_score_root) if native_score_root is not None else None
         with contextlib.ExitStack() as stack:
             staging = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=native_output_root, prefix=".parity-")))
             scratch = staging
@@ -474,6 +525,7 @@ def compare_outputs(
                     parity.read_regenie_table(upstream_table),
                     pl.concat((pl.read_parquet(path) for path in paths), how="vertical"),
                     parity.read_regenie_table(upstream_score_table) if upstream_score_table else None,
+                    pl.concat((pl.read_parquet(path) for path in score_paths), how="vertical") if score_paths else None,
                 )
             else:
                 scratch = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=parity_scratch, prefix="g-parity-")))
@@ -481,13 +533,22 @@ def compare_outputs(
                 database.execute("PRAGMA temp_store=FILE")
                 database.execute("PRAGMA mmap_size=0")
                 database.execute("PRAGMA cache_size=-8192")
-                sources = inputs.Sources.on_disk(database, upstream_table, paths, upstream_score_table)
+                sources = inputs.Sources.on_disk(database, upstream_table, paths, upstream_score_table, score_paths)
             evidence = Evidence(staging, scratch)
-            report = compare_sources(sources, mode=mode, upstream_log=upstream_log, evidence=evidence, strict=strict)
+            report = compare_sources(
+                sources,
+                mode=mode,
+                upstream_log=upstream_log,
+                evidence=evidence,
+                strict=strict,
+                firth_p_threshold=firth_p_threshold,
+            )
             if strict:
                 outputs = [upstream_table, upstream_log, *paths]
                 if upstream_score_table is not None:
                     outputs.append(upstream_score_table)
+                if score_paths:
+                    outputs.extend(score_paths)
                 report["output_sha256"] = {str(path): parity.sha256_file(path) for path in outputs}
             evidence.publish(native_output_root, report)
             return report

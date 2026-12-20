@@ -138,6 +138,6 @@ macro_rules! validated_f32 {
 validated_f64!(PositiveF64, "must be positive", |value: f64| value > 0.0);
 validated_f64!(StepScale, "must be in (0, 1)", |value: f64| value > 0.0 && value < 1.0);
 validated_f64!(DosageThreshold, "must be in (0, 2]", |value: f64| value > 0.0 && value <= 2.0);
+validated_f64!(Probability, "must be in (0, 1)", |value: f64| value > 0.0 && value < 1.0);
 validated_f32!(PositiveF32, "must be positive", |value: f32| value > 0.0);
-validated_f32!(Probability, "must be in (0, 1)", |value: f32| value > 0.0 && value < 1.0);
 validated_f32!(ProbabilityFloor, "must be in (0, 0.5)", |value: f32| value > 0.0 && value < 0.5);

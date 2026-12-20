@@ -14,7 +14,7 @@ use g_engine as native_engine;
 use g_genotype as native_genotype;
 use g_output as native_output;
 
-use super::{BackendKind, PyJaxBackendError};
+use super::PyJaxBackendError;
 
 #[pyclass(frozen)]
 struct Packed8ArrayOwner {
@@ -123,12 +123,11 @@ pub(super) fn into_python_genotype_batch(
 pub(super) fn parse_host_materialized_batch(
     py: Python<'_>,
     payload: &Bound<'_, PyAny>,
-    kind: BackendKind,
     output_statistics: Option<g_genotype_contracts::ChunkOutputStatistics>,
     logical_variant_count: usize,
 ) -> PyResult<native_engine::MaterializedAssociationBatch> {
     let association_payload = payload.getattr("association")?;
-    let association = parse_host_association_batch(py, &association_payload, kind, logical_variant_count)?;
+    let association = parse_host_association_batch(py, &association_payload, logical_variant_count)?;
     let raw_statistics_payload = payload.getattr("raw_packed8_statistics")?;
     let genotype_statistics = match (output_statistics, raw_statistics_payload.is_none()) {
         (Some(statistics), true) => native_engine::MaterializedGenotypeStatistics::Ready(statistics),
@@ -202,6 +201,12 @@ fn read_statistic_matrix<'py, ElementType: Element>(
     if !values.dtype().is_equiv_to(&expected_dtype) {
         return Err(PyValueError::new_err(format!("{label} must use {expected_dtype} dtype.")));
     }
+    if values.ndim() != 2 {
+        return Err(PyValueError::new_err(format!(
+            "{label} must be a two-dimensional matrix, got shape {:?}.",
+            values.shape()
+        )));
+    }
     if let Some(expected_shape) = beta_shape
         && values.shape() != expected_shape
     {
@@ -216,7 +221,6 @@ fn read_statistic_matrix<'py, ElementType: Element>(
 fn parse_host_association_batch(
     py: Python<'_>,
     payload: &Bound<'_, PyAny>,
-    kind: BackendKind,
     logical_variant_count: usize,
 ) -> PyResult<native_output::Regenie2StatisticBatch> {
     let beta = read_statistic_matrix::<f32>(payload, "beta", None)?;
@@ -238,30 +242,17 @@ fn parse_host_association_batch(
             logical_variant_count,
         )?)
     };
-    let test_statistics = match kind {
-        BackendKind::Linear => {
-            let chi_squared = read_statistic_matrix::<f64>(payload, "chi_squared", Some(beta.shape()))?;
-            let log10_p_value = read_statistic_matrix::<f64>(payload, "log10_p_value", Some(beta.shape()))?;
-            native_output::Regenie2TestStatistics::Linear {
-                chi_squared: copy_array_values(&chi_squared.as_array()),
-                log10_p_value: copy_array_values(&log10_p_value.as_array()),
-            }
-        }
-        BackendKind::BinaryScore | BackendKind::BinaryFirth => {
-            let chi_squared = read_statistic_matrix::<f32>(payload, "chi_squared", Some(beta.shape()))?;
-            let log10_p_value = read_statistic_matrix::<f32>(payload, "log10_p_value", Some(beta.shape()))?;
-            native_output::Regenie2TestStatistics::Binary {
-                chi_squared: copy_array_values(&chi_squared.as_array()),
-                log10_p_value: copy_array_values(&log10_p_value.as_array()),
-            }
-        }
-    };
+    let chi_squared = read_statistic_matrix::<f64>(payload, "chi_squared", Some(beta.shape()))?;
+    let log10_p_value = read_statistic_matrix::<f64>(payload, "log10_p_value", Some(beta.shape()))?;
     Ok(native_output::Regenie2StatisticBatch {
         trait_count,
         variant_count: logical_variant_count,
         beta: copy_array_values(&beta.as_array()),
         standard_error: copy_array_values(&standard_error.as_array()),
-        test_statistics,
+        test_statistics: native_output::Regenie2TestStatistics {
+            chi_squared: copy_array_values(&chi_squared.as_array()),
+            log10_p_value: copy_array_values(&log10_p_value.as_array()),
+        },
         correction_code,
     })
 }
@@ -346,11 +337,16 @@ mod tests {
     }
 
     #[test]
-    fn strided_linear_test_statistics_retain_full_precision_in_trait_major_order() {
+    fn strided_test_statistics_retain_full_precision_in_trait_major_order() {
         let expected = [1.0_f64, 1.0_f64.next_up(), 2.0_f64, 2.0_f64.next_up()];
         let statistics = Array2::from_shape_vec((2, 4), expected.into_iter().flat_map(|value| [value, 0.0]).collect())
-            .expect("linear statistic dimensions match storage");
-        let copied = copy_array_values(&statistics.slice(s![.., ..;2]));
+            .expect("statistic dimensions match storage");
+        let strided = statistics.slice(s![.., ..;2]);
+        let copied = copy_array_values(&strided);
+        let reversed = copy_array_values(&strided.slice(s![..;-1, ..;-1]));
+        drop(statistics);
         assert_eq!(copied.into_iter().map(f64::to_bits).collect::<Vec<_>>(), expected.map(f64::to_bits));
+        let expected_reversed = expected.into_iter().rev().map(f64::to_bits).collect::<Vec<_>>();
+        assert_eq!(reversed.into_iter().map(f64::to_bits).collect::<Vec<_>>(), expected_reversed);
     }
 }

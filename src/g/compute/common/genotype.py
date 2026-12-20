@@ -76,7 +76,9 @@ def decode_packed8_probability_pairs_to_regenie_score_genotypes(
         (ALLELE_COUNT_MULTIPLIER * homozygous_reference_probability_byte) + heterozygous_probability_byte,
         native_dosage_numerator,
     )
-    return score_dosage_numerator / float(EIGHT_BIT_PROBABILITY_DENOMINATOR)
+    # Byte products and sums through 510 are exact. Widen the numerator
+    # before division so the score never sees a rounded single-precision ratio.
+    return score_dosage_numerator.astype(jnp.float64) / float(EIGHT_BIT_PROBABILITY_DENOMINATOR)
 
 
 def compute_diploid_genotype_mean(

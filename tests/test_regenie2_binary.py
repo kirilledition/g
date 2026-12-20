@@ -22,8 +22,8 @@ from g.compute.regenie2_binary import null_logistic as regenie2_binary_null_logi
 from g.compute.regenie2_binary import score as regenie2_binary_score
 from g.compute.regenie2_binary import state as regenie2_binary_state
 
-# The oracle uses float64 throughout. Production retains float32 genotype
-# and output buffers, with float64 null fitting, projection and reductions.
+# The oracle uses float64 throughout. Production stores effects and standard
+# errors in float32 after float64 null fitting, projection and reductions.
 # Keep the original exclusive per-statistic error bounds.
 BINARY_BETA_ABSOLUTE_TOLERANCE = 1.2e-5
 BINARY_STANDARD_ERROR_ABSOLUTE_TOLERANCE = 2.6e-6
@@ -57,7 +57,6 @@ class NullLogisticReference:
     probability: npt.NDArray[np.float64]
     weight: npt.NDArray[np.float64]
     score_residual: npt.NDArray[np.float64]
-    weighted_projection_matrix: npt.NDArray[np.float64]
 
 
 @dataclass(frozen=True)
@@ -160,19 +159,11 @@ def compute_numpy_null_logistic(
         1.0 - minimum_probability,
     )
     weight = np.maximum(probability * (1.0 - probability), minimum_variance)
-    square_root_weight = np.sqrt(weight)
-    weighted_covariate_matrix = square_root_weight[:, None] * covariate_matrix
-    information = weighted_covariate_matrix.T @ weighted_covariate_matrix
-    cholesky_factor = np.linalg.cholesky(
-        information + np.eye(information.shape[0], dtype=np.float64) * minimum_variance
-    )
-    weighted_projection_matrix = np.linalg.solve(cholesky_factor, weighted_covariate_matrix.T)
     return NullLogisticReference(
         coefficients=coefficients,
         probability=probability,
         weight=weight,
         score_residual=phenotype_vector - probability,
-        weighted_projection_matrix=weighted_projection_matrix,
     )
 
 
@@ -205,12 +196,15 @@ def compute_binary_score_reference(
             kernel_config,
         )
         square_root_weight = np.sqrt(null_reference.weight)
+        weighted_design = square_root_weight[:, None] * fixture.covariate_matrix
         for variant_index in range(variant_count):
             raw_genotype = fixture.genotype_matrix_by_variant[variant_index]
             flipped = bool(genotype_means[variant_index] > 1.0)
             coded_genotype = 2.0 - raw_genotype if flipped else raw_genotype
-            projection_coordinates = null_reference.weighted_projection_matrix @ (square_root_weight * coded_genotype)
-            variance = np.sum(null_reference.weight * coded_genotype**2) - np.sum(projection_coordinates**2)
+            weighted_genotype = square_root_weight * coded_genotype
+            fitted_coefficients = np.linalg.lstsq(weighted_design, weighted_genotype, rcond=None)[0]
+            residuals = weighted_genotype - weighted_design @ fitted_coefficients
+            variance = float(residuals @ residuals)
             score = float(coded_genotype @ null_reference.score_residual)
             inverse_variance = 1.0 / variance
             beta[trait_index, variant_index] = (-score if flipped else score) * inverse_variance
@@ -519,8 +513,8 @@ def test_packed8_score_uses_exact_minor_dosage_numerators(sample_count: int) -> 
         genotype.ALLELE_COUNT_MULTIPLIER * probability_values[:, :, 0] + probability_values[:, :, 1],
         native_dosage_numerator,
     )
-    expected_score_genotype_matrix_by_variant = expected_score_dosage_numerator.astype(np.float32) / np.float32(
-        genotype.EIGHT_BIT_PROBABILITY_DENOMINATOR
+    expected_score_genotype_matrix_by_variant = (
+        expected_score_dosage_numerator / genotype.EIGHT_BIT_PROBABILITY_DENOMINATOR
     )
     random_generator = np.random.default_rng(2_100 + sample_count)
     score_residual = random_generator.normal(0.0, 0.45, size=sample_count).astype(np.float32)
@@ -552,9 +546,8 @@ def test_packed8_score_uses_exact_minor_dosage_numerators(sample_count: int) -> 
         native_genotype_mean=jnp.asarray(native_genotype_mean),
     )
 
-    expected_score_genotype_float64 = expected_score_genotype_matrix_by_variant.astype(np.float64)
-    expected_score = expected_score_genotype_float64 @ score_residual.astype(np.float64)
-    expected_variance = (expected_score_genotype_float64**2) @ bernoulli_weight.astype(np.float64)
+    expected_score = expected_score_genotype_matrix_by_variant @ score_residual.astype(np.float64)
+    expected_variance = (expected_score_genotype_matrix_by_variant**2) @ bernoulli_weight.astype(np.float64)
     expected_beta = np.where(
         genotype_flip_mask, -expected_score / expected_variance, expected_score / expected_variance
     )
@@ -566,7 +559,7 @@ def test_packed8_score_uses_exact_minor_dosage_numerators(sample_count: int) -> 
     tests.numerical.assert_absolute_difference_less_than(
         observed_score_genotype_matrix_by_variant,
         expected_score_genotype_matrix_by_variant,
-        1.3e-7,
+        5.0e-16,
     )
     tests.numerical.assert_absolute_difference_less_than(
         observed.beta[0],
@@ -682,8 +675,9 @@ def test_binary_score_rejects_large_collinear_dosage_series(*, packed: bool) -> 
     expected = np.full((1, 257), types.BinaryCorrectionCode.SCORE_FAILED.value, dtype=np.uint8)
     expected[0, -1] = types.BinaryCorrectionCode.SCORE_SUCCESS.value
     np.testing.assert_array_equal(observed.correction_code, expected)
+    assert observed.beta.dtype == observed.standard_error.dtype == jnp.float32
+    assert observed.chi_squared.dtype == observed.log10_p_value.dtype == jnp.float64
     for values in (observed.beta, observed.standard_error, observed.chi_squared, observed.log10_p_value):
-        assert values.dtype == jnp.float32
         assert bool(np.all(np.isnan(np.asarray(values)[:, :-1])))
         assert bool(np.isfinite(np.asarray(values)[0, -1]))
     tests.numerical.assert_absolute_difference_less_than(observed.beta[0, -1], 2.0, BINARY_BETA_ABSOLUTE_TOLERANCE)

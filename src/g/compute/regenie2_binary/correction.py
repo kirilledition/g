@@ -61,28 +61,41 @@ def merge_firth_variant_result_into_multi_chunk(
     )
     active_firth_chi_squared = firth_result.chi_squared[active_flat_positions]
     active_firth_standard_error = firth_result.standard_error[active_flat_positions]
-    invalid_firth_statistic = jnp.full_like(active_firth_beta, jnp.nan)
+    active_firth_log10_p_value = firth_result.log10_p_value[active_flat_positions]
     if firth_se:
         active_firth_standard_error = jnp.where(
             active_firth_chi_squared > 0.0,
             jnp.abs(active_firth_beta) / jnp.sqrt(active_firth_chi_squared),
             active_firth_standard_error,
         )
-    merged_beta = jnp.where(active_valid_mask, active_firth_beta, invalid_firth_statistic)
+    # A converged fit must still be representable in the emitted columns.
+    active_firth_beta = active_firth_beta.astype(result.beta.dtype)
+    active_firth_standard_error = active_firth_standard_error.astype(result.standard_error.dtype)
+    active_valid_mask = (
+        active_valid_mask
+        & jnp.isfinite(active_firth_beta)
+        & jnp.isfinite(active_firth_standard_error)
+        & (active_firth_standard_error > 0.0)
+        & jnp.isfinite(active_firth_chi_squared)
+        & (active_firth_chi_squared >= 0.0)
+        & jnp.isfinite(active_firth_log10_p_value)
+        & (active_firth_log10_p_value >= 0.0)
+    )
+    merged_beta = jnp.where(active_valid_mask, active_firth_beta, jnp.nan)
     merged_standard_error = jnp.where(
         active_valid_mask,
         active_firth_standard_error,
-        invalid_firth_statistic,
+        jnp.nan,
     )
     merged_chi_squared = jnp.where(
         active_valid_mask,
-        firth_result.chi_squared[active_flat_positions],
-        invalid_firth_statistic,
+        active_firth_chi_squared,
+        jnp.nan,
     )
     merged_log10_p_value = jnp.where(
         active_valid_mask,
-        firth_result.log10_p_value[active_flat_positions],
-        invalid_firth_statistic,
+        active_firth_log10_p_value,
+        jnp.nan,
     )
     merged_correction_code = jnp.where(
         active_valid_mask,
@@ -91,11 +104,11 @@ def merge_firth_variant_result_into_multi_chunk(
     ).astype(jnp.uint8)
     return association_result.AssociationResult(
         beta=result.beta.at[active_trait_indices, active_variant_indices].set(
-            jnp.asarray(merged_beta, dtype=result.beta.dtype),
+            merged_beta,
             mode="drop",
         ),
         standard_error=result.standard_error.at[active_trait_indices, active_variant_indices].set(
-            jnp.asarray(merged_standard_error, dtype=result.standard_error.dtype),
+            merged_standard_error,
             mode="drop",
         ),
         chi_squared=result.chi_squared.at[active_trait_indices, active_variant_indices].set(

@@ -2,10 +2,11 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 
 use arrow::array::{Array, ArrayRef, DictionaryArray, RecordBatch, StringArray, UInt8Array};
-use arrow::datatypes::{Schema, UInt8Type};
+use arrow::datatypes::UInt8Type;
 
 use super::{OutputResult, RegenieStep2ChunkJob, RegenieStep2RecordBatchBuildTiming};
 use crate::error::OutputError;
+use crate::schema;
 use crate::timing::start_optional_timing;
 
 pub(super) const CORRECTION_METHOD_FIRTH_APPROXIMATE_KEY: u8 = 1;
@@ -60,7 +61,6 @@ impl RegenieStep2RecordBatchArrayCache {
 
 pub(super) fn build_regenie_step2_record_batch(
     chunk_job: RegenieStep2ChunkJob,
-    chunk_schema: Arc<Schema>,
     array_cache: &mut RegenieStep2RecordBatchArrayCache,
     collect_stage_timings: bool,
 ) -> OutputResult<RegenieStep2SingleRecordBatchBuildResult> {
@@ -118,7 +118,8 @@ pub(super) fn build_regenie_step2_record_batch(
         0
     };
     let record_batch_try_new_start_time = start_optional_timing(collect_stage_timings);
-    let record_batch = RecordBatch::try_new(chunk_schema, columns).map_err(OutputError::runtime)?;
+    let record_batch = RecordBatch::try_new(Arc::clone(&schema::PARQUET_RECORD_BATCH_SCHEMA), columns)
+        .map_err(OutputError::runtime)?;
     let record_batch_try_new_seconds =
         record_batch_try_new_start_time.map_or(0.0, |start_time| start_time.elapsed().as_secs_f64());
     Ok(RegenieStep2SingleRecordBatchBuildResult {

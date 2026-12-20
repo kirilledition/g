@@ -50,6 +50,11 @@ enum TestFailureStage {
 #[error("test backend failed during {0}")]
 struct TestBackendError(&'static str);
 
+struct CapturedGenotypes {
+    genotypes: OwnedGenotypeBuffer,
+    statistics: ChunkComputeStatistics,
+}
+
 struct TestDeviceResult {
     variant_start_index: usize,
     logical_variant_count: usize,
@@ -84,6 +89,7 @@ impl Drop for ComputeGateRelease {
 }
 
 struct TestBackend {
+    capture_genotypes: Option<Sender<CapturedGenotypes>>,
     failure_stage: TestFailureStage,
     firth_candidates_per_batch: usize,
     events: Mutex<Vec<String>>,
@@ -98,6 +104,7 @@ struct TestBackend {
 impl TestBackend {
     fn new(failure_stage: TestFailureStage) -> Self {
         Self {
+            capture_genotypes: None,
             failure_stage,
             firth_candidates_per_batch: 0,
             events: Mutex::new(Vec::new()),
@@ -192,9 +199,14 @@ impl AssociationBackend for TestBackend {
                 .expect("test releases the compute gate before the timeout");
         }
         let logical_variant_count = input.logical_variant_count;
-        let GenotypeBatchPayload::Decoded { statistics, .. } = input.payload else {
+        let GenotypeBatchPayload::Decoded { genotypes, statistics } = input.payload else {
             return Err(TestBackendError("unexpected compressed input"));
         };
+        if let Some(sender) = &self.capture_genotypes {
+            sender
+                .try_send(CapturedGenotypes { genotypes, statistics: statistics.compute })
+                .expect("test receives the decoded batch");
+        }
         Ok(TestDeviceResult { variant_start_index, logical_variant_count, statistics: statistics.output })
     }
 
@@ -227,7 +239,7 @@ impl AssociationBackend for TestBackend {
                 variant_count: logical_variant_count,
                 beta: vec![start_value; value_count],
                 standard_error: vec![1.0; value_count],
-                test_statistics: Regenie2TestStatistics::Linear {
+                test_statistics: Regenie2TestStatistics {
                     chi_squared: vec![2.0; value_count],
                     log10_p_value: vec![3.0; value_count],
                 },
@@ -975,7 +987,7 @@ impl RunPreparationFixture {
             std::env::temp_dir().join(format!("g-engine-run-preparation-{}-{fixture_identifier}", std::process::id()));
         std::fs::create_dir(&directory).expect("run preparation fixture directory is created");
         let fixture = Self { directory };
-        fixture.write_bgen();
+        fixture.write_bgen([0, 0, 255, 0, 0, 255, 0, 0]);
         fixture.write(
             "input.sample",
             "ID_1 ID_2\n0 0\nfamily-1 individual-1\nfamily-2 individual-2\nfamily-3 individual-3\nfamily-4 individual-4\n",
@@ -1004,7 +1016,7 @@ impl RunPreparationFixture {
         self.directory.join(name).to_str().expect("test fixture paths are UTF-8").to_string()
     }
 
-    fn write_bgen(&self) {
+    fn write_bgen(&self, probability_pairs: [u8; 8]) {
         // One uncompressed layout-2 variant with four diploid, unphased samples.
         let mut bytes = Vec::new();
         for header_value in [20_u32, 20, 1, 4] {
@@ -1026,7 +1038,7 @@ impl RunPreparationFixture {
         probabilities.extend_from_slice(&4_u32.to_le_bytes());
         probabilities.extend_from_slice(&2_u16.to_le_bytes());
         probabilities.extend_from_slice(&[2, 2, 2, 2, 2, 2, 0, 8]);
-        probabilities.extend_from_slice(&[0, 0, 255, 0, 0, 255, 0, 0]);
+        probabilities.extend_from_slice(&probability_pairs);
         bytes.extend_from_slice(&u32::try_from(probabilities.len()).expect("small probability block").to_le_bytes());
         bytes.extend_from_slice(&probabilities);
         std::fs::write(self.directory.join("input.bgen"), bytes).expect("minimal valid BGEN fixture is written");
@@ -1583,42 +1595,85 @@ mod compressed_layout_benchmark {
     }
 }
 
-#[test]
-fn coordinated_resume_initializes_backend_only_for_pending_phenotypes() {
-    struct GroupInterruptionHooks {
-        backend: Arc<TestBackend>,
-        interrupt_second_group: bool,
+struct GroupInterruptionHooks {
+    backend: Arc<TestBackend>,
+    interrupt_second_group: bool,
+}
+
+impl crate::run::RunHooks for GroupInterruptionHooks {
+    type BackendError = TestBackendError;
+    type Error = TestBackendError;
+
+    fn check_interruption(&mut self) -> Result<(), Self::Error> {
+        let prepared_group_count = self
+            .backend
+            .events
+            .lock()
+            .expect("test events remain available")
+            .iter()
+            .filter(|event| event.as_str() == "prepare_group")
+            .count();
+        if self.interrupt_second_group && prepared_group_count == 2 {
+            Err(TestBackendError("interrupt"))
+        } else {
+            Ok(())
+        }
     }
 
-    impl crate::run::RunHooks for GroupInterruptionHooks {
-        type BackendError = TestBackendError;
-        type Error = TestBackendError;
+    fn interruption_signal_name(error: &Self::Error) -> Option<&str> {
+        (error.0 == "interrupt").then_some("SIGINT")
+    }
 
-        fn check_interruption(&mut self) -> Result<(), Self::Error> {
-            let prepared_group_count = self
-                .backend
-                .events
-                .lock()
-                .expect("test events remain available")
-                .iter()
-                .filter(|event| event.as_str() == "prepare_group")
-                .count();
-            if self.interrupt_second_group && prepared_group_count == 2 {
-                Err(TestBackendError("interrupt"))
-            } else {
-                Ok(())
+    fn backend_interruption_error(_error: &Self::BackendError) -> Option<Self::Error> {
+        None
+    }
+}
+
+#[test]
+fn binary_score_and_firth_use_float64_dosages_and_preserve_packed_pairs() {
+    for method in [g_plan::BinaryFallbackMethod::ScoreOnly, g_plan::BinaryFallbackMethod::FirthApproximate] {
+        for device in [g_plan::Device::Cpu, g_plan::Device::Gpu] {
+            for flipped in [false, true] {
+                let fixture = RunPreparationFixture::new();
+                // Complementary encodings of the same minor dosages. The middle
+                // value 1/255 distinguishes direct scaling from either float32 path.
+                let pairs = if flipped { [0, 0, 0, 1, 0, 255, 0, 0] } else { [255, 0, 254, 1, 0, 255, 0, 0] };
+                fixture.write_bgen(pairs);
+                let mut plan = fixture.run_plan();
+                plan.phenotype_runs.truncate(1);
+                plan.correction.method = method;
+                plan.compute.device = device;
+                let (sender, receiver) = crossbeam_channel::bounded(1);
+                let backend = Arc::new(TestBackend {
+                    capture_genotypes: Some(sender),
+                    ..TestBackend::new(TestFailureStage::None)
+                });
+                let mut hooks = GroupInterruptionHooks { backend: Arc::clone(&backend), interrupt_second_group: false };
+                crate::run::RunEngine::open(plan, String::new())
+                    .expect("binary plan opens")
+                    .prepare()
+                    .expect("binary run prepares")
+                    .execute_with_progress(Some(backend), &mut hooks, None)
+                    .expect("mock backend receives binary batch");
+                let captured = receiver.try_recv().expect("one decoded batch");
+                let expected = match device {
+                    g_plan::Device::Cpu => OwnedGenotypeBuffer::OrientedDosage64(vec![0.0, 1.0 / 255.0, 1.0]),
+                    g_plan::Device::Gpu => OwnedGenotypeBuffer::Packed8(pairs[..6].to_vec().into()),
+                };
+                assert_eq!(captured.genotypes, expected, "{device:?} {method:?} flipped={flipped}");
+                assert_eq!(captured.statistics.genotype_mean[0] > 1.0, flipped);
+                assert!(captured.statistics.imputed_dosage_square_sum.is_none());
+                assert_eq!(
+                    captured.statistics.sparse_candidate_mask.is_some(),
+                    method == g_plan::BinaryFallbackMethod::FirthApproximate
+                );
             }
         }
-
-        fn interruption_signal_name(error: &Self::Error) -> Option<&str> {
-            (error.0 == "interrupt").then_some("SIGINT")
-        }
-
-        fn backend_interruption_error(_error: &Self::BackendError) -> Option<Self::Error> {
-            None
-        }
     }
+}
 
+#[test]
+fn coordinated_resume_initializes_backend_only_for_pending_phenotypes() {
     let fixture = RunPreparationFixture::new();
     let make_run_plan = |resume| {
         let mut run_plan = fixture.run_plan();

@@ -1,7 +1,6 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use arrow::datatypes::Schema;
 use parquet::arrow::ArrowWriter;
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::metadata::KeyValue;
@@ -23,8 +22,6 @@ use super::{
 
 pub(super) fn write_regenie_step2_chunks_to_parquet_file(
     chunks: Vec<RegenieStep2ChunkJob>,
-    chunk_schema: &Arc<Schema>,
-    parquet_record_batch_schema: &Arc<Schema>,
     chunk_file_path: &Path,
     chunk_commits: &[manifest::RunManifestChunkCommit],
     execution_plan_hash: &str,
@@ -36,7 +33,7 @@ pub(super) fn write_regenie_step2_chunks_to_parquet_file(
 
     let writer_init_start_time = start_optional_timing(collect_stage_timings);
     let writer_properties = build_regenie_step2_parquet_writer_properties();
-    let mut writer = ArrowWriter::try_new(&mut output_file, Arc::clone(chunk_schema), Some(writer_properties))
+    let mut writer = ArrowWriter::try_new(&mut output_file, Arc::clone(&schema::CHUNK_SCHEMA), Some(writer_properties))
         .map_err(OutputError::runtime)?;
     writer.append_key_value_metadata(KeyValue {
         key: schema::CHUNK_COMMITS_METADATA_KEY.to_string(),
@@ -54,12 +51,8 @@ pub(super) fn write_regenie_step2_chunks_to_parquet_file(
     let mut batch_write = 0.0;
     for chunk_job in chunks {
         let record_batch_build_start_time = start_optional_timing(collect_stage_timings);
-        let record_batch_build_result = build_regenie_step2_record_batch(
-            chunk_job,
-            Arc::clone(parquet_record_batch_schema),
-            &mut array_cache,
-            collect_stage_timings,
-        )?;
+        let record_batch_build_result =
+            build_regenie_step2_record_batch(chunk_job, &mut array_cache, collect_stage_timings)?;
         record_batch_build_seconds +=
             record_batch_build_start_time.map_or(0.0, |start_time| start_time.elapsed().as_secs_f64());
         record_batch_build_timing.add(record_batch_build_result.timing);

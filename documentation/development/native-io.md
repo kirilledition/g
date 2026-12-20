@@ -38,6 +38,14 @@ zlib, and BGEN v1.3 Zstandard variant blocks. Native code owns:
 Python/JAX kernels should receive already aligned dosage or validated packed8
 chunks and metadata, not parse file formats.
 
+For host-decoded dosage, QT requests `LinearScore`. QT chunks with any
+9–32-bit probability record use `f64` and other QT chunks use `f32`.
+BT score-only and approximate-Firth runs request `BinaryScore64` for all
+probability widths from 1 to 32 bits. Each decoded BT chunk therefore
+uses eight bytes per sample and variant in `OrientedDosage64`. Packed8
+delivery retains the probability pairs for
+[tiled score decoding](floating-point-policy.md#binary-dosage) on device.
+
 The BGEN index publishes variant metadata only through the validated
 `g-genotype-contracts` constructors. Store construction performs one-time,
 linear, always-on validation of parallel columns, identifier offsets, UTF-8
@@ -87,12 +95,24 @@ headers validate.
 stores prepared-run fields, input fingerprints, and Parquet writer settings in
 one canonical `execution_plan` object plus `execution_plan_hash`. Top-level
 state is limited to schema and mutable lifecycle fields such as committed
-chunks. The pre-release Parquet output schema is version `0`; `INFO` is nullable
-when its expected-variance denominator is undefined. The association mode
-selects the public schema and the staging schema before any part is read or
-written. QT stores CHISQ and LOG10P as Parquet DOUBLE, BT as FLOAT. The
-[writer policy](../public/resume-and-manifest.md) in the hashed plan records
-this choice. Resume checks the physical widths as well as the Arrow fields.
+chunks. The pre-release Parquet output schema is version `0`. `INFO` is
+nullable when its expected-variance denominator is undefined.
+
+QT, BT score and approximate Firth share one public schema. The Arrow
+staging schema differs only in the dictionary encoding of the correction
+labels. CHISQ and LOG10P use Parquet `DOUBLE`. BETA and SE use `FLOAT`.
+The hashed [writer policy](../public/resume-and-manifest.md) records all
+four widths in `output_writer.result_statistic_dtypes`. Resume verifies
+the physical widths and Arrow fields and rejects old single-precision
+test columns.
+
+The BT plan identifies the weighted QR score projection and the genotype
+delivery path. Approximate-Firth plans also record the strict
+double-precision candidate comparison. A change to these policies
+invalidates resume even for an exactly representable threshold.
+QT retains the unused historical value
+`f64::from(0.05_f32)` in `binary_correction_plan.p_threshold` to preserve
+the hashes of compatible QT plans.
 
 Each compute group records a required fingerprint of its trait-major aligned
 phenotype matrix, including phenotype names, shape, and float64 values. Resume

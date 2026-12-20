@@ -177,8 +177,9 @@ impl BgenReadSession<'_> {
             self.decode_owned_packed8_batch(read_shape, variant_start, compute_variant_count, statistics_policy)?
         } else {
             let records = &self.reader.variant_records[variant_start..variant_stop];
-            if format != VariantMajorFormat::Dosage
-                && crate::bgen::index::has_wide_probabilities(records, self.reader.sample_count)?
+            if format == VariantMajorFormat::BinaryScore64
+                || (format != VariantMajorFormat::Dosage
+                    && crate::bgen::index::has_wide_probabilities(records, self.reader.sample_count)?)
             {
                 self.decode_owned_dosage_batch(
                     read_shape,

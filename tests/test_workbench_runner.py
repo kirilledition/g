@@ -7,6 +7,7 @@ import contextlib
 import dataclasses
 import hashlib
 import json
+import math
 import os
 import runpy
 import signal
@@ -340,19 +341,44 @@ def test_capacity_reduces_width_preserving_full_sample_count(tmp_path: Path) -> 
     assert plan.estimated_chunk_working_set_bytes <= plan.working_memory_budget_bytes
 
 
-def test_capacity_budgets_two_wider_test_statistics_per_quantitative_trait(tmp_path: Path) -> None:
+@pytest.mark.parametrize("device", list(manifest.Device))
+def test_capacity_budgets_shared_dosage_and_test_statistics_in_all_modes(
+    tmp_path: Path, device: manifest.Device
+) -> None:
     job = manifest.parse_manifest(job_payload(tmp_path))
+    resources = dataclasses.replace(
+        job.resources, device=device, gpu_memory_gib=8 if device == manifest.Device.GPU else None
+    )
+    job = dataclasses.replace(job, resources=resources)
     traits = ("ldl", "hdl", "triglycerides", "total")
     quantitative = dataclasses.replace(job.analysis, phenotype_columns=traits)
     binary = dataclasses.replace(
-        quantitative, trait_type=manifest.TraitType.BINARY, fallback_method=manifest.FallbackMethod.SCORE_ONLY
+        quantitative,
+        trait_type=manifest.TraitType.BINARY,
+        fallback_method=manifest.FallbackMethod.SCORE_ONLY,
+        p_threshold=0.05,
     )
+    corrected = dataclasses.replace(binary, fallback_method=manifest.FallbackMethod.FIRTH_APPROXIMATE)
     score = preflight.plan_capacity(dataclasses.replace(job, analysis=binary), 80, 101)
     linear = preflight.plan_capacity(dataclasses.replace(job, analysis=quantitative), 80, 101)
-    assert score.chunk_variants == linear.chunk_variants == 101
-    assert score.bytes_per_variant_estimate == 80 * 4 * (8 + 2 * len(traits))
-    assert linear.bytes_per_variant_estimate == score.bytes_per_variant_estimate + 8 * len(traits)
-    assert linear.estimated_chunk_working_set_bytes == score.estimated_chunk_working_set_bytes + 101 * 8 * len(traits)
+    firth = preflight.plan_capacity(dataclasses.replace(job, analysis=corrected), 80, 101)
+    for plan in (linear, score, firth):
+        assert plan.chunk_variants == 101
+    assert linear.bytes_per_variant_estimate == 80 * (8 * 4 + 2 * len(traits) * 4) + 8 * len(traits)
+    assert (
+        score.bytes_per_variant_estimate
+        == firth.bytes_per_variant_estimate
+        == 80 * (8 * 8 + 2 * len(traits) * 4) + 8 * len(traits)
+    )
+    assert score.estimated_chunk_working_set_bytes - linear.estimated_chunk_working_set_bytes == 101 * 80 * 8 * 4
+    assert firth.estimated_chunk_working_set_bytes > score.estimated_chunk_working_set_bytes
+
+    wide_job = dataclasses.replace(job, analysis=binary)
+    wide_score = preflight.plan_capacity(wide_job, 400_000, 100_000)
+    wide_linear = preflight.plan_capacity(dataclasses.replace(job, analysis=quantitative), 400_000, 100_000)
+    assert 1 <= wide_score.chunk_variants < wide_linear.chunk_variants
+    assert wide_score.working_memory_budget_bytes == wide_linear.working_memory_budget_bytes == 4 * 1024**3
+    assert wide_score.estimated_chunk_working_set_bytes <= wide_score.working_memory_budget_bytes
 
 
 def test_capacity_rejects_insufficient_declared_memory(tmp_path: Path) -> None:
@@ -1018,24 +1044,39 @@ except KeyboardInterrupt:
 
 
 @pytest.mark.parametrize("method", list(manifest.FallbackMethod))
-def test_workbench_emits_threshold_only_for_firth(tmp_path: Path, method: manifest.FallbackMethod) -> None:
+@pytest.mark.parametrize(
+    "threshold",
+    [
+        0.01,
+        0.05,
+        5e-8,
+        0.999999999,
+        1e-100,
+        math.nextafter(0.05, 1.0),
+        math.nextafter(1.0, 0.0),
+        math.nextafter(0.0, 1.0),
+    ],
+)
+def test_workbench_emits_threshold_only_for_firth(
+    tmp_path: Path, method: manifest.FallbackMethod, threshold: float
+) -> None:
     payload = job_payload(tmp_path)
     analysis = manifest.mapping(payload["analysis"], "analysis")
     analysis["trait_type"] = "binary"
-    analysis["binary"] = {"fallback_method": method.value, "p_threshold": 0.01}
+    analysis["binary"] = {"fallback_method": method.value, "p_threshold": threshold}
     job = manifest.parse_manifest(payload)
     capacity = preflight.plan_capacity(job, sample_count=8, variant_count=2)
     spec = runner.build_engine_spec(job, preflight.input_paths(job), tmp_path, tmp_path / "cache", capacity, ("g",))
     binary = tomllib.loads(g_regenie.render_regenie_toml(spec))["binary"]
     assert binary["fallback_method"] == method.value
-    assert job.analysis.p_threshold is not None
+    assert job.analysis.p_threshold == threshold
     if method == manifest.FallbackMethod.FIRTH_APPROXIMATE:
-        assert binary["p_threshold"] == pytest.approx(job.analysis.p_threshold)
+        assert binary["p_threshold"] == threshold
     else:
         assert "p_threshold" not in binary
 
 
-@pytest.mark.parametrize("threshold", [0.0, 1.0, 1.01, 0.999999999, 1e-100])
+@pytest.mark.parametrize("threshold", [0.0, 1.0, 1.01, -1e-60, float("inf"), float("nan")])
 def test_binary_threshold_matches_native_open_interval(tmp_path: Path, threshold: float) -> None:
     payload = job_payload(tmp_path)
     analysis = manifest.mapping(payload["analysis"], "analysis")

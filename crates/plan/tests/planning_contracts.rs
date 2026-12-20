@@ -224,7 +224,7 @@ fn assert_decoded_run_plan_values(decoded_plan: &RunPlan) {
     assert_f64_within_tolerance(kernels.null_firth.step_halving_scale.get(), 0.5);
 
     assert_eq!(decoded_plan.correction.method, BinaryFallbackMethod::FirthApproximate);
-    assert_f32_within_tolerance(decoded_plan.correction.p_threshold.get(), 0.05);
+    assert_eq!(decoded_plan.correction.p_threshold.get().to_bits(), 0.05_f64.to_bits());
     assert!(decoded_plan.correction.firth_se);
     assert_eq!(decoded_plan.output.output_run_root, "results/analysis.run");
     assert!(decoded_plan.output.resume);

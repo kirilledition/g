@@ -7,6 +7,7 @@ import hashlib
 import importlib.abc
 import importlib.machinery
 import json
+import math
 import os
 import subprocess
 import sys
@@ -15,6 +16,7 @@ import typing
 from dataclasses import dataclass
 from pathlib import Path
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
@@ -50,6 +52,8 @@ class StartupScenario:
     failure: interruption_tests.FailureKind = interruption_tests.FailureKind.NONE
     interrupt_second_chromosome: bool = False
     resume_with_conflicting_cache: bool = False
+    mode: interruption_tests.BackendMode = interruption_tests.BackendMode.QUANTITATIVE
+    p_threshold: float = interruption_tests.P_THRESHOLD
 
 
 @dataclass(frozen=True)
@@ -123,45 +127,24 @@ class ObservedJaxModule(types.ModuleType):
 
 
 class ObservedBackendModule(interruption_tests.StubBackendModule):
-    def __init__(self, backend: interruption_tests.StubLinearBackend, probe: StartupProbe) -> None:
+    def __init__(self, backend: interruption_tests.StubBackend, probe: StartupProbe) -> None:
         super().__init__(backend)
         self.probe = probe
 
-    def create_linear_backend(
-        self, *, minimum_variance: float, relative_variance_tolerance: float
-    ) -> interruption_tests.StubLinearBackend:
+    def create_backend(
+        self, *, minimum_variance: float, relative_variance_tolerance: float, **options: object
+    ) -> interruption_tests.StubBackend:
         self.probe.checkpoint(StartupStage.BACKEND)
-        return super().create_linear_backend(
+        return super().create_backend(
             minimum_variance=minimum_variance,
             relative_variance_tolerance=relative_variance_tolerance,
+            **options,
         )
 
 
 def native_arguments(directory: Path) -> list[str]:
-    return [
-        "regenie",
-        "--config",
-        str(directory / "run.toml"),
-        "--qt",
-        "--bsize",
-        "1",
-        "--bgen",
-        str(directory / "input.bgen"),
-        "--sample",
-        str(directory / "input.sample"),
-        "--phenoFile",
-        str(directory / "phenotypes.tsv"),
-        "--phenoCol",
-        "trait",
-        "--covarFile",
-        str(directory / "covariates.tsv"),
-        "--covarCol",
-        "age",
-        "--pred",
-        str(directory / "predictions.list"),
-        "--out",
-        str(directory / "output"),
-    ]
+    """Keep the shared QT status fixture on the same native arguments."""
+    return interruption_tests.native_arguments(directory)
 
 
 def run_child_scenario(scenario: StartupScenario) -> None:
@@ -172,12 +155,13 @@ def run_child_scenario(scenario: StartupScenario) -> None:
         if scenario.interrupt_second_chromosome
         else interruption_tests.FailureKind.NONE
     )
-    backend = interruption_tests.StubLinearBackend(
+    backend = interruption_tests.StubBackend(
         interruption_tests.CallbackScenario(
             scenario.directory,
             interruption_tests.CallbackStage.PREPARE_CHROMOSOME,
             callback_failure,
             2,
+            scenario.mode,
         ),
     )
     probe = StartupProbe(scenario)
@@ -188,7 +172,8 @@ def run_child_scenario(scenario: StartupScenario) -> None:
         sys.modules["jax"] = ObservedJaxModule(probe)
         sys.modules["jaxlib"] = interruption_tests.StubJaxlibModule("jaxlib")
         sys.modules["g.jax_backend"] = ObservedBackendModule(backend, probe)
-    result = g._core.cli.run(native_arguments(scenario.directory))
+    arguments = interruption_tests.native_arguments(scenario.directory, scenario.mode, p_threshold=scenario.p_threshold)
+    result = g._core.cli.run(arguments)
     if scenario.resume_with_conflicting_cache:
         assert result.exit_code == 0, "".join(result.stderr_chunks)
         assert StartupStage.CONFIGURATION in probe.calls
@@ -205,7 +190,7 @@ def run_child_scenario(scenario: StartupScenario) -> None:
         )
         probe.calls.clear()
         backend.visited_stages.clear()
-        result = g._core.cli.run(native_arguments(scenario.directory))
+        result = g._core.cli.run(arguments)
         assert artifact_signatures(scenario.directory) == baseline_signatures
     print(
         json.dumps(
@@ -236,6 +221,8 @@ def observe_startup(scenario: StartupScenario) -> StartupObservation:
             scenario.failure.value,
             str(int(scenario.interrupt_second_chromosome)),
             str(int(scenario.resume_with_conflicting_cache)),
+            scenario.mode.value,
+            str(scenario.p_threshold),
         ],
         env=environment,
         capture_output=True,
@@ -260,23 +247,27 @@ def enable_resume(directory: Path) -> None:
     config_path.write_text(config_path.read_text(encoding="utf-8") + "resume = true\n", encoding="utf-8")
 
 
-def artifact_signatures(directory: Path) -> ArtifactSignatures:
-    manifest_json = json.dumps(interruption_tests.read_manifest(directory), sort_keys=True).encode("utf-8")
-    parts_directory = interruption_tests.native_run_directory(directory) / "parts"
+def artifact_signatures(
+    directory: Path, mode: interruption_tests.BackendMode = interruption_tests.BackendMode.QUANTITATIVE
+) -> ArtifactSignatures:
+    manifest_json = json.dumps(interruption_tests.read_manifest(directory, mode), sort_keys=True).encode("utf-8")
+    parts_directory = interruption_tests.native_run_directory(directory, mode) / "parts"
     return ArtifactSignatures(
         manifest=hashlib.sha256(manifest_json).hexdigest(),
         parts={path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in parts_directory.glob("*.parquet")},
     )
 
 
-def complete_fixture(directory: Path) -> ArtifactSignatures:
-    interruption_tests.write_native_inputs(directory)
-    observed = observe_startup(StartupScenario(directory))
+def complete_fixture(
+    directory: Path, mode: interruption_tests.BackendMode = interruption_tests.BackendMode.QUANTITATIVE
+) -> ArtifactSignatures:
+    interruption_tests.write_native_inputs(directory, mode)
+    observed = observe_startup(StartupScenario(directory, mode=mode))
     assert observed.exit_code == 0, observed
     assert StartupStage.CONFIGURATION in observed.startup_calls
     assert StartupStage.BACKEND in observed.startup_calls
-    assert interruption_tests.read_manifest(directory)["status"] == "completed"
-    return artifact_signatures(directory)
+    assert interruption_tests.read_manifest(directory, mode)["status"] == "completed"
+    return artifact_signatures(directory, mode)
 
 
 def read_execution_summary(directory: Path) -> dict[str, object]:
@@ -332,13 +323,13 @@ def test_completed_resume_skips_jax_startup(tmp_path: Path, stage: StartupStage)
     assert artifact_signatures(tmp_path) == baseline
 
 
-@pytest.mark.parametrize("column", ["CHISQ", "LOG10P"])
-def test_resume_rejects_narrow_quantitative_part_with_matching_hashes(tmp_path: Path, column: str) -> None:
-    """Check each test column's physical precision even when all part digests agree."""
-    complete_fixture(tmp_path)
-    enable_resume(tmp_path)
-    directory = interruption_tests.native_run_directory(tmp_path)
-    manifest = interruption_tests.read_manifest(tmp_path)
+@pytest.mark.parametrize("mode", list(interruption_tests.BackendMode))
+def test_resume_preserves_statistic_contract_and_threshold(
+    tmp_path: Path, mode: interruption_tests.BackendMode
+) -> None:
+    """Keep the legacy QT plan stable and record binary64 policy only for the relevant BT modes."""
+    baseline = complete_fixture(tmp_path, mode)
+    manifest = interruption_tests.read_manifest(tmp_path, mode)
     plan = typing.cast("dict[str, object]", manifest["execution_plan"])
     writer = typing.cast("dict[str, object]", plan["output_writer"])
     assert "result_statistic_dtype" not in writer
@@ -349,6 +340,105 @@ def test_resume_rejects_narrow_quantitative_part_with_matching_hashes(tmp_path: 
         "LOG10P": "float64",
     }
 
+    selection = typing.cast("dict[str, object]", plan["binary_correction_plan"])
+    policy = typing.cast("dict[str, object]", plan["jax_policy"])
+    if mode == interruption_tests.BackendMode.QUANTITATIVE:
+        # The unused default threshold contributes to the existing QT plan hash.
+        assert selection["p_threshold"] == float(np.float32(interruption_tests.P_THRESHOLD))
+        assert "binary_score_validity_policy" not in policy
+        assert "binary_dosage_precision_policy" not in policy
+        assert policy["linear_dosage_precision_policy"] == "oriented_float64_above_8_bits_v1"
+    else:
+        assert selection["p_threshold"] == interruption_tests.P_THRESHOLD
+        assert policy["binary_score_validity_policy"] == "weighted_qr_float64_score_v3"
+        assert policy["binary_dosage_precision_policy"] == "oriented_before_rounding_all_widths_v2"
+    if mode == interruption_tests.BackendMode.BINARY_FIRTH:
+        assert policy["binary_firth_selection_policy"] == "strict_float64_log10p_v1"
+    else:
+        assert "binary_firth_selection_policy" not in policy
+
+    enable_resume(tmp_path)
+    observed = observe_startup(
+        StartupScenario(tmp_path, StartupStage.IMPORT, interruption_tests.FailureKind.RUNTIME_ERROR, mode=mode)
+    )
+    assert observed.exit_code == 0, observed
+    assert not observed.jax_imported
+    assert not observed.startup_calls
+    assert not observed.visited_stages
+    assert artifact_signatures(tmp_path, mode) == baseline
+
+
+@pytest.mark.parametrize(
+    "mode", [interruption_tests.BackendMode.BINARY_SCORE, interruption_tests.BackendMode.BINARY_FIRTH]
+)
+def test_resume_rejects_legacy_binary_plan_before_jax(tmp_path: Path, mode: interruption_tests.BackendMode) -> None:
+    """Reject the previous single-precision writer and binary score policy without touching results."""
+    complete_fixture(tmp_path, mode)
+    enable_resume(tmp_path)
+    directory = interruption_tests.native_run_directory(tmp_path, mode)
+    manifest = interruption_tests.read_manifest(tmp_path, mode)
+    plan = typing.cast("dict[str, object]", manifest["execution_plan"])
+    writer = typing.cast("dict[str, object]", plan["output_writer"])
+    del writer["result_statistic_dtypes"]
+    writer["result_statistic_dtype"] = "float32"
+    policy = typing.cast("dict[str, object]", plan["jax_policy"])
+    policy["binary_score_validity_policy"] = "reject_uniform_dosages_tiled_float64_score_v2"
+    policy["binary_dosage_precision_policy"] = "oriented_float64_above_8_bits_v1"
+    policy.pop("binary_firth_selection_policy", None)
+    selection = typing.cast("dict[str, object]", plan["binary_correction_plan"])
+    selection["p_threshold"] = float(np.float32(interruption_tests.P_THRESHOLD))
+    (directory / "run_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    before = artifact_signatures(tmp_path, mode)
+
+    observed = observe_startup(
+        StartupScenario(tmp_path, StartupStage.IMPORT, interruption_tests.FailureKind.RUNTIME_ERROR, mode=mode)
+    )
+
+    assert observed.exit_code == 1, observed
+    assert "incompatible with the requested run" in observed.stderr
+    assert not observed.jax_imported
+    assert not observed.startup_calls
+    assert not observed.visited_stages
+    assert artifact_signatures(tmp_path, mode) == before
+
+
+def test_resume_rejects_adjacent_firth_threshold_before_jax(tmp_path: Path) -> None:
+    """A one-ulp binary64 change must invalidate the plan even when float32 values match."""
+    mode = interruption_tests.BackendMode.BINARY_FIRTH
+    baseline = complete_fixture(tmp_path, mode)
+    enable_resume(tmp_path)
+    threshold = math.nextafter(interruption_tests.P_THRESHOLD, math.inf)
+    assert np.float32(threshold) == np.float32(interruption_tests.P_THRESHOLD)
+
+    observed = observe_startup(
+        StartupScenario(
+            tmp_path,
+            StartupStage.IMPORT,
+            interruption_tests.FailureKind.RUNTIME_ERROR,
+            mode=mode,
+            p_threshold=threshold,
+        )
+    )
+
+    assert observed.exit_code == 1, observed
+    assert "incompatible with the requested run" in observed.stderr
+    assert "p_threshold" in observed.stderr
+    assert not observed.jax_imported
+    assert not observed.startup_calls
+    assert not observed.visited_stages
+    assert artifact_signatures(tmp_path, mode) == baseline
+
+
+@pytest.mark.parametrize("mode", list(interruption_tests.BackendMode))
+@pytest.mark.parametrize("column", ["BETA", "SE", "CHISQ", "LOG10P"])
+def test_resume_rejects_wrong_statistic_dtype_with_matching_hashes(
+    tmp_path: Path, mode: interruption_tests.BackendMode, column: str
+) -> None:
+    """Check each statistic's physical precision even when all part digests agree."""
+    complete_fixture(tmp_path, mode)
+    enable_resume(tmp_path)
+    directory = interruption_tests.native_run_directory(tmp_path, mode)
+    manifest = interruption_tests.read_manifest(tmp_path, mode)
     part = next((directory / "parts").glob("*.parquet"))
     table = pq.read_table(part)
     # Keep both footer bindings when changing the type of only one column.
@@ -358,19 +448,20 @@ def test_resume_rejects_narrow_quantitative_part_with_matching_hashes(tmp_path: 
         {key: metadata[key] for key in (b"g.output.chunk_commits", b"g.output.execution_plan_hash")}
     )
     position = table.schema.get_field_index(column)
-    assert table.schema.field(position).type == pa.float64()
-    narrowed = table.set_column(
-        position, pa.field(column, pa.float32(), nullable=False), table.column(column).cast(pa.float32())
+    wrong_type = pa.float64() if column in ("BETA", "SE") else pa.float32()
+    assert table.schema.field(position).type != wrong_type
+    changed = table.set_column(
+        position, pa.field(column, wrong_type, nullable=False), table.column(column).cast(wrong_type)
     )
-    pq.write_table(narrowed, part)
+    pq.write_table(changed, part)
     digest = hashlib.sha256(part.read_bytes()).hexdigest()
     typing.cast("dict[str, str]", manifest["part_sha256"])[part.name] = digest
     (directory / "run_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     part.with_name(f".{part.name}.sha256").write_text(digest, encoding="ascii")
-    before = artifact_signatures(tmp_path)
+    before = artifact_signatures(tmp_path, mode)
 
     observed = observe_startup(
-        StartupScenario(tmp_path, StartupStage.IMPORT, interruption_tests.FailureKind.RUNTIME_ERROR)
+        StartupScenario(tmp_path, StartupStage.IMPORT, interruption_tests.FailureKind.RUNTIME_ERROR, mode=mode)
     )
 
     assert observed.exit_code == 1, observed
@@ -378,7 +469,7 @@ def test_resume_rejects_narrow_quantitative_part_with_matching_hashes(tmp_path: 
     assert not observed.jax_imported
     assert not observed.startup_calls
     assert not observed.visited_stages
-    assert artifact_signatures(tmp_path) == before
+    assert artifact_signatures(tmp_path, mode) == before
 
 
 def test_completed_resume_rejects_configured_process_cache_conflict(tmp_path: Path) -> None:
@@ -467,30 +558,33 @@ def test_completed_resume_validates_inputs_and_provenance_before_jax(tmp_path: P
     assert artifact_signatures(tmp_path) == changed_signatures
 
 
-def test_partial_resume_initializes_backend_and_computes_only_pending_chromosome(tmp_path: Path) -> None:
-    interruption_tests.write_native_inputs(tmp_path)
-    interrupted = observe_startup(StartupScenario(tmp_path, interrupt_second_chromosome=True))
+@pytest.mark.parametrize("mode", list(interruption_tests.BackendMode))
+def test_partial_resume_initializes_backend_and_computes_only_pending_chromosome(
+    tmp_path: Path, mode: interruption_tests.BackendMode
+) -> None:
+    interruption_tests.write_native_inputs(tmp_path, mode)
+    interrupted = observe_startup(StartupScenario(tmp_path, interrupt_second_chromosome=True, mode=mode))
     assert interrupted.exit_code == 130, interrupted
-    manifest = interruption_tests.read_manifest(tmp_path)
+    manifest = interruption_tests.read_manifest(tmp_path, mode)
     assert manifest["status"] == "interrupted"
     assert len(typing.cast("list[object]", manifest["committed_chunks"])) == 1
-    preserved_parts = artifact_signatures(tmp_path).parts
+    preserved_parts = artifact_signatures(tmp_path, mode).parts
     enable_resume(tmp_path)
 
-    resumed = observe_startup(StartupScenario(tmp_path))
+    resumed = observe_startup(StartupScenario(tmp_path, mode=mode))
 
     assert resumed.exit_code == 0, resumed
     assert StartupStage.CONFIGURATION in resumed.startup_calls
     assert resumed.startup_calls.count(StartupStage.BACKEND) == 1
     assert resumed.visited_stages.count(interruption_tests.CallbackStage.PREPARE_CHROMOSOME) == 1
     assert resumed.visited_stages.count(interruption_tests.CallbackStage.COMPUTE_BATCH) == 1
-    completed_manifest = interruption_tests.read_manifest(tmp_path)
+    completed_manifest = interruption_tests.read_manifest(tmp_path, mode)
     assert completed_manifest["status"] == "completed"
     assert "interrupted_signal" not in completed_manifest
     assert len(typing.cast("list[object]", completed_manifest["committed_chunks"])) == 2
-    completed_parts = artifact_signatures(tmp_path).parts
+    completed_parts = artifact_signatures(tmp_path, mode).parts
     assert preserved_parts.items() <= completed_parts.items()
-    part_paths = sorted((interruption_tests.native_run_directory(tmp_path) / "parts").glob("*.parquet"))
+    part_paths = sorted((interruption_tests.native_run_directory(tmp_path, mode) / "parts").glob("*.parquet"))
     tables = [pq.read_table(path) for path in part_paths]
     assert [chromosome for table in tables for chromosome in table.column("CHROM").to_pylist()] == ["22", "23"]
     for table in tables:
@@ -586,5 +680,7 @@ if __name__ == "__main__":
             interruption_tests.FailureKind(sys.argv[3]),
             interrupt_second_chromosome=bool(int(sys.argv[4])),
             resume_with_conflicting_cache=bool(int(sys.argv[5])),
+            mode=interruption_tests.BackendMode(sys.argv[6]),
+            p_threshold=float(sys.argv[7]),
         ),
     )

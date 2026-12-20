@@ -1,7 +1,6 @@
 use std::path::Path;
 
 use crate::error::{OutputError, OutputResult};
-use crate::schema::ResultSchemas;
 use crate::timing::start_optional_timing;
 
 use super::types::{
@@ -13,7 +12,6 @@ use super::{chunk_manifest, streams};
 pub(crate) fn write_regenie_step2_chunk_job(
     parts_directory: &Path,
     execution_plan_hash: &str,
-    schemas: &ResultSchemas,
     job: RegenieStep2ChunkWriteBatch,
     collect_stage_timings: bool,
 ) -> OutputResult<RegenieStep2ChunkWriteResult> {
@@ -39,8 +37,6 @@ pub(crate) fn write_regenie_step2_chunk_job(
     let mut record_batch_build_timing = RegenieStep2RecordBatchBuildTiming::default();
     let stream_write_result = streams::write_regenie_step2_chunks_to_parquet_file(
         job.chunks,
-        &schemas.chunk,
-        &schemas.parquet_record_batch,
         &temporary_chunk_file_path,
         &chunk_commits,
         execution_plan_hash,

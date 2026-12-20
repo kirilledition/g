@@ -278,8 +278,8 @@ fn test_chunk(store: &Arc<VariantMetadataStore>, chunk_range: Range<usize>, trai
     let value_count = row_count.checked_mul(trait_count).expect("test statistic size fits");
     let beta = (0..value_count).map(|index| small_index_as_f32(index) + 0.25).collect::<Vec<_>>();
     let standard_error = (0..value_count).map(|index| small_index_as_f32(index) + 0.5).collect::<Vec<_>>();
-    let chi_squared = (0..value_count).map(|index| small_index_as_f32(index) + 0.75).collect::<Vec<_>>();
-    let log10_p_value = (0..value_count).map(|index| small_index_as_f32(index) + 1.0).collect::<Vec<_>>();
+    let chi_squared = (0..value_count).map(|index| f64::from(small_index_as_f32(index)) + 0.75).collect::<Vec<_>>();
+    let log10_p_value = (0..value_count).map(|index| f64::from(small_index_as_f32(index)) + 1.0).collect::<Vec<_>>();
     let correction_code = Some((0..value_count).map(|index| u8::try_from(index % 4).expect("code fits")).collect());
     TestChunk {
         handle,
@@ -288,7 +288,7 @@ fn test_chunk(store: &Arc<VariantMetadataStore>, chunk_range: Range<usize>, trai
             variant_count: row_count,
             beta,
             standard_error,
-            test_statistics: Regenie2TestStatistics::Binary { chi_squared, log10_p_value },
+            test_statistics: Regenie2TestStatistics { chi_squared, log10_p_value },
             correction_code,
         },
     }
@@ -786,8 +786,6 @@ fn strict_linear_resume_rejects_threshold_changes_before_mutation() {
         .writer_sessions;
     let mut chunk = test_chunk(&metadata_store(1), 0..1, 1);
     chunk.statistics.correction_code = None;
-    chunk.statistics.test_statistics =
-        Regenie2TestStatistics::Linear { chi_squared: vec![0.75], log10_p_value: vec![1.0] };
     write_regenie2_multi_trait_chunk(&sessions, None, &chunk.handle, chunk.statistics).expect("chunk is accepted");
     drop(sessions);
     let completed = manager.finish().expect("linear manager finishes");
@@ -928,7 +926,7 @@ fn score_only_resume_fingerprints_null_logistic_policy_without_firth_policy() {
             "approximate_firth_pseudo_inner_policy": null,
             "binary_null_logistic_policy": "float64_centered_loco_safeguarded_newton_v1",
             "binary_covariate_policy": "centered_scaled_float64_qr_to_float32_v1",
-            "binary_score_validity_policy": "reject_uniform_dosages_tiled_float64_score_v2",
+            "binary_score_validity_policy": "weighted_qr_float64_score_v3",
         })
     );
     let mut resume_plan = run_plan(&directory, &inputs, &phenotype_names, true, 1);

@@ -260,7 +260,10 @@ Trait mode is resolved from `trait_type`, `qt`, and `bt`:
   `fallback_method` to be `firth_approximate`. For a score-only run, omit the
   threshold even when its value is the packaged default. A current
   `effective_config.toml` retains its metadata so the default threshold can
-  be replayed without counting as an explicit request.
+  be replayed without counting as an explicit request. Supply a finite
+  value strictly between zero and one. The threshold is read and saved
+  in double precision. A valid score exactly at the log-scale cutoff
+  remains a score.
 - Supply a covariate file and at least one selected column together. Omit both
   for an intercept-only model.
 
