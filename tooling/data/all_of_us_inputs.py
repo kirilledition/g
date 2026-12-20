@@ -9,6 +9,8 @@ import re
 import typing
 from dataclasses import dataclass
 
+from tooling.workbench import profile as bgen_profile
+
 if typing.TYPE_CHECKING:
     from pathlib import Path
 
@@ -174,24 +176,26 @@ def read_family_samples(path: Path) -> tuple[SampleIdentity, ...]:
     return result
 
 
-def read_oxford_samples(path: Path) -> tuple[SampleIdentity, ...]:
-    """Read ordered Oxford IDs and require the engine's two-column contract."""
-    with path.open(encoding="utf-8") as input_file:
-        header = next(input_file, "").split()
-        types = next(input_file, "").split()
+def read_oxford_samples(path: Path, *, require_leading_identifiers: bool = False) -> tuple[SampleIdentity, ...]:
+    """Read ordered Oxford identifiers, enforcing column positions for PLINK input."""
+    with path.open(encoding="utf-8", newline="\n") as input_file:
+        header = bgen_profile.ascii_fields(next(input_file, ""))
+        if require_leading_identifiers and header[:2] != ["ID_1", "ID_2"]:
+            raise ValueError("PLINK preparation requires Oxford ID_1 and ID_2 as the first two sample columns.")
         if len(set(header)) != len(header) or "ID_1" not in header or "ID_2" not in header:
-            raise ValueError(f"{path}: Oxford sample header requires unique ID_1 and ID_2 columns.")
+            raise ValueError("Oxford sample header requires unique ID_1 and ID_2 columns.")
         family_column, individual_column = header.index("ID_1"), header.index("ID_2")
+        types = bgen_profile.ascii_fields(next(input_file, ""))
         if len(types) != len(header) or types[family_column] != "0" or types[individual_column] != "0":
-            raise ValueError(f"{path}: Oxford ID columns must have type 0.")
+            raise ValueError("Oxford ID columns must have type 0.")
         identities: list[SampleIdentity] = []
         for line_number, line in enumerate(input_file, start=3):
-            fields = line.split()
+            fields = bgen_profile.ascii_fields(line)
             if len(fields) != len(header):
-                raise ValueError(f"{path}:{line_number}: invalid Oxford sample row length.")
+                raise ValueError(f"Oxford sample line {line_number} has an invalid row length.")
             identities.append(make_identity(fields[family_column], fields[individual_column]))
     result = tuple(identities)
-    validate_unique_identities(result, str(path))
+    validate_unique_identities(result, "Oxford sample")
     return result
 
 

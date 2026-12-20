@@ -414,14 +414,18 @@ def inspect_variant(
     return inspect_probability_block(payload, header, extent.allele_count)
 
 
+def ascii_fields(line: str) -> list[str]:
+    """Split one physical row like Rust's split_ascii_whitespace, preserving vertical tabs."""
+    return re.findall(r"[^ \t\n\r\f]+", line)
+
+
 def nonempty_sample_lines(stream: typing.TextIO) -> collections.abc.Iterator[list[str]]:
     """Read Oxford rows with a finite line limit and omit empty lines."""
     while line := stream.readline(65_537):
         if len(line) > 65_536:
             raise BgenProfileError("Oxford sample line exceeds the 65,536-character inspection bound.")
-        content = line.strip(" \t\n\r\f")
-        if content:
-            yield re.split(r"[ \t\n\r\f]+", content)
+        if fields := ascii_fields(line):
+            yield fields
 
 
 def iter_sample_identifiers(path: Path) -> collections.abc.Iterator[SampleIdentifier]:
@@ -431,7 +435,7 @@ def iter_sample_identifiers(path: Path) -> collections.abc.Iterator[SampleIdenti
     pair, matching the engine's alignment contract. Identifiers must not be
     serialized into profiling or diagnostic reports.
     """
-    with path.open(encoding="utf-8") as stream:
+    with path.open(encoding="utf-8", newline="\n") as stream:
         lines = nonempty_sample_lines(stream)
         column_names = next(lines, [])
         column_types = next(lines, [])

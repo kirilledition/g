@@ -467,6 +467,22 @@ def test_self_consistent_outputs_for_wrong_inputs_are_never_published(tmp_path: 
     outputs.validate_completed_outputs(attempt / "engine", ("trait", "twin", "other"), 2)
 
 
+def test_bad_prediction_is_not_echoed_in_workbench_status(tmp_path: Path) -> None:
+    payload = job_payload(tmp_path)
+    prediction = tmp_path / "step1.loco"
+    prediction.write_text(prediction.read_text().replace("22 0 ", "22 sensitive-token "))
+    payload["predictions"] = [{"phenotype": "trait", **source_record(prediction)}]
+    arguments = job_arguments(tmp_path, payload, fake_engine(tmp_path, "success"))
+    with pytest.raises(ValueError, match="malformed") as failure:
+        runner.run_attempt(arguments)
+    assert "sensitive-token" not in str(failure.value)
+    (attempt,) = arguments.work_directory.glob("attempt-*")
+    status = (attempt / "status.json").read_text()
+    assert json.loads(status)["status"] == "failed"
+    assert "sensitive-token" not in status
+    assert not (attempt / "engine.toml").exists()
+
+
 @pytest.mark.parametrize("mode", ["exit_failure", "no_outputs", "mutate_input", "genpos_only"])
 def test_failed_process_never_publishes_and_retry_is_new(tmp_path: Path, mode: str) -> None:
     payload = job_payload(tmp_path)

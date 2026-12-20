@@ -223,12 +223,7 @@ def validate_inputs(
     }
     if len(selected) <= len(spec.covariate_columns) + 2:
         raise ValueError("Too few complete samples in the selected phenotype/covariate intersection.")
-    rows = [line.split() for line in spec.prediction_list_path.read_text().splitlines() if line.strip()]
-    if len(rows) != 1 or len(rows[0]) != 2 or rows[0][0] != spec.phenotype_columns[0]:
-        raise ValueError("Use a one-phenotype prediction list matching the selected column.")
-    prediction = Path(rows[0][1])
-    if not prediction.is_absolute():
-        raise ValueError("Use absolute LOCO paths in the prediction list for both executables.")
+    prediction = preflight.single_prediction_path(spec.prediction_list_path, spec.phenotype_columns[0])
     if not chromosomes.issubset(preflight.validate_loco(prediction, selected, compare_with_regenie=True)):
         raise ValueError("LOCO file lacks predictions for a declared test chromosome.")
     prefix = "bt" if binary else "qt"

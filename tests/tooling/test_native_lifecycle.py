@@ -89,6 +89,8 @@ def test_prediction_dependencies_resolve_relative_paths(tmp_path: Path) -> None:
     [
         ("", "empty"),
         ("trait only-one-field extra-field\n", "must contain"),
+        ("trait\vfirst.loco\n", "must contain"),
+        ("trait\u00a0first.loco\n", "must contain"),
         ("trait first.loco\ntrait second.loco\n", "duplicate phenotype"),
     ],
 )

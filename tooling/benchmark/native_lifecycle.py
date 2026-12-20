@@ -21,6 +21,7 @@ import pyarrow as pa
 import pyarrow.parquet
 
 from tooling.common import g_regenie as tooling_g_regenie
+from tooling.workbench import preflight
 
 CHILD_RUN_SOURCE = """
 import json
@@ -261,24 +262,10 @@ def distribution_version(name: str) -> str | None:
 
 def prediction_dependency_paths(prediction_list_path: Path) -> dict[str, Path]:
     """Resolve phenotype-specific LOCO files named by a prediction list."""
-    dependencies: dict[str, Path] = {}
-    for line_number, line in enumerate(prediction_list_path.read_text(encoding="utf-8").splitlines(), start=1):
-        if not line.strip():
-            continue
-        fields = line.split()
-        if len(fields) != 2:
-            raise ValueError(f"Prediction-list row {line_number} must contain a phenotype and LOCO path.")
-        phenotype_name, raw_path = fields
-        dependency_name = f"loco:{phenotype_name}"
-        if dependency_name in dependencies:
-            raise ValueError(f"Prediction list contains duplicate phenotype {phenotype_name!r}.")
-        candidate_path = Path(raw_path)
-        dependencies[dependency_name] = (
-            candidate_path if candidate_path.is_absolute() else (prediction_list_path.parent / candidate_path).resolve()
-        )
-    if not dependencies:
-        raise ValueError(f"Prediction list is empty: {prediction_list_path}")
-    return dependencies
+    return {
+        f"loco:{phenotype}": path if path.is_absolute() else (prediction_list_path.parent / path).resolve()
+        for phenotype, path in preflight.read_prediction_list(prediction_list_path).items()
+    }
 
 
 def collect_environment(

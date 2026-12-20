@@ -125,10 +125,13 @@ For compressed PVAR input, set `tool.pvar_zstd=true`. BED input uses
 `tool.bgen_reference=ref-first`, `ref-last`, or `ref-unknown` assertion. Do not
 guess the reference convention from the file extension.
 
-For PLINK conversion, the Oxford sample file must place `ID_1` and `ID_2` in its
-first two columns. The engine's direct-reader contract permits other positions,
-but the PLINK importer does not. Normalize the sample header upstream when
-necessary, preserving each sample row's identity and order.
+For PLINK conversion, put `ID_1` and `ID_2` first in the Oxford sample file and
+give both columns type `0`. The engine can also read these columns by name in
+other positions. Use spaces or tabs between fields and LF or CRLF between
+rows. Preparation and export checks follow the engine's field splitting rules.
+Vertical tabs and nonbreaking spaces do not separate fields. A lone carriage
+return does not start a new row. Preserve sample identities and row order
+when normalizing a file upstream.
 
 `confirm_diploid=true` records an upstream input assertion; it is not a scan that
 qualifies every source genotype's ploidy. Check ploidy and upstream QC in the

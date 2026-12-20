@@ -238,13 +238,25 @@ def test_bgen_input_requires_explicit_reference_and_diploid_contract(tmp_path: P
         all_of_us.prepare_cohort(dataclasses.replace(arguments, confirm_diploid=True))
 
 
-def test_bgen_oxford_columns_must_be_positioned_for_plink(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("sample_text", "message"),
+    [
+        ("sex ID_1 ID_2 missing\nD 0 0 0\n2 0 001 0\n2 0 002 0\n2 0 003 0\n", "first two"),
+        ("ID_2 missing\n0 0\n001 0\n002 0\n003 0\n", "first two"),
+        ("ID_1\vID_2\n0 0\n0 001\n0 002\n0 003\n", "first two"),
+        ("ID_1 ID_2\n0\u00a00\n0 001\n0 002\n0 003\n", "type 0"),
+        ("ID_1 ID_2\n0 0\n0 001\r0 002\n0 003\n", "line 3"),
+        ("ID_1 ID_2\n0 0\n0 001\n0\v002\n0 003\n", "line 4"),
+        ("ID_1 ID_2\n0 0\n0 001\n0 002\n0\u00a0003\n", "line 5"),
+    ],
+)
+def test_bgen_oxford_input_rejects_ambiguous_plink_rows(tmp_path: Path, sample_text: str, message: str) -> None:
     arguments = make_arguments(tmp_path)
     bgen_path = tmp_path / "source.bgen"
     bgen_path.write_bytes(b"nonempty-stub")
     sample_path = tmp_path / "source.sample"
-    sample_path.write_text("sex ID_1 ID_2 missing\nD 0 0 0\n2 0 001 0\n2 0 002 0\n2 0 003 0\n", encoding="utf-8")
-    with pytest.raises(ValueError, match="first two"):
+    sample_path.write_bytes(sample_text.encode())
+    with pytest.raises(ValueError, match=message) as error:
         all_of_us.prepare_cohort(
             dataclasses.replace(
                 arguments,
@@ -255,6 +267,34 @@ def test_bgen_oxford_columns_must_be_positioned_for_plink(tmp_path: Path) -> Non
                 confirm_diploid=True,
             ),
         )
+    assert all(value not in str(error.value) for value in ("001", "002", "003", str(sample_path)))
+
+
+def test_oxford_export_resolves_named_identifiers_with_crlf(tmp_path: Path) -> None:
+    sample_path = tmp_path / "export.sample"
+    sample_path.write_bytes(b"sex\tID_2 ID_1 missing\r\nD\t0 0 0\r\n2\t001 family 0\r\n2\t002 family 0\r\n")
+    assert cohort_inputs.read_oxford_samples(sample_path) == (
+        cohort_inputs.make_identity("family", "001"),
+        cohort_inputs.make_identity("family", "002"),
+    )
+
+
+@pytest.mark.parametrize("separator", ["\v", "\u00a0"])
+def test_export_rejects_non_native_oxford_separators(tmp_path: Path, separator: str) -> None:
+    arguments = make_arguments(tmp_path)
+    prepared = all_of_us.prepare_cohort(arguments)
+    arguments.output_directory.mkdir()
+    sample_path = Path(prepared.plan.outputs["sample"])
+    sample_path.write_text(
+        "ID_1 ID_2 missing\n0 0 0\n"
+        + "".join(
+            f"{mapping.target.family_id}{separator}{mapping.target.individual_id} 0\n" for mapping in prepared.mappings
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="line 3") as error:
+        all_of_us.validate_export(prepared, 1)
+    assert all(value not in str(error.value) for value in ("family", "person_", str(sample_path)))
 
 
 def test_output_overwrite_and_changed_inputs_are_rejected(tmp_path: Path) -> None:

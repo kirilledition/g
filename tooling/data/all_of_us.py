@@ -272,10 +272,7 @@ def source_identities(
     if arguments.source_format == SourceFormat.TABLES:
         return tuple(mapping.source for mapping in mappings)
     if arguments.source_format == SourceFormat.BGEN:
-        with paths[1].open(encoding="utf-8") as sample_file:
-            if next(sample_file, "").split()[:2] != ["ID_1", "ID_2"]:
-                raise ValueError("PLINK preparation requires Oxford ID_1 and ID_2 as the first two sample columns.")
-        return cohort_inputs.read_oxford_samples(paths[1])
+        return cohort_inputs.read_oxford_samples(paths[1], require_leading_identifiers=True)
     if arguments.source_format == SourceFormat.BED:
         return cohort_inputs.read_family_samples(paths[2])
     return cohort_inputs.read_plink_samples(paths[2])

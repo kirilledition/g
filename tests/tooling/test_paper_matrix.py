@@ -83,6 +83,39 @@ def test_bad_loco_keeps_failed_preflight_and_skipped_cells(tmp_path: Path, monke
     assert all(cell["status"] == "not_run" and "Input validation failed" in cell["reason"] for cell in cells)
 
 
+@pytest.mark.parametrize(
+    ("separator", "expected_exit"),
+    [("\t", 0), ("\v", 1), ("\u00a0", 1), ("\f", 0), ("\r", 0), ("\n", 1)],
+)
+def test_paper_preflight_matches_native_prediction_list_fields(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, separator: str, expected_exit: int
+) -> None:
+    path = synthetic_inputs(tmp_path / "fixture")
+    prediction = path.parent / "quantitative.list"
+    prediction.write_bytes(f"quantitative{separator}{path.parent / 'synthetic.loco'}\r\n".encode())
+    output = tmp_path / "plan"
+    monkeypatch.setattr(sys, "argv", ["paper_matrix", "--inputs", str(path), "--out", str(output), "--plan-only"])
+    assert paper_matrix.main() == expected_exit
+    if expected_exit:
+        cells = json.loads((output / "report.json").read_text())["cells"]
+        assert all(cell["status"] == "not_run" and "Input validation failed" in cell["reason"] for cell in cells)
+
+
+def test_paper_preflight_omits_invalid_measurement_from_reports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = synthetic_inputs(tmp_path / "fixture")
+    predictions = path.parent / "synthetic.loco"
+    predictions.write_text(predictions.read_text().replace("22 0 ", "22 sensitive-token "))
+    output = tmp_path / "plan"
+    monkeypatch.setattr(sys, "argv", ["paper_matrix", "--inputs", str(path), "--out", str(output), "--plan-only"])
+    assert paper_matrix.main() == 1
+    for name in ("report.json", "report.md"):
+        content = (output / name).read_text()
+        assert "malformed" in content
+        assert "sensitive-token" not in content
+
+
 def test_same_name_loco_swap_blocks_entire_matrix(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Require the trait-specific Step 1 digest even when both headers and all IDs match."""
     path = synthetic_inputs(tmp_path / "fixture")

@@ -75,6 +75,12 @@ def test_prediction_clone_selects_named_row_independent_of_order(tmp_path: Path)
             id="duplicate-trait",
         ),
         pytest.param("phenotype_continuous\n", "row 1", id="malformed-row"),
+        pytest.param("phenotype_continuous\vfile.tsv\n", "row 1", id="vertical-tab"),
+        pytest.param(
+            "other one.tsv\nphenotype_continuous two.tsv\nother three.tsv\n",
+            "duplicate phenotype",
+            id="duplicate-unselected-trait",
+        ),
     ],
 )
 def test_prediction_clone_rejects_ambiguous_or_malformed_sources(

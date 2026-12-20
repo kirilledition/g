@@ -441,6 +441,15 @@ def test_regenie_comparisons_reject_ambiguous_missing_values(tmp_path: Path, enc
         preflight.read_selected_table(path, ("trait",), binary=False, compare_with_regenie=True)
 
 
+def test_native_table_reader_accepts_byte_order_mark_before_fid_only_for_native_runs(tmp_path: Path) -> None:
+    path = tmp_path / "table.tsv"
+    path.write_text("FID\tIID\ttrait\nfamily\tperson\t1\n", encoding="utf-8-sig")
+    values = preflight.read_selected_table(path, ("trait",), binary=False)
+    assert values[profile.SampleIdentifier("family", "person")] == (1.0,)
+    with pytest.raises(ValueError, match="byte order mark"):
+        preflight.read_selected_table(path, ("trait",), binary=False, compare_with_regenie=True)
+
+
 def test_regenie_sentinel_check_uses_full_table_precision(tmp_path: Path) -> None:
     path = tmp_path / "table.tsv"
     path.write_text("FID\tIID\tfirst\tsecond\tthird\n-9\t-999\tNA\t-9.0\t-999.00001\n")
@@ -464,6 +473,45 @@ def test_preflight_rejects_invalid_column_selection(tmp_path: Path, columns: tup
     path.write_text("FID\tIID\tage\n1\t2\t40\n")
     with pytest.raises(ValueError, match="unique and exclude FID and IID"):
         preflight.read_selected_table(path, columns, binary=False)
+
+
+@pytest.mark.parametrize("unselected_key", ["private", "private_", "_private", "_private_", "_"])
+def test_loco_validates_every_header_key_without_disclosing_it(tmp_path: Path, unselected_key: str) -> None:
+    path = tmp_path / "predictions.loco"
+    path.write_text(f"FID_IID family_person {unselected_key}\n22 1 NA\n")
+    with pytest.raises(ValueError, match="LOCO") as failure:
+        preflight.validate_loco(path, [profile.SampleIdentifier("family", "person")])
+    assert "private" not in str(failure.value)
+
+
+def test_loco_retains_complete_keys_and_ignores_unselected_values(tmp_path: Path) -> None:
+    path = tmp_path / "predictions.loco"
+    path.write_bytes("FID_IID\t_fam_家_\f___ other-person_id\r\n\r\n22 0 NA NA\r\n".encode())
+    assert preflight.validate_loco(path, [profile.SampleIdentifier("_fam", "家_")]) == ("22",)
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "\ufeffFID_IID family_person\n22 1\n",
+        "FID_IID\vfamily_person\n22 1\n",
+        "FID_IID family_person\r22 1\r",
+        "FID_IID family_person\n22 1\v\n",
+        "FID_IID family_person\n22 1\n\u00a0\n",
+    ],
+)
+def test_loco_rejects_non_native_delimiters(tmp_path: Path, content: str) -> None:
+    path = tmp_path / "predictions.loco"
+    path.write_bytes(content.encode())
+    with pytest.raises(ValueError):
+        preflight.validate_loco(path, [profile.SampleIdentifier("family", "person")])
+
+
+def test_oxford_rows_require_physical_line_breaks(tmp_path: Path) -> None:
+    path = tmp_path / "input.sample"
+    path.write_bytes(b"ID_1 ID_2\r0 0\rfamily person\r")
+    with pytest.raises(profile.BgenProfileError):
+        profile.validate_sample_file(path, 1)
 
 
 def test_regenie_comparisons_reject_missing_prediction_sentinel(tmp_path: Path) -> None:

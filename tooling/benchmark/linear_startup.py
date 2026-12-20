@@ -19,6 +19,7 @@ from tooling.common import g_regenie as tooling_g_regenie
 from tooling.common import hydra_arguments as tooling_hydra_arguments
 from tooling.common import hydra_compat as tooling_hydra_compat
 from tooling.common import paths as tooling_paths
+from tooling.workbench import preflight
 
 if typing.TYPE_CHECKING:
     import omegaconf
@@ -138,18 +139,10 @@ def write_cloned_prediction_list(
     *, source_path: Path, destination_path: Path, phenotype_names: tuple[str, ...]
 ) -> None:
     """Write prediction-list entries for cloned quantitative traits."""
-    matching_paths: list[Path] = []
-    for line_number, line in enumerate(source_path.read_text(encoding="utf-8").splitlines(), start=1):
-        if not line.strip():
-            continue
-        fields = line.split()
-        if len(fields) != 2:
-            raise ValueError(f"Prediction-list row {line_number} must contain a phenotype and LOCO path.")
-        if fields[0] == SINGLE_PHENOTYPE_NAME:
-            matching_paths.append(Path(fields[1]))
-    if len(matching_paths) != 1:
-        raise ValueError(f"Prediction list must contain exactly one {SINGLE_PHENOTYPE_NAME!r} row: {source_path}")
-    raw_loco_path = matching_paths[0]
+    predictions = preflight.read_prediction_list(source_path)
+    if SINGLE_PHENOTYPE_NAME not in predictions:
+        raise ValueError(f"Prediction list must contain exactly one {SINGLE_PHENOTYPE_NAME!r} row.")
+    raw_loco_path = predictions[SINGLE_PHENOTYPE_NAME]
     loco_path = raw_loco_path if raw_loco_path.is_absolute() else (source_path.parent / raw_loco_path).resolve()
     destination_path.parent.mkdir(parents=True, exist_ok=True)
     destination_path.write_text(

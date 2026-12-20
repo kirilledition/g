@@ -184,10 +184,7 @@ def prepare(directory: Path, regenie: str) -> Path:
         if result.returncode:
             raise RuntimeError(f"Upstream Step 1 exited {result.returncode}; see {log_path}.")
         prediction_list = directory / f"{trait}_pred.list"
-        fields = prediction_list.read_text().split()
-        if len(fields) != 2 or fields[0] != "Y1" or not Path(fields[1]).is_absolute():
-            raise ValueError(f"Upstream Step 1 did not produce one absolute Y1 prediction entry for {trait}.")
-        loco = Path(fields[1])
+        loco = preflight.single_prediction_path(prediction_list, "Y1")
         if not set(CHROMOSOMES).issubset(preflight.validate_loco(loco, selected_samples, compare_with_regenie=True)):
             raise ValueError(f"Missing chromosome in {trait} Step 1 predictions.")
         data.update(

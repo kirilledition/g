@@ -133,6 +133,14 @@ and transfer to the compute backend. Values that would become infinite in
 fingerprints. Start a new run for results produced with the older table
 reader.
 
+The native reader and Workbench preflight accept a leading UTF-8 byte order
+mark in phenotype and covariate TSV files. Remove that mark for the paper
+benchmark because upstream REGENIE expects a literal `FID` header. Workbench
+and the paper benchmark validate numeric values in selected columns across
+the entire input table. This includes rows outside the Oxford sample or with
+all selected phenotypes missing. The engine alone can skip numeric parsing
+for unmatched rows and for covariates on rows with no observed trait.
+
 For comparisons with upstream REGENIE v4.1, use `NA` for missing table
 values. The paper benchmark rejects empty fields, `NaN`, and literal `-9`
 in selected data columns. It also rejects any selected table value or LOCO
@@ -161,8 +169,10 @@ LOCO paths are resolved from the prediction-list directory. Run manifests record
 the prediction-list content hash and the content hash of each selected LOCO file
 for the phenotype or compatible compute group, so changing a referenced LOCO file
 prevents resume even when the prediction-list file itself is unchanged. Prediction
-lists and LOCO files use ASCII whitespace delimiters; Unicode whitespace is not a
-delimiter.
+lists, LOCO files and Oxford SAMPLE files use LF or CRLF to end a row.
+Within a row, spaces, horizontal tabs, form feeds and carriage returns
+separate fields. A vertical tab or nonbreaking space is part of the field.
+Use UTF-8 without a byte order mark for these files.
 
 Each LOCO header starts with `FID_IID`; every following sample token must encode
 non-empty FID and IID values joined by an underscore. Underscores inside either
@@ -171,8 +181,9 @@ identifier are supported: `family_1` and `person1` match the complete token
 produce the same joined token, such as `(a_b, c)` and `(a, b_c)`, are ambiguous
 and are rejected.
 
-Every selected sample must have a finite numeric prediction for the requested
-chromosome. Prediction values for samples excluded from that phenotype's
+Workbench preflight checks the format and uniqueness of every LOCO sample
+key, including columns outside the analysis. Every selected sample must have
+a finite numeric prediction for the requested chromosome. Prediction values for samples excluded from that phenotype's
 analysis are not used; upstream REGENIE's `NA` entries for those samples are
 accepted. Full row lengths and source fingerprints are still validated,
 including excluded columns.

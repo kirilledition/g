@@ -6,7 +6,6 @@ import csv
 import dataclasses
 import hashlib
 import math
-import re
 import shutil
 import struct
 import typing
@@ -107,9 +106,13 @@ def fingerprint_sample_set(
 
 def parse_table_value(value: str, *, binary: bool = False, compare_with_regenie: bool = False) -> float:
     """Preserve float64 input precision while checking the finite float32 range."""
-    if not value.isascii() or "_" in value:
+    if not value.isascii() or "_" in value or value != value.strip():
         raise ValueError("Selected values must use ASCII numeric notation without underscores.")
-    numeric = float(value)
+    try:
+        numeric = float(value)
+    except ValueError:
+        # Workbench and paper runs persist this error. Do not echo the input token.
+        raise ValueError("Selected numeric value is malformed.") from None
     # REGENIE v4.1 compares parsed doubles against this exact sentinel.
     if compare_with_regenie and numeric == -999.0:
         raise ValueError("REGENIE treats numeric -999 as missing. Check the input encoding before comparing results.")
@@ -133,10 +136,14 @@ def read_selected_table(
 ) -> dict[profile.SampleIdentifier, tuple[float | None, ...]]:
     """Read native table values and optionally reject incompatible REGENIE missing codes."""
     result: dict[profile.SampleIdentifier, tuple[float | None, ...]] = {}
-    with path.open(encoding="utf-8", newline="") as source:
+    # The Rust CSV reader strips an initial BOM. REGENIE requires a literal FID.
+    encoding = "utf-8" if compare_with_regenie else "utf-8-sig"
+    with path.open(encoding=encoding, newline="") as source:
         records = csv.reader(source, delimiter="\t")
         header: list[str] = []
         for row in records:
+            if compare_with_regenie and row and row[0].startswith("\ufeff"):
+                raise ValueError("Remove the UTF-8 byte order mark before comparison with REGENIE.")
             header = [item.strip() for item in row]
             if any(header):
                 break
@@ -183,9 +190,37 @@ def normalize_chromosome(value: str) -> str:
     return chromosome
 
 
-def ascii_fields(line: str) -> list[str]:
-    """Match the native LOCO parser's ASCII whitespace boundaries."""
-    return re.split(r"[ \t\r\n\v\f]+", line.strip(" \t\r\n\v\f"))
+def read_prediction_list(path: Path) -> dict[str, Path]:
+    """Read unique phenotype mappings, keeping relative paths for the caller to resolve."""
+    predictions: dict[str, Path] = {}
+    with path.open(encoding="utf-8", newline="\n") as source:
+        for line_number, line in enumerate(source, start=1):
+            fields = profile.ascii_fields(line)
+            if not fields:
+                continue
+            if len(fields) != 2:
+                raise ValueError(f"Prediction-list row {line_number} must contain a phenotype and LOCO path.")
+            phenotype, prediction = fields
+            if phenotype in predictions:
+                raise ValueError(
+                    f"Prediction list contains duplicate phenotype at row {line_number}. "
+                    "Use exactly one row per phenotype."
+                )
+            predictions[phenotype] = Path(prediction)
+    if not predictions:
+        raise ValueError("Prediction list is empty.")
+    return predictions
+
+
+def single_prediction_path(path: Path, phenotype: str) -> Path:
+    """Require one absolute LOCO path shared by both executables in a paper comparison."""
+    predictions = read_prediction_list(path)
+    if len(predictions) != 1 or phenotype not in predictions:
+        raise ValueError("Use a one-phenotype prediction list matching the selected column.")
+    prediction = predictions[phenotype]
+    if not prediction.is_absolute():
+        raise ValueError("Use absolute LOCO paths in the prediction list for both executables.")
+    return prediction
 
 
 def validate_loco(
@@ -193,18 +228,20 @@ def validate_loco(
 ) -> tuple[str, ...]:
     """Validate selected LOCO membership and finite values without retaining rows."""
     expected_keys = {identifier.loco_key() for identifier in selected}
-    with path.open(encoding="utf-8-sig") as source:
-        header = ascii_fields(source.readline())
+    with path.open(encoding="utf-8", newline="\n") as source:
+        header = profile.ascii_fields(source.readline())
         if len(header) < 2 or header[0] != "FID_IID" or len(set(header[1:])) != len(header) - 1:
             raise ValueError("LOCO prediction header must begin FID_IID and contain unique sample keys.")
+        if any("_" not in key[1:-1] for key in header[1:]):
+            raise ValueError("Every LOCO header key must include nonempty family and individual identifiers.")
         if not expected_keys.issubset(header[1:]):
             raise ValueError("LOCO prediction header is missing selected phenotype samples.")
         selected_indexes = [index for index, key in enumerate(header) if index > 0 and key in expected_keys]
         chromosomes: set[str] = set()
         for line in source:
-            if not line.strip():
+            fields = profile.ascii_fields(line)
+            if not fields:
                 continue
-            fields = ascii_fields(line)
             if len(fields) != len(header):
                 raise ValueError("LOCO prediction row has an inconsistent field count.")
             chromosome = normalize_chromosome(fields[0])
