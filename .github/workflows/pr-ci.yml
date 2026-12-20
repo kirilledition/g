@@ -303,55 +303,20 @@ jobs:
 
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
 
-      - name: Build the wheel from the source distribution
-        id: package
+      - name: Build from sdist and test the prepared wheel in a clean environment
         shell: bash
-        run: |
-          set -euo pipefail
-          uv build --sdist --out-dir dist --clear
-          contents="$RUNNER_TEMP/sdist-files"
-          tar -tzf dist/*.tar.gz | cut -d/ -f2- > "$contents"
-          for path in CITATION.cff Cargo.lock uv.lock src/g/_core.pyi \
-            vendor/openxla/LICENSE vendor/openxla/README-provenance.md; do
-            grep -Fx "$path" "$contents"
-          done
-          if grep -Eq '^(\.cargo|data|reference|results)/|\.(so|pyc)$' "$contents"; then
-            echo "Unexpected files in source distribution" >&2
-            exit 1
-          fi
-          uv build --wheel --out-dir dist dist/*.tar.gz
-          echo 'archives=dist/**' >> "$GITHUB_OUTPUT"
-
-      - name: Install built wheel into a clean environment
-        shell: bash
-        run: |
-          set -euo pipefail
-          uv venv "${RUNNER_TEMP}/g-package-install" --python "${{ env.PYTHON_VERSION }}"
-          uv pip install --python "${RUNNER_TEMP}/g-package-install/bin/python" dist/*.whl
-
-      - name: Check the installed version and help outside the checkout
-        shell: bash
-        run: |
-          set -euo pipefail
-          artifacts="$PWD/package-install-artifacts"
-          mkdir -p "$artifacts"
-          cd "${RUNNER_TEMP}/g-package-install/bin"
-          ./python -I -c 'import importlib.resources; assert importlib.resources.files("g").joinpath("_core.pyi").is_file()'
-          version=$(./python -I -c 'import importlib.metadata; print(importlib.metadata.version("g"))')
-          ./g --version | tee "$artifacts/g-version.txt"
-          test "$(cat "$artifacts/g-version.txt")" = "g $version"
-          ./g --help | tee "$artifacts/g-help.txt"
-          ./g regenie --help | tee "$artifacts/g-regenie-help.txt"
+        run: bash tooling/release/check_install.sh "$RUNNER_TEMP/g-package-install"
 
       - name: Upload package-install artifacts
-        if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
           name: package-install
           path: |
-            ${{ steps.package.outputs.archives }}
-            package-install-artifacts/**
-          if-no-files-found: ignore
+            ${{ runner.temp }}/g-package-install/artifacts/g-*.tar.gz
+            ${{ runner.temp }}/g-package-install/artifacts/g-*.whl
+            ${{ runner.temp }}/g-package-install/artifacts/SHA256SUMS
+            ${{ runner.temp }}/g-package-install/artifacts/*.txt
+          if-no-files-found: error
           retention-days: 14
 
   rust-clippy:

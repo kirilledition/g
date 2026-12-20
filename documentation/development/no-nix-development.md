@@ -72,20 +72,36 @@ workspace crates separately. Keep native build inputs, Python type stubs,
 the citation file and vendored notices in the archive. Local build flags in
 `.cargo/config.toml`, reference software, run data and results stay outside it.
 
-On an allocated CPU node, use an empty directory for the package checks.
+Run the same check from the checkout on an allocated Linux x86-64 CPU node.
+Use a new path outside the checkout. The script needs Bash, GNU coreutils,
+tar, the usual build tools and a filesystem supporting hard links.
 
 ```bash
 package_directory=$(mktemp -d)
-uv build --sdist --out-dir "$package_directory"
-uv build --wheel --out-dir "$package_directory" "$package_directory"/*.tar.gz
-uv venv --python 3.14 "$package_directory/env"
-uv pip install --python "$package_directory/env/bin/python" "$package_directory"/*.whl
-(cd "$package_directory" && env/bin/g --version && env/bin/g regenie --help)
+bash tooling/release/check_install.sh "$package_directory/check"
+(cd "$package_directory/check/artifacts" && sha256sum --check SHA256SUMS)
 ```
 
-CI also checks the installed stub and compares `g --version` with the installed
-Python package metadata outside the checkout. Run the public comparisons
+The script exports build constraints and hashed runtime requirements from the frozen lockfile,
+builds a wheel from the sdist, then runs the checkout’s
+[wheel preparation utility](justfile.md#prepare-an-unsigned-wheel). It uses
+the commit timestamp by default, remaps local Cargo registry paths in
+Rust diagnostics and strips debug information and symbols from the packaged
+extension. The installed extension is checked for the absolute build, home
+and Cargo home directories. These steps do not guarantee identical binaries across
+toolchains or compatibility with other Linux distributions.
+
+The prepared wheel is installed into a fresh Python 3.14 environment. Outside
+the checkout, the check verifies the installed stub, metadata version, CLI
+help and three CPU scans on the existing synthetic demo. Its 128 samples
+and 32 variants use zero LOCO predictions. The Firth scan uses the demo’s
+high candidate threshold to exercise correction. The check requires completed
+manifests, matching Parquet checksums and CPU execution counters. Run the
+[public comparison](../public/quickstart.md#public-example) separately
 before using a release for scientific results.
+
+After successful checks, CI retains the sdist, prepared wheel, checksums and short text reports from
+`artifacts/`. Keep the raw wheel in `raw/` and local build logs private.
 
 ## Coverage
 
