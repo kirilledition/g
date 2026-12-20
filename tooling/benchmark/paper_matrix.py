@@ -12,6 +12,7 @@ import json
 import platform
 import shlex
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -19,7 +20,7 @@ import time
 import typing
 from pathlib import Path
 
-from tooling.benchmark import prepare_open, regenie_step2
+from tooling.benchmark import prepare_open, regenie_step2, variant_panel
 from tooling.common import g_regenie
 from tooling.workbench import manifest, preflight, profile, storage
 
@@ -243,6 +244,44 @@ def verify_step1_receipt(
         verify_step1_source_files(document, path.parent, training_sources, digests if digests is not None else {})
 
 
+def reject_panel_index(bgen: Path) -> None:
+    """Exclude an unpinned index that REGENIE could discover beside the panel."""
+    index = Path(f"{bgen}.bgi")
+    try:
+        index.lstat()
+    except FileNotFoundError:
+        return
+    raise ValueError(f"Variant panel requires a BGEN without an adjacent .bgi index: {index}.")
+
+
+def verify_variant_panel(
+    path: Path,
+    spec: g_regenie.RegenieInputSpec,
+    header: profile.BgenHeader,
+    chromosomes: set[str],
+    digests: dict[str, str],
+) -> None:
+    """Bind the pinned receipt to the full panel, its sample order and the ordered key file."""
+    reject_panel_index(spec.bgen_path)
+    receipt = variant_panel.read_receipt(path)
+    if receipt.bgen_sha256 != digests[str(spec.bgen_path)]:
+        raise ValueError("Variant panel bgen_sha256 mismatch.")
+    if receipt.sample_sha256 != digests[str(spec.sample_path)]:
+        raise ValueError("Variant panel sample_sha256 mismatch.")
+    if receipt.sample_count != header.sample_count:
+        raise ValueError("Variant panel sample_count differs from the full BGEN sample count.")
+    if receipt.expected_variant_count != header.variant_count:
+        raise ValueError("Variant panel expected_variant_count differs from the BGEN variant count.")
+    if set(receipt.chromosomes) != chromosomes:
+        raise ValueError("Variant panel chromosomes differ from the analysis manifest.")
+    keys = path.with_name("panel.keys.tsv")
+    if str(keys) not in digests:
+        digests[str(keys)] = storage.file_digest(keys).sha256
+    if receipt.ordered_keys_sha256 != digests[str(keys)]:
+        raise ValueError("Variant panel ordered_keys_sha256 mismatch for panel.keys.tsv.")
+    variant_panel.verify_matrix_layout(spec.bgen_path, header, receipt)
+
+
 def validate_inputs(
     spec: g_regenie.RegenieInputSpec,
     *,
@@ -304,6 +343,10 @@ def validate_inputs(
     has_receipt = "step1_receipt_sha256" in document
     if has_receipt:
         sources["step1_receipt"] = directory / "step1-commands.json"
+    if "variant_panel" in document or "variant_panel_sha256" in document:
+        if "variant_panel" not in document or "variant_panel_sha256" not in document:
+            raise ValueError("Provide both variant_panel and variant_panel_sha256.")
+        sources["variant_panel"] = (directory / manifest.text(document["variant_panel"], "variant_panel")).resolve()
     for label, source in sources.items():
         if str(source) not in digests:
             digests[str(source)] = storage.file_digest(source).sha256
@@ -314,6 +357,10 @@ def validate_inputs(
             raise ValueError(f"{key} mismatch against the preparation manifest.")
     if has_receipt:
         verify_step1_receipt(sources["step1_receipt"], document, prefix, strict=strict, digests=digests)
+    if "variant_panel" in sources:
+        verify_variant_panel(sources["variant_panel"], spec, header, chromosomes, digests)
+    else:
+        variant_panel.verify_matrix_layout(spec.bgen_path, header, None)
     counts = {"source_samples": header.sample_count, "analysis_samples": len(selected)}
     if binary:
         cases = sum(traits[sample][0] == 2.0 for sample in selected)
@@ -477,6 +524,11 @@ def verify_execution_evidence(cells: list[Cell], hashes: dict[str, str], provena
             digest = evidence.get(field)
             if not isinstance(digest, str) or not manifest.SHA256_PATTERN.fullmatch(digest):
                 raise ValueError(f"Missing {name} {field} for strict comparison.")
+    recheck_input_digests(hashes)
+
+
+def recheck_input_digests(hashes: dict[str, str]) -> None:
+    """Verify preflight input bytes before comparing results."""
     for path, digest in hashes.items():
         if storage.file_digest(Path(path)).sha256 != digest:
             raise ValueError(f"Input changed after preflight: {path}.")
@@ -697,6 +749,10 @@ def main() -> int:
             break
     success = not input_error
     references: dict[regenie_step2.AssociationMode, Cell] = {}
+    panel_keys = None
+    if not input_error and "variant_panel" in document:
+        panel = inputs.parent / manifest.text(document["variant_panel"], "variant_panel")
+        panel_keys = panel.resolve().with_name("panel.keys.tsv")
     for mode in modes:
         if input_error:
             for implementation in Implementation:
@@ -732,16 +788,26 @@ def main() -> int:
                 if cell.status == Status.PASSED:
                     try:
                         inspect_output(cell, trait, expected)
-                    except (OSError, ValueError, ImportError) as error:
+                        if panel_keys is not None and implementation == Implementation.UPSTREAM:
+                            variant_panel.verify_reference_keys(Path(f"{cell.output_root}_{trait}.regenie"), panel_keys)
+                    except (OSError, ValueError, ImportError, sqlite3.Error) as error:
                         cell.status, cell.reason = Status.FAILED, str(error)
                 success &= cell.status == Status.PASSED
             if implementation == Implementation.UPSTREAM:
                 references[mode] = cell
 
     evidence_error = input_error
-    if args.strict and not evidence_error:
+    if not evidence_error and not args.plan_only:
         try:
-            verify_execution_evidence(cells, hashes, provenance)
+            if args.strict:
+                verify_execution_evidence(cells, hashes, provenance)
+            elif panel_keys is not None:
+                recheck_input_digests(hashes)
+            if panel_keys is not None:
+                reject_panel_index(specifications[modes[0]].bgen_path)
+                for reference in references.values():
+                    if reference.status != Status.PASSED:
+                        raise ValueError(f"Unverified variant panel for {reference.mode}: {reference.reason}")
         except (ValueError, OSError) as error:
             evidence_error = str(error)
             success = False

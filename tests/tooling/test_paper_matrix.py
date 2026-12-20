@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sqlite3
 import sys
 import tomllib
 from pathlib import Path
 
 import pytest
 
-from tooling.benchmark import paper_matrix, regenie_step2
+from tooling.benchmark import paper_matrix, regenie_step2, variant_panel
 from tooling.workbench import demo, manifest, storage
 
 
@@ -253,9 +254,134 @@ def test_frozen_receipt_detects_changed_model_on_identical_files(
     assert "Step 1 receipt does not match" in (tmp_path / "changed/report.md").read_text()
 
 
-def strict_inputs(root: Path) -> Path:
-    """Create a pinned fixture with ordered FAM identities and a synthetic Step 1 receipt."""
+def test_matrix_blocks_split_chromosome_without_panel(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    inputs = synthetic_inputs(tmp_path / "fixture")
+    source = inputs.parent / "synthetic.bgen"
+    record = demo.encode_variant(1)
+    edited = record.replace(demo.encode_short_text("22"), demo.encode_short_text("21"), 1)
+    source.write_bytes(source.read_bytes().replace(record, edited, 1))
+    output = tmp_path / "results"
+    monkeypatch.setattr(sys, "argv", ["matrix", "--inputs", str(inputs), "--out", str(output)])
+    monkeypatch.setattr(paper_matrix, "environment", lambda *args: {})
+    monkeypatch.setattr(paper_matrix, "run_cell", lambda cell: pytest.fail("Split chromosome passed preflight"))
+    assert paper_matrix.main() == 1
+    report = json.loads((output / "report.json").read_text())
+    assert "disjoint blocks" in report["evidence_error"]
+    assert all(cell["status"] == "not_run" for cell in report["cells"])
+
+
+def panel_inputs(root: Path) -> Path:
+    """Prepare a real subset with request order opposite to physical BGEN order."""
     path = synthetic_inputs(root)
+    requested = root / "requested.tsv"
+    selected = range(0, demo.VARIANT_COUNT, 2)
+    requested.write_text(
+        "CHROM\tGENPOS\tID\tALLELE0\tALLELE1\n"
+        + "".join(f"22\t{100_000 + index}\tsynthetic_{index:04d}\tA\tG\n" for index in reversed(selected))
+    )
+    panel = root / "panel"
+    variant_panel.main(
+        [
+            "--bgen",
+            str(root / "synthetic.bgen"),
+            "--sample",
+            str(root / "synthetic.sample"),
+            "--keys",
+            str(requested),
+            "--out",
+            str(panel),
+        ]
+    )
+    document = json.loads(path.read_text())
+    document.update(
+        bgen="panel/panel.bgen",
+        sample="panel/panel.sample",
+        expected_variant_count=len(selected),
+        variant_panel="panel/panel.json",
+        variant_panel_sha256=storage.file_digest(panel / "panel.json").sha256,
+    )
+    path.write_text(json.dumps(document))
+    return path
+
+
+def test_variant_panel_pins_full_cohort_before_trait_selection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = panel_inputs(tmp_path / "fixture")
+    phenotypes = path.parent / "phenotypes.tsv"
+    phenotypes.write_text("".join(phenotypes.read_text().splitlines(keepends=True)[:-1]))
+    output = tmp_path / "results"
+    monkeypatch.setattr(sys, "argv", ["matrix", "--inputs", str(path), "--out", str(output), "--plan-only"])
+    monkeypatch.setattr(paper_matrix, "environment", lambda *args: {})
+    assert paper_matrix.main() == 0
+    report = json.loads((output / "report.json").read_text())
+    for counts in report["sample_counts"].values():
+        assert counts["source_samples"] == demo.SAMPLE_COUNT
+        assert counts["analysis_samples"] == demo.SAMPLE_COUNT - 1
+    for filename in ("panel.json", "panel.keys.tsv", "panel.bgen", "panel.sample"):
+        source = path.parent / "panel" / filename
+        assert report["input_sha256"][str(source)] == storage.file_digest(source).sha256
+
+
+@pytest.mark.parametrize(
+    ("alteration", "reason"),
+    [
+        ("variant_panel", "both variant_panel"),
+        ("variant_panel_sha256", "both variant_panel"),
+        ("receipt", "variant_panel_sha256 mismatch"),
+        ("bgen_sha256", "bgen_sha256 mismatch"),
+        ("sample_sha256", "sample_sha256 mismatch"),
+        ("sample_count", "sample_count"),
+        ("expected_variant_count", "expected_variant_count"),
+        ("chromosomes", "chromosomes"),
+        ("keys", "ordered_keys_sha256"),
+        ("rehashed_keys", "Physical BGEN keys"),
+        ("missing_keys", "panel.keys.tsv"),
+        ("index", ".bgi"),
+    ],
+)
+def test_invalid_variant_panel_blocks_all_execution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, alteration: str, reason: str
+) -> None:
+    path = panel_inputs(tmp_path / "fixture")
+    document = json.loads(path.read_text())
+    receipt = path.parent / document["variant_panel"]
+    keys = receipt.with_name("panel.keys.tsv")
+    if alteration in {"variant_panel", "variant_panel_sha256"}:
+        del document[alteration]
+    elif alteration == "receipt":
+        receipt.write_text(receipt.read_text() + "\n")
+    elif alteration == "keys":
+        keys.write_bytes((path.parent / "requested.tsv").read_bytes())
+    elif alteration == "missing_keys":
+        keys.unlink()
+    elif alteration == "index":
+        receipt.with_name("panel.bgen.bgi").touch()
+    else:
+        payload = json.loads(receipt.read_text())
+        if alteration == "rehashed_keys":
+            keys.write_bytes((path.parent / "requested.tsv").read_bytes())
+            payload["ordered_keys_sha256"] = storage.file_digest(keys).sha256
+        elif alteration == "chromosomes":
+            payload[alteration] = ["21"]
+        elif alteration.endswith("_count"):
+            payload[alteration] -= 1
+        else:
+            payload[alteration] = "a" * 64
+        receipt.write_text(json.dumps(payload))
+        document["variant_panel_sha256"] = storage.file_digest(receipt).sha256
+    path.write_text(json.dumps(document))
+    output = tmp_path / "results"
+    monkeypatch.setattr(sys, "argv", ["matrix", "--inputs", str(path), "--out", str(output)])
+    monkeypatch.setattr(paper_matrix, "environment", lambda *args: {})
+    monkeypatch.setattr(paper_matrix, "run_cell", lambda cell: pytest.fail("Invalid panel passed preflight"))
+    assert paper_matrix.main() == 1
+    report = json.loads((output / "report.json").read_text())
+    assert reason in report["evidence_error"]
+    assert all(cell["status"] == "not_run" for cell in report["cells"])
+
+
+def strict_inputs(root: Path, *, panel: bool = False) -> Path:
+    """Create a pinned fixture with ordered FAM identities and a synthetic Step 1 receipt."""
+    path = panel_inputs(root) if panel else synthetic_inputs(root)
     family = root / "synthetic.fam"
     ordered = [f"family{index:04d}\tsample{index:04d}" for index in range(demo.SAMPLE_COUNT)]
     family.write_text("".join(f"{pair}\t0\t0\t0\t-9\n" for pair in ordered))
@@ -305,6 +431,100 @@ def strict_inputs(root: Path) -> Path:
     document["step1_receipt_sha256"] = storage.file_digest(receipt).sha256
     path.write_text(json.dumps(document))
     return path
+
+
+def write_panel_reference(cell: paper_matrix.Cell, root: Path, *, mismatch: bool = False) -> None:
+    """Simulate REGENIE output with a configurable single-allele error at fixed row count."""
+    trait = "quantitative" if cell.mode == regenie_step2.AssociationMode.QUANTITATIVE else "binary"
+    keys = (root / "panel/panel.keys.tsv").read_text().splitlines()
+    if mismatch:
+        keys[1] = keys[1].removesuffix("G") + "T"
+    table = Path(f"{cell.output_root}_{trait}.regenie")
+    table.write_text(keys[0] + "\tN\tBETA\tA1FREQ\n" + "".join(f"{key}\t128\t0\t0.5\n" for key in keys[1:]))
+    cell.output_root.with_suffix(".log").touch()
+
+
+@pytest.mark.parametrize("bad_mode", list(regenie_step2.AssociationMode))
+def test_variant_panel_checks_each_reference_key_before_comparison(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad_mode: regenie_step2.AssociationMode
+) -> None:
+    path = panel_inputs(tmp_path / "fixture")
+    output = tmp_path / "results"
+    inspect_output = paper_matrix.inspect_output
+
+    def run(cell: paper_matrix.Cell) -> None:
+        if cell.implementation == paper_matrix.Implementation.UPSTREAM:
+            write_panel_reference(cell, path.parent, mismatch=cell.mode == bad_mode)
+        cell.status = paper_matrix.Status.PASSED
+        cell.return_code = 0
+
+    def inspect(cell: paper_matrix.Cell, trait: str, expected: int) -> None:
+        if cell.implementation == paper_matrix.Implementation.UPSTREAM:
+            inspect_output(cell, trait, expected)
+
+    monkeypatch.setattr(sys, "argv", ["matrix", "--inputs", str(path), "--out", str(output)])
+    monkeypatch.setattr(paper_matrix, "environment", lambda *args: {})
+    monkeypatch.setattr(paper_matrix, "run_cell", run)
+    monkeypatch.setattr(paper_matrix, "inspect_output", inspect)
+    monkeypatch.setattr(
+        paper_matrix, "compare", lambda *args, **kwargs: pytest.fail("Unverified panel reached comparison")
+    )
+    assert paper_matrix.main() == 1
+    report = json.loads((output / "report.json").read_text())
+    failed = [cell for cell in report["cells"] if cell["status"] == "failed"]
+    assert len(failed) == 1
+    assert failed[0]["mode"] == bad_mode and failed[0]["implementation"] == "regenie_cpu"
+    assert failed[0]["variant_rows"] == demo.VARIANT_COUNT // 2
+    assert "Unverified variant panel" in report["evidence_error"]
+
+
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize("changed_file", [None, "panel.json", "panel.keys.tsv", "panel.bgen.bgi", "storage_failure"])
+def test_variant_panel_rechecked_before_comparison(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, changed_file: str | None, *, strict: bool
+) -> None:
+    path = strict_inputs(tmp_path / "fixture", panel=True)
+    output = tmp_path / "results"
+    arguments = ["matrix", "--inputs", str(path), "--out", str(output), "--modes", "qt"]
+    if strict:
+        arguments.append("--strict")
+    provenance = {
+        "g": {"executable_sha256": "a" * 64, "native_extension_sha256": "b" * 64},
+        "regenie": {"executable_sha256": "c" * 64},
+    }
+
+    def run(cell: paper_matrix.Cell) -> None:
+        if cell.implementation == paper_matrix.Implementation.UPSTREAM:
+            write_panel_reference(cell, path.parent)
+        if cell.implementation == paper_matrix.Implementation.GPU and changed_file not in (None, "storage_failure"):
+            (path.parent / "panel" / changed_file).write_text("changed")
+        cell.status = paper_matrix.Status.PASSED
+        cell.return_code = 0
+
+    def compare(**options: object) -> dict[str, str]:
+        assert changed_file is None and options["strict"] is strict
+        return {"status": "passed"}
+
+    def fail_storage(reference: Path, ordered_keys: Path) -> None:
+        raise sqlite3.OperationalError("storage_failure")
+
+    monkeypatch.setattr(sys, "argv", arguments)
+    monkeypatch.setattr(paper_matrix, "environment", lambda *args: provenance)
+    monkeypatch.setattr(paper_matrix, "run_cell", run)
+    monkeypatch.setattr(paper_matrix, "inspect_output", lambda *args: None)
+    monkeypatch.setattr("tooling.benchmark.paper_parity.compare_outputs", compare)
+    if changed_file == "storage_failure":
+        monkeypatch.setattr(variant_panel, "verify_reference_keys", fail_storage)
+    assert paper_matrix.main() == (0 if changed_file is None else 1)
+    report = json.loads((output / "report.json").read_text())
+    if changed_file is None:
+        assert report["status"] == "passed"
+    elif changed_file == "storage_failure":
+        assert report["cells"][0]["status"] == "failed"
+        assert changed_file in report["cells"][0]["reason"]
+    else:
+        assert all(cell["status"] == "passed" for cell in report["cells"])
+        assert changed_file in report["evidence_error"]
 
 
 @pytest.mark.parametrize(

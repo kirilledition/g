@@ -443,6 +443,80 @@ The report also records hashes of both output tables, the upstream log
 and the paired score table when used. Keep all per-variant evidence inside
 the approved workspace for restricted data.
 
+### Freezing a common variant panel
+
+Choose the INFO definition, cutoff, reference sample and missingness rule
+before testing. Save the selected keys and how they were obtained. For a
+multi-trait comparison, decide whether to require eligibility in every
+analysis sample. Report exclusions separately from significance changes on
+shared sites. Filtering each result table independently can change the
+denominator even when both commands specify the same cutoff.
+
+For a prepared, REF-first Layout 2 BGEN, create a physical Step 2 subset
+in a new directory under a private, writable parent.
+
+```bash
+uv run --no-sync python -m tooling.benchmark.variant_panel \
+  --bgen /analysis/source.bgen --sample /analysis/source.sample \
+  --keys /analysis/selected.tsv --out /analysis/frozen
+sha256sum /analysis/frozen/panel.json
+```
+
+Use a UTF-8 TSV with one header and one row per requested key, in any order.
+
+```text
+CHROM	GENPOS	ID	ALLELE0	ALLELE1
+1	12345	rs1	A	C
+```
+
+- Use canonical chromosomes 1 through 22, unsigned 32-bit decimal positions
+  without leading zeros, the second BGEN identifier (RSID), and the first
+  and second allele strings in their original case and order. The selector
+  accepts BGEN labels 01 through 09 as 1 through 9 for matching. It preserves
+  the original BGEN bytes. The matrix compares literal labels, so it rejects
+  zero-padded labels in a frozen panel before execution. Resolve aliases
+  during source preparation and retain the original mapping for audit.
+- Each source record must have two distinct alleles on an autosome.
+  All retained records for one chromosome must form a single block.
+  Missing tokens
+  (`.`, `NA` and empty fields), whitespace, control characters, double quotes,
+  alleles over 1 MiB and duplicate full keys anywhere in either input fail
+  preparation. A repeated ID at a distinct key is allowed. All requested
+  keys must exist. The selector performs no strand or allele conversion.
+- Oxford SAMPLE must have the correct count and unambiguous identifiers.
+  Embedded IDs, when present, must match in order throughout as either
+  `FID_IID` or unique `IID`. Independently verify the original genotype
+  pairing and REF orientation. A file without embedded IDs provides no
+  internal evidence of sample order.
+- Allow private scratch space for a disk-backed SQLite index of all source
+  keys and requested keys alongside the new panel. The selector hashes
+  the full input, checks record boundaries and copies complete records in
+  source order. It changes only the header variant count and omits unselected
+  records. Native genotype validation remains necessary. Preparation does
+  not decode probabilities or apply INFO, MAC or association filters.
+
+Use `panel.bgen` and the unchanged `panel.sample` for both programs, without
+a second INFO filter or a neighbouring `.bgi`. Retain the ordered
+`panel.keys.tsv` and the completion receipt `panel.json` together. The
+receipt binds the source and output BGEN, SAMPLE and both key lists by
+SHA-256. Retain the source files and the original selection rule for audit.
+
+In a new matrix manifest, set `bgen`, `sample`, `expected_variant_count` and
+`chromosomes` for this subset. Set `variant_panel` to the receipt path and
+`variant_panel_sha256` to its SHA-256. These two optional fields must occur
+together. Freeze the panel before recording the Step 1 run so that the
+existing provenance checks bind the correct test input. Keep the training
+panel separate. Never edit an earlier Step 1 receipt to describe a new
+test panel.
+
+The matrix verifies the receipt, panel files, counts, physical sequence of
+keys and chromosome blocks before execution. It rechecks input hashes and index absence before comparison
+and matches each upstream result against the frozen full keys independent of
+row order. Missing, extra or duplicate sites block comparison. The existing
+comparison still tests native keys against the reference and applies the
+original numerical criteria. Only a complete `--strict` run qualifies.
+Keep all panels, keys, logs and receipts inside the authorized environment.
+
 ### Running on prepared cohorts
 
 Run an exploratory comparison on an analysis-ready cohort.
@@ -452,6 +526,14 @@ uv run --no-sync python -m tooling.benchmark.paper_matrix \
   --inputs /analysis/inputs.json --out /analysis/attempt-01 \
   --regenie /tools/official/regenie --threads 4 --modes qt
 ```
+
+Before launching Step 2, the matrix scans BGEN record boundaries and
+chromosome labels even for a manifest without a panel receipt. Use autosomes
+1 through 22 in contiguous blocks. A chromosome may occur in one block only.
+In a local test with 500 records, an interleaved input made REGENIE 4.1.3
+report block 4 of 3 and consume about 50 GiB before manual termination.
+Do not retry such an input. Regenerate a grouped BGEN and its provenance.
+This check runs outside the association timers.
 
 The manifest requires `dataset`, `bgen`, `sample`, `covariates`, `covariate_columns`
 (an array), `chromosomes` (an array of autosomes), and `expected_variant_count`.

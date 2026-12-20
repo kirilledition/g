@@ -342,12 +342,22 @@ def read_variant_extent(stream: typing.BinaryIO, header: BgenHeader) -> VariantB
     """Parse metadata lengths and leave the cursor at the genotype payload."""
     for _ in range(3):
         skip_string(stream, 2, header.file_size_bytes)
+    return read_variant_after_chromosome(stream, header)
+
+
+def read_variant_after_chromosome(stream: typing.BinaryIO, header: BgenHeader) -> VariantBlockExtent:
+    """Parse position, allele strings and block length after the chromosome label."""
     read_unsigned(stream, 4)  # Genomic position is intentionally not retained.
     allele_count = read_unsigned(stream, 2)
     if allele_count < 1:
         raise BgenProfileError("BGEN records must contain at least one allele.")
     for _ in range(allele_count):
         skip_string(stream, 4, header.file_size_bytes)
+    return read_genotype_extent(stream, header, allele_count)
+
+
+def read_genotype_extent(stream: typing.BinaryIO, header: BgenHeader, allele_count: int) -> VariantBlockExtent:
+    """Check the block after the allele strings and stop at the payload."""
     block_length = read_unsigned(stream, 4)
     end_offset = stream.tell() + block_length
     if not block_length or end_offset > header.file_size_bytes:

@@ -45,7 +45,9 @@ be resolved by selecting the closer reference after observing the results.
    with no unexplained key, sign, status or decision disagreements at 0.05
    and 5 × 10⁻⁸. Include all failed rows in the denominator. Report INFO
    separately because observed-dosage and imputation-quality measures differ.
-   For filtering, use a common precomputed variant list. Present medians, p99,
+   For filtering, use a [common precomputed variant list](regenie-parity-suite.md#freezing-a-common-variant-panel).
+   Report sites lost to selection separately from changes in decisions on
+   shared sites. Present medians, p99,
    maxima and discrepancy counts for each model and platform.
 5. For deliberate failures use independent mathematical expectations. For
    N = 98,304 the collinear variants must fail and the valid QT and BT
