@@ -356,11 +356,50 @@ training panel. Use `--qt` for quantitative traits or `--bt --cc12` for
 binary traits. Record `--phenoFile` and `--covarFile` with the paths used
 by the analysis. Relative paths resolve from the receipt directory. Select
 the same single phenotype and ordered covariates with `--phenoCol` and
-`--covarCol` or their comma-separated `ColList` forms. For `--bed`, include
-the BED, BIM and FAM basenames in `source_sha256`. For `--pgen` or `--bgen`,
-include the corresponding genotype filename. The verifier checks the
-recorded command against this evidence. It does not rerun Step 1 or reopen
-the historical training panel.
+`--covarCol` or their comma-separated `ColList` forms.
+
+Record the following basenames and lowercase SHA-256 digests in
+`source_sha256` in both the input manifest and the frozen Step 1 receipt.
+
+| Step 1 argument | Required source names |
+| --- | --- |
+| `--bed PREFIX` | `PREFIX.bed`, `PREFIX.bim`, `PREFIX.fam` |
+| `--pgen PREFIX` | `PREFIX.pgen`, `PREFIX.pvar`, `PREFIX.psam`. The last two may each have a `.gz` suffix when the plain name is absent. Convert a `.pvar.zst` panel before Step 1. |
+| `--bgen FILE` | The BGEN file and the files explicitly supplied via `--sample` or `--bgi`. |
+| `--keep`, `--remove`, `--extract`, `--exclude` | Every file in each comma-separated list. Supply each option once. |
+
+Choose distinct basenames for distinct sources. By default, strict mode
+checks the recorded names and digests without requiring access to the
+historical training panel. The ordered FAM and Step 2 inputs still undergo
+local verification. The matrix never reruns Step 1 or infers which implicit
+BGEN index was available during training.
+
+To check the actual training files, add `step1_source_files` to
+`inputs.json` separately from the frozen receipt. For example, a command
+containing `--pgen training/panel --keep cohort.keep --extract markers.txt`
+can use the following manifest fragment after copying the files to a new
+machine.
+
+```json
+{
+  "step1_source_files": {
+    "panel.pgen": "archive/panel.pgen",
+    "panel.pvar": "archive/panel.pvar",
+    "panel.psam": "archive/panel.psam",
+    "cohort.keep": "archive/cohort.keep",
+    "markers.txt": "archive/markers.txt"
+  }
+}
+```
+
+With `--strict`, the map must cover every required basename for the requested
+traits. Each value must be a relative path inside the manifest directory,
+without `..` components or links escaping that directory. The matrix checks
+every mapped file against `source_sha256` before execution and rechecks its
+digest before numerical comparison. The paths and hashes appear in
+`report.json` under `input_sha256`. This map only relocates training sources.
+The phenotype, covariate, ordered FAM and prediction paths must remain
+valid on the comparison machine.
 
 Regenerate older public preparations before using strict mode. For externally
 prepared cohorts, preserve an independent, ordered six-column FAM export and

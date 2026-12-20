@@ -98,10 +98,55 @@ def step1_option_values(command: list[str], option: str) -> list[str]:
     return values
 
 
+def step1_training_sources(arguments: list[str], sources: dict[str, manifest.JsonValue]) -> set[str]:
+    """Bind each recorded panel and filter path to an unambiguous frozen basename."""
+    beds = step1_option_values(arguments, "--bed")
+    pgens = step1_option_values(arguments, "--pgen")
+    bgens = step1_option_values(arguments, "--bgen")
+    if len(beds) + len(pgens) + len(bgens) != 1:
+        raise ValueError("Step 1 requires one training panel.")
+    paths: dict[str, Path] = {}
+
+    def require_source(value: str, label: str) -> None:
+        path = Path(manifest.text(value, label))
+        if path.name in {"", ".."} or path.name not in sources:
+            raise ValueError(f"Step 1 {label} lacks a matching source hash for {path.name!r}.")
+        if paths.setdefault(path.name, path) != path:
+            raise ValueError(f"Ambiguous Step 1 source basename: {path.name}.")
+
+    if beds:
+        for suffix in ("bed", "bim", "fam"):
+            require_source(f"{beds[0]}.{suffix}", "BED panel")
+    elif pgens:
+        for suffix in ("pgen", "pvar", "psam"):
+            component = f"{pgens[0]}.{suffix}"
+            name = Path(component).name
+            if suffix != "pgen" and name not in sources and f"{name}.gz" in sources:
+                component += ".gz"
+            require_source(component, "PGEN panel")
+    else:
+        require_source(bgens[0], "BGEN panel")
+
+    for option in ("--sample", "--bgi", "--keep", "--remove", "--extract", "--exclude"):
+        values = step1_option_values(arguments, option)
+        if not values:
+            continue
+        if len(values) != 1:
+            raise ValueError(f"Repeated Step 1 option {option}.")
+        if option in {"--sample", "--bgi"}:
+            if not bgens:
+                raise ValueError(f"Step 1 {option} requires a BGEN panel.")
+            require_source(values[0], option)
+        else:
+            for value in values[0].split(","):
+                require_source(value, option)
+    return set(paths)
+
+
 def verify_step1_command(
     command: manifest.JsonValue, document: dict[str, manifest.JsonValue], prefix: str, directory: Path
-) -> None:
-    """Check the recorded model and training inputs against the frozen analysis."""
+) -> set[str]:
+    """Check the recorded model and return its required training source names."""
     if not isinstance(command, list) or not command:
         raise ValueError(f"Missing Step 1 command for {prefix}.")
     arguments = [manifest.text(value, "Step 1 argument") for value in command]
@@ -127,22 +172,38 @@ def verify_step1_command(
         if not ((tuple(columns) == expected and not lists) or (not columns and lists == [",".join(expected)])):
             raise ValueError(f"Step 1 {option} column selection does not match the {prefix} analysis.")
 
-    beds = step1_option_values(arguments, "--bed")
-    pgens = step1_option_values(arguments, "--pgen")
-    bgens = step1_option_values(arguments, "--bgen")
-    if len(beds) + len(pgens) + len(bgens) != 1:
-        raise ValueError("Step 1 requires one training panel.")
+    return step1_training_sources(arguments, manifest.mapping(document.get("source_sha256"), "source_sha256"))
+
+
+def verify_step1_source_files(
+    document: dict[str, manifest.JsonValue], directory: Path, required: set[str], digests: dict[str, str]
+) -> None:
+    """Verify mapped local copies of Step 1 sources and retain them for the post-run check."""
+    files = manifest.mapping(document["step1_source_files"], "step1_source_files")
     sources = manifest.mapping(document.get("source_sha256"), "source_sha256")
-    if beds and any(f"{Path(beds[0]).name}.{suffix}" not in sources for suffix in ("bed", "bim", "fam")):
-        raise ValueError("Step 1 BED panel lacks matching BED, BIM and FAM source hashes.")
-    if pgens and f"{Path(pgens[0]).name}.pgen" not in sources:
-        raise ValueError("Step 1 PGEN panel lacks a matching source hash.")
-    if bgens and Path(bgens[0]).name not in sources:
-        raise ValueError("Step 1 BGEN panel lacks a matching source hash.")
+    if missing := required - files.keys():
+        raise ValueError(f"Missing step1_source_files entries: {', '.join(sorted(missing))}.")
+    root = directory.resolve()
+    for name, value in files.items():
+        if not name or name == ".." or Path(name).name != name or name not in sources:
+            raise ValueError(f"Unknown Step 1 source basename: {name!r}.")
+        relative = Path(manifest.text(value, f"step1_source_files.{name}"))
+        source = root / relative
+        if relative.is_absolute() or ".." in relative.parts or not source.resolve().is_relative_to(root):
+            raise ValueError(f"Step 1 source {name} must be relative to and inside the manifest directory.")
+        if str(source) not in digests:
+            digests[str(source)] = storage.file_digest(source).sha256
+        if digests[str(source)] != sources[name]:
+            raise ValueError(f"Step 1 source SHA-256 mismatch for {name}.")
 
 
 def verify_step1_receipt(
-    path: Path, document: dict[str, manifest.JsonValue], prefix: str, *, strict: bool = False
+    path: Path,
+    document: dict[str, manifest.JsonValue],
+    prefix: str,
+    *,
+    strict: bool = False,
+    digests: dict[str, str] | None = None,
 ) -> None:
     """Match the declared analysis to one successful preparation of the same trait."""
     history = json.loads(path.read_text(), object_pairs_hook=manifest.reject_duplicate_keys)
@@ -166,9 +227,10 @@ def verify_step1_receipt(
         "sample_count",
         "chromosomes",
     }
+    training_sources: set[str] = set()
     if strict:
         required.update(("sample_order_source", "sample_order_sha256"))
-        verify_step1_command(matching[0].get("command"), document, prefix, path.parent)
+        training_sources = verify_step1_command(matching[0].get("command"), document, prefix, path.parent)
         executable = manifest.text(frozen.get("step1_executable_sha256"), "step1_executable_sha256")
         sources = manifest.mapping(frozen.get("source_sha256"), "source_sha256")
         if not manifest.SHA256_PATTERN.fullmatch(executable) or not all(
@@ -177,6 +239,8 @@ def verify_step1_receipt(
             raise ValueError("Invalid source or executable SHA-256 in Step 1 receipt.")
     if not required.issubset(frozen) or any(document.get(key) != value for key, value in frozen.items()):
         raise ValueError(f"Step 1 receipt does not match the {prefix} analysis.")
+    if strict and "step1_source_files" in document:
+        verify_step1_source_files(document, path.parent, training_sources, digests if digests is not None else {})
 
 
 def validate_inputs(
@@ -249,7 +313,7 @@ def validate_inputs(
         if verify_digest and manifest.text(document.get(key), key) != digests[str(source)]:
             raise ValueError(f"{key} mismatch against the preparation manifest.")
     if has_receipt:
-        verify_step1_receipt(sources["step1_receipt"], document, prefix, strict=strict)
+        verify_step1_receipt(sources["step1_receipt"], document, prefix, strict=strict, digests=digests)
     counts = {"source_samples": header.sample_count, "analysis_samples": len(selected)}
     if binary:
         cases = sum(traits[sample][0] == 2.0 for sample in selected)

@@ -408,7 +408,8 @@ def test_strict_receipt_rejects_inconsistent_command_even_with_updated_digest(
 def test_step1_binary_command_requires_cc12_and_accepts_singleton_column_lists(tmp_path: Path) -> None:
     path = strict_inputs(tmp_path / "fixture")
     document = json.loads(path.read_text())
-    manifest.mapping(document["source_sha256"], "source_sha256")["panel.pgen"] = "b" * 64
+    for suffix in ("pgen", "pvar", "psam"):
+        manifest.mapping(document["source_sha256"], "source_sha256")[f"panel.{suffix}"] = "b" * 64
     command: list[manifest.JsonValue] = [
         "regenie",
         "--step=1",
@@ -427,6 +428,120 @@ def test_step1_binary_command_requires_cc12_and_accepts_singleton_column_lists(t
     paper_matrix.verify_step1_command([*command, "--cc12"], document, "bt", path.parent)
 
 
+@pytest.mark.parametrize(
+    ("arguments", "names"),
+    [
+        (["--bed", "training"], {"training.bed", "training.bim", "training.fam"}),
+        (["--pgen=dir/train.v1"], {"train.v1.pgen", "train.v1.pvar.gz", "train.v1.psam.gz"}),
+        (
+            ["--bgen", "training.bgen", "--sample=training.sample", "--bgi", "index.bgi"],
+            {"training.bgen", "training.sample", "index.bgi"},
+        ),
+        (["--bgen", "embedded.bgen"], {"embedded.bgen"}),
+    ],
+)
+def test_step1_requires_each_training_component_and_filter(arguments: list[str], names: set[str]) -> None:
+    command = [*arguments, "--keep=first,second", "--remove", "third", "--extract", "fourth,fifth", "--exclude=sixth"]
+    expected = names | {"first", "second", "third", "fourth", "fifth", "sixth"}
+    sources: dict[str, manifest.JsonValue] = dict.fromkeys(expected, "a" * 64)
+    assert paper_matrix.step1_training_sources(command, sources) == expected
+    for missing in expected:
+        with pytest.raises(ValueError, match="source hash"):
+            paper_matrix.step1_training_sources(command, {name: sources[name] for name in expected - {missing}})
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        ["--keep=ids,,other"],
+        ["--keep=a/ids,b/ids"],
+        ["--extract", "ids", "--extract=other"],
+        ["--sample=ids", "--sample=other"],
+    ],
+)
+def test_step1_rejects_ambiguous_file_lists(options: list[str]) -> None:
+    sources: dict[str, manifest.JsonValue] = dict.fromkeys(("file.bgen", "ids", "other"), "a" * 64)
+    with pytest.raises(ValueError):
+        paper_matrix.step1_training_sources(["--bgen=file.bgen", *options], sources)
+
+
+@pytest.mark.parametrize(
+    "components",
+    [
+        ["panel.pgen", "panel.pvar.zst", "panel.psam"],
+        ["panel.pgen.gz", "panel.pvar", "panel.psam"],
+    ],
+)
+def test_step1_rejects_unsupported_pgen_compression(components: list[str]) -> None:
+    sources: dict[str, manifest.JsonValue] = dict.fromkeys(components, "a" * 64)
+    with pytest.raises(ValueError, match="PGEN panel"):
+        paper_matrix.step1_training_sources(["--pgen=panel"], sources)
+
+
+def mapped_step1_inputs(root: Path) -> Path:
+    """Keep historical paths in the receipt while providing local copies only in inputs.json."""
+    path = strict_inputs(root)
+    document = json.loads(path.read_text())
+    receipt = root / "step1-commands.json"
+    entries = json.loads(receipt.read_text())
+    command = entries[0]["command"]
+    start = command.index("--bed")
+    command[start : start + 2] = ["--pgen=/historical/train", "--keep", "cohort.keep", "--extract=markers"]
+    local = root / "archive"
+    local.mkdir()
+    files: dict[str, str] = {}
+    for name in ("train.pgen", "train.pvar", "train.psam", "cohort.keep", "markers"):
+        copy = local / f"copy-{name}"
+        copy.write_text(name)
+        files[name] = str(copy.relative_to(root))
+        document["source_sha256"][name] = storage.file_digest(copy).sha256
+    entries[0]["inputs"]["source_sha256"] = document["source_sha256"]
+    receipt.write_text(json.dumps(entries))
+    document["step1_receipt_sha256"] = storage.file_digest(receipt).sha256
+    document["step1_source_files"] = files
+    path.write_text(json.dumps(document))
+    return path
+
+
+@pytest.mark.parametrize(
+    "alteration", ["missing_key", "missing_file", "wrong_hash", "absolute", "parent", "symlink", "unknown"]
+)
+def test_strict_mapped_sources_block_execution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, alteration: str
+) -> None:
+    path = mapped_step1_inputs(tmp_path / "fixture")
+    document = json.loads(path.read_text())
+    files = document["step1_source_files"]
+    name = "train.psam"
+    copy = path.parent / files[name]
+    if alteration == "missing_key":
+        del files[name]
+    elif alteration == "missing_file":
+        copy.unlink()
+    elif alteration == "wrong_hash":
+        copy.write_text("not the original sample table")
+    elif alteration == "absolute":
+        files[name] = str(copy)
+    elif alteration == "parent":
+        files[name] = f"../fixture/{files[name]}"
+    elif alteration == "symlink":
+        target = copy.rename(tmp_path / name)
+        copy.symlink_to(target)
+    else:
+        files["unrecorded"] = files[name]
+    path.write_text(json.dumps(document))
+    output = tmp_path / "results"
+    monkeypatch.setattr(
+        sys, "argv", ["matrix", "--strict", "--inputs", str(path), "--out", str(output), "--modes", "qt"]
+    )
+    monkeypatch.setattr(paper_matrix, "environment", lambda *args: {})
+    monkeypatch.setattr(paper_matrix, "run_cell", lambda cell: pytest.fail("Preflight must block every process"))
+    assert paper_matrix.main() == 1
+    report = json.loads((output / "report.json").read_text())
+    assert report["evidence_error"]
+    assert all(cell["status"] == "not_run" for cell in report["cells"])
+
+
 @pytest.mark.parametrize("options", [["--modes", "bt_firth"], ["--plan-only"], ["--skip-gpu"]])
 def test_strict_rejects_partial_requests(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, options: list[str]) -> None:
     arguments = ["matrix", "--strict", "--inputs", str(tmp_path / "inputs"), "--out", str(tmp_path / "results")]
@@ -437,12 +552,23 @@ def test_strict_rejects_partial_requests(tmp_path: Path, monkeypatch: pytest.Mon
 
 
 @pytest.mark.parametrize(
-    "scenario", ["ok", "missing_gpu", "input_changed", "missing_binary_hash", "comparison_skipped", "scratch_error"]
+    "scenario",
+    [
+        "ok",
+        "mapped",
+        "source_changed",
+        "missing_gpu",
+        "input_changed",
+        "missing_binary_hash",
+        "comparison_skipped",
+        "scratch_error",
+    ],
 )
 def test_strict_comparison_requires_complete_evidence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str
 ) -> None:
-    path = strict_inputs(tmp_path / "fixture")
+    mapped = scenario in ("mapped", "source_changed")
+    path = mapped_step1_inputs(tmp_path / "fixture") if mapped else strict_inputs(tmp_path / "fixture")
     output = tmp_path / "results"
     arguments = ["matrix", "--strict", "--inputs", str(path), "--out", str(output), "--modes", "qt"]
     if scenario == "scratch_error":
@@ -460,6 +586,8 @@ def test_strict_comparison_requires_complete_evidence(
                 return
             if scenario == "input_changed":
                 (path.parent / "synthetic.loco").write_text("changed")
+            if scenario == "source_changed":
+                (path.parent / "archive/copy-markers").write_text("changed")
         cell.status = paper_matrix.Status.PASSED
         cell.return_code = 0
 
@@ -474,9 +602,16 @@ def test_strict_comparison_requires_complete_evidence(
     monkeypatch.setattr(paper_matrix, "run_cell", run)
     monkeypatch.setattr(paper_matrix, "inspect_output", lambda *args: None)
     monkeypatch.setattr("tooling.benchmark.paper_parity.compare_outputs", record)
-    assert paper_matrix.main() == (0 if scenario == "ok" else 1)
-    assert comparisons == ([True, True] if scenario in ("ok", "comparison_skipped", "scratch_error") else [])
+    success = scenario in ("ok", "mapped")
+    assert paper_matrix.main() == (0 if success else 1)
+    assert comparisons == ([True, True] if success or scenario in ("comparison_skipped", "scratch_error") else [])
     report = json.loads((output / "report.json").read_text())
-    assert report["status"] == ("passed" if scenario == "ok" else "failed")
+    assert report["status"] == ("passed" if success else "failed")
+    if mapped:
+        document = json.loads(path.read_text())
+        for name, location in document["step1_source_files"].items():
+            assert report["input_sha256"][str(path.parent / location)] == document["source_sha256"][name]
+    if scenario == "source_changed":
+        assert "Input changed after preflight" in report["evidence_error"]
     if scenario == "scratch_error":
         assert "Scratch space exhausted" in (output / "report.md").read_text()
