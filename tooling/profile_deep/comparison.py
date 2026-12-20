@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import math
 import os
+import re
 import statistics
 import typing
 from pathlib import Path
 
 from tooling.benchmark import paper_parity
+from tooling.common import execution as execution_evidence
 
 if typing.TYPE_CHECKING:
     from tooling.profile_deep import models as profile_deep_models
@@ -21,19 +23,18 @@ def verified_device(trial: profile_deep_models.TrialResult) -> bool:
     if not isinstance(execution, dict) or trial.device not in {"cpu", "gpu"}:
         return False
     gpu = trial.device == "gpu"
-    genotype_format = diagnostics.get("gpu_genotype_format")
-    chunk_count = diagnostics.get("committed_chunk_count")
+    genotype_format = "packed8" if gpu else "dosage"
+    firth = trial.trait_type == "binary"
     firth_components = "not_applicable"
-    if trial.trait_type == "binary":
-        candidate_count = execution.get("firth_candidate_count")
-        if not isinstance(candidate_count, int) or candidate_count <= 0:
-            return False
+    if firth:
         firth_components = "cuda" if gpu else "jax"
+    elif trial.trait_type != "quantitative":
+        return False
     return (
         diagnostics.get("resume") is False
         and diagnostics.get("telemetry") == "off"
         and diagnostics.get("configured_device") == trial.device
-        and genotype_format in {"packed8", "dosage"}
+        and diagnostics.get("gpu_genotype_format") == genotype_format
         and diagnostics.get("association_backend") == f"jax_{genotype_format}"
         and execution.get("requested_device") == trial.device
         and execution.get("jax_platform") == ("cuda" if gpu else "cpu")
@@ -42,10 +43,45 @@ def verified_device(trial: profile_deep_models.TrialResult) -> bool:
         and execution.get("decoder_fallback_reason", "unknown") is None
         and execution.get("firth_components") == firth_components
         and execution.get("firth_fallback_reason", "unknown") is None
-        and isinstance(chunk_count, int)
-        and chunk_count > 0
-        and execution.get("processed_chunk_count") == chunk_count
+        and execution_evidence.verified_chunk_counts(
+            execution, diagnostics.get("committed_chunk_count"), gpu=gpu, firth=firth
+        )
     )
+
+
+def matches_profile_mode(trial: profile_deep_models.TrialResult, *, score_only: bool) -> bool:
+    """Check the mode switches emitted by the two single-phenotype command builders."""
+    arguments = trial.command_arguments
+    if trial.implementation == "regenie" and arguments.count("--ref-first") != 1:
+        return False
+    if trial.trait_type == "quantitative":
+        return (
+            not score_only
+            and arguments.count("--qt") == 1
+            and not any(flag in arguments for flag in ("--bt", "--cc12", "--firth", "--approx", "--binary-fallback"))
+        )
+    if trial.trait_type != "binary" or arguments.count("--bt") != 1 or "--qt" in arguments:
+        return False
+    if trial.implementation == "regenie":
+        expected = 0 if score_only else 1
+        return arguments.count("--cc12") == 1 and arguments.count("--firth") == arguments.count("--approx") == expected
+    if score_only or arguments.count("--binary-fallback") != 1:
+        return False
+    index = arguments.index("--binary-fallback") + 1
+    return index < len(arguments) and arguments[index] == "firth_approximate"
+
+
+def check_reference_threads(trial: profile_deep_models.TrialResult) -> None:
+    """Check both requested and reported REGENIE threads against the inherited CPU set."""
+    arguments = trial.command_arguments
+    expected = str(len(trial.cpu_affinity))
+    if arguments.count("--threads") != 1 or arguments[arguments.index("--threads") + 1] != expected:
+        raise ValueError(f"{trial.name} lacks a REGENIE thread limit matching CPU affinity")
+    prefix = arguments[arguments.index("--out") + 1]
+    with Path(f"{prefix}.log").open(encoding="utf-8") as stream:
+        counts = [match[1] for line in stream if (match := re.fullmatch(r"\s*\*\s*# threads\s*:\s*\[(\d+)\]\s*", line))]
+    if counts != [expected]:
+        raise ValueError(f"{trial.name} has missing or inconsistent REGENIE thread evidence")
 
 
 def check_series(result: profile_deep_models.AggregateResult) -> None:
@@ -76,6 +112,7 @@ def check_series(result: profile_deep_models.AggregateResult) -> None:
                 or trial.profiler_artifact_path
                 or trial.regenie_profile_path
                 or "--extract" in trial.command_arguments
+                or not matches_profile_mode(trial, score_only=False)
             ):
                 raise ValueError(f"{trial.name} is not a complete, uninstrumented {role} on the full input")
             if trial.implementation == "g" and not verified_device(trial):
@@ -94,6 +131,8 @@ def check_equivalent_work(
     """Require equal resources, shared inputs and strict paper parity for every timed pair."""
     check_series(baseline)
     check_series(native)
+    if baseline.trait_type != native.trait_type:
+        raise ValueError("The two timing series describe different traits")
     if baseline.trial_count != native.trial_count or baseline.warmup_count != native.warmup_count:
         raise ValueError("Different numbers of measured trials or warmups")
     reference = baseline.trials[0]
@@ -110,8 +149,8 @@ def check_equivalent_work(
             score.name != f"{baseline.name}_score"
             or score.status != "success"
             or score.output_path is None
-            or "--bt" not in score.command_arguments
-            or "--firth" in score.command_arguments
+            or score.implementation != baseline.implementation
+            or not matches_profile_mode(score, score_only=True)
             or "--extract" in score.command_arguments
         ):
             raise ValueError("Invalid REGENIE score reference")
@@ -128,6 +167,8 @@ def check_equivalent_work(
             raise ValueError(f"{trial.name} has missing or changed inputs, including LOCO")
         if trial.cpu_affinity != affinity:
             raise ValueError(f"{trial.name} has a different CPU affinity")
+        if trial.implementation == "regenie":
+            check_reference_threads(trial)
         if not trial.output_path or trial.output_path in outputs:
             raise ValueError(f"{trial.name} has missing or reused output")
         outputs.add(trial.output_path)
@@ -148,3 +189,13 @@ def check_equivalent_work(
         checks[observed.name] = report
         if report.get("status") != "passed":
             raise ValueError(f"{observed.name} failed strict output parity")
+        if native.trait_type == "binary":
+            corrections = report.get("corrections")
+            counts = corrections.get("native") if isinstance(corrections, dict) else None
+            execution = (observed.device_diagnostics or {}).get("execution")
+            if (
+                not isinstance(counts, dict)
+                or not isinstance(execution, dict)
+                or counts.get("correction_count") != execution.get("firth_candidate_count")
+            ):
+                raise ValueError(f"{observed.name} Firth candidate count differs from output corrections")

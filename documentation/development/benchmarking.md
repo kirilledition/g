@@ -98,8 +98,21 @@ srun --ntasks=1 --cpus-per-task=8 --cpu-bind=cores \
 The default profiling schedule uses fewer reference trials. Match the measured
 and warmup counts on both sides to request a comparison. Every repetition must
 succeed with matching CPU affinity, input hashes including LOCO, nonempty
-outputs and a confirmed execution route. This comparison requires nvCOMP
-decoding on GPU and actual candidates for the binary Firth workload.
+outputs and a confirmed execution route. The recorded command must use the
+requested mode, including approximate Firth on both timed binary arms and
+an uncorrected BT score for the separate reference. The profiler passes
+`--threads` to REGENIE using the inherited CPU affinity width. REGENIE can
+otherwise use a node-wide default even within a restricted CPU set. Each
+reference command and its reported thread count must match that width.
+Verify helper-thread affinity throughout a publication run separately.
+
+For this single-phenotype comparison,
+each committed chunk must have one host decode on CPU (dosage) or one nvCOMP
+decode on GPU (packed8). All four execution counters must be present, including
+zero counts for shared sources and the unused decoder. The Firth candidate count
+must be zero for QT. For timed binary trials it must be positive and match the
+number of corrected rows, including failed corrections, verified against the
+REGENIE log. This check does not apply to tiled multi-phenotype workloads.
 A bounded REGENIE extract, resumed
 work, missing Firth score evidence, smoke mode or a failed strict parity check
 suppresses the ratio. Inspect `runtime_comparison_notes`, `headline_parity_checks`

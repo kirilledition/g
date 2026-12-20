@@ -230,6 +230,10 @@ def build_regenie_step2_command(
         base_command = baseline_benchmark.build_regenie_step2_continuous_command(regenie_executable, baseline_paths)
     phenotype_column = "phenotype_binary" if trait_type == "binary" else "phenotype_continuous"
     base_command.extend(["--phenoCol", phenotype_column, "--covarColList", "age,sex"])
+    # REGENIE may size its default thread pool from the whole node despite task affinity.
+    affinity = profile_deep_execution.process_cpu_affinity(0)
+    if affinity:
+        base_command.extend(["--threads", str(len(affinity))])
     return apply_regenie_baseline_scope(
         replace_command_output_prefix(base_command, output_prefix),
         baseline_scope,

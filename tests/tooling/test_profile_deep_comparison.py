@@ -141,7 +141,7 @@ def measurements(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[models
     )
     upstream = tmp_path / "reference.regenie"
     table.with_columns(TEST=pl.lit("ADD")).write_csv(upstream, separator=" ")
-    (tmp_path / "reference.log").write_text("")
+    (tmp_path / "reference.log").write_text(" * # threads        : [2]\n")
     run_directory = tmp_path / "native.g" / "trait.run"
     part = run_directory / "parts" / "part.parquet"
     part.parent.mkdir(parents=True)
@@ -152,6 +152,9 @@ def measurements(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[models
         "genotype_format": "packed8",
         "decoder": "nvcomp",
         "processed_chunk_count": 1,
+        "host_decode_count": 0,
+        "nvcomp_decode_count": 1,
+        "shared_source_decode_count": 0,
         "firth_components": "not_applicable",
         "decoder_fallback_reason": None,
         "firth_fallback_reason": None,
@@ -183,7 +186,13 @@ def measurements(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[models
             output_row_count=1,
             stdout_log_path="stdout.log",
             stderr_log_path=str(log),
-            command_arguments=[implementation, "--qt", "--out", str(tmp_path / "reference")],
+            command_arguments=[
+                implementation,
+                "--qt",
+                "--out",
+                str(tmp_path / "reference"),
+                *([] if native else ["--ref-first", "--threads", "2"]),
+            ],
             environment_overrides={},
             output_path=str(part if native else upstream),
             application_output_run_directory=str(run_directory) if native else None,
@@ -227,6 +236,8 @@ def test_changed_composite_key_blocks_ratio(measurements: list[models.AggregateR
         {"input_sha256": {"loco:trait": "changed"}},
         {"wall_time_seconds": 0.01},
         {"command_arguments": ["regenie", "--extract", "subset"]},
+        {"command_arguments": ["g", "regenie", "--bt"]},
+        {"command_arguments": ["g", "regenie", "--qt", "--bt"]},
         {"status": "failed"},
         {"stage_timing_path": "diagnostic.json"},
         {"device_diagnostics": None},
@@ -242,7 +253,20 @@ def test_ineligible_trial(measurements: list[models.AggregateResult], override: 
 
 
 @pytest.mark.parametrize(
-    "override", [{"jax_platform": "cpu"}, {"processed_chunk_count": 0}, {"decoder_fallback_reason": "unsupported"}]
+    "override",
+    [
+        {"jax_platform": "cpu"},
+        {"processed_chunk_count": 0},
+        {"processed_chunk_count": True},
+        {"host_decode_count": 1},
+        {"host_decode_count": False},
+        {"nvcomp_decode_count": 0},
+        {"nvcomp_decode_count": 1.0},
+        {"shared_source_decode_count": 1},
+        {"firth_candidate_count": 1},
+        {"firth_candidate_count": False},
+        {"decoder_fallback_reason": "unsupported"},
+    ],
 )
 def test_invalid_route_or_resume(measurements: list[models.AggregateResult], override: dict[str, object]) -> None:
     """A requested GPU alone cannot establish execution or fresh work."""
@@ -250,6 +274,65 @@ def test_invalid_route_or_resume(measurements: list[models.AggregateResult], ove
     assert diagnostics
     diagnostics["execution"].update(override)
     assert reports.build_runtime_comparisons(measurements) == {}
+
+
+@pytest.mark.parametrize(
+    "field", ["host_decode_count", "nvcomp_decode_count", "shared_source_decode_count", "firth_candidate_count"]
+)
+def test_incomplete_execution_summary(measurements: list[models.AggregateResult], field: str) -> None:
+    """Even a zero count needs explicit evidence."""
+    diagnostics = measurements[1].trials[0].device_diagnostics
+    assert diagnostics
+    del diagnostics["execution"][field]
+    assert reports.build_runtime_comparisons(measurements) == {}
+
+
+def test_decoder_must_match_input_format(measurements: list[models.AggregateResult]) -> None:
+    """Consistent labels alone do not make a dosage run eligible for nvCOMP timing."""
+    diagnostics = measurements[1].trials[0].device_diagnostics
+    assert diagnostics
+    diagnostics.update(gpu_genotype_format="dosage", association_backend="jax_dosage")
+    diagnostics["execution"]["genotype_format"] = "dosage"
+    assert reports.build_runtime_comparisons(measurements) == {}
+
+
+def test_decoder_must_cover_every_committed_chunk(measurements: list[models.AggregateResult]) -> None:
+    """A single-phenotype run must account for all chunks on one path."""
+    trial = measurements[1].trials[0]
+    diagnostics = trial.device_diagnostics
+    assert diagnostics
+    diagnostics["committed_chunk_count"] = True
+    assert not comparison.verified_device(trial)
+    diagnostics["committed_chunk_count"] = 3
+    diagnostics["execution"].update(processed_chunk_count=3, nvcomp_decode_count=2)
+    assert not comparison.verified_device(trial)
+    diagnostics["execution"]["nvcomp_decode_count"] = 3
+    assert comparison.verified_device(trial)
+    diagnostics.update(configured_device="cpu", gpu_genotype_format="dosage", association_backend="jax_dosage")
+    diagnostics["execution"].update(
+        requested_device="cpu", jax_platform="cpu", genotype_format="dosage", decoder="host"
+    )
+    cpu_trial = dataclasses.replace(trial, device="cpu")
+    assert not comparison.verified_device(cpu_trial)
+    diagnostics["execution"].update(nvcomp_decode_count=0, host_decode_count=3)
+    assert comparison.verified_device(cpu_trial)
+
+
+@pytest.mark.parametrize("reported", ["", " * # threads : [71]\n", " * # threads : [2]\n" * 2])
+def test_reference_pool_evidence(tmp_path: Path, measurements: list[models.AggregateResult], reported: str) -> None:
+    """Reject missing, node-wide or duplicate thread reports even with correct affinity."""
+    (tmp_path / "reference.log").write_text(reported)
+    notes = models.RuntimeComparisonNotes(unsupported=[], failed=[])
+    assert reports.build_runtime_comparisons(measurements, notes=notes) == {}
+    assert "thread evidence" in notes.failed[0]
+
+
+def test_reference_pool_request(measurements: list[models.AggregateResult]) -> None:
+    """Reject a stale log that hides an absent or conflicting explicit thread limit."""
+    trial = measurements[0].trials[0]
+    for flags in ([], ["--threads", "71"], ["--threads", "2"] * 2):
+        measurements[0].trials[0] = dataclasses.replace(trial, command_arguments=trial.command_arguments[:-2] + flags)
+        assert reports.build_runtime_comparisons(measurements) == {}
 
 
 def test_partial_trials(measurements: list[models.AggregateResult]) -> None:
@@ -271,17 +354,70 @@ def test_partial_trials(measurements: list[models.AggregateResult]) -> None:
     assert reports.build_runtime_comparisons(measurements) == {}
 
 
-def test_firth_without_score(measurements: list[models.AggregateResult]) -> None:
-    """Full Firth output still needs the independent upstream score reference."""
+def test_firth_requires_score_and_matching_counts(tmp_path: Path, measurements: list[models.AggregateResult]) -> None:
+    """Verify the candidate count independently against the output and reference."""
     for index, result in enumerate(measurements):
         name = result.name.replace("quantitative", "binary")
-        trial = dataclasses.replace(result.trials[0], name=f"{name}_trial00", trait_type="binary")
+        arguments = result.trials[0].command_arguments.copy()
+        arguments[arguments.index("--qt")] = "--bt"
+        arguments.extend(
+            ["--cc12", "--firth", "--approx"]
+            if result.implementation == "regenie"
+            else ["--binary-fallback", "firth_approximate"]
+        )
+        trial = dataclasses.replace(
+            result.trials[0], name=f"{name}_trial00", trait_type="binary", command_arguments=arguments
+        )
         if trial.device_diagnostics:
             trial.device_diagnostics["execution"].update(firth_components="cuda", firth_candidate_count=1)
         measurements[index] = dataclasses.replace(result, name=name, trait_type="binary", trials=[trial])
     notes = models.RuntimeComparisonNotes(unsupported=[], failed=[])
     assert reports.build_runtime_comparisons(measurements, notes=notes) == {}
     assert "score reference" in notes.failed[0]
+
+    reference = measurements[0].trials[0]
+    assert reference.output_path
+    score_path = tmp_path / "score.regenie"
+    pl.read_csv(reference.output_path, separator=" ").with_columns(LOG10P=pl.lit(2.0)).write_csv(
+        score_path, separator=" "
+    )
+    (tmp_path / "score.log").write_text(" * # threads : [2]\n")
+    score = dataclasses.replace(
+        reference,
+        name=f"{measurements[0].name}_score",
+        command_arguments=[
+            "regenie",
+            "--bt",
+            "--cc12",
+            "--ref-first",
+            "--threads",
+            "2",
+            "--out",
+            str(tmp_path / "score"),
+        ],
+        output_path=str(score_path),
+    )
+    measurements[0] = dataclasses.replace(measurements[0], diagnostic_trials=[score])
+    (tmp_path / "reference.log").write_text(
+        " * # threads : [2]\nNumber of tests with Firth correction : 1\nNumber of failed tests : (0/1)\n"
+    )
+    trial = measurements[1].trials[0]
+    assert trial.output_path and trial.device_diagnostics
+    table = pl.read_parquet(trial.output_path)
+    table.with_columns(CORRECTION_METHOD=pl.lit("firth_approximate")).write_parquet(trial.output_path)
+    assert reports.build_runtime_comparisons(measurements, notes=notes), notes.failed
+    measurements[1].trials[0] = dataclasses.replace(trial, command_arguments=["g", "regenie", "--bt"])
+    assert reports.build_runtime_comparisons(measurements) == {}
+    measurements[1].trials[0] = trial
+    measurements[0].trials[0] = dataclasses.replace(reference, command_arguments=reference.command_arguments[:-1])
+    assert reports.build_runtime_comparisons(measurements) == {}
+    measurements[0].trials[0] = reference
+    evidence = trial.device_diagnostics["execution"]
+    evidence["firth_candidate_count"] = True
+    assert not comparison.verified_device(trial)
+    evidence["firth_candidate_count"] = 2
+    assert reports.build_runtime_comparisons(measurements, notes=notes) == {}
+    assert "candidate count" in notes.failed[-1]
 
 
 def test_reference_score_is_recorded_separately(
@@ -302,6 +438,7 @@ def test_reference_score_is_recorded_separately(
         )
 
     monkeypatch.setattr(execution, "run_logged_command", simulate_process)
+    monkeypatch.setattr(execution, "process_cpu_affinity", lambda identifier: (4, 6))
     reference = trials.run_repeated_regenie_trials(
         name="headline_regenie_binary",
         trait_type="binary",
@@ -333,6 +470,8 @@ def test_reference_score_is_recorded_separately(
     score = reference.diagnostic_trials[0]
     assert "--bt" in score.command_arguments and "--firth" not in score.command_arguments
     assert "--firth" in reference.trials[0].command_arguments
+    for trial in (*reference.trials, *reference.warmup_trials, score):
+        assert trial.command_arguments[trial.command_arguments.index("--threads") + 1] == "2"
     manifest = artifacts.collect_summary_baseline_commands({"headline_results": [dataclasses.asdict(reference)]})
     assert [entry["name"] for entry in manifest] == [
         reference.warmup_trials[0].name,
