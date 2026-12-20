@@ -587,7 +587,10 @@ import time
 root = pathlib.Path(sys.argv[1])
 ignore = sys.argv[2] == "ignore"
 def interrupted(signum, frame):
-    (root / "grandchild.interrupted").write_text("SIGINT")
+    # The second interrupt can kill us as soon as the marker becomes visible.
+    marker = root / "grandchild.interrupted.tmp"
+    marker.write_text("SIGINT")
+    marker.replace(root / "grandchild.interrupted")
     if not ignore:
         raise SystemExit(0)
 signal.signal(signal.SIGINT, interrupted)
