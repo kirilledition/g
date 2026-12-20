@@ -33,6 +33,7 @@ fn assert_legacy_policy_rejected_before_mutation(
     let original_config_bytes = std::fs::read(&config_path).expect("configuration is readable");
     let compatible_manifest = read_manifest(&run_directory);
     let previous_policy = match policy_name {
+        "genotype_summary_policy" => "float64_moments_until_float32_boundary_v1",
         "linear_dosage_precision_policy" => "alt_float64_above_8_bits_v1",
         "binary_covariate_policy" => "centered_scaled_float64_qr_to_float32_v1",
         "binary_dosage_precision_policy" => "oriented_float64_above_8_bits_v1",
@@ -94,13 +95,15 @@ fn every_association_mode_rejects_legacy_input_and_genotype_policies() {
             [g_plan::BinaryFallbackMethod::ScoreOnly, g_plan::BinaryFallbackMethod::FirthApproximate]
         {
             for policy_name in ["genotype_summary_policy", "table_input_dtype", "score_dtype"] {
-                assert_legacy_policy_rejected_before_mutation(
-                    association_mode,
-                    correction_method,
-                    g_plan::GpuGenotypeFormat::Packed8,
-                    "/execution_plan",
-                    policy_name,
-                );
+                for format in [g_plan::GpuGenotypeFormat::Packed8, g_plan::GpuGenotypeFormat::Dosage] {
+                    assert_legacy_policy_rejected_before_mutation(
+                        association_mode,
+                        correction_method,
+                        format,
+                        "/execution_plan",
+                        policy_name,
+                    );
+                }
             }
         }
     }

@@ -412,6 +412,14 @@ Reported effects and frequencies refer to `ALLELE1`.
 | `A1FREQ` | Observed allele-one frequency: mean observed allele-one dosage divided by `2`. |
 | `INFO` | Observed dosage variance divided by expected Hardy-Weinberg dosage variance, clamped to `[0, 1]`. Missing calls are not counted in the expected denominator. |
 
+The INFO calculation checks for constant dosage in the original integer
+probability encoding, after selecting participants and excluding missing
+calls. Different probability pairs can yield exactly the same dosage.
+If all observed dosages are equal and the expected variance is positive,
+INFO is exactly zero. No observations or zero expected variance give a
+null value. Other rows retain the floating-point moment calculation.
+A value of zero alone cannot prove exact equality for very close dosages.
+
 ## Multi-phenotype behavior
 
 Multiple phenotypes are requested with repeated `--phenoCol` options.

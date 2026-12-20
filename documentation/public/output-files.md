@@ -118,7 +118,7 @@ recognized stale temporary part files are removed before writing resumes.
 | `ALLELE0` | `Utf8` | No | - | Reference/first allele string. |
 | `ALLELE1` | `Utf8` | No | - | Alternate/second allele string. |
 | `A1FREQ` | `Float32` | No | allele frequency | Observed allele-one frequency after sample alignment. |
-| `INFO` | `Float32` | Yes | INFO score | Observed dosage variance ratio. Null when expected Hardy-Weinberg variance is undefined. See [differences from REGENIE](compatibility.md#variant-selection-and-info) before filtering. |
+| `INFO` | `Float32` | Yes | INFO score | Observed dosage variance ratio. Zero for a constant observed dosage with positive expected variance. Null with no calls or zero expected Hardy-Weinberg variance. See [differences from REGENIE](compatibility.md#variant-selection-and-info) before filtering. |
 | `N` | `Int32` | No | sample count | Number of observed genotypes used in statistics. |
 | `BETA` | `Float32` | No | effect size | Estimated effect for `ALLELE1`. |
 | `SE` | `Float32` | No | effect size standard error | Standard error for `BETA`. |

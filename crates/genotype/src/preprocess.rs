@@ -36,6 +36,13 @@ pub(crate) fn has_low_minor_allele_count(raw_dosage_sum: u64, observation_count:
     raw_dosage_sum.min(raw_reference_sum) < RARE_SPARSE_FIRTH_MINOR_ALLELE_COUNT_THRESHOLD * scale
 }
 
+pub(crate) fn packed8_dosage_is_constant(raw_sum: u64, raw_square_sum: u64, observation_count: i32) -> bool {
+    // The two integer moments are already available on both host and device.
+    // Their products can exceed u64 even though each moment fits individually.
+    let count = u128::try_from(observation_count).expect("observation count is nonnegative");
+    count > 0 && count * u128::from(raw_square_sum) == u128::from(raw_sum).pow(2)
+}
+
 struct OutputVariantStatistics {
     allele_one_frequency: f32,
     info_score: f32,
@@ -75,6 +82,7 @@ pub(crate) fn build_chunk_stats_from_summaries(
     mut dosage_sum: Vec<f64>,
     mut dosage_square_sum: Vec<f64>,
     observation_count: Vec<i32>,
+    constant_dosage: &[bool],
     sparse_candidate_counts: Option<Vec<SparseCandidateCounts>>,
     selected_sample_count: usize,
     statistics_policy: ChunkStatisticsPolicy,
@@ -82,6 +90,7 @@ pub(crate) fn build_chunk_stats_from_summaries(
     let selected_variant_count = observation_count.len();
     validate_summary_length("dosage sum", dosage_sum.len(), selected_variant_count)?;
     validate_summary_length("dosage square sum", dosage_square_sum.len(), selected_variant_count)?;
+    validate_summary_length("constant dosage", constant_dosage.len(), selected_variant_count)?;
     let selected_sample_count_i32 = checked_selected_sample_count(selected_sample_count)?;
     let mut allele_one_frequency = Vec::with_capacity(selected_variant_count);
     let mut info_score = NullableFloat32Column {
@@ -132,6 +141,7 @@ pub(crate) fn build_chunk_stats_from_summaries(
             observed_dosage_square_sum,
             count_float,
             dosage_mean,
+            constant_dosage[variant_index],
         );
         allele_one_frequency.push(output_statistics.allele_one_frequency);
         info_score.push(output_statistics.info_score, output_statistics.info_score_is_valid);
@@ -227,8 +237,13 @@ impl Packed8RawStatistics {
             let dosage_square_sum = raw_dosage_square_sum as f64 / (255.0 * 255.0);
             let count_float = f64::from(output_observation_count);
             let dosage_mean = dosage_sum / count_float;
-            let output_statistics =
-                calculate_output_variant_statistics(dosage_sum, dosage_square_sum, count_float, dosage_mean);
+            let output_statistics = calculate_output_variant_statistics(
+                dosage_sum,
+                dosage_square_sum,
+                count_float,
+                dosage_mean,
+                packed8_dosage_is_constant(raw_dosage_sum, raw_dosage_square_sum, output_observation_count),
+            );
             allele_one_frequency.push(output_statistics.allele_one_frequency);
             info_score.push(output_statistics.info_score, output_statistics.info_score_is_valid);
         }
@@ -242,9 +257,13 @@ fn calculate_output_variant_statistics(
     observed_dosage_square_sum: f64,
     count_float: f64,
     dosage_mean: f64,
+    constant_dosage: bool,
 ) -> OutputVariantStatistics {
     let allele_one_frequency = dosage_mean / 2.0;
-    let variance_numerator = (observed_dosage_square_sum - (dosage_sum * dosage_mean)).max(0.0);
+    // Independently rounded moments can manufacture variance even for one
+    // observation. Only exact equality of the selected raw dosages forces zero.
+    let variance_numerator =
+        if constant_dosage { 0.0 } else { (observed_dosage_square_sum - (dosage_sum * dosage_mean)).max(0.0) };
     // INFO is defined on observed genotype calls. Missing calls are mean
     // imputed for association input, not the Hardy-Weinberg denominator.
     let expected_variance_numerator = count_float * 2.0 * allele_one_frequency * (1.0 - allele_one_frequency);
@@ -305,6 +324,7 @@ mod tests {
             vec![1.0, 4.0],
             vec![1.0, 8.0],
             vec![3, 3],
+            &[false, false],
             Some(vec![
                 SparseCandidateCounts { zero_count: 2, homozygous_alternate_count: 0, below_minor_allele_limit: true },
                 SparseCandidateCounts { zero_count: 1, homozygous_alternate_count: 2, below_minor_allele_limit: true },
@@ -332,6 +352,7 @@ mod tests {
             vec![0.0],
             vec![0.0],
             vec![0],
+            &[false],
             Some(vec![SparseCandidateCounts::default()]),
             4,
             COMPLETE_STATISTICS_POLICY,
@@ -352,6 +373,7 @@ mod tests {
             vec![1.0],
             vec![1.0],
             vec![2],
+            &[false],
             None,
             4,
             ChunkStatisticsPolicy { retain_imputed_dosage_square_sum: true, collect_sparse_candidate_mask: false },
@@ -370,6 +392,7 @@ mod tests {
             vec![],
             vec![0.0],
             vec![0],
+            &[false],
             None,
             1,
             ChunkStatisticsPolicy { retain_imputed_dosage_square_sum: false, collect_sparse_candidate_mask: false },
@@ -381,6 +404,7 @@ mod tests {
             vec![0.0],
             vec![0.0],
             vec![1],
+            &[true],
             Some(vec![SparseCandidateCounts::default()]),
             1,
             ChunkStatisticsPolicy { retain_imputed_dosage_square_sum: false, collect_sparse_candidate_mask: false },
@@ -422,6 +446,22 @@ mod tests {
         .into_output_statistics()
         .expect_err("out-of-range device summary should fail");
         assert!(bound_error.to_string().contains("outside the selected-sample bounds"));
+    }
+
+    #[test]
+    fn packed8_constant_info_uses_both_device_moments_before_scaling() {
+        // Three calls of 129 and three calls of 128,129,130 have identical means.
+        let output = Packed8RawStatistics {
+            dosage_sums: vec![387, 387, 0, 1530],
+            dosage_square_sums: vec![49_923, 49_925, 0, 780_300],
+            statuses: vec![0; 4],
+            selected_sample_count: 3,
+        }
+        .into_output_statistics()
+        .expect("exact packed8 moments should convert");
+        assert_eq!(output.info_score.validity_bytes, [0b0011]);
+        assert_eq!(output.info_score.values[0].to_bits(), 0);
+        assert_eq!(output.info_score.values[1].to_bits(), (4.0_f32 / 147_447.0).to_bits());
     }
 
     #[test]

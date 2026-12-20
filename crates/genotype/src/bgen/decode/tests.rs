@@ -14,6 +14,7 @@ struct DecodedTile {
     dosage_sum: Vec<f64>,
     dosage_square_sum: Vec<f64>,
     observation_count: Vec<i32>,
+    constant_dosage: Vec<bool>,
     sparse_candidate_counts: Option<Vec<crate::preprocess::SparseCandidateCounts>>,
 }
 
@@ -32,6 +33,7 @@ impl DecodedTile {
             self.dosage_sum,
             self.dosage_square_sum,
             self.observation_count,
+            &self.constant_dosage,
             self.sparse_candidate_counts,
             selected_sample_count,
             crate::common::ChunkStatisticsPolicy {
@@ -177,6 +179,7 @@ fn decode_encoded_blocks(
     let mut dosage_sum = vec![0.0_f64; probability_blocks.len()];
     let mut dosage_square_sum = vec![0.0_f64; probability_blocks.len()];
     let mut observation_count = vec![0_i32; probability_blocks.len()];
+    let mut constant_dosage = vec![false; probability_blocks.len()];
     let mut sparse_candidate_counts = collect_sparse_candidate_counts
         .then(|| vec![crate::preprocess::SparseCandidateCounts::default(); probability_blocks.len()]);
     let mut thread_scratch = ThreadScratch::default();
@@ -185,6 +188,7 @@ fn decode_encoded_blocks(
             dosage_sum: &mut dosage_sum,
             dosage_square_sum: &mut dosage_square_sum,
             observation_count: &mut observation_count,
+            constant_dosage: &mut constant_dosage,
             sparse_candidate_counts: sparse_candidate_counts.as_deref_mut(),
         };
         decode_variant_major_dosage_tile(
@@ -208,6 +212,7 @@ fn decode_encoded_blocks(
         dosage_sum,
         dosage_square_sum,
         observation_count,
+        constant_dosage,
         sparse_candidate_counts,
     })
 }
@@ -701,6 +706,7 @@ fn large_eight_bit_cohorts_preserve_fractional_moments_and_missing_imputation() 
             decoded.dosage_sum,
             decoded.dosage_square_sum,
             decoded.observation_count,
+            &decoded.constant_dosage,
             None,
             sample_count_usize,
             crate::common::ChunkStatisticsPolicy {
@@ -709,6 +715,8 @@ fn large_eight_bit_cohorts_preserve_fractional_moments_and_missing_imputation() 
             },
         )
         .expect("accurate fractional moments should build statistics");
+        assert_eq!(statistics.output.info_score.validity_bytes, vec![0b11]);
+        assert_eq!(statistics.output.info_score.values, vec![0.0, 0.0]);
         for mean in statistics.compute.genotype_mean {
             assert!((f64::from(mean) - expected_dosage).abs() < 2.0e-8);
         }
@@ -717,6 +725,51 @@ fn large_eight_bit_cohorts_preserve_fractional_moments_and_missing_imputation() 
         let expected_square_sum = f64::from(sample_count) * expected_dosage.powi(2);
         assert!((f64::from(square_sums[0]) / expected_square_sum - 1.0).abs() < 6.0e-8);
     }
+}
+
+#[test]
+fn constant_info_uses_only_the_selected_nonmissing_integer_dosages() {
+    // Each triple has the same dosage from two distinct probability pairs.
+    // Independently rounded moments previously produced positive INFO on all three.
+    let mut blocks = Vec::new();
+    for (bits, numerator) in [(8, 129_u32), (16, 32_781), (32, 2_147_483_671)] {
+        let scale = u32::MAX >> (32 - bits);
+        let first = scale - numerator;
+        let pairs = [first, numerator, scale, 0, 0, 0, first + 1, numerator - 2, first, numerator];
+        blocks.push(probability_block(5, &[2, 2, 0x82, 2, 2], 0, bits, &pairs));
+        // Keep the same mean but vary the dosages by one unit on each side.
+        // The 32-bit row's neighboring dosages even round to the same f32.
+        let mut varied = pairs;
+        varied[0] += 1;
+        varied[1] -= 1;
+        varied[8] -= 1;
+        varied[9] += 1;
+        blocks.push(probability_block(5, &[2, 2, 0x82, 2, 2], 0, bits, &varied));
+    }
+    blocks.push(probability_block(5, &[2, 2, 0x82, 0x82, 0x82], 0, 8, &[254, 1, 255, 0, 0, 0, 0, 0, 0, 0]));
+    let decoded = decode_blocks(&blocks, 5, &[0, 2, 3, 4], false)
+        .unwrap_or_else(|_| panic!("masked fractional dosages should decode"));
+    assert_eq!(decoded.constant_dosage, [true, false, true, false, true, false, true]);
+    let statistics = crate::preprocess::build_chunk_stats_from_summaries(
+        decoded.dosage_sum,
+        decoded.dosage_square_sum,
+        decoded.observation_count,
+        &decoded.constant_dosage,
+        None,
+        4,
+        crate::common::ChunkStatisticsPolicy {
+            retain_imputed_dosage_square_sum: true,
+            collect_sparse_candidate_mask: false,
+        },
+    )
+    .expect("masked dosage statistics should build");
+    assert_eq!(statistics.output.observation_count, [3, 3, 3, 3, 3, 3, 1]);
+    assert_eq!(statistics.output.info_score.validity_bytes, [0x7f]);
+    for index in [0, 2, 4, 6] {
+        assert_eq!(statistics.output.info_score.values[index].to_bits(), 0);
+    }
+    assert!(statistics.output.info_score.values[1] > 0.0);
+    assert!(statistics.output.info_score.values[3] > 0.0);
 }
 
 #[test]
@@ -737,6 +790,7 @@ fn large_eight_bit_decode_preserves_rare_variant_info_and_allele_bounds() {
         decoded.dosage_sum,
         decoded.dosage_square_sum,
         decoded.observation_count,
+        &decoded.constant_dosage,
         decoded.sparse_candidate_counts,
         sample_count_usize,
         crate::common::ChunkStatisticsPolicy {
@@ -954,6 +1008,7 @@ fn variant_major_tile_collects_statistics_and_rejects_shape_mismatches() {
         dosage_sum: &mut dosage_sum,
         dosage_square_sum: &mut dosage_square_sum,
         observation_count: &mut observation_count,
+        constant_dosage: &mut [false; 2],
         sparse_candidate_counts: None,
     };
     let shape_failure = decode_variant_major_dosage_tile(
@@ -978,6 +1033,7 @@ fn variant_major_tile_collects_statistics_and_rejects_shape_mismatches() {
         dosage_sum: &mut short_dosage_sum,
         dosage_square_sum: &mut dosage_square_sum,
         observation_count: &mut observation_count,
+        constant_dosage: &mut [false; 2],
         sparse_candidate_counts: None,
     };
     assert!(

@@ -67,14 +67,20 @@ impl EightBitRawIntegerSummary {
     // representable in f64. Retain that precision through moment calculations.
     #[allow(clippy::cast_precision_loss)]
     pub(super) fn into_decode_summary(self) -> DosageSummary {
+        let raw_sum = u64::try_from(self.raw_dosage_total).expect("validated 8-bit dosages are nonnegative");
         DosageSummary {
             dosage_sum: self.raw_dosage_total as f64 / 255.0,
             dosage_square_sum: self.raw_dosage_square_total as f64 / (255.0 * 255.0),
             observation_count: self.selected_observation_count,
+            constant_dosage: crate::preprocess::packed8_dosage_is_constant(
+                raw_sum,
+                self.raw_dosage_square_total,
+                self.selected_observation_count,
+            ),
             zero_count: self.zero_count,
             homozygous_alternate_count: self.homozygous_alternate_count,
             low_minor_allele_count: crate::preprocess::has_low_minor_allele_count(
-                u64::try_from(self.raw_dosage_total).expect("validated 8-bit dosages are nonnegative"),
+                raw_sum,
                 self.selected_observation_count,
                 255,
             ),
@@ -663,6 +669,8 @@ mod tests {
         // this oracle independent of the production conversion helper.
         let mut raw_dosage_sum = 0.0_f64;
         let mut raw_dosage_square_sum = 0.0_f64;
+        let mut minimum = u16::MAX;
+        let mut maximum = 0;
         let mut zero_count = 0_i32;
         let mut homozygous_alternate_count = 0_i32;
         let (probability_pairs, _) = probabilities.as_chunks::<2>();
@@ -672,6 +680,8 @@ mod tests {
                 - 2 * u16::from(homozygous_reference_probability_byte)
                 - u16::from(heterozygous_probability_byte);
             let raw_dosage_value = f64::from(raw_dosage_integer);
+            minimum = minimum.min(raw_dosage_integer);
+            maximum = maximum.max(raw_dosage_integer);
             raw_dosage_sum += raw_dosage_value;
             raw_dosage_square_sum += raw_dosage_value * raw_dosage_value;
             if collect_sparse_candidate_counts {
@@ -687,6 +697,7 @@ mod tests {
             dosage_sum: raw_dosage_sum / 255.0,
             dosage_square_sum: raw_dosage_square_sum / (255.0 * 255.0),
             observation_count: i32::try_from(probability_pairs.len()).expect("test sample count should fit i32"),
+            constant_dosage: minimum == maximum,
             zero_count,
             homozygous_alternate_count,
             low_minor_allele_count: raw_dosage_sum.min(
@@ -727,6 +738,7 @@ mod tests {
         assert!((left.dosage_sum - right.dosage_sum).abs() < tolerance);
         assert!((left.dosage_square_sum - right.dosage_square_sum).abs() < tolerance * 4.0);
         assert_eq!(left.observation_count, right.observation_count);
+        assert_eq!(left.constant_dosage, right.constant_dosage);
         assert_eq!(left.zero_count, right.zero_count);
         assert_eq!(left.homozygous_alternate_count, right.homozygous_alternate_count);
         assert_eq!(left.low_minor_allele_count, right.low_minor_allele_count);

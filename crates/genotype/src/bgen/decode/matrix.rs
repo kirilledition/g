@@ -10,6 +10,7 @@ pub(in crate::bgen) struct VariantMajorTileStatsMut<'a> {
     pub(in crate::bgen) dosage_sum: &'a mut [f64],
     pub(in crate::bgen) dosage_square_sum: &'a mut [f64],
     pub(in crate::bgen) observation_count: &'a mut [i32],
+    pub(in crate::bgen) constant_dosage: &'a mut [bool],
     pub(in crate::bgen) sparse_candidate_counts: Option<&'a mut [SparseCandidateCounts]>,
 }
 

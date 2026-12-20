@@ -123,6 +123,7 @@ pub(super) fn decode_variant_major_probability_pair_tile(
         tile_stats.dosage_sum[tile_variant_index] = variant_decode_result.dosage_sum;
         tile_stats.dosage_square_sum[tile_variant_index] = variant_decode_result.dosage_square_sum;
         tile_stats.observation_count[tile_variant_index] = variant_decode_result.observation_count;
+        tile_stats.constant_dosage[tile_variant_index] = variant_decode_result.constant_dosage;
         if let Some(sparse_candidate_counts) = tile_stats.sparse_candidate_counts.as_mut() {
             sparse_candidate_counts[tile_variant_index] = variant_decode_result.into();
         }
@@ -288,6 +289,7 @@ mod tests {
             dosage_sum: &mut dosage_sum,
             dosage_square_sum: &mut dosage_square_sum,
             observation_count: &mut observation_count,
+            constant_dosage: &mut [false; 2],
             sparse_candidate_counts: Some(&mut counts),
         };
         expect_decode_success(
@@ -332,6 +334,7 @@ mod tests {
             dosage_sum: &mut dosage_sum,
             dosage_square_sum: &mut dosage_square_sum,
             observation_count: &mut observation_count,
+            constant_dosage: &mut [false],
             sparse_candidate_counts: Some(&mut counts),
         };
         expect_decode_success(
@@ -368,6 +371,7 @@ mod tests {
             dosage_sum: &mut dosage_sum,
             dosage_square_sum: &mut dosage_square_sum,
             observation_count: &mut observation_count,
+            constant_dosage: &mut [false],
             sparse_candidate_counts: Some(&mut counts),
         };
         expect_decode_success(
@@ -467,6 +471,7 @@ mod tests {
             dosage_sum: &mut dosage_sum,
             dosage_square_sum: &mut dosage_square_sum,
             observation_count: &mut observation_count,
+            constant_dosage: &mut [false],
             sparse_candidate_counts: Some(&mut counts),
         };
         expect_decode_success(
@@ -500,6 +505,7 @@ mod tests {
             dosage_sum: &mut dosage_sum,
             dosage_square_sum: &mut dosage_square_sum,
             observation_count: &mut observation_count,
+            constant_dosage: &mut [false],
             sparse_candidate_counts: Some(&mut counts),
         };
         expect_decode_success(
@@ -542,6 +548,7 @@ mod tests {
             dosage_sum: &mut dosage_sum,
             dosage_square_sum: &mut dosage_square_sum,
             observation_count: &mut observation_count,
+            constant_dosage: &mut [false],
             sparse_candidate_counts: Some(&mut counts),
         };
         expect_decode_success(

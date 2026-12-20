@@ -99,6 +99,7 @@ pub(in crate::bgen) fn decode_variant_major_dosage_tile<Value: DosageValue>(
         tile_stats.dosage_sum[tile_variant_index] = variant_decode_result.dosage_sum;
         tile_stats.dosage_square_sum[tile_variant_index] = variant_decode_result.dosage_square_sum;
         tile_stats.observation_count[tile_variant_index] = variant_decode_result.observation_count;
+        tile_stats.constant_dosage[tile_variant_index] = variant_decode_result.constant_dosage;
         if let Some(sparse_candidate_counts) = tile_stats.sparse_candidate_counts.as_mut() {
             sparse_candidate_counts[tile_variant_index] = variant_decode_result.into();
         }
@@ -113,6 +114,7 @@ pub(in crate::bgen) fn validate_variant_major_tile_stats_lengths(
     if tile_stats.dosage_sum.len() == variant_count
         && tile_stats.dosage_square_sum.len() == variant_count
         && tile_stats.observation_count.len() == variant_count
+        && tile_stats.constant_dosage.len() == variant_count
         && tile_stats.sparse_candidate_counts.as_ref().is_none_or(|counts| counts.len() == variant_count)
     {
         return Ok(());
@@ -333,6 +335,8 @@ fn decode_generic_dosages_into_variant_major_row<Value: DosageValue>(
     let mut bit_reader = PackedProbabilityReader::new(parsed_probability_block.probability_bytes);
     selected_sample_count_to_i32(output_row.len())?;
     let mut raw_dosage_sum = 0_u64;
+    let mut observed_minimum = u64::MAX;
+    let mut observed_maximum = 0;
     let mut dosage_square_sum = 0.0_f64;
     let mut observation_count = 0_i32;
     let mut has_missing_values = false;
@@ -372,6 +376,10 @@ fn decode_generic_dosages_into_variant_major_row<Value: DosageValue>(
         }
         // The checked i32 sample limit keeps even a full 32-bit cohort in u64.
         raw_dosage_sum += raw_dosage;
+        // Compare numerators before scaling or imputation. Different probability
+        // pairs can encode exactly the same dosage.
+        observed_minimum = observed_minimum.min(raw_dosage);
+        observed_maximum = observed_maximum.max(raw_dosage);
         dosage_square_sum += dosage_value_f64 * dosage_value_f64;
         observation_count += 1;
         if let Some((zero_count, homozygous_alternate_count)) = sparse_candidate_counts.as_mut() {
@@ -404,6 +412,7 @@ fn decode_generic_dosages_into_variant_major_row<Value: DosageValue>(
         dosage_sum,
         dosage_square_sum,
         observation_count,
+        constant_dosage: observed_minimum == observed_maximum,
         zero_count,
         homozygous_alternate_count,
         low_minor_allele_count,

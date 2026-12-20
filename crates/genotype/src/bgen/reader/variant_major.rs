@@ -85,6 +85,7 @@ struct VariantMajorStatsBuffers {
     dosage_sum: Vec<f64>,
     dosage_square_sum: Vec<f64>,
     observation_count: Vec<i32>,
+    constant_dosage: Vec<bool>,
     sparse_candidate_counts: Option<Vec<preprocess::SparseCandidateCounts>>,
 }
 
@@ -99,6 +100,7 @@ impl VariantMajorStatsBuffers {
             dosage_sum: vec![0.0_f64; selected_variant_count],
             dosage_square_sum: vec![0.0_f64; selected_variant_count],
             observation_count: vec![0_i32; selected_variant_count],
+            constant_dosage: vec![false; selected_variant_count],
             sparse_candidate_counts: statistics_policy
                 .collect_sparse_candidate_mask
                 .then(|| vec![preprocess::SparseCandidateCounts::default(); selected_variant_count]),
@@ -114,6 +116,7 @@ impl VariantMajorStatsBuffers {
             self.dosage_sum,
             self.dosage_square_sum,
             self.observation_count,
+            &self.constant_dosage,
             self.sparse_candidate_counts,
             selected_sample_count,
             statistics_policy,
@@ -447,56 +450,41 @@ where
         ) -> Result<(), crate::bgen::decode::VariantDecodeFailure>
         + Sync,
 {
-    let VariantMajorStatsBuffers { dosage_sum, dosage_square_sum, observation_count, sparse_candidate_counts } =
-        stats_buffers;
-    match sparse_candidate_counts {
-        Some(counts) => selected_variant_records
-            .par_chunks(BGEN_DECODE_TILE_VARIANT_COUNT)
-            .zip(output_values.par_chunks_mut(output_tile_value_count))
-            .zip(dosage_sum.par_chunks_mut(BGEN_DECODE_TILE_VARIANT_COUNT))
-            .zip(dosage_square_sum.par_chunks_mut(BGEN_DECODE_TILE_VARIANT_COUNT))
-            .zip(observation_count.par_chunks_mut(BGEN_DECODE_TILE_VARIANT_COUNT))
-            .zip(counts.par_chunks_mut(BGEN_DECODE_TILE_VARIANT_COUNT))
-            .enumerate()
-            .try_for_each(
-                |(
-                    tile_index,
-                    (((((variant_records, output_tile), dosage_sum), dosage_square_sum), observation_count), counts),
-                )| {
-                    let mut tile_stats = VariantMajorTileStatsMut {
-                        dosage_sum,
-                        dosage_square_sum,
-                        observation_count,
-                        sparse_candidate_counts: Some(counts),
-                    };
-                    with_worker_thread_scratch(|thread_scratch| {
-                        decode_tile(thread_scratch, tile_index, variant_records, output_tile, &mut tile_stats)
-                    })
-                },
-            ),
-        None => selected_variant_records
-            .par_chunks(BGEN_DECODE_TILE_VARIANT_COUNT)
-            .zip(output_values.par_chunks_mut(output_tile_value_count))
-            .zip(dosage_sum.par_chunks_mut(BGEN_DECODE_TILE_VARIANT_COUNT))
-            .zip(dosage_square_sum.par_chunks_mut(BGEN_DECODE_TILE_VARIANT_COUNT))
-            .zip(observation_count.par_chunks_mut(BGEN_DECODE_TILE_VARIANT_COUNT))
-            .enumerate()
-            .try_for_each(
-                |(
-                    tile_index,
-                    ((((variant_records, output_tile), dosage_sum), dosage_square_sum), observation_count),
-                )| {
-                    let mut tile_stats = VariantMajorTileStatsMut {
-                        dosage_sum,
-                        dosage_square_sum,
-                        observation_count,
-                        sparse_candidate_counts: None,
-                    };
-                    with_worker_thread_scratch(|thread_scratch| {
-                        decode_tile(thread_scratch, tile_index, variant_records, output_tile, &mut tile_stats)
-                    })
-                },
-            ),
+    let statistics = (
+        stats_buffers.dosage_sum.par_chunks_mut(BGEN_DECODE_TILE_VARIANT_COUNT),
+        stats_buffers.dosage_square_sum.par_chunks_mut(BGEN_DECODE_TILE_VARIANT_COUNT),
+        stats_buffers.observation_count.par_chunks_mut(BGEN_DECODE_TILE_VARIANT_COUNT),
+        stats_buffers.constant_dosage.par_chunks_mut(BGEN_DECODE_TILE_VARIANT_COUNT),
+    )
+        .into_par_iter()
+        .map(|(dosage_sum, dosage_square_sum, observation_count, constant_dosage)| VariantMajorTileStatsMut {
+            dosage_sum,
+            dosage_square_sum,
+            observation_count,
+            constant_dosage,
+            sparse_candidate_counts: None,
+        });
+    let tiles = (
+        selected_variant_records.par_chunks(BGEN_DECODE_TILE_VARIANT_COUNT),
+        output_values.par_chunks_mut(output_tile_value_count),
+        statistics,
+    )
+        .into_par_iter()
+        .enumerate();
+    match &mut stats_buffers.sparse_candidate_counts {
+        Some(counts) => tiles.zip(counts.par_chunks_mut(BGEN_DECODE_TILE_VARIANT_COUNT)).try_for_each(
+            |((tile_index, (variant_records, output_tile, mut tile_stats)), counts)| {
+                tile_stats.sparse_candidate_counts = Some(counts);
+                with_worker_thread_scratch(|thread_scratch| {
+                    decode_tile(thread_scratch, tile_index, variant_records, output_tile, &mut tile_stats)
+                })
+            },
+        ),
+        None => tiles.try_for_each(|(tile_index, (variant_records, output_tile, mut tile_stats))| {
+            with_worker_thread_scratch(|thread_scratch| {
+                decode_tile(thread_scratch, tile_index, variant_records, output_tile, &mut tile_stats)
+            })
+        }),
     }
 }
 

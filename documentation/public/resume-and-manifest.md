@@ -241,6 +241,14 @@ projection, and safeguarded binary null fitting. Runs created before these
 policies were recorded require fresh output directories in both quantitative
 and binary modes; their results cannot be mixed with current parts.
 
+All three modes record `execution_plan.genotype_summary_policy` as
+`float64_moments_exact_constant_dosage_v2`. This includes the check for
+exactly constant observed dosage in the [INFO calculation](algorithm.md).
+Earlier `float64_moments_until_float32_boundary_v1` runs could report a
+small positive value for a constant dosage. Use a fresh directory with
+`resume = false` for those runs, even for a completed analysis or a panel
+without constant variants. Keep old results and receipts together.
+
 The execution plan records `table_input_dtype = "float64"` and `score_dtype = "float64"`.
 These describe the inputs and internal score computation. For stored
 statistics, inspect `execution_plan.output_writer`.

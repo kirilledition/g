@@ -171,7 +171,7 @@ pub(crate) fn build_current_run_manifest_header_value_with_cache(
         "jax_policy": jax_policy,
         "score_dtype": "float64",
         "table_input_dtype": "float64",
-        "genotype_summary_policy": "float64_moments_until_float32_boundary_v1",
+        "genotype_summary_policy": "float64_moments_exact_constant_dosage_v2",
         "multi_phenotype_sample_mode": input.sample_mode.as_str(),
         "phenotype_compute_group_id": input.phenotype_compute_group_id.as_ref(),
         "sample_set_fingerprint": input.sample_set_fingerprint.as_ref(),
