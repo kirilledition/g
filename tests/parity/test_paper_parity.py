@@ -462,6 +462,92 @@ def test_strict_decisions_retain_both_sides_and_separate_information(tmp_path: P
     assert pl.read_csv(str(failed["decision_table"]), separator="\t").height == 3
 
 
+def test_strict_table_compares_stored_values_to_unrounded_significance_boundaries(
+    tmp_path: Path, table: pl.DataFrame
+) -> None:
+    reference = table.with_columns(LOG10P=pl.Series([1.30103, 7.30103, 1.0]))
+    observed = reference.with_columns(pl.col("LOG10P").cast(pl.Float32))
+    report = compare(tmp_path, reference, observed.reverse(), strict=True)
+    assert report["status"] == "passed"
+    decisions = pl.read_csv(str(report["decision_table"]), separator="\t")
+    totals = typing.cast("dict[str, dict[str, int]]", report["significance_decisions"])
+    for threshold, expected in (("0.05", [True, True, False]), ("5e-08", [False, True, False])):
+        for side in ("upstream", "native"):
+            assert totals[threshold][side] == sum(expected)
+            assert decisions.get_column(f"{side}_significant_{threshold}").to_list() == expected
+
+
+def test_nonfinite_log10p_never_counts_as_significant(tmp_path: Path, table: pl.DataFrame) -> None:
+    reference = pl.concat([table] * 2).with_columns(
+        GENPOS=pl.int_range(1, 7),
+        LOG10P=pl.Series([1.0, np.inf, 8.0, None, np.nan, 8.0]),
+    )
+    observed = reference.with_columns(LOG10P=pl.Series([np.inf, 8.0, -np.inf, None, np.nan, 8.0], dtype=pl.Float32))
+    report = compare(tmp_path, reference, observed.reverse(), strict=True)
+    assert report["status"] == "failed"
+    assert typing.cast("dict[str, str]", report["gates"])["validity"] == "failed"
+    decisions = pl.read_csv(str(report["decision_table"]), separator="\t")
+    totals = typing.cast("dict[str, dict[str, int]]", report["significance_decisions"])
+    for threshold in ("0.05", "5e-08"):
+        assert totals[threshold] == {"upstream": 2, "native": 2, "ambiguous_upstream": 0, "mismatched": 2}
+        upstream = decisions.get_column(f"upstream_significant_{threshold}")
+        native = decisions.get_column(f"native_significant_{threshold}")
+        assert upstream.to_list() == [False, None, True, None, None, True]
+        assert native.to_list() == [None, True, None, None, None, True]
+
+
+def test_information_selection_accounts_for_every_key_independently(tmp_path: Path, table: pl.DataFrame) -> None:
+    reference = (
+        pl.concat([table] * 3)
+        .head(8)
+        .with_columns(
+            GENPOS=pl.int_range(1, 9),
+            INFO=pl.Series([0.8, None, 0.9, 0.5, 0.99, np.inf, np.nan, -np.inf]),
+        )
+    )
+    observed = reference.with_columns(
+        INFO=pl.Series([0.9, 0.8, 0.7, 0.9, None, 1.0, np.nan, -np.inf], dtype=pl.Float32)
+    )
+    report = compare(tmp_path, reference, observed.reverse(), strict=True)
+    assert report["status"] == "passed"
+    information = typing.cast("dict[str, object]", report["info"])
+    assert information["finite_pairs"] == 3
+    assert information["selection"] == {
+        "0.8": {"both": 1, "upstream_only": 2, "native_only": 3, "neither": 2, "upstream_at_cutoff": 1},
+        "0.9": {"both": 0, "upstream_only": 2, "native_only": 1, "neither": 5, "upstream_at_cutoff": 1},
+    }
+    decisions = pl.read_csv(str(report["decision_table"]), separator="\t")
+    assert decisions.height == 8
+    for field, expected in (
+        ("upstream_info_ge_0.8", [1, 3, 5]),
+        ("native_info_ge_0.8", [1, 2, 4, 6]),
+        ("upstream_info_ge_0.9", [3, 5]),
+        ("native_info_ge_0.9", [6]),
+    ):
+        assert decisions.get_column(field).null_count() == 0
+        assert decisions.filter(pl.col(field)).get_column("GENPOS").to_list() == expected
+    assert compare(tmp_path, reference, observed)["info"] == information
+
+
+def test_information_does_not_hide_disagreement_outside_selection(tmp_path: Path, table: pl.DataFrame) -> None:
+    reference = table.with_columns(INFO=pl.lit(0.1))
+    observed = reference.with_columns(BETA=-pl.col("BETA"))
+    report = compare(tmp_path, reference, observed, strict=True)
+    assert report["status"] == "failed"
+    assert report["sign_mismatches"] == 3
+    assert pl.read_csv(str(report["decision_table"]), separator="\t").height == 3
+
+
+def test_missing_information_has_no_selection_flags(tmp_path: Path, table: pl.DataFrame) -> None:
+    measured = table.with_columns(INFO=pl.lit(1.0))
+    for reference, observed in ((table, measured), (measured, table)):
+        report = compare(tmp_path, reference, observed, strict=True)
+        assert report["status"] == "passed"
+        assert report["info"] == {"status": "unavailable"}
+        decisions = pl.read_csv(str(report["decision_table"]), separator="\t")
+        assert not any("_info_ge_" in column for column in decisions.columns)
+
+
 def test_scratch_requires_existing_directory(tmp_path: Path, table: pl.DataFrame) -> None:
     assert compare(tmp_path, table, table)["status"] == "passed"
     missing = tmp_path / "missing"

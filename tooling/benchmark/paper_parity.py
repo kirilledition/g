@@ -26,6 +26,7 @@ WORKFLOWS = {
 }
 
 StatisticSummary = errors.StatisticSummary
+INFO_CUTOFFS = (0.8, 0.9)
 
 
 class Evidence:
@@ -165,11 +166,15 @@ class Information:
         self.nonfinite: dict[str, dict[str, int]] = {}
         self.above = 0
         self.maximum: float | None = None
+        self.selection = {
+            str(cutoff): dict.fromkeys(("both", "upstream_only", "native_only", "neither", "upstream_at_cutoff"), 0)
+            for cutoff in INFO_CUTOFFS
+        }
 
-    def add(self, frame: pl.DataFrame) -> None:
-        """Count finite and nonfinite pairs without excluding failed rows."""
+    def add(self, frame: pl.DataFrame) -> list[pl.Expr]:
+        """Count discrepancies and retain diagnostic selection flags without filtering any row."""
         if "INFO" not in frame.columns:
-            return
+            return []
         info = values(frame, "INFO")
         native_info = values(frame, "INFO_native")
         finite = np.isfinite(info) & np.isfinite(native_info)
@@ -180,6 +185,20 @@ class Information:
         if differences.size:
             self.maximum = max(self.maximum or 0.0, float(differences.max()))
 
+        columns: list[pl.Expr] = []
+        for cutoff in INFO_CUTOFFS:
+            upstream = np.isfinite(info) & (info >= cutoff)
+            native = np.isfinite(native_info) & (native_info >= cutoff)
+            totals = self.selection[str(cutoff)]
+            totals["both"] += int(np.count_nonzero(upstream & native))
+            totals["upstream_only"] += int(np.count_nonzero(upstream & ~native))
+            totals["native_only"] += int(np.count_nonzero(~upstream & native))
+            totals["neither"] += int(np.count_nonzero(~upstream & ~native))
+            totals["upstream_at_cutoff"] += int(np.count_nonzero(info == cutoff))
+            columns.append(pl.lit(pl.Series(upstream)).alias(f"upstream_info_ge_{cutoff}"))
+            columns.append(pl.lit(pl.Series(native)).alias(f"native_info_ge_{cutoff}"))
+        return columns
+
     def summary(self) -> dict[str, object]:
         """Return the diagnostic or label missing INFO explicitly."""
         if not self.nonfinite:
@@ -189,6 +208,7 @@ class Information:
             "finite_pairs": self.finite,
             "nonfinite_masks": self.nonfinite,
             "above_1e-6": self.above,
+            "selection": self.selection,
             "max_abs_error": finite_or_none(self.maximum),
         }
 
@@ -249,19 +269,26 @@ def check_decisions(
     actual_significance, expected_significance = values(aligned, "LOG10P_native"), values(aligned, "LOG10P")
     for threshold in parity.SIGNIFICANCE_P_VALUE_THRESHOLDS:
         boundary = -math.log10(threshold)
-        mask = (actual_significance > boundary) != (expected_significance > boundary)
+        # Compare in float64 once. Comparing the original Float32 column with a
+        # scalar in Polars can round the boundary up to the stored value.
+        upstream_significant = np.isfinite(expected_significance) & (expected_significance > boundary)
+        native_significant = np.isfinite(actual_significance) & (actual_significance > boundary)
+        mask = native_significant != upstream_significant
         # Both thresholds are between 1 and 10 on the LOG10P scale. REGENIE v4.1
         # prints six significant digits, leaving up to half a unit in the last place.
         ambiguous_significance = np.abs(expected_significance - boundary) <= parity.SCORE_LOG10P_ROUNDING_RADIUS
         totals = decisions[str(threshold)]
-        totals["upstream"] += int(np.count_nonzero(expected_significance > boundary))
-        totals["native"] += int(np.count_nonzero(actual_significance > boundary))
+        totals["upstream"] += int(np.count_nonzero(upstream_significant))
+        totals["native"] += int(np.count_nonzero(native_significant))
         totals["ambiguous_upstream"] += int(ambiguous_significance.sum())
         totals["mismatched"] += int(mask.sum())
-        for column, source in (("LOG10P", "upstream"), ("LOG10P_native", "native")):
+        for column, source, significant in (
+            ("LOG10P", "upstream", upstream_significant),
+            ("LOG10P_native", "native", native_significant),
+        ):
             decision_columns.append(
                 pl.when(pl.col(column).is_finite())
-                .then(pl.col(column) > boundary)
+                .then(pl.lit(pl.Series(significant)))
                 .alias(f"{source}_significant_{threshold}")
             )
         decision_columns.append(pl.lit(pl.Series(ambiguous_significance)).alias(f"ambiguous_upstream_{threshold}"))
@@ -348,8 +375,8 @@ def compare_sources(
                     .alias("upstream_candidate")
                 )
         check_statistics(frame, findings, workflow, distributions)
-        information.add(frame)
         columns = check_decisions(frame, findings, decisions)
+        columns.extend(information.add(frame))
         evidence.record(frame, columns, findings.flags, strict=strict)
     if compared != inventory.native or compared != inventory.upstream:
         raise ValueError("Aligned blocks do not cover the complete input populations")

@@ -372,10 +372,34 @@ results, with full keys, both sample counts, signed effects, failure flags,
 correction method and status, and significance decisions at both thresholds.
 Rounded upstream values within half a printed unit of each significance
 boundary are flagged in the table and in `significance_decisions`. The
-exact threshold comparisons still apply. The separate `info` diagnostic
-reports finite-pair errors above 10⁻⁶ and the maximum difference when both
-outputs include `INFO`. The [two INFO definitions](../public/compatibility.md)
-differ. This diagnostic does not enter the five numerical acceptance gates.
+exact threshold comparisons still apply. The table and summary use the same
+float64 comparisons of stored `LOG10P` against each unrounded boundary.
+Only finite values count as significant. Nonfinite values leave the decision
+blank in the table. Mismatches count differences between the two sets of
+significant results. Invalid statistics on successful tests still fail
+validation.
+
+Read the decision flags directly. A short decimal representation of a
+float32 value in the TSV can obscure which side of a boundary it falls on.
+
+When both outputs include `INFO`, the separate `info` diagnostic reports
+finite-pair errors above 10⁻⁶ and the maximum difference. At each example
+cutoff (0.8 and 0.9), `info.selection` counts every matched key once under
+`both`, `upstream_only`, `native_only` or `neither`. Each side retains a key if
+its own stored value is finite and at least the cutoff in float64. The
+additional `upstream_at_cutoff` count identifies printed values exactly on
+the boundary, where rounding could hide a difference from running REGENIE
+with `--minINFO`. In strict mode the per-key flags are
+`upstream_info_ge_0.8`, `native_info_ge_0.8` and the corresponding 0.9 columns.
+If either input lacks `INFO`, the diagnostic is unavailable and these
+columns are absent.
+
+All rows still enter the original comparison. The
+[two INFO definitions](../public/compatibility.md#variant-selection-and-info)
+differ. For a filtered comparison, supply both tools with the same BGEN
+prepared from a common list of variants. These diagnostics do not affect
+acceptance or the five numerical bounds.
+
 The report also records hashes of both output tables, the upstream log
 and the paired score table when used. Keep all per-variant evidence inside
 the approved workspace for restricted data.
