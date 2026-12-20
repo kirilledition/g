@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import importlib.metadata
+import os
 import tarfile
 import zipfile
 from pathlib import Path
@@ -38,9 +39,18 @@ PROVENANCE = {
 }
 
 
+def verify_document_mode(name: str, mode: int) -> None:
+    """Reject execute bits on release documents while allowing different read and write masks."""
+    if mode & 0o111:
+        raise ValueError(f"Unexpected executable document: {name}")
+
+
 def verify_source(checkout: Path, source_archive: Path) -> None:
     """Check the documented digests and compare the original files without extracting the archive."""
     sources = set(DOCUMENTS)
+    if os.name == "posix":
+        for document in DOCUMENTS:
+            verify_document_mode(document, (checkout / document).stat().st_mode)
     for document, filenames in PROVENANCE.items():
         notice = " ".join((checkout / document).read_text(encoding="utf-8").split())
         for filename, label in filenames.items():
@@ -59,6 +69,8 @@ def verify_source(checkout: Path, source_archive: Path) -> None:
                 continue
             if not member.isfile() or member.name in seen:
                 raise ValueError(f"Expected one regular source file for {member.name}")
+            if expected[member.name] in DOCUMENTS:
+                verify_document_mode(member.name, member.mode)
             seen.add(member.name)
             stream = archive.extractfile(member)
             if stream is None or stream.read() != (checkout / expected[member.name]).read_bytes():
@@ -80,6 +92,9 @@ def verify_materials(
                 member = f"g/provenance/{name}"
                 if member not in metadata.lines or archive.read(member) != payload:
                     raise ValueError(f"Missing or modified {member} in {path}")
+                entry = archive.getinfo(member)
+                if entry.create_system == 3:  # Unix ZIP entries carry the mode in the upper 16 bits.
+                    verify_document_mode(f"{path}/{member}", entry.external_attr >> 16)
 
     directory = installed_package / "provenance"
     if installed_package.is_symlink() or directory.is_symlink():
@@ -88,6 +103,8 @@ def verify_materials(
         path = directory / name
         if path.is_symlink() or not path.is_file() or path.read_bytes() != payload:
             raise ValueError(f"Missing or modified installed document: {name}")
+        if os.name == "posix":
+            verify_document_mode(str(path), path.stat().st_mode)
 
 
 def main() -> int:

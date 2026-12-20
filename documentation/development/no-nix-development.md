@@ -104,6 +104,12 @@ the OpenXLA license and both pairs of CUDA source and PTX files.
 `artifacts/materials.txt` lists the installed documents and their SHA-256
 values relative to `site-packages`.
 
+Keep the five documents below non-executable. The package check rejects
+execute bits in the POSIX checkout and installation, the sdist and Unix
+wheel entries. Read and write permissions can vary with the build process's
+umask. A direct build can preserve an execute bit that the sdist drops,
+changing the wheel checksum even when the document bytes match.
+
 | Installed name under `g/provenance/` | Source in the checkout and sdist |
 | --- | --- |
 | `CITATION.cff` | `CITATION.cff` |
