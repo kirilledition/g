@@ -2,7 +2,7 @@
 
 | Status | Applies to | Owner |
 | --- | --- | --- |
-| Pre-release draft; guidance, not a benchmark guarantee | CPU and GPU Step 2 implementation as of 2026-10-06 | Public user docs |
+| Pre-release draft; guidance, not a benchmark guarantee | CPU and GPU Step 2 implementation as of 2026-12-21 | Public user docs |
 
 Performance depends on genotype format, trait mode, phenotype count, BGEN
 decode cost, host-device transfer, JAX compilation, Parquet writing, storage, and
@@ -73,9 +73,11 @@ lifetime peak live JAX allocation fell by 27%; allocator pool reservation did
 not fall. This is a workload-specific memory result, not a speed guarantee.
 
 CUDA Firth batches exclude inactive lanes and successful pseudo-stage lanes
-from subsequent solver work. Benefits depend on candidate density and fallback
-frequency. Small candidate sets can add overhead; CPU components keep their
-original validity handling.
+from subsequent solver work. Within a batch, a finished variant can otherwise
+keep an inner loop running for its neighbors. The CUDA path gives those
+discarded updates zero pseudo-logistic iterations or line-search attempts.
+Active variants retain their configured limits, precision and convergence
+checks. Benefits depend on candidate density and fallback frequency.
 
 ## Cold, Warm, And Hot Runs
 
@@ -339,6 +341,13 @@ Each phenotype run writes a `parts/` Parquet dataset. `writer_threads` is the
 public filesystem-throughput control. Queue depth, part grouping, and
 compression are internal output policies.
 
+For a single phenotype, a worker starts encoding each file when its first
+chunk arrives. Closing one file can overlap encoding the next. For multiple
+phenotypes the shared pool receives complete batches so an unfinished file
+cannot block delivery to other phenotypes. Both paths publish completed
+files atomically, with the same chunk boundaries and footer metadata.
+Storage latency still affects setup, file completion and the terminal manifest.
+
 ## Measuring
 
 Production mode:
@@ -358,5 +367,5 @@ telemetry = "profile"
 Development benchmark protocols and repository-specific SLURM recipes live in
 [Benchmarking](../development/benchmarking.md) and
 [Server Gauss SLURM](../development/server-gauss-slurm.md).
-The [September 25 profiling review](../development/performance-review-2026-09-25.md)
-records the latest measured optimizations, workload scope, and limitations.
+See the [warm GPU experiments](../development/performance-review-2026-12-21.md)
+for workload details, timings and limits on interpreting them.

@@ -101,3 +101,34 @@ fn every_binary_correction_rejects_legacy_null_covariate_and_score_policies() {
         }
     }
 }
+
+#[test]
+fn resume_refreshes_descriptive_metadata_without_changing_the_execution_plan() {
+    let directory = TestDirectory::new("resume-metadata");
+    let phenotype_names = [PRIMARY_PHENOTYPE];
+    let inputs = test_inputs(&directory, &phenotype_names);
+    let initial_plan = run_plan(&directory, &inputs, &phenotype_names, false, 1);
+    let run_directory = planned_run_directories(&initial_plan).remove(0);
+    let planned_ranges = single_chunk_plan(0..1);
+    let manager = initialize_manager(initial_plan, &inputs, &phenotype_names, &planned_ranges);
+    manager.finish_interrupted("SIGTERM").expect("interrupted manifest is saved");
+    let mut previous = read_manifest(&run_directory);
+    let original_command = previous["command"].clone();
+    previous["command"]["effective_config"] = Value::from("former/location.toml");
+    std::fs::write(
+        run_directory.join("run_manifest.json"),
+        serde_json::to_vec(&previous).expect("manifest serializes"),
+    )
+    .expect("previous command is recorded");
+
+    let mut resume_plan = run_plan(&directory, &inputs, &phenotype_names, true, 1);
+    Arc::get_mut(&mut resume_plan).expect("test plan has one owner").compute.cpu_thread_count = Some(2);
+    let resumed = initialize_manager(resume_plan, &inputs, &phenotype_names, &planned_ranges);
+    let running = read_manifest(&run_directory);
+    assert_eq!(running["status"], "running");
+    assert!(running.get("interrupted_signal").is_none());
+    assert_eq!(running["command"], original_command);
+    assert_eq!(running["runtime"]["cpu_threads"], 2);
+    assert_eq!(running["execution_plan_hash"], previous["execution_plan_hash"]);
+    resumed.abort().expect("resumed manager closes");
+}

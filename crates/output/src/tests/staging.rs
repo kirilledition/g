@@ -14,32 +14,26 @@ use super::{
 use crate::{OutputManager, resume, write_regenie2_multi_trait_chunk_f32, writer};
 
 fn chunk_write_batch(chunk_ranges: &[Range<usize>]) -> writer::RegenieStep2ChunkWriteBatch {
-    let first_range = chunk_ranges.first().expect("test batch contains chunks");
     let last_range = chunk_ranges.last().expect("test batch contains chunks");
     let store = metadata_store(last_range.end);
-    writer::RegenieStep2ChunkWriteBatch {
-        chunk_file_name: writer::build_part_file_name(
-            i64::try_from(first_range.start).expect("test first index fits int64"),
-            i64::try_from(last_range.start).expect("test last index fits int64"),
-        ),
-        chunks: chunk_ranges
-            .iter()
-            .map(|chunk_range| {
-                let chunk = test_chunk(&store, chunk_range.clone(), 1);
-                writer::RegenieStep2ChunkJob {
-                    chunk_handle: chunk.handle,
-                    beta: Arc::new(Float32Array::from(chunk.statistics.beta)),
-                    se: Arc::new(Float32Array::from(chunk.statistics.standard_error)),
-                    chisq: Arc::new(Float32Array::from(chunk.statistics.chi_squared)),
-                    log10p: Arc::new(Float32Array::from(chunk.statistics.log10_p_value)),
-                    correction_code: chunk
-                        .statistics
-                        .correction_code
-                        .map(|values| Arc::new(UInt8Array::from(values)) as arrow::array::ArrayRef),
-                }
+    let mut pending = writer::PendingPart::new();
+    for chunk_range in chunk_ranges {
+        let chunk = test_chunk(&store, chunk_range.clone(), 1);
+        pending
+            .push(writer::RegenieStep2ChunkJob {
+                chunk_handle: chunk.handle,
+                beta: Arc::new(Float32Array::from(chunk.statistics.beta)),
+                se: Arc::new(Float32Array::from(chunk.statistics.standard_error)),
+                chisq: Arc::new(Float32Array::from(chunk.statistics.chi_squared)),
+                log10p: Arc::new(Float32Array::from(chunk.statistics.log10_p_value)),
+                correction_code: chunk
+                    .statistics
+                    .correction_code
+                    .map(|values| Arc::new(UInt8Array::from(values)) as arrow::array::ArrayRef),
             })
-            .collect(),
+            .expect("test chunk fits the part");
     }
+    pending.seal().expect("test part seals").expect("test part contains chunks")
 }
 
 /// Read every file visible under Arrow's default hidden-prefix discovery rules.
@@ -295,5 +289,61 @@ fn reserved_staging_symlinks_and_directories_reject_resume_without_cleanup() {
             assert_eq!(metadata.is_symlink(), symlink_staging);
             assert_eq!(metadata.is_dir(), !symlink_staging);
         }
+    }
+}
+
+#[test]
+fn streamed_parts_match_ready_batches_including_interrupted_tail() {
+    let directory = TestDirectory::new("streamed-parts");
+    let phenotype_names = [PRIMARY_PHENOTYPE];
+    let inputs = test_inputs(&directory, &phenotype_names);
+    let plan = run_plan(&directory, &inputs, &phenotype_names, false, 1);
+    let run_directory = planned_run_directories(&plan).remove(0);
+    let ranges = (0..11).map(|index| index..index + 1).collect::<Vec<_>>();
+    let manager = initialize_manager(plan, &inputs, &phenotype_names, &ranges);
+    let delivery = manager.delivery_state_for_phenotypes(&[PRIMARY_PHENOTYPE.to_string()]).unwrap();
+    let store = metadata_store(11);
+    for range in ranges.clone() {
+        let chunk = test_chunk(&store, range, 1);
+        write_regenie2_multi_trait_chunk_f32(&delivery.writer_sessions, None, &chunk.handle, chunk.statistics)
+            .expect("stream accepts chunk");
+    }
+    manager.finish_interrupted("SIGTERM").expect("both parts are sealed");
+    let parts = run_directory.join("parts");
+    for group in ranges.chunks(crate::CHUNKS_PER_PARQUET_FILE) {
+        let batch = chunk_write_batch(group);
+        let name = batch.chunk_file_name.clone();
+        writer::write_regenie_step2_chunk_job(&directory.path, batch, false)
+            .expect("ready batch writes")
+            .expect("ready batch is sealed");
+        assert_eq!(std::fs::read(parts.join(&name)).unwrap(), std::fs::read(directory.path.join(&name)).unwrap());
+    }
+    assert_eq!(std::fs::read_dir(&parts).unwrap().count(), 2);
+    assert_eq!(read_manifest(&run_directory)["committed_chunks"].as_array().unwrap().len(), 11);
+}
+
+#[test]
+fn failed_stream_reports_worker_error_on_abort_and_finish() {
+    for abort in [true, false] {
+        let directory = TestDirectory::new("stream-failure");
+        let phenotype_names = [PRIMARY_PHENOTYPE];
+        let inputs = test_inputs(&directory, &phenotype_names);
+        let plan = run_plan(&directory, &inputs, &phenotype_names, false, 1);
+        let run_directory = planned_run_directories(&plan).remove(0);
+        let manager = initialize_manager(plan, &inputs, &phenotype_names, &single_chunk_plan(0..1));
+        let delivery = manager.delivery_state_for_phenotypes(&[PRIMARY_PHENOTYPE.to_string()]).unwrap();
+        let mut chunk = test_chunk(&metadata_store(1), 0..1, 1);
+        chunk.statistics.correction_code = Some(vec![255]);
+        write_regenie2_multi_trait_chunk_f32(&delivery.writer_sessions, None, &chunk.handle, chunk.statistics)
+            .expect("correction validation runs on the worker");
+        let result = if abort { manager.abort() } else { manager.finish().map(|_| ()) };
+        assert!(result.unwrap_err().to_string().contains("correction code: 255"));
+        assert_eq!(read_manifest(&run_directory)["status"], "running");
+        let parts = run_directory.join("parts");
+        assert!(read_dataset_identifiers(&parts).unwrap().is_empty());
+        let resume_plan = run_plan(&directory, &inputs, &phenotype_names, true, 1);
+        let resumed = initialize_manager(resume_plan, &inputs, &phenotype_names, &single_chunk_plan(0..1));
+        assert_eq!(std::fs::read_dir(parts).unwrap().count(), 0);
+        resumed.abort().unwrap();
     }
 }

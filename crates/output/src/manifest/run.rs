@@ -77,19 +77,10 @@ pub(crate) fn read_run_manifest_gpu_genotype_format_from_text(
     }
 }
 
-pub(crate) fn extend_run_manifest_metadata(
-    run_directory: &Path,
-    command: Value,
-    runtime: Value,
-) -> Result<(), OutputError> {
-    update_run_manifest(run_directory, |manifest| {
-        let manifest_object = manifest
-            .as_object_mut()
-            .ok_or_else(|| OutputError::InvalidInput("Run manifest must contain a JSON object.".to_string()))?;
-        manifest_object.insert("command".to_string(), command);
-        manifest_object.insert("runtime".to_string(), runtime);
-        Ok(())
-    })
+/// Descriptive fields that can change on resume without changing the execution plan.
+pub(crate) struct RunManifestMetadata {
+    pub(crate) command: Value,
+    pub(crate) runtime: Value,
 }
 
 fn validate_run_manifest_compatibility(manifest_json: &str, current_header: &Value) -> Result<(), OutputError> {
@@ -112,6 +103,7 @@ pub(crate) fn initialize_output_run(
     existing_manifest_json: Option<&str>,
     current_header: &Value,
     resumed_chunk_commits: Option<Vec<RunManifestChunkCommit>>,
+    metadata: RunManifestMetadata,
 ) -> Result<Vec<i64>, OutputError> {
     let (mut manifest, committed_chunks, committed_chunk_identifiers) =
         if let Some(existing_manifest_text) = existing_manifest_json {
@@ -139,6 +131,8 @@ pub(crate) fn initialize_output_run(
     let manifest_object = manifest
         .as_object_mut()
         .ok_or_else(|| OutputError::InvalidInput("Run manifest must contain a JSON object.".to_string()))?;
+    manifest_object.insert("command".to_string(), metadata.command);
+    manifest_object.insert("runtime".to_string(), metadata.runtime);
     manifest_object.insert("committed_chunks".to_string(), Value::Array(committed_chunks));
     manifest_object.insert("status".to_string(), Value::String("running".to_string()));
     manifest_object.remove("interrupted_signal");
@@ -249,16 +243,6 @@ fn write_run_manifest_value(run_directory: &Path, manifest: &Value) -> OutputRes
     write_run_manifest_value_atomic(&manifest_path, manifest)
 }
 
-fn update_run_manifest(
-    run_directory: &Path,
-    update_manifest: impl FnOnce(&mut Value) -> OutputResult<()>,
-) -> OutputResult<()> {
-    with_locked_run_manifest(run_directory, |manifest_path, manifest| {
-        update_manifest(manifest)?;
-        write_run_manifest_value_atomic(manifest_path, manifest)
-    })
-}
-
 pub(super) fn with_locked_run_manifest(
     run_directory: &Path,
     update_manifest: impl FnOnce(&Path, &mut Value) -> OutputResult<()>,
@@ -305,10 +289,9 @@ mod tests {
     use crate::manifest::{TerminalRunState, finalize_run_manifest};
 
     use super::{
-        RUN_MANIFEST_FILE_NAME, RunManifestChunkCommit, directory_exists_and_is_non_empty,
-        extend_run_manifest_metadata, initialize_output_run, inspect_output_run, load_run_manifest_json,
-        read_run_manifest_chunk_commits_from_text, read_run_manifest_gpu_genotype_format_from_text,
-        resolve_output_run_paths,
+        RUN_MANIFEST_FILE_NAME, RunManifestChunkCommit, RunManifestMetadata, directory_exists_and_is_non_empty,
+        initialize_output_run, inspect_output_run, load_run_manifest_json, read_run_manifest_chunk_commits_from_text,
+        read_run_manifest_gpu_genotype_format_from_text, resolve_output_run_paths,
     };
 
     struct TestDirectory {
@@ -339,6 +322,10 @@ mod tests {
             &std::fs::read_to_string(run_directory.join(RUN_MANIFEST_FILE_NAME)).expect("manifest reads"),
         )
         .expect("manifest is valid JSON")
+    }
+
+    fn run_metadata() -> RunManifestMetadata {
+        RunManifestMetadata { command: json!({"name": "g"}), runtime: json!({"device": "gpu"}) }
     }
 
     fn chunk_commit(chunk_identifier: i64, file_name: &str) -> RunManifestChunkCommit {
@@ -469,10 +456,13 @@ mod tests {
     fn manifest_lifecycle_is_atomic_sorted_and_idempotent() {
         let directory = TestDirectory::new("lifecycle");
         let header = json!({"schema_version": 0, "output_schema_version": 0, "execution_plan": {"name": "test"}});
-        let identifiers =
-            initialize_output_run(&directory.path, None, &header, None).expect("new manifest initializes");
+        let identifiers = initialize_output_run(&directory.path, None, &header, None, run_metadata())
+            .expect("new manifest initializes");
         assert!(identifiers.is_empty());
-        assert_eq!(read_manifest(&directory.path)["status"], "running");
+        let running = read_manifest(&directory.path);
+        assert_eq!(running["status"], "running");
+        assert_eq!(running["command"], run_metadata().command);
+        assert_eq!(running["runtime"], run_metadata().runtime);
 
         finalize_run_manifest(
             &directory.path,
@@ -509,12 +499,8 @@ mod tests {
         let completed = read_manifest(&directory.path);
         assert_eq!(completed["status"], "completed");
         assert!(completed.get("interrupted_signal").is_none());
-
-        extend_run_manifest_metadata(&directory.path, json!({"name": "g"}), json!({"gpu": "test"}))
-            .expect("metadata extends");
-        let extended = read_manifest(&directory.path);
-        assert_eq!(extended["command"]["name"], "g");
-        assert_eq!(extended["runtime"]["gpu"], "test");
+        assert_eq!(completed["command"], running["command"]);
+        assert_eq!(completed["runtime"], running["runtime"]);
     }
 
     #[test]
@@ -532,8 +518,6 @@ mod tests {
                 TerminalRunState::Completed,
             )
             .expect_err("chunk commits require a manifest"),
-            extend_run_manifest_metadata(&directory.path, json!(["g", "run"]), json!({"device": "gpu"}))
-                .expect_err("metadata extension requires a manifest"),
         ];
         for error in update_errors {
             assert!(
@@ -560,15 +544,16 @@ mod tests {
             "committed_chunks": [],
         });
         let commits = vec![chunk_commit(4, "part-4.parquet"), chunk_commit(0, "part-0.parquet")];
-        let identifiers = initialize_output_run(&directory.path, Some(&existing.to_string()), &header, Some(commits))
-            .expect("resumed manifest initializes");
+        let identifiers =
+            initialize_output_run(&directory.path, Some(&existing.to_string()), &header, Some(commits), run_metadata())
+                .expect("resumed manifest initializes");
         assert_eq!(identifiers, [4, 0]);
         let manifest = read_manifest(&directory.path);
         assert_eq!(manifest["status"], "running");
         assert!(manifest.get("interrupted_signal").is_none());
         assert_eq!(manifest["committed_chunks"].as_array().expect("commits are a list").len(), 2);
 
-        let error = initialize_output_run(&directory.path, None, &header, Some(Vec::new()))
+        let error = initialize_output_run(&directory.path, None, &header, Some(Vec::new()), run_metadata())
             .expect_err("resume commits require existing manifest");
         assert!(error.to_string().contains("Resume requires run_manifest.json"));
     }

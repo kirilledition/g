@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import functools
 import math
 import os
 from dataclasses import dataclass
@@ -16,6 +17,7 @@ import pytest
 import tests.numerical
 from g.compute.regenie2_binary import config as regenie2_binary_config
 from g.compute.regenie2_binary import logistic as regenie2_binary_logistic
+from g.compute.regenie2_binary.firth import cuda_components as regenie2_binary_firth_cuda_components
 from g.compute.regenie2_binary.firth import scalar_approx as regenie2_binary_firth_scalar_approx
 from g.compute.regenie2_binary.firth import types as regenie2_binary_firth_types
 from g.compute.regenie2_binary.firth.batch import compute as regenie2_binary_firth_batch_compute
@@ -207,6 +209,82 @@ def test_scalar_solver_parameter_budget_is_split_between_pseudo_and_newton() -> 
     assert int(np.asarray(observed.pseudo_inner_maximum_iterations)) == 30
     assert int(np.asarray(observed.line_search_maximum_attempts)) == 20
     assert not observed.use_cuda_components
+
+
+@pytest.mark.parametrize("newton", [False, True])
+def test_discarded_firth_updates_receive_no_inner_budget(monkeypatch: pytest.MonkeyPatch, *, newton: bool) -> None:
+    """Preserve the fit but exclude stopped lanes from nested vmapped loops."""
+    solver = regenie2_binary_firth_scalar_approx
+    parameters = solver.build_scalar_approximate_firth_solver_parameters(build_binary_kernel_config())
+    initial = solver.initialize_single_variant_regenie_approximate_firth(
+        phenotype_vector=jnp.asarray([1.0, 1.0, 1.0, 0.0]),
+        genotype_vector=jnp.ones((4,), dtype=jnp.float64),
+        offset_vector=jnp.zeros((4,), dtype=jnp.float64),
+        carrier_sample_mask=jnp.ones((4,), dtype=jnp.bool_),
+        full_null_deviance=jnp.asarray(8.0 * math.log(2.0)),
+        sparse_correction=jnp.asarray(0, dtype=jnp.bool_),
+        solver_parameters=parameters,
+    )
+    batch = jax.tree.map(lambda value: jnp.stack([value] * 4), initial)
+    # Use distinct inner limits to identify lanes without relying on callback order.
+    inner_limits = jnp.asarray([3, 4, 5, 6], dtype=jnp.int32)
+    outer_limits = jnp.asarray([3, 1, 3, 3], dtype=jnp.int32)
+    batch = dataclasses.replace(
+        batch,
+        components=dataclasses.replace(batch.components, valid=jnp.asarray([False, True, True, True])),
+        solver_parameters=dataclasses.replace(
+            batch.solver_parameters,
+            tolerance=jnp.asarray([1e-5, 1e-5, 1.0, 1e-5]),
+            pseudo_maximum_iterations=outer_limits,
+            newton_raphson_maximum_iterations=outer_limits,
+            pseudo_inner_maximum_iterations=inner_limits,
+            line_search_maximum_attempts=inner_limits,
+        ),
+    )
+    fit_lane = (
+        solver.run_initialized_scalar_newton_raphson_firth_solver
+        if newton
+        else solver.run_initialized_scalar_pseudo_firth_solver
+    )
+    reference = jax.jit(jax.vmap(fit_lane))(batch)
+    budgets: list[int] = []
+
+    def record_budget(limit: jax.Array) -> None:
+        budgets.append(int(limit))
+
+    fit_logistic = solver.fit_scalar_pseudo_logistic_step
+    search = solver.run_scalar_line_search_with_minimum_variance
+
+    def record_logistic(**operands: jax.Array) -> regenie2_binary_firth_types.ScalarPseudoLogisticState:
+        jax.debug.callback(record_budget, operands["maximum_iterations"])
+        return fit_logistic(**operands)
+
+    def record_search(
+        *, use_cuda_components: bool, **operands: jax.Array
+    ) -> regenie2_binary_firth_types.ScalarLineSearchState:
+        jax.debug.callback(record_budget, operands["maximum_attempts"])
+        return search(use_cuda_components=use_cuda_components, **operands)
+
+    # Exercise the CUDA control policy on CPU using the same JAX reduction for both runs.
+    monkeypatch.setattr(
+        regenie2_binary_firth_cuda_components,
+        "compute_scalar_firth_components",
+        functools.partial(solver.compute_scalar_firth_components_with_minimum_variance, use_cuda_components=False),
+    )
+    monkeypatch.setattr(solver, "fit_scalar_pseudo_logistic_step", record_logistic)
+    monkeypatch.setattr(solver, "run_scalar_line_search_with_minimum_variance", record_search)
+    observed = jax.jit(jax.vmap(fit_lane))(
+        dataclasses.replace(
+            batch, solver_parameters=dataclasses.replace(batch.solver_parameters, use_cuda_components=True)
+        )
+    )
+    jax.effects_barrier()
+
+    # Invalid, capped after one update, converged at the second check, still active.
+    assert sorted(limit for limit in budgets if limit) == [4, 5, 6, 6, 6]
+    np.testing.assert_array_equal(observed.valid_mask, [False, False, True, False])
+    for field in dataclasses.fields(reference):
+        np.testing.assert_array_equal(getattr(observed, field.name), getattr(reference, field.name))
 
 
 def test_scalar_line_search_with_zero_attempts_retains_trusted_state() -> None:

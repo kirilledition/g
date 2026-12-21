@@ -2,7 +2,7 @@
 
 | Status | Applies to | Owner |
 | --- | --- | --- |
-| Pre-release draft | Step 2 resume and manifest behavior as of 2026-09-24 | Public user docs |
+| Pre-release draft | Step 2 resume and manifest behavior as of 2026-12-21 | Public user docs |
 
 This page is the canonical user-facing reference for resumable output runs.
 
@@ -47,6 +47,13 @@ fields are limited to manifest/output schema versions and mutable lifecycle
 metadata such as status, committed chunks, command, runtime, and interruption
 state. The pre-release Parquet output schema is version `0`; it makes `INFO` nullable when
 its expected-variance denominator is undefined.
+
+Initialization publishes the running status, command and runtime metadata
+together after validating the execution plan. The effective configuration is
+written next, before any writer starts. If this step fails, the running
+manifest can refer to an intended configuration path whose file is incomplete
+or missing. A validated resume refreshes the descriptive fields and writes
+the configuration again.
 
 The manifest is the resume authority. It is intentionally stricter than a file
 name check.

@@ -8,7 +8,7 @@ use crate::chunk::NativeChunkHandle;
 use crate::error::OutputError;
 use crate::manifest;
 use crate::timing::{OutputStageTimingAccumulator, start_optional_timing, write_stage_timing_snapshot};
-use crate::writer::{RegenieStep2ChunkJob, RegenieStep2ChunkWriteBatch, build_part_file_name};
+use crate::writer::{PendingPart, RegenieStep2ChunkJob, RegenieStep2ChunkWriteBatch};
 
 use super::worker_pool::{OutputWriteCompletionTracker, OutputWriterPool};
 
@@ -16,10 +16,11 @@ pub(super) struct OutputWriterConfig {
     pub(super) run_directory: PathBuf,
     pub(super) parts_directory: PathBuf,
     pub(super) collect_stage_timings: bool,
+    stream_parts: bool,
 }
 
 pub struct OutputWriterSession {
-    pending_chunks: Mutex<Option<Vec<RegenieStep2ChunkJob>>>,
+    pending_chunks: Mutex<Option<PendingPart>>,
     writer_pool: Arc<OutputWriterPool>,
     worker_error: Arc<Mutex<Option<String>>>,
     worker_commits: Arc<Mutex<Vec<manifest::RunManifestChunkCommit>>>,
@@ -35,7 +36,7 @@ impl OutputWriterSession {
         let stage_timings = Arc::new(Mutex::new(OutputStageTimingAccumulator::default()));
         let completion_tracker = OutputWriteCompletionTracker::new();
         Self {
-            pending_chunks: Mutex::new(Some(Vec::with_capacity(crate::CHUNKS_PER_PARQUET_FILE))),
+            pending_chunks: Mutex::new(Some(PendingPart::new())),
             writer_pool,
             worker_error,
             worker_commits,
@@ -60,9 +61,10 @@ impl OutputWriterSession {
     }
 
     pub(crate) fn abort(&self) -> Result<(), OutputError> {
-        self.close_and_discard_pending_chunks()?;
+        let close_result = self.close_pending_part().map(drop);
         self.completion_tracker.wait()?;
-        Ok(())
+        self.raise_if_worker_failed()?;
+        close_result
     }
 
     fn take_worker_commits(&self) -> Result<Vec<manifest::RunManifestChunkCommit>, OutputError> {
@@ -74,9 +76,11 @@ impl OutputWriterSession {
     }
 
     fn flush_and_finalize(&self, terminal_state: manifest::TerminalRunState<'_>) -> Result<(), OutputError> {
-        self.close_and_flush_pending_chunks()?;
+        let flush_result = self.close_and_flush_pending_chunks();
         self.completion_tracker.wait()?;
+        // A worker error can disconnect the stream before the coordinator seals it.
         self.raise_if_worker_failed()?;
+        flush_result?;
         let manifest_commit_start_time = start_optional_timing(self.config.collect_stage_timings);
         manifest::finalize_run_manifest(&self.config.run_directory, self.take_worker_commits()?, terminal_state)?;
         if let Some(start_time) = manifest_commit_start_time {
@@ -107,22 +111,25 @@ impl OutputWriterSession {
         };
         self.raise_if_worker_failed()?;
         let enqueue_start_time = start_optional_timing(self.config.collect_stage_timings);
-        let write_batch = {
-            let mut pending_chunks_guard = self
+        {
+            let mut guard = self
                 .pending_chunks
                 .lock()
                 .map_err(|_| OutputError::Runtime("Rust output writer pending chunk lock was poisoned.".to_string()))?;
-            let pending_chunks = pending_chunks_guard
+            let pending = guard
                 .as_mut()
                 .ok_or_else(|| OutputError::Runtime("Rust output writer session is already closed.".to_string()))?;
-            pending_chunks.push(job);
-            (pending_chunks.len() >= crate::CHUNKS_PER_PARQUET_FILE).then(|| {
-                let chunks = std::mem::replace(pending_chunks, Vec::with_capacity(crate::CHUNKS_PER_PARQUET_FILE));
-                build_chunk_write_batch(chunks)
-            })
-        };
-        if let Some(write_batch) = write_batch {
-            self.enqueue_write_batch(write_batch)?;
+            pending.push(job)?;
+            let batch = if pending.is_full() {
+                std::mem::replace(pending, PendingPart::new()).seal()?
+            } else if self.config.stream_parts {
+                pending.take_batch()
+            } else {
+                None
+            };
+            if let Some(batch) = batch {
+                self.enqueue_write_batch(batch)?;
+            }
         }
         if let Some(start_time) = enqueue_start_time {
             self.record_stage_timing(|stage_timings| {
@@ -134,28 +141,24 @@ impl OutputWriterSession {
     }
 
     fn close_and_flush_pending_chunks(&self) -> Result<(), OutputError> {
-        let write_batch = {
-            let mut pending_chunks_guard = self
-                .pending_chunks
-                .lock()
-                .map_err(|_| OutputError::Runtime("Rust output writer pending chunk lock was poisoned.".to_string()))?;
-            pending_chunks_guard.take().and_then(|pending_chunks| {
-                (!pending_chunks.is_empty()).then(|| build_chunk_write_batch(pending_chunks))
-            })
-        };
-        if let Some(write_batch) = write_batch {
-            self.enqueue_write_batch(write_batch)?;
+        let pending = self.close_pending_part()?;
+        if let Some(pending) = pending
+            && let Some(batch) = pending.seal()?
+        {
+            self.enqueue_write_batch(batch)?;
         }
         Ok(())
     }
 
-    fn close_and_discard_pending_chunks(&self) -> Result<(), OutputError> {
-        let mut pending_chunks_guard = self
-            .pending_chunks
-            .lock()
-            .map_err(|_| OutputError::Runtime("Rust output writer pending chunk lock was poisoned.".to_string()))?;
-        pending_chunks_guard.take();
-        Ok(())
+    fn close_pending_part(&self) -> Result<Option<PendingPart>, OutputError> {
+        match self.pending_chunks.lock() {
+            Ok(mut pending) => Ok(pending.take()),
+            Err(poisoned) => {
+                // Drop the sender even on panic so no worker can wait for a seal.
+                poisoned.into_inner().take();
+                Err(OutputError::Runtime("Rust output writer pending chunk lock was poisoned.".to_string()))
+            }
+        }
     }
 
     fn enqueue_write_batch(&self, write_batch: RegenieStep2ChunkWriteBatch) -> Result<(), OutputError> {
@@ -225,14 +228,6 @@ impl OutputWriterSession {
     }
 }
 
-fn build_chunk_write_batch(chunks: Vec<RegenieStep2ChunkJob>) -> RegenieStep2ChunkWriteBatch {
-    let first_chunk_identifier = chunks.first().map_or(0, |chunk_job| chunk_job.chunk_handle.chunk_identifier);
-    let last_chunk_identifier =
-        chunks.last().map_or(first_chunk_identifier, |chunk_job| chunk_job.chunk_handle.chunk_identifier);
-    let chunk_file_name = build_part_file_name(first_chunk_identifier, last_chunk_identifier);
-    RegenieStep2ChunkWriteBatch { chunk_file_name, chunks }
-}
-
 pub(crate) fn validate_output_writer_settings(
     output_plan: &g_plan::OutputPlan,
     output_run_count: usize,
@@ -269,11 +264,14 @@ pub(crate) fn create_output_writer_sessions(
     }
     let writer_thread_count = usize::try_from(output_plan.writer_thread_count).map_err(OutputError::runtime)?;
     let writer_pool = OutputWriterPool::new(writer_thread_count, crate::WRITER_QUEUE_DEPTH)?;
+    // Never let a pool shared across phenotypes wait for another chunk.
+    // A producer blocked on a full queue could otherwise starve every worker.
+    let stream_parts = run_directories.len() == 1;
     Ok(run_directories
         .into_iter()
         .zip(parts_directories)
         .map(|(run_directory, parts_directory)| {
-            let config = OutputWriterConfig { run_directory, parts_directory, collect_stage_timings };
+            let config = OutputWriterConfig { run_directory, parts_directory, collect_stage_timings, stream_parts };
             OutputWriterSession::new_with_writer_pool(config, Arc::clone(&writer_pool))
         })
         .collect())

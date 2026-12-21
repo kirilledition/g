@@ -1,30 +1,64 @@
 use serde_json::json;
 
+use crate::error::OutputError;
 use crate::manifest;
 
-use super::{OutputResult, RegenieStep2ChunkWriteBatch};
+use super::types::PartMessage;
+use super::{OutputResult, RegenieStep2ChunkJob, RegenieStep2ChunkWriteBatch};
 
-pub(super) fn build_run_manifest_chunk_commits(
-    job: &RegenieStep2ChunkWriteBatch,
-) -> OutputResult<Vec<manifest::RunManifestChunkCommit>> {
-    job.chunks
-        .iter()
-        .map(|chunk_job| {
-            let variant_stop_index = chunk_job.chunk_handle.variant_stop_index()?;
-            let row_count = i64::try_from(chunk_job.chunk_handle.row_count()).map_err(|_| {
-                crate::error::OutputError::InvalidInput(
-                    "Output chunk row count exceeds the signed manifest count range.".to_string(),
-                )
-            })?;
-            Ok(manifest::RunManifestChunkCommit {
-                chunk_identifier: chunk_job.chunk_handle.chunk_identifier,
-                variant_start_index: chunk_job.chunk_handle.chunk_identifier,
-                variant_stop_index,
-                row_count,
-                chunk_file_name: job.chunk_file_name.clone(),
-            })
-        })
-        .collect()
+/// Each part has a single producer and one independently scheduled encoder.
+/// The channel fits a whole part plus its seal, even before a worker starts.
+pub(crate) struct PendingPart {
+    sender: crossbeam_channel::Sender<PartMessage>,
+    receiver: Option<crossbeam_channel::Receiver<PartMessage>>,
+    commits: Vec<manifest::RunManifestChunkCommit>,
+}
+
+impl PendingPart {
+    pub(crate) fn new() -> Self {
+        let (sender, receiver) = crossbeam_channel::bounded(crate::CHUNKS_PER_PARQUET_FILE + 1);
+        Self { sender, receiver: Some(receiver), commits: Vec::with_capacity(crate::CHUNKS_PER_PARQUET_FILE) }
+    }
+
+    pub(crate) fn push(&mut self, chunk: RegenieStep2ChunkJob) -> OutputResult<()> {
+        let handle = &chunk.chunk_handle;
+        let commit = manifest::RunManifestChunkCommit {
+            chunk_identifier: handle.chunk_identifier,
+            variant_start_index: handle.chunk_identifier,
+            variant_stop_index: handle.variant_stop_index()?,
+            row_count: i64::try_from(handle.row_count()).map_err(OutputError::runtime)?,
+            chunk_file_name: String::new(),
+        };
+        self.sender.send(PartMessage::Chunk(chunk)).map_err(OutputError::runtime)?;
+        self.commits.push(commit);
+        Ok(())
+    }
+
+    pub(crate) fn is_full(&self) -> bool {
+        self.commits.len() == crate::CHUNKS_PER_PARQUET_FILE
+    }
+
+    fn file_name(&self) -> Option<String> {
+        Some(build_part_file_name(self.commits.first()?.chunk_identifier, self.commits.last()?.chunk_identifier))
+    }
+
+    pub(crate) fn take_batch(&mut self) -> Option<RegenieStep2ChunkWriteBatch> {
+        let chunks = self.receiver.take()?;
+        Some(RegenieStep2ChunkWriteBatch { chunk_file_name: self.file_name()?, chunks })
+    }
+
+    /// A dropped producer without a seal cancels an unfinished part.
+    pub(crate) fn seal(mut self) -> OutputResult<Option<RegenieStep2ChunkWriteBatch>> {
+        let Some(file_name) = self.file_name() else {
+            return Ok(None);
+        };
+        let batch = self.take_batch();
+        for commit in &mut self.commits {
+            commit.chunk_file_name.clone_from(&file_name);
+        }
+        self.sender.send(PartMessage::Seal(self.commits)).map_err(OutputError::runtime)?;
+        Ok(batch)
+    }
 }
 
 pub(super) fn build_chunk_commit_metadata_text(

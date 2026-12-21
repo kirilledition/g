@@ -10,10 +10,9 @@ use serde::Serialize;
 
 use crate::error::{OutputError, OutputResult};
 use crate::manifest::{
-    CurrentRunManifestHeaderInput, ManifestFileFingerprintCache, OutputRunPaths,
-    build_current_run_manifest_header_value_with_cache, extend_run_manifest_metadata, initialize_output_run,
-    inspect_output_run, read_run_manifest_gpu_genotype_format_from_text, reconcile_output_run_resume,
-    resolve_output_run_paths,
+    CurrentRunManifestHeaderInput, ManifestFileFingerprintCache, OutputRunPaths, RunManifestMetadata,
+    build_current_run_manifest_header_value_with_cache, initialize_output_run, inspect_output_run,
+    read_run_manifest_gpu_genotype_format_from_text, reconcile_output_run_resume, resolve_output_run_paths,
 };
 use crate::session::{
     OutputWriterSession, create_output_writer_sessions, finish_interrupted_output_writer_sessions,
@@ -254,6 +253,7 @@ impl OutputManager {
                 run.existing_manifest_json.as_deref(),
                 &current_header,
                 resumed_chunk_commits,
+                manifest_metadata_from_plan(&self.run_plan, run)?,
             )?;
             run.committed_chunk_identifiers = Arc::new(
                 committed_chunk_identifiers
@@ -268,7 +268,6 @@ impl OutputManager {
                     .collect::<OutputResult<BTreeSet<_>>>()?,
             );
             std::fs::write(&run.effective_config_path, &self.effective_config_toml).map_err(OutputError::runtime)?;
-            extend_manifest_from_plan(&self.run_plan, run)?;
         }
         let writer_sessions = create_output_writer_sessions(
             self.runs.iter().map(|run| run.paths.run_directory.clone()).collect(),
@@ -456,7 +455,10 @@ struct ManifestRuntime {
     parquet_compression: &'static str,
 }
 
-fn extend_manifest_from_plan(run_plan: &g_plan::RunPlan, run: &ManagedOutputRun) -> OutputResult<()> {
+fn manifest_metadata_from_plan(
+    run_plan: &g_plan::RunPlan,
+    run: &ManagedOutputRun,
+) -> OutputResult<RunManifestMetadata> {
     let command = serde_json::to_value(ManifestCommand {
         interface: COMMAND_INTERFACE,
         phenotype: &run.phenotype_name,
@@ -472,7 +474,7 @@ fn extend_manifest_from_plan(run_plan: &g_plan::RunPlan, run: &ManagedOutputRun)
         parquet_compression: "zstd",
     })
     .map_err(OutputError::runtime)?;
-    extend_run_manifest_metadata(&run.paths.run_directory, command, runtime)
+    Ok(RunManifestMetadata { command, runtime })
 }
 
 #[cfg(test)]

@@ -148,46 +148,47 @@ pub(super) fn record_worker_error(worker_error: &Arc<Mutex<Option<String>>>, err
 #[allow(clippy::needless_pass_by_value)]
 fn run_output_writer_worker(receiver: Receiver<OutputWriteTask>) {
     while let Ok(output_write_task) = receiver.recv() {
-        let worker_error = Arc::clone(&output_write_task.worker_error);
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_output_write_task(output_write_task))).is_err()
-        {
-            record_worker_error(&worker_error, "Rust output writer panicked.".to_string());
+        // Publish a panic before unblocking a concurrent finish or abort.
+        let _completion_guard = output_write_task.completion_guard;
+        let worker_error = output_write_task.worker_error;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_output_write_task(
+                &output_write_task.config,
+                output_write_task.write_batch,
+                &output_write_task.stage_timings,
+                &output_write_task.worker_commits,
+            )
+        }));
+        match result {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => record_worker_error(&worker_error, error.to_string()),
+            Err(_) => record_worker_error(&worker_error, "Rust output writer panicked.".to_string()),
         }
     }
 }
 
-fn run_output_write_task(output_write_task: OutputWriteTask) {
-    let _completion_guard = output_write_task.completion_guard;
-    let write_result = write_regenie_step2_chunk_job(
-        &output_write_task.config.parts_directory,
-        output_write_task.write_batch,
-        output_write_task.config.collect_stage_timings,
-    );
-    match write_result {
-        Ok(write_result) => {
-            if output_write_task.config.collect_stage_timings {
-                let Ok(mut stage_timings_guard) = output_write_task.stage_timings.lock() else {
-                    record_worker_error(
-                        &output_write_task.worker_error,
-                        "Rust output writer stage timing lock was poisoned.".to_string(),
-                    );
-                    return;
-                };
-                stage_timings_guard.add_writer_timing(write_result.timing);
-            }
-            let Ok(mut worker_commits_guard) = output_write_task.worker_commits.lock() else {
-                record_worker_error(
-                    &output_write_task.worker_error,
-                    "Rust output writer commit lock was poisoned.".to_string(),
-                );
-                return;
-            };
-            worker_commits_guard.extend(write_result.chunk_commits);
-        }
-        Err(error) => {
-            record_worker_error(&output_write_task.worker_error, error.to_string());
-        }
+fn run_output_write_task(
+    config: &OutputWriterConfig,
+    write_batch: RegenieStep2ChunkWriteBatch,
+    stage_timings: &Mutex<OutputStageTimingAccumulator>,
+    worker_commits: &Mutex<Vec<manifest::RunManifestChunkCommit>>,
+) -> Result<(), OutputError> {
+    let Some(write_result) =
+        write_regenie_step2_chunk_job(&config.parts_directory, write_batch, config.collect_stage_timings)?
+    else {
+        return Ok(());
+    };
+    if config.collect_stage_timings {
+        stage_timings
+            .lock()
+            .map_err(|_| OutputError::Runtime("Rust output writer stage timing lock was poisoned.".to_string()))?
+            .add_writer_timing(write_result.timing);
     }
+    worker_commits
+        .lock()
+        .map_err(|_| OutputError::Runtime("Rust output writer commit lock was poisoned.".to_string()))?
+        .extend(write_result.chunk_commits);
+    Ok(())
 }
 
 #[cfg(test)]

@@ -91,7 +91,7 @@ configuration, GitHub Pages settings, and documentation workflow behavior.
 | Testing, correctness, and parity expectations | [Testing and Parity](testing-and-parity.md) |
 | Pre-release REGENIE Step 2 parity gate | [REGENIE Parity Suite](regenie-parity-suite.md) |
 | Benchmark taxonomy and protocols | [Benchmarking](benchmarking.md) |
-| Warm GPU measurements and optimization plan | [GPU performance plan](gpu-performance-plan-2026-12-21.md) |
+| Warm GPU measurements and optimization plan | [GPU performance plan](gpu-performance-plan-2026-12-21.md) and [results](performance-review-2026-12-21.md) |
 | Telemetry and logging architecture | [Telemetry](telemetry.md) |
 | Development tooling | [Tooling](tooling.md) |
 | Justfile recipes | [Justfile Command Reference](justfile.md) |

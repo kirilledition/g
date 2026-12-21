@@ -14,7 +14,12 @@ pub(crate) struct RegenieStep2ChunkJob {
 
 pub(crate) struct RegenieStep2ChunkWriteBatch {
     pub(crate) chunk_file_name: String,
-    pub(crate) chunks: Vec<RegenieStep2ChunkJob>,
+    pub(super) chunks: crossbeam_channel::Receiver<PartMessage>,
+}
+
+pub(super) enum PartMessage {
+    Chunk(RegenieStep2ChunkJob),
+    Seal(Vec<manifest::RunManifestChunkCommit>),
 }
 
 #[derive(Clone, Copy, Default)]
@@ -50,6 +55,8 @@ impl RegenieStep2ParquetFileWriteTiming {
 }
 
 pub(super) struct RegenieStep2ChunkStreamWriteResult {
+    pub(super) chunk_commits: Vec<manifest::RunManifestChunkCommit>,
+    pub(super) receive_seconds: f64,
     pub(super) record_batch_build_timing: RegenieStep2RecordBatchBuildTiming,
     pub(super) record_batch_build_seconds: f64,
     pub(super) parquet_file_write_timing: RegenieStep2ParquetFileWriteTiming,

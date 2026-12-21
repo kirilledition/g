@@ -1,10 +1,13 @@
 # Warm GPU performance plan for REGENIE Step 2
 
+See the [first implementation and measured results](performance-review-2026-12-21.md)
+for the follow-up experiments.
+
 **Decision for review, 21 December 2026.** Start with how the engine schedules
 Parquet writes and initializes output on shared storage. In parallel, test
 whether keeping more of the approximate-Firth iteration on the GPU removes
 host synchronization. Keep the current Rust, Python and CUDA boundaries until
-a narrower experiment shows a benefit. No engine changes have been made.
+a narrower experiment shows a benefit. This baseline predates the engine changes.
 
 | Priority question | Result on one full 1KG chr22 phenotype |
 | --- | --- |

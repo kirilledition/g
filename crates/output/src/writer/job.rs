@@ -5,27 +5,37 @@ use crate::error::{OutputError, OutputResult};
 use crate::schema;
 use crate::timing::start_optional_timing;
 
-use super::types::{
-    RegenieStep2ChunkWriteBatch, RegenieStep2ChunkWriteResult, RegenieStep2ChunkWriteTiming,
-    RegenieStep2RecordBatchBuildTiming,
-};
-use super::{chunk_manifest, streams};
+use super::streams;
+use super::types::{RegenieStep2ChunkWriteBatch, RegenieStep2ChunkWriteResult, RegenieStep2ChunkWriteTiming};
 
 pub(crate) fn write_regenie_step2_chunk_job(
     parts_directory: &Path,
     job: RegenieStep2ChunkWriteBatch,
     collect_stage_timings: bool,
-) -> OutputResult<RegenieStep2ChunkWriteResult> {
+) -> OutputResult<Option<RegenieStep2ChunkWriteResult>> {
     let total_start_time = start_optional_timing(collect_stage_timings);
-    let chunk_file_path = parts_directory.join(&job.chunk_file_name);
     // Arrow dataset discovery skips hidden files, including incomplete writes
     // left behind when a process stops before the atomic rename.
     let temporary_chunk_file_path = parts_directory.join(format!(".{}.tmp", job.chunk_file_name));
+    let chunk_schema = Arc::clone(&schema::REGENIE_STEP2_CHUNK_SCHEMA);
+    let parquet_record_batch_schema = Arc::clone(&schema::REGENIE_STEP2_PARQUET_RECORD_BATCH_FLOAT32_SCHEMA);
+    let Some(stream_write_result) = streams::write_regenie_step2_chunks_to_parquet_file(
+        job,
+        &chunk_schema,
+        &parquet_record_batch_schema,
+        &temporary_chunk_file_path,
+        collect_stage_timings,
+    )?
+    else {
+        return Ok(None);
+    };
+    let chunk_commits = stream_write_result.chunk_commits;
+    let first_commit = chunk_commits.first().ok_or_else(|| OutputError::Runtime("Empty Parquet part.".to_string()))?;
+    let chunk_file_path = parts_directory.join(&first_commit.chunk_file_name);
     let (chunk_count, row_count) = if collect_stage_timings {
-        let chunk_count = u64::try_from(job.chunks.len()).map_err(OutputError::runtime)?;
-        let row_count = job.chunks.iter().try_fold(0_u64, |total_row_count, chunk_job| {
-            let chunk_row_count = u64::try_from(chunk_job.chunk_handle.row_count()).map_err(OutputError::runtime)?;
-            total_row_count.checked_add(chunk_row_count).ok_or_else(|| {
+        let chunk_count = u64::try_from(chunk_commits.len()).map_err(OutputError::runtime)?;
+        let row_count = chunk_commits.iter().try_fold(0_u64, |total, commit| {
+            total.checked_add(u64::try_from(commit.row_count).map_err(OutputError::runtime)?).ok_or_else(|| {
                 OutputError::Runtime("Rust output writer aggregate row count overflowed uint64.".to_string())
             })
         })?;
@@ -33,20 +43,7 @@ pub(crate) fn write_regenie_step2_chunk_job(
     } else {
         (0, 0)
     };
-    let chunk_commits = chunk_manifest::build_run_manifest_chunk_commits(&job)?;
-
-    let chunk_schema = Arc::clone(&schema::REGENIE_STEP2_CHUNK_SCHEMA);
-    let parquet_record_batch_schema = Arc::clone(&schema::REGENIE_STEP2_PARQUET_RECORD_BATCH_FLOAT32_SCHEMA);
-    let mut record_batch_build_timing = RegenieStep2RecordBatchBuildTiming::default();
-    let stream_write_result = streams::write_regenie_step2_chunks_to_parquet_file(
-        job.chunks,
-        &chunk_schema,
-        &parquet_record_batch_schema,
-        &temporary_chunk_file_path,
-        &chunk_commits,
-        collect_stage_timings,
-    )?;
-    record_batch_build_timing.add(stream_write_result.record_batch_build_timing);
+    let record_batch_build_timing = stream_write_result.record_batch_build_timing;
     let record_batch_build_seconds = stream_write_result.record_batch_build_seconds;
     let parquet_file_write_timing = stream_write_result.parquet_file_write_timing;
     let parquet_file_rename_start_time = start_optional_timing(collect_stage_timings);
@@ -60,7 +57,7 @@ pub(crate) fn write_regenie_step2_chunk_job(
     };
     let parquet_file_write_seconds = parquet_file_write_timing.total_seconds();
 
-    Ok(RegenieStep2ChunkWriteResult {
+    Ok(Some(RegenieStep2ChunkWriteResult {
         chunk_commits,
         timing: RegenieStep2ChunkWriteTiming {
             chunk_file_count: 1,
@@ -79,7 +76,8 @@ pub(crate) fn write_regenie_step2_chunk_job(
             parquet_file_rename_seconds,
             arrow_array_memory_bytes: record_batch_build_timing.arrow_array_memory_bytes,
             parquet_file_bytes,
-            total_seconds: total_start_time.map_or(0.0, |start_time| start_time.elapsed().as_secs_f64()),
+            total_seconds: total_start_time
+                .map_or(0.0, |start_time| start_time.elapsed().as_secs_f64() - stream_write_result.receive_seconds),
         },
-    })
+    }))
 }

@@ -2,7 +2,7 @@
 
 | Status | Applies to | Owner |
 | --- | --- | --- |
-| Active native contract | telemetry, logging, and timing as of 2026-07-10 | Runtime maintainers |
+| Active native contract | telemetry, logging, and timing as of 2026-12-21 | Runtime maintainers |
 
 Rust owns telemetry policy, event selection, the JSONL writer, timing output,
 terminal rendering, and session close. `g-runner` interprets diagnostics modes
@@ -45,6 +45,14 @@ When telemetry is enabled, the frontend derives:
 Profile mode also writes `profile.summary.json` under that directory. Output
 writers write `output_stage_timings.json` in each phenotype run directory.
 The same native run ID is used by the telemetry stream and profile summary.
+
+For single-phenotype output, `rust_output_coordinator_flush` measures the
+dispatch of a file at its first chunk. For multiple phenotypes, dispatch occurs
+once the file batch is ready. The `rust_output_writer_total` aggregate excludes
+time spent receiving chunks. Different files can overlap. Use
+`rust_output_finish_total` to measure the time exposed at completion, including
+the terminal manifest transaction. Collect profile and uninstrumented timings
+in separate processes because logging policy is process-global.
 
 The telemetry JSONL envelope and `profile.summary.json` currently carry
 `schema_version: 0`. The application is still unreleased, so these persisted

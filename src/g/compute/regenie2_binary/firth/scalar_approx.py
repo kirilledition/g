@@ -233,6 +233,11 @@ def fit_scalar_pseudo_firth_with_minimum_variance(
             )
 
         def update_beta(_: None) -> regenie2_binary_firth_types.ScalarPseudoFirthState:
+            # A vmapped outer loop and its batched cond can evaluate this
+            # branch even for lanes whose entire update will be discarded.
+            inner_budget = inner_maximum_iteration_count
+            if use_cuda_components:
+                inner_budget = jnp.where(should_continue(state) & (~converged), inner_budget, 0)
             logistic_state = fit_scalar_pseudo_logistic_step(
                 genotype_vector=genotype_vector,
                 active_sample_mask=active_sample_mask,
@@ -243,7 +248,7 @@ def fit_scalar_pseudo_firth_with_minimum_variance(
                 initial_genotype_information=components.genotype_information,
                 initial_beta=state.beta,
                 tolerance=tolerance,
-                maximum_iterations=inner_maximum_iteration_count,
+                maximum_iterations=inner_budget,
                 maximum_step_size=maximum_step_size,
             )
             failed = (~components.valid) | slow_convergence_failure | logistic_state.failed
@@ -414,6 +419,10 @@ def fit_scalar_newton_raphson_firth_with_minimum_variance(
         def update_beta(_: None) -> regenie2_binary_firth_types.ScalarNewtonRaphsonState:
             raw_step_size = state.score / state.genotype_information
             step_scale = jnp.maximum(jnp.abs(raw_step_size) / maximum_step_size, 1.0)
+            # Exclude discarded outer updates from the batched line search.
+            attempt_budget = line_search_maximum_attempt_count
+            if use_cuda_components:
+                attempt_budget = jnp.where(should_continue(state) & (~converged), attempt_budget, 0)
             line_search_state = run_scalar_line_search_with_minimum_variance(
                 phenotype_vector=phenotype_vector,
                 genotype_vector=genotype_vector,
@@ -426,7 +435,7 @@ def fit_scalar_newton_raphson_firth_with_minimum_variance(
                 current_score=state.score,
                 current_valid=~state.failed,
                 initial_step_size=raw_step_size / step_scale,
-                maximum_attempts=line_search_maximum_attempt_count,
+                maximum_attempts=attempt_budget,
                 minimum_variance=minimum_variance,
                 use_cuda_components=use_cuda_components,
             )
