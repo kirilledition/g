@@ -116,6 +116,10 @@ components disabled. Use it only as a component control.
 
 ### 5. Reduce peak memory of packed scoring
 
+The [packed8 follow-up](packed8-score-experiments-2026-12-21.md) measured
+small-trait projections, exact integer summaries and guarded replays. It
+includes numerical counterexamples for future kernel changes.
+
 In `src/g/compute/regenie2_binary/score.py` (44–60) and
 `src/g/compute/regenie2_linear/score.py` (61–84), benchmark fixed sample tiles
 and small-trait packed reductions against the existing matrix product. Plan

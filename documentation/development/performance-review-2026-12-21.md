@@ -6,6 +6,9 @@ The [performance guide](../public/performance-guide.md) describes the default
 behavior. The study concerns a single phenotype and 2,504 samples. These
 numbers cannot predict performance for biobank-scale cohorts or multiple traits.
 
+See the [packed8 score experiments](packed8-score-experiments-2026-12-21.md)
+for the subsequent investigation of genotype reductions and rounding.
+
 ## Full scans on Landau
 
 Each trial uses a fresh output directory and times the native call through
