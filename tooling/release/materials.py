@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import email.parser
 import hashlib
 import importlib.metadata
 import os
@@ -11,6 +12,9 @@ import zipfile
 from pathlib import Path
 
 import tooling.release.wheel as wheel
+
+DESCRIPTION = "PACKAGE.md"
+REPOSITORY = "https://github.com/kirilledition/g"
 
 DOCUMENTS = {
     "CITATION.cff": "CITATION.cff",
@@ -45,11 +49,23 @@ def verify_document_mode(name: str, mode: int) -> None:
         raise ValueError(f"Unexpected executable document: {name}")
 
 
+def verify_description(payload: bytes, description: bytes, source: str) -> None:
+    """Check the local installation guide and repository link in Python core metadata."""
+    headers, separator, body = payload.replace(b"\r\n", b"\n").partition(b"\n\n")
+    metadata = email.parser.BytesHeaderParser().parsebytes(headers)
+    content_type = metadata.get("Description-Content-Type", "").partition(";")[0]
+    if content_type != "text/markdown" or f"Repository, {REPOSITORY}" not in metadata.get_all("Project-URL", []):
+        raise ValueError(f"Missing Markdown type or repository link in {source}")
+    # Maturin can append a line ending to the Markdown body.
+    if not separator or not description.strip() or body not in (description, description + b"\n"):
+        raise ValueError(f"Package description mismatch in {source}")
+
+
 def verify_source(checkout: Path, source_archive: Path) -> None:
     """Check the documented digests and compare the original files without extracting the archive."""
-    sources = set(DOCUMENTS)
+    sources = {*DOCUMENTS, DESCRIPTION}
     if os.name == "posix":
-        for document in DOCUMENTS:
+        for document in (*DOCUMENTS, DESCRIPTION):
             verify_document_mode(document, (checkout / document).stat().st_mode)
     for document, filenames in PROVENANCE.items():
         notice = " ".join((checkout / document).read_text(encoding="utf-8").split())
@@ -62,6 +78,7 @@ def verify_source(checkout: Path, source_archive: Path) -> None:
 
     prefix = source_archive.name.removesuffix(".tar.gz")
     expected = {f"{prefix}/{source}": source for source in sources}
+    expected[f"{prefix}/PKG-INFO"] = "PKG-INFO"
     with tarfile.open(source_archive, "r:gz") as archive:
         seen: set[str] = set()
         for member in archive:
@@ -69,11 +86,15 @@ def verify_source(checkout: Path, source_archive: Path) -> None:
                 continue
             if not member.isfile() or member.name in seen:
                 raise ValueError(f"Expected one regular source file for {member.name}")
-            if expected[member.name] in DOCUMENTS:
+            if expected[member.name] in (*DOCUMENTS, DESCRIPTION, "PKG-INFO"):
                 verify_document_mode(member.name, member.mode)
             seen.add(member.name)
             stream = archive.extractfile(member)
-            if stream is None or stream.read() != (checkout / expected[member.name]).read_bytes():
+            if stream is None:
+                raise ValueError(f"Unreadable source file {member.name}")
+            if expected[member.name] == "PKG-INFO":
+                verify_description(stream.read(), (checkout / DESCRIPTION).read_bytes(), member.name)
+            elif stream.read() != (checkout / expected[member.name]).read_bytes():
                 raise ValueError(f"Source archive mismatch for {member.name}")
         if missing := expected.keys() - seen:
             raise ValueError(f"Missing source files in sdist: {sorted(missing)}")
@@ -88,6 +109,10 @@ def verify_materials(
     for path in (raw_wheel, prepared_wheel):
         with zipfile.ZipFile(path) as archive:
             metadata = wheel.verify_wheel(archive)
+            information = metadata.record.removesuffix("RECORD") + "METADATA"
+            if information not in metadata.lines:
+                raise ValueError(f"Missing {information} in {path}")
+            verify_description(archive.read(information), (checkout / DESCRIPTION).read_bytes(), str(path))
             for name, payload in documents.items():
                 member = f"g/provenance/{name}"
                 if member not in metadata.lines or archive.read(member) != payload:

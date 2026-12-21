@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import os
 import shutil
 import stat
@@ -26,7 +27,13 @@ ARTIFACTS = [
     f"{PACKED}/packed8_kernel.cu",
     f"{PACKED}/packed8_kernel.compute_70.ptx",
 ]
-SOURCES = [*materials.DOCUMENTS, *ARTIFACTS]
+SOURCES = [*materials.DOCUMENTS, *ARTIFACTS, "PACKAGE.md"]
+DESCRIPTION = (CHECKOUT / "PACKAGE.md").read_bytes()
+METADATA = (
+    b"Metadata-Version: 2.4\n"
+    b"Project-URL: Repository, https://github.com/kirilledition/g\n"
+    b"Description-Content-Type: text/markdown; charset=UTF-8; variant=GFM\n\n" + DESCRIPTION + b"\n"
+)
 EXECUTABLE_MODES = (0o744, 0o654, 0o645)
 
 
@@ -39,7 +46,9 @@ def copy_checkout(root: Path) -> Path:
     return checkout
 
 
-def write_source(root: Path, checkout: Path, members: list[str], *, modes: dict[str, int] | None = None) -> None:
+def write_source(
+    root: Path, checkout: Path, members: list[str], *, modes: dict[str, int] | None = None, metadata: bytes = METADATA
+) -> None:
     def set_mode(member: tarfile.TarInfo) -> tarfile.TarInfo:
         source = member.name.partition("/")[2]
         if modes is not None and source in modes:
@@ -47,13 +56,19 @@ def write_source(root: Path, checkout: Path, members: list[str], *, modes: dict[
         return member
 
     with tarfile.open(root / "g-0.1.0.tar.gz", "w:gz") as archive:
+        information = tarfile.TarInfo("g-0.1.0/PKG-INFO")
+        information.size = len(metadata)
+        archive.addfile(information, io.BytesIO(metadata))
         for name in members:
             archive.add(checkout / name, arcname=f"g-0.1.0/{name}", filter=set_mode)
 
 
-def write_wheel(path: Path, documents: dict[str, bytes], *, modes: dict[str, int] | None = None) -> None:
+def write_wheel(
+    path: Path, documents: dict[str, bytes], *, modes: dict[str, int] | None = None, description: bytes = METADATA
+) -> None:
     metadata = "g-0.1.0.dist-info"
     members = {f"g/provenance/{name}": content for name, content in documents.items()}
+    members[f"{metadata}/METADATA"] = description
     members[f"{metadata}/sboms/g.cyclonedx.json"] = b"{}"
     with zipfile.ZipFile(path, "w") as archive:
         lines: list[str] = []
@@ -144,7 +159,7 @@ def test_executable_wheel_document_with_unchanged_record(
         verify(tmp_path)
 
 
-@pytest.mark.parametrize("missing", ["CITATION.cff", f"{FIRTH}/firth_components_kernel.cu"])
+@pytest.mark.parametrize("missing", ["CITATION.cff", "PACKAGE.md", f"{FIRTH}/firth_components_kernel.cu"])
 def test_missing_source_from_distribution(tmp_path: Path, missing: str) -> None:
     assemble(tmp_path)
     write_source(tmp_path, CHECKOUT, [name for name in SOURCES if name != missing])
@@ -211,3 +226,23 @@ def test_swapped_source_and_ptx_labels(tmp_path: Path) -> None:
     assemble(tmp_path, checkout)
     with pytest.raises(ValueError):
         verify(tmp_path, checkout)
+
+
+@pytest.mark.parametrize("archive", ["sdist", "raw.whl", "prepared.whl"])
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        METADATA.replace(DESCRIPTION, (CHECKOUT / "README.md").read_bytes()),
+        METADATA.replace(b"Project-URL:", b"Unrelated:"),
+        METADATA.replace(b"text/markdown", b"text/plain"),
+    ],
+    ids=["checkout-guide", "missing-repository", "wrong-format"],
+)
+def test_release_requires_standalone_description(tmp_path: Path, archive: str, invalid: bytes) -> None:
+    documents = assemble(tmp_path)
+    if archive == "sdist":
+        write_source(tmp_path, CHECKOUT, SOURCES, metadata=invalid)
+    else:
+        write_wheel(tmp_path / archive, documents, description=invalid)
+    with pytest.raises(ValueError, match=r"description mismatch|repository link"):
+        verify(tmp_path)

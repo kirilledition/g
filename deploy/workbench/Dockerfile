@@ -10,7 +10,7 @@ ENV UV_PYTHON_DOWNLOADS=never \
     PATH=/opt/g-venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 COPY --from=uv /uv /usr/local/bin/uv
 WORKDIR /build
-COPY pyproject.toml uv.lock README.md ./
+COPY pyproject.toml uv.lock PACKAGE.md ./
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --locked --no-default-groups --group workbench --no-install-project
 

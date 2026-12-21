@@ -2,11 +2,11 @@
 
 | Status | Applies to | Owner |
 | --- | --- | --- |
-| Pre-release draft | main branch as of 2026-06-30 source checkout installs | Public user docs |
+| Pre-release draft | Linux checkout and local distribution installs | Public user docs |
 
-`g` is pre-release and is not published on PyPI. Install it from a Git checkout and run it through
-the checkout's `uv` environment. This keeps `g` in a repository-local `.venv/` and does not install
-packages into your system Python, Conda base environment, or other projects.
+`g` is pre-release. The primary installation path uses a Git checkout with
+a repository-local `uv` environment. If you have a wheel or source distribution
+from a specific build, follow [Install a Local Build](#install-a-local-build).
 
 Use this page when you want to run your own GWAS. If you want to change the code, skip to
 [Development Installation](#development-installation).
@@ -49,9 +49,33 @@ Known unsupported distribution modes:
 - Conda package: not published.
 - System Python or shared Conda base install: not recommended.
 
+## Install a Local Build
+
+Use a fresh directory and the full path to one artifact. A Linux x86-64
+wheel requires a compatible CPU, glibc and C++ runtime. To compile locally,
+substitute the source archive (`.tar.gz`) for the wheel below. The source
+build requires Rust and Cargo 1.97.1, C and C++20 compilers, and access to
+the build dependencies. The checkout's Cargo settings for Mold and native
+CPU optimization are omitted from the archive.
+
+```bash
+artifact=/path/to/g-build.whl
+sha256sum "$artifact"
+uv venv --python 3.14 .venv
+uv pip install --python .venv/bin/python "$artifact"
+.venv/bin/g --help
+.venv/bin/g regenie --help
+```
+
+Record the artifact hash and source revision alongside your results. Several
+pre-release builds can carry the same version. Both distributions embed the
+instructions from `PACKAGE.md`. Use `.venv/bin/g` directly in this directory.
+The public example, `just` recipes and Workbench tooling require a checkout
+of the matching revision.
+
 ## Verify The Install
 
-After any install flow, verify the command surface from the same checkout and
+Verify the command surface from the same checkout and
 environment that will run the scan:
 
 ```bash

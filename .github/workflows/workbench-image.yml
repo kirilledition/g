@@ -17,6 +17,7 @@ on:
       - build.rs
       - CITATION.cff
       - README.md
+      - PACKAGE.md
       - rust-toolchain.toml
       - .dockerignore
       - .github/workflows/workbench-image.yml

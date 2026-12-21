@@ -2,6 +2,7 @@
 **
 !.dockerignore
 !README.md
+!PACKAGE.md
 !LICENSE
 !pyproject.toml
 !uv.lock

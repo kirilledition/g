@@ -8,6 +8,9 @@ BUILDER = DOCKERFILE.split("FROM dependencies AS native-build", 1)[1].split("mat
 
 
 def test_provenance_inputs_reach_the_native_build_and_trigger_image_checks() -> None:
+    dependencies = DOCKERFILE.split(" AS dependencies", 1)[1].split("uv sync", 1)[0]
+    dependency_copies = [shlex.split(line) for line in dependencies.splitlines() if line.startswith("COPY ")]
+    assert any("PACKAGE.md" in command[1:-1] and command[-1] == "./" for command in dependency_copies)
     copies = [shlex.split(line) for line in BUILDER.splitlines() if line.startswith("COPY ")]
     root_inputs = {source for command in copies if command[-1] == "./" for source in command[1:-1]}
     assert {"build.rs", "CITATION.cff"} <= root_inputs
@@ -17,7 +20,7 @@ def test_provenance_inputs_reach_the_native_build_and_trigger_image_checks() -> 
     patterns = (ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
     workflow = (ROOT / ".github/workflows/workbench-image.yml").read_text(encoding="utf-8")
     triggers = workflow.split("    paths:\n", 1)[1].split("  workflow_dispatch:", 1)[0].splitlines()
-    for pattern in ("build.rs", "CITATION.cff", "crates/**", "vendor/openxla/**"):
+    for pattern in ("build.rs", "CITATION.cff", "PACKAGE.md", "crates/**", "vendor/openxla/**"):
         assert f"!{pattern}" in patterns[patterns.index("**") + 1 :]
         assert f"      - {pattern}" in triggers
 

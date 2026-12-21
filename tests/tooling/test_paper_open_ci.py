@@ -10,6 +10,7 @@ REPOSITORY = Path(__file__).resolve().parents[2]
 BUILD_INPUTS = (
     "build.rs",
     "CITATION.cff",
+    "PACKAGE.md",
     "crates/compute-cuda/native/README-kernel-provenance.md",
     "crates/genotype-cuda/native/README-kernel-provenance.md",
     "vendor/openxla/LICENSE",
@@ -48,7 +49,7 @@ def test_paper_open_selects_engine_and_comparison_changes(tmp_path: Path, change
 
 
 def test_build_inputs_invalidate_project_cache() -> None:
-    """Keep native sources and packaged provenance files in the uv cache keys."""
+    """Keep native sources, metadata and provenance files in the uv cache keys."""
     with (REPOSITORY / "pyproject.toml").open("rb") as project:
         keys = tomllib.load(project)["tool"]["uv"]["cache-keys"]
     patterns = [key["file"] for key in keys if "file" in key]

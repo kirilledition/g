@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.97.1"
 publish = false
+readme = "PACKAGE.md"
 # Maturin packages workspace crates separately. Keep checkout-only files and
 # host-specific Cargo flags out of the source distribution.
 include = [
@@ -11,7 +12,7 @@ include = [
     "/build.rs",
     "/Cargo.lock",
     "/LICENSE*",
-    "/README.md",
+    "/PACKAGE.md",
     "/native/**",
     "/pyproject.toml",
     "/rust-toolchain.toml",
