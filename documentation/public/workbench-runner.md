@@ -195,11 +195,21 @@ eight shared chunk matrices (`float32` for QT and `float64` for BT), two
 The estimator covers dense binary dosage on CPU and GPU because the
 delivery format can remain unknown until native preflight.
 Both modes reserve eight extra bytes per variant and trait for
-double-precision `CHISQ` and `LOG10P`. For Firth, the estimator models all
-grouped candidate lanes up to the native
-per-trait capacity of 1024 (also explicitly set in generated TOML), padded to
-the solver batch width, including
-covariate-dependent gathered projection arrays and separate solver batch state. The native engine pads final or chromosome-tail chunks to this chosen width,
+double-precision `CHISQ` and `LOG10P`.
+
+For approximate Firth, each trait retains a `float64` weighted projection
+matrix and a vector of square-root weights alongside the score state.
+The estimator counts all grouped candidate lanes up to the native per-trait
+capacity of 1024 (also set in the generated TOML), padded to the solver
+batch width. For each padded lane it budgets the gathered projection,
+one projection coordinate per covariate including the intercept, and eight
+additional `float64` values per sample for preparation. It reserves eight
+more `float64` values per sample in each lane of one solver batch. These
+allowances cover double-precision residuals and solver validation even though
+selected dosages and the inner coefficient proposal still use `float32`.
+The larger estimate can reduce the chosen chunk width or automatic batch size.
+
+The native engine pads final or chromosome-tail chunks to the chosen width,
 so the estimate uses the full width even for a short tail. Trait-by-chunk indices
 also remain within the engine's signed 32-bit index domain. It caps the estimate
 at the declared memory multiplied by

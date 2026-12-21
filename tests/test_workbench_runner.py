@@ -371,6 +371,9 @@ def test_capacity_budgets_shared_dosage_and_test_statistics_in_all_modes(
         == 80 * (8 * 8 + 2 * len(traits) * 4) + 8 * len(traits)
     )
     assert score.estimated_chunk_working_set_bytes - linear.estimated_chunk_working_set_bytes == 101 * 80 * 8 * 4
+    assert score.fixed_memory_estimate_bytes == linear.fixed_memory_estimate_bytes
+    assert score.correction_memory_estimate_bytes == linear.correction_memory_estimate_bytes == 0
+    assert firth.fixed_memory_estimate_bytes - score.fixed_memory_estimate_bytes == 80 * len(traits) * 8 * (2 + 1)
     assert firth.estimated_chunk_working_set_bytes > score.estimated_chunk_working_set_bytes
 
     wide_job = dataclasses.replace(job, analysis=binary)
@@ -917,8 +920,13 @@ def test_firth_capacity_models_all_trait_candidates_and_covariate_gathers(tmp_pa
     candidate_count = min(1024, plan.chunk_variants) * 8
     padded_count = ((candidate_count + plan.firth_batch_size - 1) // plan.firth_batch_size) * plan.firth_batch_size
     assert plan.padded_correction_candidate_lanes == padded_count
-    assert plan.correction_preparation_estimate_bytes == 100_000 * padded_count * 4 * (21 + 8)
-    assert plan.correction_solver_estimate_bytes == 100_000 * plan.firth_batch_size * 4 * 8
+    gathered_projection_bytes = 100_000 * padded_count * 21 * 8
+    coordinate_bytes = padded_count * 21 * 8
+    preparation_workspace_bytes = 100_000 * padded_count * 8 * 8
+    assert plan.correction_preparation_estimate_bytes == (
+        gathered_projection_bytes + coordinate_bytes + preparation_workspace_bytes
+    )
+    assert plan.correction_solver_estimate_bytes == 100_000 * plan.firth_batch_size * 8 * 8
     assert plan.estimated_chunk_working_set_bytes <= plan.working_memory_budget_bytes
     assert plan.correction_memory_estimate_bytes == (
         plan.correction_preparation_estimate_bytes + plan.correction_solver_estimate_bytes
@@ -929,13 +937,15 @@ def test_firth_capacity_models_all_trait_candidates_and_covariate_gathers(tmp_pa
 def test_firth_default_batch_adapts_to_large_cohort_without_discarding_samples(tmp_path: Path) -> None:
     job = binary_job(manifest.parse_manifest(job_payload(tmp_path)), phenotype_count=1, covariate_count=20)
     plan = preflight.plan_capacity(job, 400_000, 100_000)
-    assert plan.firth_batch_size is not None and plan.firth_batch_size < 256
+    # A 64-lane batch fit the old float32 estimate but exceeds this 8 GiB budget.
+    assert plan.firth_batch_size == 32
     assert 1 <= plan.chunk_variants <= 1024
     assert plan.firth_candidate_warning is None
     assert plan.estimated_chunk_working_set_bytes <= plan.working_memory_budget_bytes
-    explicit = dataclasses.replace(job, resources=dataclasses.replace(job.resources, firth_batch_size=256))
-    with pytest.raises(ValueError, match="cannot accommodate"):
-        preflight.plan_capacity(explicit, 400_000, 100_000)
+    for batch_size in (64, 256):
+        explicit = dataclasses.replace(job, resources=dataclasses.replace(job.resources, firth_batch_size=batch_size))
+        with pytest.raises(ValueError, match="cannot accommodate"):
+            preflight.plan_capacity(explicit, 400_000, 100_000)
 
 
 @pytest.mark.parametrize("value", ["1e100", "-1e100", "inf"])

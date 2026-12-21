@@ -796,6 +796,54 @@ def test_production_approximate_firth_matches_independent_dense_and_sparse_oracl
     assert_firth_association_matches_references(association, [references])
 
 
+def test_firth_preserves_weighted_residuals_with_nonconstant_offsets() -> None:
+    """Check both allele orientations against independent logistic fits and bisection."""
+    generator = np.random.default_rng(373110)
+    sample_count = 256
+    predictor = np.repeat([-1.0, 1.0], sample_count // 2)
+    contrast = np.tile(np.repeat([-1.0, 1.0], sample_count // 4), 2)
+    # This basis is already standardized and orthogonal. Differences in
+    # coefficient scaling cannot account for errors in the weighted fit.
+    covariates = np.column_stack([np.ones(sample_count), predictor, contrast])
+    offsets = generator.integers(-24, 25, size=sample_count).astype(np.float64) / 16
+    offsets -= offsets.mean()
+    probabilities = 1.0 / (1.0 + np.exp(-(0.55 * predictor - 0.25 * contrast + offsets)))
+    phenotype = generator.binomial(1, probabilities).astype(np.float64)
+    # Enrich for strong associations so rounding errors are visible in the
+    # likelihood ratio. Integer dosages are exact in both delivery modes.
+    allele_probabilities = np.where(phenotype == 1.0, 0.83, 0.17)
+    forward = generator.binomial(2, allele_probabilities, size=(16, sample_count)).astype(np.float64)
+    genotypes = np.vstack([forward, 2.0 - forward])
+    variant_count = genotypes.shape[0]
+    fixture = FirthPipelineFixture(
+        covariate_matrix=covariates,
+        phenotype_matrix=phenotype[None, :],
+        loco_offset_matrix=offsets[None, :],
+        genotype_matrix_by_variant=genotypes,
+        sparse_candidate_mask=np.zeros(variant_count, dtype=np.bool_),
+        native_genotype_mean=None,
+    )
+    kernel_config = build_binary_kernel_config(candidate_capacity=variant_count, batch_size=variant_count)
+    prepared = prepare_firth_pipeline(fixture=fixture, kernel_config=kernel_config)
+    observed = run_production_firth_pipeline(
+        prepared=prepared,
+        firth_se=False,
+        p_threshold=0.05,
+        kernel_config=kernel_config,
+        chromosome_state=prepared.chromosome_state,
+    )
+    assert int(np.asarray(observed.firth_candidate_count)) == variant_count
+    np.testing.assert_array_equal(
+        np.asarray(observed.association.correction_code),
+        np.full((1, variant_count), types.BinaryCorrectionCode.FIRTH_SUCCESS.value, dtype=np.uint8),
+    )
+    references = [
+        compute_firth_reference(prepared=prepared, trait_index=0, variant_index=index, sparse_correction=False)
+        for index in range(variant_count)
+    ]
+    assert_firth_association_matches_references(observed.association, [references])
+
+
 def test_packed8_pipeline_uses_native_mean_and_restores_flipped_alleles() -> None:
     """Cover packed delivery and both native and dosage-derived allele flips."""
     fixture = build_packed_firth_pipeline_fixture()

@@ -166,6 +166,19 @@ fn approximate_firth_rejects_legacy_sparsity_and_selection_policies() {
 }
 
 #[test]
+fn approximate_firth_rejects_missing_or_mismatched_projection_policy() {
+    for format in [g_plan::GpuGenotypeFormat::Packed8, g_plan::GpuGenotypeFormat::Dosage] {
+        assert_legacy_policy_rejected_before_mutation(
+            g_plan::AssociationMode::Regenie2Binary,
+            g_plan::BinaryFallbackMethod::FirthApproximate,
+            format,
+            "/execution_plan/jax_policy",
+            "binary_firth_projection_policy",
+        );
+    }
+}
+
+#[test]
 fn score_only_rejects_unbound_parquet_part_policy() {
     assert_legacy_policy_rejected_before_mutation(
         g_plan::AssociationMode::Regenie2Binary,
@@ -267,6 +280,10 @@ fn dosage_precision_policies_match_association_mode_and_resolved_format() {
                 assert_eq!(
                     policies.get("binary_firth_selection_policy"),
                     firth.then_some(&serde_json::json!("strict_float64_log10p_v1")),
+                );
+                assert_eq!(
+                    policies.get("binary_firth_projection_policy"),
+                    firth.then_some(&serde_json::json!("weighted_residual_float64_v1")),
                 );
                 let linear = policies.get("linear_dosage_precision_policy");
                 let binary = policies.get("binary_dosage_precision_policy");

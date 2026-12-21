@@ -342,6 +342,15 @@ score already satisfies the convergence tolerance. This includes balanced,
 intercept-only cohorts with zero LOCO offsets; an already converged fit does
 not need a further decrease in penalized deviance.
 
+The weighted genotype projection uses the square roots of the fitted
+Bernoulli variances and the weighted covariate matrix in `float64`.
+The projected residuals stay in `float64` when passed to the solver.
+Rounding the weights, projection matrix or residuals earlier can change
+the likelihood ratio, especially when the fitted probabilities differ
+substantially across samples. This increases memory use for candidate
+preparation. An older approximate-Firth run needs a fresh output directory
+with `resume = false`.
+
 Approximate-Firth outer components, convergence checks, likelihood,
 information, corrected statistics, and Newton fallback use `float64`. The
 inner pseudo-logistic proposal evaluates its sigmoid, score products, and

@@ -110,6 +110,7 @@ def completed_fixture(
                 jax_policy["binary_dosage_precision_policy"] = "oriented_before_rounding_all_widths_v2"
         if correction == manifest.FallbackMethod.FIRTH_APPROXIMATE:
             jax_policy["binary_firth_selection_policy"] = "strict_float64_log10p_v1"
+            jax_policy["binary_firth_projection_policy"] = "weighted_residual_float64_v1"
     if binary and covariate_policy is not None:
         jax_policy = {"binary_covariate_policy": covariate_policy, **jax_policy}
     execution_plan = {
@@ -318,6 +319,30 @@ def test_binary_execution_policy_rejects_stale_selection_with_valid_digests(
 ) -> None:
     completed_fixture(tmp_path, correction=method, jax_policy=policy, genotype_format="packed8")
     with pytest.raises(ValueError, match=r"^(Invalid|Unexpected) binary_(score_validity|firth_selection)_policy"):
+        outputs.validate_completed_outputs(tmp_path, ("trait_a",), 4)
+
+
+@pytest.mark.parametrize("genotype_format", ["dosage", "packed8"])
+@pytest.mark.parametrize(
+    ("method", "projection_policy"),
+    [
+        (manifest.FallbackMethod.FIRTH_APPROXIMATE, None),
+        (manifest.FallbackMethod.FIRTH_APPROXIMATE, "unknown"),
+        (manifest.FallbackMethod.SCORE_ONLY, "weighted_residual_float64_v1"),
+    ],
+)
+def test_binary_execution_policy_rejects_incompatible_firth_projection_with_valid_digests(
+    tmp_path: Path, genotype_format: str, method: manifest.FallbackMethod, projection_policy: str | None
+) -> None:
+    policy: dict[str, object] = {"binary_score_validity_policy": "weighted_qr_float64_integer_accumulation_v4"}
+    if genotype_format == "dosage":
+        policy["binary_dosage_precision_policy"] = "oriented_before_rounding_all_widths_v2"
+    if method == manifest.FallbackMethod.FIRTH_APPROXIMATE:
+        policy["binary_firth_selection_policy"] = "strict_float64_log10p_v1"
+    if projection_policy is not None:
+        policy["binary_firth_projection_policy"] = projection_policy
+    completed_fixture(tmp_path, correction=method, genotype_format=genotype_format, jax_policy=policy)
+    with pytest.raises(ValueError, match=r"^(Invalid|Unexpected) binary_firth_projection_policy"):
         outputs.validate_completed_outputs(tmp_path, ("trait_a",), 4)
 
 

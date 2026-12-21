@@ -289,6 +289,15 @@ Firth also records `binary_firth_selection_policy` as
 as a double. Changing it can invalidate resume even when both values round
 to the same single-precision number.
 
+For BT approximate Firth, `execution_plan.jax_policy.binary_firth_projection_policy`
+must be `weighted_residual_float64_v1`. This records the use of `float64` for
+the square roots of the weights, the weighted projection matrix and the
+residualized genotypes. If the field is missing or differs, start a fresh
+output directory with `resume = false`, even for a completed run. This applies
+to dosage and packed8. Workbench also checks the field before publishing
+results. QT and BT score-only runs omit it and retain their existing resume
+rules.
+
 When the resolved backend is `jax_dosage`, CPU and GPU runs record
 one precision policy under `execution_plan.jax_policy`.
 

@@ -278,7 +278,7 @@ def validate_binary_backend(execution_plan: dict[str, object], policy: dict[str,
 def validate_binary_policy(
     execution_plan: dict[str, object], correction: dict[str, object], path: Path, *, allow_firth: bool
 ) -> float | None:
-    """Validate the binary score and selection rules and return the active threshold."""
+    """Validate binary score and Firth policies and return the active threshold."""
     policy = require_json_object(execution_plan.get("jax_policy"), "jax_policy")
     validate_binary_backend(execution_plan, policy, path)
     if policy.get("binary_covariate_policy") != "centered_scaled_qr_exact_binary_scales_v4":
@@ -288,8 +288,12 @@ def validate_binary_policy(
     if allow_firth:
         if policy.get("binary_firth_selection_policy") != "strict_float64_log10p_v1":
             raise ValueError(f"Invalid binary_firth_selection_policy: {path}")
+        if policy.get("binary_firth_projection_policy") != "weighted_residual_float64_v1":
+            raise ValueError(f"Invalid binary_firth_projection_policy: {path}")
     elif "binary_firth_selection_policy" in policy:
         raise ValueError(f"Unexpected binary_firth_selection_policy for score-only analysis: {path}")
+    elif "binary_firth_projection_policy" in policy:
+        raise ValueError(f"Unexpected binary_firth_projection_policy for score-only analysis: {path}")
     token = correction.get("p_threshold")
     threshold = float(token.text) if isinstance(token, ManifestFloat) else None
     if threshold is None or not 0 < threshold < 1:

@@ -77,7 +77,8 @@ def select_multi_firth_candidate_rows(
         # subtraction and weighted residualization can fuse with decoding.
         selected_genotypes = jax.lax.optimization_barrier(selected_genotypes)
     else:
-        # Keep Firth in float32 without narrowing the entire score chunk.
+        # Match packed8 at the selected dosage boundary. The subsequent
+        # weighted projection and residuals use float64.
         selected_genotypes = jnp.take(genotype_values_by_variant, flat_variant_indices, axis=0).astype(jnp.float32)
     return SelectedMultiFirthCandidateRows(
         flat_active_mask=batch_plan.fallback_active_mask_matrix.reshape((-1,)),

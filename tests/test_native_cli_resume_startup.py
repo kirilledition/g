@@ -356,8 +356,10 @@ def test_resume_preserves_statistic_contract_and_threshold(
         assert policy["binary_dosage_precision_policy"] == "oriented_before_rounding_all_widths_v2"
     if mode == interruption_tests.BackendMode.BINARY_FIRTH:
         assert policy["binary_firth_selection_policy"] == "strict_float64_log10p_v1"
+        assert policy["binary_firth_projection_policy"] == "weighted_residual_float64_v1"
     else:
         assert "binary_firth_selection_policy" not in policy
+        assert "binary_firth_projection_policy" not in policy
 
     enable_resume(tmp_path)
     observed = observe_startup(
@@ -384,7 +386,22 @@ def test_resume_preserves_statistic_contract_and_threshold(
 def test_resume_rejects_each_previous_binary_policy_before_jax(
     tmp_path: Path, mode: interruption_tests.BackendMode, field: str, previous: str
 ) -> None:
-    """Reject either outdated policy before importing JAX or touching output files."""
+    """Reject outdated binary policies before importing JAX or touching output files."""
+    assert_binary_policy_rejected_before_jax(tmp_path, mode, field, previous)
+
+
+@pytest.mark.parametrize("previous", [None, "unknown"])
+def test_resume_rejects_incompatible_firth_projection_before_jax(tmp_path: Path, previous: str | None) -> None:
+    """Reject Firth results that predate double-precision residualization."""
+    assert_binary_policy_rejected_before_jax(
+        tmp_path, interruption_tests.BackendMode.BINARY_FIRTH, "binary_firth_projection_policy", previous
+    )
+
+
+def assert_binary_policy_rejected_before_jax(
+    tmp_path: Path, mode: interruption_tests.BackendMode, field: str, previous: str | None
+) -> None:
+    """Verify a missing or changed policy blocks resume before startup and any output mutation."""
     complete_fixture(tmp_path, mode)
     enable_resume(tmp_path)
     directory = interruption_tests.native_run_directory(tmp_path, mode)
@@ -392,7 +409,10 @@ def test_resume_rejects_each_previous_binary_policy_before_jax(
     plan = typing.cast("dict[str, object]", manifest["execution_plan"])
     policy = typing.cast("dict[str, object]", plan["jax_policy"])
     assert policy[field] != previous
-    policy[field] = previous
+    if previous is None:
+        del policy[field]
+    else:
+        policy[field] = previous
     (directory / "run_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
 
     def output_contents() -> dict[Path, bytes]:
@@ -430,6 +450,7 @@ def test_resume_rejects_legacy_binary_plan_before_jax(tmp_path: Path, mode: inte
     policy["binary_score_validity_policy"] = "reject_uniform_dosages_tiled_float64_score_v2"
     policy["binary_dosage_precision_policy"] = "oriented_float64_above_8_bits_v1"
     policy.pop("binary_firth_selection_policy", None)
+    policy.pop("binary_firth_projection_policy", None)
     selection = typing.cast("dict[str, object]", plan["binary_correction_plan"])
     selection["p_threshold"] = float(np.float32(interruption_tests.P_THRESHOLD))
     (directory / "run_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")

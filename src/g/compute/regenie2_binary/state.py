@@ -258,7 +258,6 @@ def prepare_binary_trait_state(
         kernel_config.numerical.minimum_variance,
     )
     square_root_weight_float64 = jnp.sqrt(bernoulli_weight_float64)
-    square_root_weight = jnp.asarray(square_root_weight_float64, dtype=jnp.float32)
     weighted_covariate_matrix = square_root_weight_float64[:, None] * covariate_matrix.astype(jnp.float64)
     # Project scores onto the full weighted design. Adding the solver's
     # diagonal shift here leaves spurious information in its column span.
@@ -284,9 +283,11 @@ def prepare_binary_trait_state(
         null_logistic_coefficients=null_logistic_coefficients,
         score_residual=score_residual,
         loco_offset=loco_offset_compute,
-        square_root_weight=square_root_weight,
+        # Firth applies both factors to selected dosages. Rounding either
+        # factor here can change the likelihood ratio at unequal weights.
+        square_root_weight=square_root_weight_float64,
         bernoulli_weight=bernoulli_weight_float64,
-        weighted_genotype_projection_matrix=jnp.asarray(weighted_genotype_projection_matrix_float64, dtype=jnp.float32),
+        weighted_genotype_projection_matrix=weighted_genotype_projection_matrix_float64,
         score_projection_matrix=score_basis.T * square_root_weight_float64[None, :],
         null_logistic_converged=null_logistic_fit_state.converged,
     )

@@ -129,6 +129,7 @@ pub(crate) fn build_current_run_manifest_header_value_with_cache(
     }
     if approximate_firth_pseudo_inner_policy.is_some() {
         jax_policy["binary_firth_selection_policy"] = json!("strict_float64_log10p_v1");
+        jax_policy["binary_firth_projection_policy"] = json!("weighted_residual_float64_v1");
         jax_policy["null_firth_initial_convergence_policy"] = json!("finite_initial_state_converged_score_v1");
         jax_policy["approximate_firth_sparsity_policy"] = json!("orient_before_float32_carriers_v2");
     }

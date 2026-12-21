@@ -369,8 +369,13 @@ def estimate_correction_memory(
         return CorrectionEstimate(0, 0, 0)
     candidate_count = min(FIRTH_CANDIDATE_CAPACITY, chunk_variants) * phenotype_count
     padded_count = ((candidate_count + firth_batch_size - 1) // firth_batch_size) * firth_batch_size
-    preparation_bytes = sample_count * padded_count * 4 * (covariate_count + 8)
-    solver_bytes = sample_count * firth_batch_size * 4 * 8
+    # Each padded lane gathers a float64 projection and forms one coordinate
+    # per covariate. Reserve eight more float64 slots per sample for weights,
+    # dosages, intermediate products, residuals and reordering buffers.
+    preparation_bytes = padded_count * 8 * (sample_count * (covariate_count + 8) + covariate_count)
+    # Reserve eight solver slots per sample at validation precision even though
+    # the inner coefficient proposal still uses float32.
+    solver_bytes = sample_count * firth_batch_size * 8 * 8
     return CorrectionEstimate(preparation_bytes, solver_bytes, padded_count)
 
 
@@ -386,13 +391,15 @@ def plan_capacity(job: manifest.JobManifest, sample_count: int, variant_count: i
     covariate_count = len(job.analysis.covariate_columns) + 1
     fixed_memory = GIBIBYTE + sample_count * 8 * (covariate_count * (3 + phenotype_count) + phenotype_count * 6 + 16)
     # Budget for decoded BT dosage even when a GPU run might resolve to packed8.
-    # The two per-trait matrices and Firth preparation remain Float32.
     shared_value_bytes = 8 if job.analysis.trait_type == manifest.TraitType.BINARY else 4
     bytes_per_variant = sample_count * (8 * shared_value_bytes + 2 * phenotype_count * 4)
     # CHISQ and LOG10P each need four extra bytes per output row in every mode.
     bytes_per_variant += phenotype_count * 2 * (8 - 4)
     firth_batch_size = None
     if job.analysis.fallback_method == manifest.FallbackMethod.FIRTH_APPROXIMATE:
+        # Each trait retains its weighted projection and square-root weights
+        # alongside the score state, independently of the number of candidates.
+        fixed_memory += sample_count * phenotype_count * 8 * (covariate_count + 1)
         firth_batch_size = resources.firth_batch_size
         if firth_batch_size is None:
             maximum_batch = min(256, resources.max_chunk_variants)
