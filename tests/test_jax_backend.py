@@ -1251,11 +1251,14 @@ def test_native_oriented_firth_preserves_score_precision_and_narrows_candidate_r
     candidates = regenie2_binary_firth_prepare.select_multi_firth_candidate_rows(
         genotype_values_by_variant=batch.genotype_values,
         genotype_is_packed8=batch.packed8,
+        native_genotype_mean=batch.genotype_mean,
+        native_oriented_dosage=True,
         candidate_mask=jnp.asarray([[False, True]]),
         candidate_capacity=2,
         firth_batch_size=2,
     )
     np.testing.assert_array_equal(candidates.flat_active_mask, [True, False])
+    assert bool(np.asarray(candidates.genotype_flip_mask)[0])
     assert candidates.genotype_matrix_by_variant.dtype == jnp.float32
     np.testing.assert_array_equal(candidates.genotype_matrix_by_variant[0], oriented_dosages[1].astype(np.float32))
 

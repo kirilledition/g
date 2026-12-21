@@ -261,8 +261,10 @@ def hash_output_file(path: Path, output_root: Path) -> OutputFile:
     return OutputFile(relative_path=path.relative_to(output_root).as_posix(), sha256=digest, size_bytes=after.st_size)
 
 
-def validate_binary_backend(execution_plan: dict[str, object], policy: dict[str, object], path: Path) -> None:
-    """Require the dosage orientation policy only for the decoded binary backend."""
+def validate_binary_backend(
+    execution_plan: dict[str, object], policy: dict[str, object], path: Path, *, allow_firth: bool
+) -> None:
+    """Bind orientation policies to the resolved backend and correction method."""
     backend = require_json_object(execution_plan.get("association_backend"), "association_backend")
     genotype_format = backend.get("genotype_format")
     if genotype_format == "dosage" and backend.get("kind") == "jax_dosage":
@@ -273,6 +275,11 @@ def validate_binary_backend(execution_plan: dict[str, object], policy: dict[str,
             raise ValueError(f"Unexpected binary_dosage_precision_policy for packed8: {path}")
     else:
         raise ValueError(f"Invalid binary association_backend: {path}")
+    if allow_firth and genotype_format == "packed8":
+        if policy.get("binary_firth_packed8_policy") != "orient_numerator_before_float32_v1":
+            raise ValueError(f"Invalid binary_firth_packed8_policy: {path}")
+    elif "binary_firth_packed8_policy" in policy:
+        raise ValueError(f"Unexpected binary_firth_packed8_policy outside packed8 Firth: {path}")
 
 
 def validate_binary_policy(
@@ -280,7 +287,6 @@ def validate_binary_policy(
 ) -> float | None:
     """Validate binary score and Firth policies and return the active threshold."""
     policy = require_json_object(execution_plan.get("jax_policy"), "jax_policy")
-    validate_binary_backend(execution_plan, policy, path)
     if policy.get("binary_covariate_policy") != "centered_scaled_qr_exact_binary_scales_v4":
         raise ValueError(f"Invalid binary_covariate_policy: {path}")
     if policy.get("binary_score_validity_policy") != "weighted_qr_float64_integer_accumulation_v4":
@@ -294,6 +300,7 @@ def validate_binary_policy(
         raise ValueError(f"Unexpected binary_firth_selection_policy for score-only analysis: {path}")
     elif "binary_firth_projection_policy" in policy:
         raise ValueError(f"Unexpected binary_firth_projection_policy for score-only analysis: {path}")
+    validate_binary_backend(execution_plan, policy, path, allow_firth=allow_firth)
     token = correction.get("p_threshold")
     threshold = float(token.text) if isinstance(token, ManifestFloat) else None
     if threshold is None or not 0 < threshold < 1:
@@ -319,6 +326,9 @@ def validate_result_policy(
     binary = mode == "regenie2_binary"
     if not binary and mode != "regenie2_linear":
         raise ValueError(f"Invalid native association_mode: {path}")
+    policy = execution_plan.get("jax_policy")
+    if not binary and isinstance(policy, dict) and "binary_firth_packed8_policy" in policy:
+        raise ValueError(f"Unexpected binary_firth_packed8_policy for quantitative analysis: {path}")
     correction = require_json_object(execution_plan.get("binary_correction_plan"), "binary_correction_plan")
     method = correction.get("method")
     allow_firth = binary and method == job_manifest.FallbackMethod.FIRTH_APPROXIMATE

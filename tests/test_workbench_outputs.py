@@ -111,6 +111,8 @@ def completed_fixture(
         if correction == manifest.FallbackMethod.FIRTH_APPROXIMATE:
             jax_policy["binary_firth_selection_policy"] = "strict_float64_log10p_v1"
             jax_policy["binary_firth_projection_policy"] = "weighted_residual_float64_v1"
+            if genotype_format == "packed8":
+                jax_policy["binary_firth_packed8_policy"] = "orient_numerator_before_float32_v1"
     if binary and covariate_policy is not None:
         jax_policy = {"binary_covariate_policy": covariate_policy, **jax_policy}
     execution_plan = {
@@ -343,6 +345,36 @@ def test_binary_execution_policy_rejects_incompatible_firth_projection_with_vali
         policy["binary_firth_projection_policy"] = projection_policy
     completed_fixture(tmp_path, correction=method, genotype_format=genotype_format, jax_policy=policy)
     with pytest.raises(ValueError, match=r"^(Invalid|Unexpected) binary_firth_projection_policy"):
+        outputs.validate_completed_outputs(tmp_path, ("trait_a",), 4)
+
+
+@pytest.mark.parametrize(
+    ("genotype_format", "method", "orientation_policy"),
+    [
+        ("packed8", manifest.FallbackMethod.FIRTH_APPROXIMATE, None),
+        ("packed8", manifest.FallbackMethod.FIRTH_APPROXIMATE, "unknown"),
+        ("dosage", manifest.FallbackMethod.FIRTH_APPROXIMATE, "orient_numerator_before_float32_v1"),
+        ("packed8", manifest.FallbackMethod.SCORE_ONLY, "orient_numerator_before_float32_v1"),
+        ("dosage", manifest.FallbackMethod.SCORE_ONLY, "orient_numerator_before_float32_v1"),
+        ("packed8", None, "orient_numerator_before_float32_v1"),
+        ("dosage", None, "orient_numerator_before_float32_v1"),
+    ],
+)
+def test_rejects_incompatible_packed8_firth_policy_with_valid_digests(
+    tmp_path: Path, genotype_format: str, method: manifest.FallbackMethod | None, orientation_policy: str | None
+) -> None:
+    policy: dict[str, object] = {}
+    if method is not None:
+        policy["binary_score_validity_policy"] = "weighted_qr_float64_integer_accumulation_v4"
+        if genotype_format == "dosage":
+            policy["binary_dosage_precision_policy"] = "oriented_before_rounding_all_widths_v2"
+    if method == manifest.FallbackMethod.FIRTH_APPROXIMATE:
+        policy["binary_firth_selection_policy"] = "strict_float64_log10p_v1"
+        policy["binary_firth_projection_policy"] = "weighted_residual_float64_v1"
+    if orientation_policy is not None:
+        policy["binary_firth_packed8_policy"] = orientation_policy
+    completed_fixture(tmp_path, correction=method, genotype_format=genotype_format, jax_policy=policy)
+    with pytest.raises(ValueError, match=r"^(Invalid|Unexpected) binary_firth_packed8_policy"):
         outputs.validate_completed_outputs(tmp_path, ("trait_a",), 4)
 
 

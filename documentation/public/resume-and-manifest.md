@@ -298,6 +298,19 @@ to dosage and packed8. Workbench also checks the field before publishing
 results. QT and BT score-only runs omit it and retain their existing resume
 rules.
 
+BT approximate Firth with the resolved `jax_packed8` backend also records
+`execution_plan.jax_policy.binary_firth_packed8_policy` as
+`orient_numerator_before_float32_v1`. The engine orients the integer dosage
+numerator before converting selected dosages to `float32`. Check
+`execution_plan.association_backend` to identify the resolved format.
+A GPU run can also use `jax_dosage`.
+
+For a packed8 Firth run with a missing or different policy, use a fresh
+output directory with `resume = false`, even if the run completed or no
+variants were selected for correction. Workbench checks this policy before
+publishing results. QT, BT score-only and BT Firth dosage plans omit the
+field and keep their existing execution plan hashes.
+
 When the resolved backend is `jax_dosage`, CPU and GPU runs record
 one precision policy under `execution_plan.jax_policy`.
 

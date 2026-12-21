@@ -342,6 +342,8 @@ def test_resume_preserves_statistic_contract_and_threshold(
 
     selection = typing.cast("dict[str, object]", plan["binary_correction_plan"])
     policy = typing.cast("dict[str, object]", plan["jax_policy"])
+    assert plan["association_backend"] == {"kind": "jax_dosage", "genotype_format": "dosage"}
+    assert "binary_firth_packed8_policy" not in policy
     if mode == interruption_tests.BackendMode.QUANTITATIVE:
         # The unused default threshold contributes to the existing QT plan hash.
         assert selection["p_threshold"] == float(np.float32(interruption_tests.P_THRESHOLD))
@@ -398,13 +400,35 @@ def test_resume_rejects_incompatible_firth_projection_before_jax(tmp_path: Path,
     )
 
 
+@pytest.mark.parametrize("previous", [None, "unknown"])
+def test_resume_rejects_incompatible_packed8_firth_before_jax(tmp_path: Path, previous: str | None) -> None:
+    """Exercise native packed8 resume validation on a CPU host before discovering GPU devices."""
+    mode = interruption_tests.BackendMode.BINARY_FIRTH
+    complete_fixture(tmp_path, mode)
+    enable_resume(tmp_path)
+    config = tmp_path / "run.toml"
+    config.write_text(
+        config.read_text(encoding="utf-8").replace("[compute]", "[compute]\ndevice = 'gpu'"), encoding="utf-8"
+    )
+    # Model a saved packed8 plan on the same compatible 8-bit BGEN. A mismatch
+    # must be diagnosed before looking at the dosage fixture's Parquet parts.
+    manifest = interruption_tests.read_manifest(tmp_path, mode)
+    plan = typing.cast("dict[str, object]", manifest["execution_plan"])
+    plan["association_backend"] = {"kind": "jax_packed8", "genotype_format": "packed8"}
+    policy = typing.cast("dict[str, object]", plan["jax_policy"])
+    policy["device"] = "gpu"
+    del policy["binary_dosage_precision_policy"]
+    if previous is not None:
+        policy["binary_firth_packed8_policy"] = previous
+    assert_saved_policy_rejected_before_jax(tmp_path, mode, manifest, "binary_firth_packed8_policy")
+
+
 def assert_binary_policy_rejected_before_jax(
     tmp_path: Path, mode: interruption_tests.BackendMode, field: str, previous: str | None
 ) -> None:
     """Verify a missing or changed policy blocks resume before startup and any output mutation."""
     complete_fixture(tmp_path, mode)
     enable_resume(tmp_path)
-    directory = interruption_tests.native_run_directory(tmp_path, mode)
     manifest = interruption_tests.read_manifest(tmp_path, mode)
     plan = typing.cast("dict[str, object]", manifest["execution_plan"])
     policy = typing.cast("dict[str, object]", plan["jax_policy"])
@@ -413,6 +437,14 @@ def assert_binary_policy_rejected_before_jax(
         del policy[field]
     else:
         policy[field] = previous
+    assert_saved_policy_rejected_before_jax(tmp_path, mode, manifest, field)
+
+
+def assert_saved_policy_rejected_before_jax(
+    tmp_path: Path, mode: interruption_tests.BackendMode, manifest: dict[str, object], field: str
+) -> None:
+    """Check the precise plan mismatch and preserve the entire run directory."""
+    directory = interruption_tests.native_run_directory(tmp_path, mode)
     (directory / "run_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
 
     def output_contents() -> dict[Path, bytes]:

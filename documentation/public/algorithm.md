@@ -433,7 +433,12 @@ GPU use the following rules for host-decoded data.
 For packed8, the binary score kernel selects the allele from the byte
 pair and divides its dosage numerator by 255 in `float64` within each
 sample tile. The input stays packed. After screening, approximate Firth
-uses `float32` dosages for the selected variants in both delivery modes.
+also selects the allele from the probability bytes before dividing by
+255. It rounds the resulting candidate dosage to `float32`, just as it
+does for native oriented dosage. This avoids subtracting rounded dosages
+near two from two. The original flip mask restores the reported effect
+direction. Older packed8 Firth runs require a fresh output directory
+with `resume = false`.
 
 Reported effects and frequencies refer to `ALLELE1`.
 
