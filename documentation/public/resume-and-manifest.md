@@ -268,10 +268,11 @@ and its historical inactive threshold in the plan. Existing QT runs with
 matching policies, schema and inputs remain eligible for resume.
 
 BT score and approximate Firth record `binary_covariate_policy` as
-`centered_scaled_qr_float64_single_predictor_v3` in `execution_plan.jax_policy`.
+`centered_scaled_qr_exact_binary_scales_v4` in `execution_plan.jax_policy`.
 This field identifies how the covariates are prepared before fitting the
-binary null model. If the field is missing or has a different value,
-including `centered_scaled_float64_qr_to_float32_v2`, start a new run in
+binary null model. Version 4 constructs exact power-of-two factors during
+basis refinement. If the field is missing or has a different value,
+including `centered_scaled_qr_float64_single_predictor_v3`, start a new run in
 a fresh output directory with `resume = false`. This applies to both
 dosage and packed8, even for completed runs. Workbench and the strict
 comparison workflow also check the current policy when they validate

@@ -351,7 +351,7 @@ def test_resume_preserves_statistic_contract_and_threshold(
         assert policy["linear_dosage_precision_policy"] == "oriented_float64_above_8_bits_v1"
     else:
         assert selection["p_threshold"] == interruption_tests.P_THRESHOLD
-        assert policy["binary_covariate_policy"] == "centered_scaled_qr_float64_single_predictor_v3"
+        assert policy["binary_covariate_policy"] == "centered_scaled_qr_exact_binary_scales_v4"
         assert policy["binary_score_validity_policy"] == "weighted_qr_float64_integer_accumulation_v4"
         assert policy["binary_dosage_precision_policy"] == "oriented_before_rounding_all_widths_v2"
     if mode == interruption_tests.BackendMode.BINARY_FIRTH:
@@ -377,6 +377,7 @@ def test_resume_preserves_statistic_contract_and_threshold(
     ("field", "previous"),
     [
         ("binary_covariate_policy", "centered_scaled_float64_qr_to_float32_v2"),
+        ("binary_covariate_policy", "centered_scaled_qr_float64_single_predictor_v3"),
         ("binary_score_validity_policy", "weighted_qr_float64_score_v3"),
     ],
 )

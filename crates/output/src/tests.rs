@@ -925,7 +925,7 @@ fn score_only_resume_fingerprints_null_logistic_policy_without_firth_policy() {
             "matmul_precision": "float32",
             "approximate_firth_pseudo_inner_policy": null,
             "binary_null_logistic_policy": "float64_centered_loco_safeguarded_newton_v1",
-            "binary_covariate_policy": "centered_scaled_qr_float64_single_predictor_v3",
+            "binary_covariate_policy": "centered_scaled_qr_exact_binary_scales_v4",
             "binary_score_validity_policy": "weighted_qr_float64_integer_accumulation_v4",
         })
     );

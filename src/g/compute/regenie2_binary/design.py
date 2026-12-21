@@ -33,6 +33,26 @@ def split_matrix(matrix: jax.Array, bits: int) -> SplitMatrix:
     return SplitMatrix(leading=leading, middle=middle, remainder=residual - middle)
 
 
+def normal_power_of_two(exponent: jax.Array) -> jax.Array:
+    """Encode an exact binary64 power of two for each exponent in [-1022, 1023]."""
+    biased_exponent = exponent.astype(jnp.int64) + 1023
+    return jax.lax.bitcast_convert_type(biased_exponent << 52, jnp.float64)
+
+
+def scale_by_binary_exponent(values: jax.Array, exponent: jax.Array) -> jax.Array:
+    """Scale binary64 values by signed exponents from frexp.
+
+    On GPU, ldexp can round even a normal power of two down by one ULP.
+    The error survives cancellation between nearly dependent columns.
+    The exponent of a finite binary64 value or its negation has magnitude
+    at most 1073. Split it into two normal factors and apply the larger
+    shift last to avoid premature underflow.
+    """
+    final_exponent = jnp.clip(exponent, -1022, 1023)
+    partial = jax.lax.optimization_barrier(values * normal_power_of_two(exponent - final_exponent))
+    return partial * normal_power_of_two(final_exponent)
+
+
 def apply_basis_change(covariates: jax.Array, transform: jax.Array) -> jax.Array:
     """Evaluate a cancellation-prone basis change up to positive column scales.
 
@@ -43,10 +63,10 @@ def apply_basis_change(covariates: jax.Array, transform: jax.Array) -> jax.Array
     exposes the low bits of the original covariate contrasts.
     """
     _, column_exponents = jnp.frexp(jnp.max(jnp.abs(covariates), axis=0))
-    scaled_covariates = jnp.ldexp(covariates, -column_exponents)
-    scaled_transform = jnp.ldexp(transform, column_exponents[:, None])
+    scaled_covariates = scale_by_binary_exponent(covariates, -column_exponents)
+    scaled_transform = scale_by_binary_exponent(transform, column_exponents[:, None])
     _, output_exponents = jnp.frexp(jnp.max(jnp.abs(scaled_transform), axis=0))
-    scaled_transform = jnp.ldexp(scaled_transform, -output_exponents)
+    scaled_transform = scale_by_binary_exponent(scaled_transform, -output_exponents)
 
     # Require 2 * p * (2**bits)**2 <= 2**53, including a possible carry.
     accumulation_bits = (2 * covariates.shape[1] - 1).bit_length()

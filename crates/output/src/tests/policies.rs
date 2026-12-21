@@ -42,7 +42,10 @@ fn assert_legacy_policy_rejected_before_mutation(
     };
     let mut replacements = vec![None, Some(previous_policy)];
     match policy_name {
-        "binary_covariate_policy" => replacements.push(Some("centered_scaled_float64_qr_to_float32_v2")),
+        "binary_covariate_policy" => {
+            replacements.push(Some("centered_scaled_float64_qr_to_float32_v2"));
+            replacements.push(Some("centered_scaled_qr_float64_single_predictor_v3"));
+        }
         "binary_score_validity_policy" => replacements.push(Some("weighted_qr_float64_score_v3")),
         _ => {}
     }
@@ -255,7 +258,7 @@ fn dosage_precision_policies_match_association_mode_and_resolved_format() {
                 let firth = binary_mode && correction_method == g_plan::BinaryFallbackMethod::FirthApproximate;
                 assert_eq!(
                     policies.get("binary_covariate_policy"),
-                    binary_mode.then_some(&serde_json::json!("centered_scaled_qr_float64_single_predictor_v3")),
+                    binary_mode.then_some(&serde_json::json!("centered_scaled_qr_exact_binary_scales_v4")),
                 );
                 assert_eq!(
                     policies.get("binary_score_validity_policy"),

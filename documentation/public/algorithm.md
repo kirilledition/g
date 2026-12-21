@@ -201,8 +201,12 @@ design with at least two nonconstant covariates, preparation refines the basis
 when the rank bound exceeds `eps32 × smallest singular value`. Here `eps32`
 and `eps64` denote the spacing above one in each floating-point format.
 The first triangular factor supplies a change of coordinates. The engine
-applies it to the original rows, splitting the products into high and low
-parts to preserve small contrasts, then repeats the QR factorization.
+scales the inputs with powers of two encoded directly in the exponent
+bits of `float64`. This avoids rounding the scale factors on GPUs, where
+even a one-step error can distort the difference between nearly equal columns.
+The engine applies the transformation to the original rows, splitting the
+products into high and low parts to preserve small contrasts, then repeats
+the QR factorization.
 The second triangular factor gives a common transformation for all rows,
 so matching rows do not depend on their positions in the factorization.
 The refinement keeps all columns, the original rank decision and the same

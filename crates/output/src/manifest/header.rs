@@ -120,7 +120,7 @@ pub(crate) fn build_current_run_manifest_header_value_with_cache(
         }
         g_plan::AssociationMode::Regenie2Binary => {
             jax_policy["binary_null_logistic_policy"] = json!("float64_centered_loco_safeguarded_newton_v1");
-            jax_policy["binary_covariate_policy"] = json!("centered_scaled_qr_float64_single_predictor_v3");
+            jax_policy["binary_covariate_policy"] = json!("centered_scaled_qr_exact_binary_scales_v4");
             jax_policy["binary_score_validity_policy"] = json!("weighted_qr_float64_integer_accumulation_v4");
             if input.resolved_gpu_genotype_format == g_plan::GpuGenotypeFormat::Dosage {
                 jax_policy["binary_dosage_precision_policy"] = json!("oriented_before_rounding_all_widths_v2");

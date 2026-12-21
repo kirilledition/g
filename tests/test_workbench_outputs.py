@@ -74,7 +74,7 @@ def completed_fixture(
     correction: manifest.FallbackMethod | None = None,
     statistic_types: dict[str, object] | None = None,
     jax_policy: dict[str, object] | None = None,
-    covariate_policy: str | None = "centered_scaled_qr_float64_single_predictor_v3",
+    covariate_policy: str | None = "centered_scaled_qr_exact_binary_scales_v4",
     score_policy: str | None = "weighted_qr_float64_integer_accumulation_v4",
     genotype_format: str = "dosage",
     threshold: object = 0.05,
@@ -333,7 +333,13 @@ def test_binary_policy_matches_the_resolved_backend(
 @pytest.mark.parametrize("method", list(manifest.FallbackMethod))
 @pytest.mark.parametrize("genotype_format", ["dosage", "packed8"])
 @pytest.mark.parametrize(
-    "covariate_policy", [None, "centered_scaled_float64_qr_to_float32_v1", "centered_scaled_float64_qr_to_float32_v2"]
+    "covariate_policy",
+    [
+        None,
+        "centered_scaled_float64_qr_to_float32_v1",
+        "centered_scaled_float64_qr_to_float32_v2",
+        "centered_scaled_qr_float64_single_predictor_v3",
+    ],
 )
 def test_binary_policy_rejects_missing_or_stale_covariate_policy_with_valid_digests(
     tmp_path: Path, method: manifest.FallbackMethod, genotype_format: str, covariate_policy: str | None

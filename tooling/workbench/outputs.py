@@ -281,7 +281,7 @@ def validate_binary_policy(
     """Validate the binary score and selection rules and return the active threshold."""
     policy = require_json_object(execution_plan.get("jax_policy"), "jax_policy")
     validate_binary_backend(execution_plan, policy, path)
-    if policy.get("binary_covariate_policy") != "centered_scaled_qr_float64_single_predictor_v3":
+    if policy.get("binary_covariate_policy") != "centered_scaled_qr_exact_binary_scales_v4":
         raise ValueError(f"Invalid binary_covariate_policy: {path}")
     if policy.get("binary_score_validity_policy") != "weighted_qr_float64_integer_accumulation_v4":
         raise ValueError(f"Invalid binary_score_validity_policy: {path}")
