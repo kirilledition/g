@@ -18,6 +18,7 @@ from g.compute.regenie2_binary import state as regenie2_binary_state
 class SelectedMultiFirthCandidateRows:
     """Selected fixed-capacity candidate rows before solver-specific preparation."""
 
+    candidate_count: jax.Array
     flat_active_mask: jax.Array
     flat_trait_indices: jax.Array
     flat_variant_indices: jax.Array
@@ -67,8 +68,7 @@ def select_multi_firth_candidate_rows(
         candidate_capacity=candidate_capacity,
         firth_batch_size=firth_batch_size,
     )
-    flat_fallback_indices = batch_plan.fallback_index_matrix.reshape((-1,))
-    flat_variant_indices = flat_fallback_indices % variant_count
+    flat_variant_indices = batch_plan.flat_indices % variant_count
     if genotype_is_packed8:
         selected_genotypes = compute_genotype.decode_packed8_probability_pairs_to_variant_major_dosage(
             jnp.take(genotype_values_by_variant, flat_variant_indices, axis=0)
@@ -83,41 +83,11 @@ def select_multi_firth_candidate_rows(
             axis=0,
         )
     return SelectedMultiFirthCandidateRows(
-        flat_active_mask=batch_plan.fallback_active_mask_matrix.reshape((-1,)),
-        flat_trait_indices=flat_fallback_indices // variant_count,
+        candidate_count=batch_plan.candidate_count,
+        flat_active_mask=batch_plan.flat_active_mask,
+        flat_trait_indices=batch_plan.flat_indices // variant_count,
         flat_variant_indices=flat_variant_indices,
         genotype_matrix_by_variant=selected_genotypes,
-    )
-
-
-def build_flat_sparse_candidate_mask(
-    *,
-    sparse_candidate_mask: jax.Array | None,
-    flat_variant_indices: jax.Array,
-    flat_active_mask: jax.Array,
-) -> jax.Array:
-    """Gather the active sparse-correction mask for candidate lanes."""
-    if sparse_candidate_mask is None:
-        flat_sparse_candidate_mask = jnp.zeros_like(flat_active_mask)
-    else:
-        flat_sparse_candidate_mask = (
-            jnp.take(jnp.asarray(sparse_candidate_mask, dtype=jnp.bool_), flat_variant_indices, axis=0)
-            & flat_active_mask
-        )
-    return flat_sparse_candidate_mask
-
-
-def build_firth_candidate_lane_inputs(
-    *,
-    chromosome_state: regenie2_binary_state.Regenie2MultiBinaryFirthChromosomeState,
-    selected_rows: SelectedMultiFirthCandidateRows,
-) -> regenie2_binary_candidate_planning.FirthCandidateLaneInputs:
-    """Build per-lane indices and activity with shared trait phenotypes."""
-    return regenie2_binary_candidate_planning.FirthCandidateLaneInputs(
-        flat_trait_indices=selected_rows.flat_trait_indices,
-        flat_variant_indices=selected_rows.flat_variant_indices,
-        flat_active_mask=selected_rows.flat_active_mask,
-        phenotype_matrix=chromosome_state.phenotype_matrix,
     )
 
 
@@ -125,9 +95,9 @@ def prepare_scalar_firth_candidate_batch(
     *,
     chromosome_state: regenie2_binary_state.Regenie2MultiBinaryFirthChromosomeState,
     selected_rows: SelectedMultiFirthCandidateRows,
-    sparse_candidate_mask: jax.Array | None,
+    sparse_candidate_mask: jax.Array,
     order_candidates: bool,
-    kernel_config: regenie2_binary_config.BinaryKernelConfig | regenie2_binary_config.BinaryChunkConfig,
+    kernel_config: regenie2_binary_config.BinaryChunkConfig,
     native_genotype_mean: jax.Array | None,
 ) -> regenie2_binary_candidate_planning.ScalarFirthCandidateBatchInputs:
     """Prepare only the arrays consumed by scalar approximate Firth."""
@@ -140,14 +110,15 @@ def prepare_scalar_firth_candidate_batch(
     carrier_sample_mask = (
         raw_genotype_matrix_by_variant > kernel_config.approximate_firth.sparse_carrier_dosage_threshold
     )
-    flat_sparse_candidate_mask = build_flat_sparse_candidate_mask(
-        sparse_candidate_mask=sparse_candidate_mask,
+    flat_sparse_candidate_mask = (
+        jnp.take(jnp.asarray(sparse_candidate_mask, dtype=jnp.bool_), selected_rows.flat_variant_indices, axis=0)
+        & selected_rows.flat_active_mask
+    )
+    lanes = regenie2_binary_candidate_planning.FirthCandidateLaneInputs(
+        flat_trait_indices=selected_rows.flat_trait_indices,
         flat_variant_indices=selected_rows.flat_variant_indices,
         flat_active_mask=selected_rows.flat_active_mask,
-    )
-    lanes = build_firth_candidate_lane_inputs(
-        chromosome_state=chromosome_state,
-        selected_rows=selected_rows,
+        phenotype_matrix=chromosome_state.phenotype_matrix,
     )
     genotype_matrix_by_variant = residualize_and_scale_multi_genotypes_for_approximate_firth(
         square_root_weight=jnp.take(

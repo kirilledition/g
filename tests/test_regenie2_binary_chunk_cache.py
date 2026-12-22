@@ -19,6 +19,19 @@ if typing.TYPE_CHECKING:
     from g.compute.regenie2_binary.firth import types as regenie2_binary_firth_types
 
 
+def test_chunk_policy_is_reused_per_kernel_config() -> None:
+    """Retain one narrow policy per immutable config and refresh it on replacement."""
+    original = firth_pipeline.build_binary_kernel_config(candidate_capacity=5, batch_size=3)
+    chunk_config = original.chunk_config
+    assert original.chunk_config is chunk_config
+    updated = dataclasses.replace(
+        original,
+        firth_candidate=dataclasses.replace(original.firth_candidate, batch_size=2),
+    )
+    assert updated.chunk_config.firth_candidate.batch_size == 2
+    assert chunk_config.firth_candidate.batch_size == 3
+
+
 def test_null_fit_policy_does_not_recompile_chunk_correction(monkeypatch: pytest.MonkeyPatch) -> None:
     """Reuse a correction executable while retaining its real solver settings."""
     prepared = firth_pipeline.build_prepared_firth_pipeline()

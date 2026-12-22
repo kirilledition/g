@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import functools
 import typing
 
+import jax
 import jax.numpy as jnp
 
+from g import types
 from g.compute.regenie2_binary import candidates as regenie2_binary_candidate_planning
 from g.compute.regenie2_binary import config as regenie2_binary_config
 from g.compute.regenie2_binary import correction as regenie2_binary_correction
@@ -15,8 +18,6 @@ from g.compute.regenie2_binary.firth.batch import compute as regenie2_binary_fir
 from g.compute.regenie2_binary.firth.batch import prepare as regenie2_binary_firth_batch_prepare
 
 if typing.TYPE_CHECKING:
-    import jax
-
     from g.compute.regenie2_binary.firth import types as regenie2_binary_firth_types
 
 
@@ -50,61 +51,29 @@ def merge_fixed_capacity_firth_result(
     )
 
 
-def apply_selected_firth_candidate_corrections(
-    *,
-    chromosome_state: regenie2_binary_state.Regenie2MultiBinaryFirthChromosomeState,
-    selected_rows: regenie2_binary_firth_batch_prepare.SelectedMultiFirthCandidateRows,
-    result: regenie2_binary_result.Regenie2MultiBinaryScoreChunkResult,
-    firth_se: bool,
-    fallback_count: jax.Array,
-    candidate_capacity: int,
-    firth_batch_size: int,
-    order_candidates: bool,
-    kernel_config: regenie2_binary_config.BinaryKernelConfig | regenie2_binary_config.BinaryChunkConfig,
-    sparse_candidate_mask: jax.Array | None,
-    native_genotype_mean: jax.Array | None,
-) -> regenie2_binary_result.Regenie2MultiBinaryScoreChunkResult:
-    """Prepare, compute, and merge one scalar Firth solver payload."""
-    candidate_inputs = regenie2_binary_firth_batch_prepare.prepare_scalar_firth_candidate_batch(
-        chromosome_state=chromosome_state,
-        selected_rows=selected_rows,
-        sparse_candidate_mask=sparse_candidate_mask,
-        order_candidates=order_candidates,
-        kernel_config=kernel_config,
-        native_genotype_mean=native_genotype_mean,
-    )
-    firth_result = regenie2_binary_firth_batch_compute.compute_scalar_firth_multi_variantwise_fixed_batches(
-        candidate_inputs=candidate_inputs,
-        fallback_count=fallback_count,
-        firth_batch_size=firth_batch_size,
-        kernel_config=kernel_config,
-    )
-    return merge_fixed_capacity_firth_result(
-        result=result,
-        firth_result=firth_result,
-        lanes=candidate_inputs.lanes,
-        genotype_flip_mask=candidate_inputs.genotype_flip_mask,
-        candidate_capacity=candidate_capacity,
-        firth_se=firth_se,
-    )
-
-
-def apply_firth_multi_variant_major_fixed_capacity_corrections(
+@functools.partial(
+    jax.jit,
+    static_argnames=("firth_se", "kernel_config", "genotype_is_packed8"),
+    donate_argnames=("result",),
+)
+def compute_static_capacity_corrections_multi_firth_variant_major(
     *,
     chromosome_state: regenie2_binary_state.Regenie2MultiBinaryFirthChromosomeState,
     genotype_values_by_variant: jax.Array,
     genotype_is_packed8: bool,
     result: regenie2_binary_result.Regenie2MultiBinaryScoreChunkResult,
     firth_se: bool,
-    candidate_mask: jax.Array,
-    fallback_count: jax.Array,
-    candidate_capacity: int,
-    order_candidates: bool,
-    kernel_config: regenie2_binary_config.BinaryKernelConfig | regenie2_binary_config.BinaryChunkConfig,
+    kernel_config: regenie2_binary_config.BinaryChunkConfig,
     sparse_candidate_mask: jax.Array | None,
     native_genotype_mean: jax.Array | None,
-) -> regenie2_binary_result.Regenie2MultiBinaryScoreChunkResult:
-    """Apply device-resident multi-trait Firth corrections with a fixed candidate capacity."""
+) -> regenie2_binary_result.CorrectedMultiBinaryScoreChunkResult:
+    """Apply one hard-capacity correction without host candidate-count synchronization."""
+    candidate_mask = result.correction_code == types.BinaryCorrectionCode.FIRTH_SUCCESS.value
+    candidate_capacity = (
+        min(kernel_config.firth_candidate.candidate_capacity, genotype_values_by_variant.shape[0])
+        * result.beta.shape[0]
+    )
+
     firth_batch_size = min(kernel_config.firth_candidate.batch_size, candidate_capacity)
     selected_rows = regenie2_binary_firth_batch_prepare.select_multi_firth_candidate_rows(
         genotype_values_by_variant=genotype_values_by_variant,
@@ -113,16 +82,33 @@ def apply_firth_multi_variant_major_fixed_capacity_corrections(
         candidate_capacity=candidate_capacity,
         firth_batch_size=firth_batch_size,
     )
-    return apply_selected_firth_candidate_corrections(
+    if sparse_candidate_mask is None:
+        # Direct compute callers may request dense-only correction.
+        sparse_candidate_mask = jnp.zeros((genotype_values_by_variant.shape[0],), dtype=jnp.bool_)
+    candidate_inputs = regenie2_binary_firth_batch_prepare.prepare_scalar_firth_candidate_batch(
         chromosome_state=chromosome_state,
         selected_rows=selected_rows,
-        result=result,
-        firth_se=firth_se,
-        fallback_count=fallback_count,
-        candidate_capacity=candidate_capacity,
-        firth_batch_size=firth_batch_size,
-        order_candidates=order_candidates,
-        kernel_config=kernel_config,
         sparse_candidate_mask=sparse_candidate_mask,
+        order_candidates=candidate_capacity > firth_batch_size,
+        kernel_config=kernel_config,
         native_genotype_mean=native_genotype_mean,
+    )
+    firth_result = regenie2_binary_firth_batch_compute.compute_scalar_firth_multi_variantwise_fixed_batches(
+        candidate_inputs=candidate_inputs,
+        fallback_count=selected_rows.candidate_count,
+        firth_batch_size=firth_batch_size,
+        kernel_config=kernel_config,
+    )
+    corrected_result = merge_fixed_capacity_firth_result(
+        result=result,
+        firth_result=firth_result,
+        lanes=candidate_inputs.lanes,
+        genotype_flip_mask=candidate_inputs.genotype_flip_mask,
+        candidate_capacity=candidate_capacity,
+        firth_se=firth_se,
+    )
+    return regenie2_binary_result.CorrectedMultiBinaryScoreChunkResult(
+        association=corrected_result,
+        firth_candidate_count=selected_rows.candidate_count,
+        firth_candidate_capacity=candidate_capacity,
     )

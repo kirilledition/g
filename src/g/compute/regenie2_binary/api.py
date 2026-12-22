@@ -8,7 +8,7 @@ from g.compute.regenie2_binary import config as regenie2_binary_config
 from g.compute.regenie2_binary import result as regenie2_binary_result
 from g.compute.regenie2_binary import score as regenie2_binary_score
 from g.compute.regenie2_binary import state as regenie2_binary_state
-from g.compute.regenie2_binary.variant_major_correction import dispatch as variant_major_dispatch
+from g.compute.regenie2_binary.variant_major_correction import fixed_capacity
 
 if typing.TYPE_CHECKING:
     import jax
@@ -33,14 +33,14 @@ def compute_regenie2_multi_binary_chunk_from_chromosome_state_variant_major(
         relative_variance_tolerance=kernel_config.numerical.relative_variance_tolerance,
         native_genotype_mean=native_genotype_mean,
     )
-    return variant_major_dispatch.apply_static_capacity_corrections_multi_firth_variant_major_donating_result(
+    return fixed_capacity.compute_static_capacity_corrections_multi_firth_variant_major(
         chromosome_state=chromosome_state,
         genotype_values_by_variant=genotype_matrix_by_variant,
         genotype_is_packed8=False,
         result=score_test_result,
         firth_se=correction_plan.firth_se,
         sparse_candidate_mask=sparse_candidate_mask,
-        kernel_config=kernel_config,
+        kernel_config=kernel_config.chunk_config,
         native_genotype_mean=native_genotype_mean,
     )
 
@@ -62,13 +62,13 @@ def compute_regenie2_multi_binary_chunk_from_chromosome_state_packed8(
         relative_variance_tolerance=kernel_config.numerical.relative_variance_tolerance,
         native_genotype_mean=native_genotype_mean,
     )
-    return variant_major_dispatch.apply_static_capacity_corrections_multi_firth_variant_major_donating_result(
+    return fixed_capacity.compute_static_capacity_corrections_multi_firth_variant_major(
         chromosome_state=chromosome_state,
         genotype_values_by_variant=packed_probability_pairs_by_variant,
         genotype_is_packed8=True,
         result=score_result,
         firth_se=correction_plan.firth_se,
         sparse_candidate_mask=sparse_candidate_mask,
-        kernel_config=kernel_config,
+        kernel_config=kernel_config.chunk_config,
         native_genotype_mean=native_genotype_mean,
     )

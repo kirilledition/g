@@ -670,11 +670,23 @@ def test_fixed_capacity_batch_plan_preserves_candidate_order_and_padding() -> No
         firth_batch_size=2,
     )
 
-    np.testing.assert_array_equal(np.asarray(observed.fallback_index_matrix), np.asarray([[1, 3], [4, 0]]))
-    np.testing.assert_array_equal(
-        np.asarray(observed.fallback_active_mask_matrix),
-        np.asarray([[True, True], [True, False]]),
+    np.testing.assert_array_equal(np.asarray(observed.flat_indices), np.asarray([1, 3, 4, 0]))
+    np.testing.assert_array_equal(np.asarray(observed.flat_active_mask), np.asarray([True, True, True, False]))
+    assert int(observed.candidate_count) == 3
+
+
+def test_firth_batch_plan_preserves_full_count_without_activating_padding_on_overflow() -> None:
+    """Keep the count for overflow reporting even when compaction drops candidates."""
+    observed = regenie2_binary_candidates.build_device_firth_batch_plan(
+        fallback_mask=jnp.asarray([False, True, True, True, True, True]),
+        candidate_capacity=3,
+        firth_batch_size=2,
     )
+
+    assert observed.candidate_count.dtype == jnp.int32
+    assert int(observed.candidate_count) == 5
+    np.testing.assert_array_equal(observed.flat_indices, np.asarray([1, 2, 3, 0]))
+    np.testing.assert_array_equal(observed.flat_active_mask, np.asarray([True, True, True, False]))
 
 
 def test_candidate_bucket_order_is_stable_within_each_class() -> None:

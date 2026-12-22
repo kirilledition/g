@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 from dataclasses import dataclass
 
 BINARY_CASE_THRESHOLD = 0.5
@@ -132,6 +133,15 @@ class BinaryKernelConfig(BinaryScoreConfig):
     firth_candidate: FirthCandidateConfig
     approximate_firth: ApproximateFirthConfig
     null_firth: NullFirthConfig
+
+    @functools.cached_property
+    def chunk_config(self) -> BinaryChunkConfig:
+        """Reuse the chunk policy independently of chromosome-only null fitting."""
+        return BinaryChunkConfig(
+            numerical=self.numerical,
+            firth_candidate=self.firth_candidate,
+            approximate_firth=self.approximate_firth,
+        )
 
 
 @dataclass(frozen=True)

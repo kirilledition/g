@@ -16,16 +16,18 @@ JAX_INT32_INDEX_MAXIMUM = 2_147_483_647
 @jax.tree_util.register_dataclass
 @dataclass(frozen=True)
 class FirthBatchPlan:
-    """Fixed-shape Firth candidate batch plan.
+    """Flat candidate lanes padded to a whole number of solver batches.
 
     Attributes:
-        fallback_index_matrix: Candidate variant indices padded into fixed Firth batches.
-        fallback_active_mask_matrix: Active-lane mask matching `fallback_index_matrix`.
+        flat_indices: Candidate positions in the flattened trait-major score array.
+        flat_active_mask: Active positions in the padded selection.
+        candidate_count: Full count before truncation, used to detect overflow on materialization.
 
     """
 
-    fallback_index_matrix: jax.Array
-    fallback_active_mask_matrix: jax.Array
+    flat_indices: jax.Array
+    flat_active_mask: jax.Array
+    candidate_count: jax.Array
 
 
 @jax.tree_util.register_dataclass
@@ -154,16 +156,13 @@ def build_device_firth_batch_plan(
         message = "Padded Firth candidate count exceeds the JAX int32 index domain."
         raise ValueError(message)
     fallback_index_vector = build_compact_int32_indices(fallback_mask, candidate_capacity)
-    fallback_count = jnp.sum(fallback_mask, dtype=jnp.int32)
-    padded_index_vector = jnp.pad(
-        fallback_index_vector,
-        (0, padded_variant_count - candidate_capacity),
-        constant_values=0,
-    )
-    active_mask_vector = jnp.arange(padded_variant_count, dtype=jnp.int32) < fallback_count
+    candidate_count = jnp.sum(fallback_mask, dtype=jnp.int32)
+    active_mask = jnp.arange(candidate_capacity, dtype=jnp.int32) < candidate_count
+    padding = (0, padded_variant_count - candidate_capacity)
     return FirthBatchPlan(
-        fallback_index_matrix=padded_index_vector.reshape((max_batch_count, firth_batch_size)),
-        fallback_active_mask_matrix=active_mask_vector.reshape((max_batch_count, firth_batch_size)),
+        flat_indices=jnp.pad(fallback_index_vector, padding, constant_values=0),
+        flat_active_mask=jnp.pad(active_mask, padding, constant_values=False),
+        candidate_count=candidate_count,
     )
 
 

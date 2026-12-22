@@ -182,26 +182,13 @@ def fit_scalar_pseudo_logistic_step(
     )
 
 
-def fit_scalar_pseudo_firth_with_minimum_variance(
-    *,
-    deviance_null: jax.Array,
-    phenotype_vector: jax.Array,
-    genotype_vector: jax.Array,
-    offset_vector: jax.Array,
-    active_sample_mask: jax.Array,
-    non_active_deviance: jax.Array,
-    initial_beta: jax.Array,
-    initial_components: regenie2_binary_firth_types.ScalarFirthComponents,
-    maximum_iterations: int | jax.Array,
-    tolerance: jax.Array,
-    inner_maximum_iterations: int | jax.Array,
-    maximum_step_size: jax.Array,
-    minimum_variance: jax.Array,
-    use_cuda_components: bool,
+def run_initialized_scalar_pseudo_firth_solver(
+    initial_state: regenie2_binary_firth_types.ScalarApproximateFirthInitialState,
 ) -> regenie2_binary_firth_types.ScalarFirthTerminalResult:
-    """Run scalar pseudo-Firth with explicit numeric policy operands."""
-    maximum_iteration_count = jnp.asarray(maximum_iterations, dtype=jnp.int32)
-    inner_maximum_iteration_count = jnp.asarray(inner_maximum_iterations, dtype=jnp.int32)
+    """Run pseudo-Firth from a shared scalar initialization."""
+    parameters = initial_state.solver_parameters
+    maximum_iteration_count = jnp.asarray(parameters.pseudo_maximum_iterations, dtype=jnp.int32)
+    inner_maximum_iteration_count = jnp.asarray(parameters.pseudo_inner_maximum_iterations, dtype=jnp.int32)
 
     def should_continue(state: regenie2_binary_firth_types.ScalarPseudoFirthState) -> jax.Array:
         return (state.outer_iteration_count < maximum_iteration_count) & (~state.converged) & (~state.failed)
@@ -211,7 +198,7 @@ def fit_scalar_pseudo_firth_with_minimum_variance(
     ) -> regenie2_binary_firth_types.ScalarPseudoFirthState:
         components = state.components
         updated_outer_iteration_count = state.outer_iteration_count + jnp.asarray(1, dtype=jnp.int32)
-        converged = (jnp.abs(components.score) < tolerance) & (updated_outer_iteration_count >= 2)
+        converged = (jnp.abs(components.score) < parameters.tolerance) & (updated_outer_iteration_count >= 2)
         beta_iteration_14 = jnp.where(
             updated_outer_iteration_count == 14,
             state.beta,
@@ -236,32 +223,32 @@ def fit_scalar_pseudo_firth_with_minimum_variance(
             # A vmapped outer loop and its batched cond can evaluate this
             # branch even for lanes whose entire update will be discarded.
             inner_budget = inner_maximum_iteration_count
-            if use_cuda_components:
+            if parameters.use_cuda_components:
                 inner_budget = jnp.where(should_continue(state) & (~converged), inner_budget, 0)
             logistic_state = fit_scalar_pseudo_logistic_step(
-                genotype_vector=genotype_vector,
-                active_sample_mask=active_sample_mask,
-                offset_vector=offset_vector,
-                phenotype_vector=phenotype_vector,
+                genotype_vector=initial_state.genotype_vector,
+                active_sample_mask=initial_state.active_sample_mask,
+                offset_vector=initial_state.offset_vector,
+                phenotype_vector=initial_state.phenotype_vector,
                 score_adjustment=components.score_adjustment,
                 initial_score=components.score,
                 initial_genotype_information=components.genotype_information,
                 initial_beta=state.beta,
-                tolerance=tolerance,
+                tolerance=parameters.tolerance,
                 maximum_iterations=inner_budget,
-                maximum_step_size=maximum_step_size,
+                maximum_step_size=parameters.maximum_step_size,
             )
             failed = (~components.valid) | slow_convergence_failure | logistic_state.failed
             updated_beta = jnp.where(failed, state.beta, logistic_state.beta)
             updated_components = compute_scalar_firth_components_with_minimum_variance(
-                phenotype_vector=phenotype_vector,
-                genotype_vector=genotype_vector,
-                offset_vector=offset_vector,
-                active_sample_mask=active_sample_mask,
-                non_active_deviance=non_active_deviance,
+                phenotype_vector=initial_state.phenotype_vector,
+                genotype_vector=initial_state.genotype_vector,
+                offset_vector=initial_state.offset_vector,
+                active_sample_mask=initial_state.active_sample_mask,
+                non_active_deviance=initial_state.non_active_deviance,
                 beta=updated_beta,
-                minimum_variance=minimum_variance,
-                use_cuda_components=use_cuda_components,
+                minimum_variance=parameters.minimum_variance,
+                use_cuda_components=parameters.use_cuda_components,
             )
             return regenie2_binary_firth_types.ScalarPseudoFirthState(
                 beta=updated_beta,
@@ -278,17 +265,17 @@ def fit_scalar_pseudo_firth_with_minimum_variance(
         should_continue,
         run_iteration,
         regenie2_binary_firth_types.ScalarPseudoFirthState(
-            beta=initial_beta,
-            components=initial_components,
+            beta=initial_state.beta,
+            components=initial_state.components,
             outer_iteration_count=jnp.asarray(0, dtype=jnp.int32),
-            beta_iteration_14=jnp.asarray(0.0, dtype=initial_beta.dtype),
+            beta_iteration_14=jnp.asarray(0.0, dtype=initial_state.beta.dtype),
             converged=jnp.asarray(0, dtype=jnp.bool_),
-            failed=~initial_components.valid,
+            failed=~initial_state.components.valid,
         ),
     )
     final_components = final_state.components
     maximum_iteration_failure = (~final_state.converged) & (~final_state.failed)
-    chi_squared = deviance_null - final_components.penalized_deviance
+    chi_squared = initial_state.deviance_null - final_components.penalized_deviance
     negative_lrt_failure = final_state.converged & (chi_squared < 0.0)
     failed = final_state.failed | maximum_iteration_failure | negative_lrt_failure | (~final_components.valid)
     standard_error = jnp.sqrt(jnp.reciprocal(final_components.genotype_information))
@@ -375,26 +362,13 @@ def run_scalar_line_search_with_minimum_variance(
     )
 
 
-def fit_scalar_newton_raphson_firth_with_minimum_variance(
-    *,
-    deviance_null: jax.Array,
-    phenotype_vector: jax.Array,
-    genotype_vector: jax.Array,
-    offset_vector: jax.Array,
-    active_sample_mask: jax.Array,
-    non_active_deviance: jax.Array,
-    initial_beta: jax.Array,
-    initial_components: regenie2_binary_firth_types.ScalarFirthComponents,
-    maximum_iterations: int | jax.Array,
-    tolerance: jax.Array,
-    maximum_step_size: jax.Array,
-    line_search_maximum_attempts: int | jax.Array,
-    minimum_variance: jax.Array,
-    use_cuda_components: bool,
+def run_initialized_scalar_newton_raphson_firth_solver(
+    initial_state: regenie2_binary_firth_types.ScalarApproximateFirthInitialState,
 ) -> regenie2_binary_firth_types.ScalarFirthTerminalResult:
-    """Run scalar Newton-Raphson approximate Firth with explicit policy."""
-    maximum_iteration_count = jnp.asarray(maximum_iterations, dtype=jnp.int32)
-    line_search_maximum_attempt_count = jnp.asarray(line_search_maximum_attempts, dtype=jnp.int32)
+    """Run Newton-Raphson Firth from a shared scalar initialization."""
+    parameters = initial_state.solver_parameters
+    maximum_iteration_count = jnp.asarray(parameters.newton_raphson_maximum_iterations, dtype=jnp.int32)
+    line_search_maximum_attempt_count = jnp.asarray(parameters.line_search_maximum_attempts, dtype=jnp.int32)
 
     def should_continue(state: regenie2_binary_firth_types.ScalarNewtonRaphsonState) -> jax.Array:
         return (state.iteration_count < maximum_iteration_count) & (~state.converged) & (~state.failed)
@@ -403,7 +377,7 @@ def fit_scalar_newton_raphson_firth_with_minimum_variance(
         state: regenie2_binary_firth_types.ScalarNewtonRaphsonState,
     ) -> regenie2_binary_firth_types.ScalarNewtonRaphsonState:
         updated_iteration_count = state.iteration_count + jnp.asarray(1, dtype=jnp.int32)
-        converged = (jnp.abs(state.score) < tolerance) & (updated_iteration_count >= 2)
+        converged = (jnp.abs(state.score) < parameters.tolerance) & (updated_iteration_count >= 2)
 
         def finish_without_update(_: None) -> regenie2_binary_firth_types.ScalarNewtonRaphsonState:
             return regenie2_binary_firth_types.ScalarNewtonRaphsonState(
@@ -418,17 +392,17 @@ def fit_scalar_newton_raphson_firth_with_minimum_variance(
 
         def update_beta(_: None) -> regenie2_binary_firth_types.ScalarNewtonRaphsonState:
             raw_step_size = state.score / state.genotype_information
-            step_scale = jnp.maximum(jnp.abs(raw_step_size) / maximum_step_size, 1.0)
+            step_scale = jnp.maximum(jnp.abs(raw_step_size) / parameters.maximum_step_size, 1.0)
             # Exclude discarded outer updates from the batched line search.
             attempt_budget = line_search_maximum_attempt_count
-            if use_cuda_components:
+            if parameters.use_cuda_components:
                 attempt_budget = jnp.where(should_continue(state) & (~converged), attempt_budget, 0)
             line_search_state = run_scalar_line_search_with_minimum_variance(
-                phenotype_vector=phenotype_vector,
-                genotype_vector=genotype_vector,
-                offset_vector=offset_vector,
-                active_sample_mask=active_sample_mask,
-                non_active_deviance=non_active_deviance,
+                phenotype_vector=initial_state.phenotype_vector,
+                genotype_vector=initial_state.genotype_vector,
+                offset_vector=initial_state.offset_vector,
+                active_sample_mask=initial_state.active_sample_mask,
+                non_active_deviance=initial_state.non_active_deviance,
                 current_beta=state.beta,
                 current_penalized_deviance=state.penalized_deviance,
                 current_genotype_information=state.genotype_information,
@@ -436,8 +410,8 @@ def fit_scalar_newton_raphson_firth_with_minimum_variance(
                 current_valid=~state.failed,
                 initial_step_size=raw_step_size / step_scale,
                 maximum_attempts=attempt_budget,
-                minimum_variance=minimum_variance,
-                use_cuda_components=use_cuda_components,
+                minimum_variance=parameters.minimum_variance,
+                use_cuda_components=parameters.use_cuda_components,
             )
             line_search_failed = ~line_search_state.accepted
             failed = (~state.failed) & (line_search_failed | (~line_search_state.valid))
@@ -457,17 +431,17 @@ def fit_scalar_newton_raphson_firth_with_minimum_variance(
         should_continue,
         run_iteration,
         regenie2_binary_firth_types.ScalarNewtonRaphsonState(
-            beta=initial_beta,
-            penalized_deviance=initial_components.penalized_deviance,
-            genotype_information=initial_components.genotype_information,
-            score=initial_components.score,
+            beta=initial_state.beta,
+            penalized_deviance=initial_state.components.penalized_deviance,
+            genotype_information=initial_state.components.genotype_information,
+            score=initial_state.components.score,
             iteration_count=jnp.asarray(0, dtype=jnp.int32),
             converged=jnp.asarray(0, dtype=jnp.bool_),
-            failed=~initial_components.valid,
+            failed=~initial_state.components.valid,
         ),
     )
     maximum_iteration_failure = (~final_state.converged) & (~final_state.failed)
-    chi_squared = deviance_null - final_state.penalized_deviance
+    chi_squared = initial_state.deviance_null - final_state.penalized_deviance
     negative_lrt_failure = final_state.converged & (chi_squared < 0.0)
     failed = final_state.failed | maximum_iteration_failure | negative_lrt_failure
     standard_error = jnp.sqrt(jnp.reciprocal(final_state.genotype_information))
@@ -494,52 +468,6 @@ def finalize_scalar_firth_terminal_result(
         chi_squared=terminal_result.chi_squared,
         log10_p_value=log10_p_value,
         valid_mask=terminal_result.valid_mask,
-    )
-
-
-def run_initialized_scalar_pseudo_firth_solver(
-    initial_state: regenie2_binary_firth_types.ScalarApproximateFirthInitialState,
-) -> regenie2_binary_firth_types.ScalarFirthTerminalResult:
-    """Run pseudo-Firth from a shared scalar initialization."""
-    parameters = initial_state.solver_parameters
-    return fit_scalar_pseudo_firth_with_minimum_variance(
-        deviance_null=initial_state.deviance_null,
-        phenotype_vector=initial_state.phenotype_vector,
-        genotype_vector=initial_state.genotype_vector,
-        offset_vector=initial_state.offset_vector,
-        active_sample_mask=initial_state.active_sample_mask,
-        non_active_deviance=initial_state.non_active_deviance,
-        initial_beta=initial_state.beta,
-        initial_components=initial_state.components,
-        maximum_iterations=parameters.pseudo_maximum_iterations,
-        tolerance=parameters.tolerance,
-        inner_maximum_iterations=parameters.pseudo_inner_maximum_iterations,
-        maximum_step_size=parameters.maximum_step_size,
-        minimum_variance=parameters.minimum_variance,
-        use_cuda_components=parameters.use_cuda_components,
-    )
-
-
-def run_initialized_scalar_newton_raphson_firth_solver(
-    initial_state: regenie2_binary_firth_types.ScalarApproximateFirthInitialState,
-) -> regenie2_binary_firth_types.ScalarFirthTerminalResult:
-    """Run Newton-Raphson Firth from a shared scalar initialization."""
-    parameters = initial_state.solver_parameters
-    return fit_scalar_newton_raphson_firth_with_minimum_variance(
-        deviance_null=initial_state.deviance_null,
-        phenotype_vector=initial_state.phenotype_vector,
-        genotype_vector=initial_state.genotype_vector,
-        offset_vector=initial_state.offset_vector,
-        active_sample_mask=initial_state.active_sample_mask,
-        non_active_deviance=initial_state.non_active_deviance,
-        initial_beta=initial_state.beta,
-        initial_components=initial_state.components,
-        maximum_iterations=parameters.newton_raphson_maximum_iterations,
-        tolerance=parameters.tolerance,
-        maximum_step_size=parameters.maximum_step_size,
-        line_search_maximum_attempts=parameters.line_search_maximum_attempts,
-        minimum_variance=parameters.minimum_variance,
-        use_cuda_components=parameters.use_cuda_components,
     )
 
 

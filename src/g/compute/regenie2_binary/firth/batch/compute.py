@@ -405,15 +405,10 @@ def compute_scalar_firth_multi_variantwise_fixed_batches(
             dense_lane_mask = active_mask & (~compact_sparse_lane_mask)
             dense_stream_plan = build_firth_lane_stream_plan(dense_lane_mask)
             compact_stream_plan = build_firth_lane_stream_plan(compact_sparse_lane_mask)
-            dense_fallback_result = regenie2_binary_firth_types.build_empty_firth_variant_result(
-                dense_stream_plan.active_mask.shape[0]
-            )
             empty_result = regenie2_binary_firth_types.build_empty_firth_variant_result(active_mask.shape[0])
-            dense_stream_has_lanes = dense_stream_plan.active_count > 0
-            compact_stream_has_lanes = compact_stream_plan.active_count > 0
 
             def compute_dense_stream(_: None) -> regenie2_binary_firth_types.FirthVariantResult:
-                return compute_scalar_firth_multi_variantwise_fixed_batches_without_sparse_compaction(
+                dense_result = compute_scalar_firth_multi_variantwise_fixed_batches_without_sparse_compaction(
                     null_firth_offset_matrix=candidate_inputs.null_firth_offset_matrix,
                     phenotype_matrix=candidate_inputs.lanes.phenotype_matrix,
                     flat_trait_indices=jnp.take(
@@ -451,100 +446,78 @@ def compute_scalar_firth_multi_variantwise_fixed_batches(
                     ),
                     kernel_config=kernel_config,
                 )
-
-            dense_result = jax.lax.cond(
-                dense_stream_has_lanes,
-                compute_dense_stream,
-                lambda _: dense_fallback_result,
-                operand=None,
-            )
-
-            def compute_compact_stream(_: None) -> regenie2_binary_firth_types.FirthVariantResult:
-                compact_carrier_sample_mask = jnp.take(
-                    candidate_inputs.carrier_sample_mask,
-                    compact_stream_plan.lane_indices,
-                    axis=0,
-                )
-                compact_carrier_indices = build_compact_sparse_carrier_indices(
-                    carrier_sample_mask=compact_carrier_sample_mask,
-                )
-                compact_carrier_count = jnp.take(carrier_count, compact_stream_plan.lane_indices, axis=0)
-                compact_carrier_slot_mask = (
-                    jnp.arange(SPARSE_FIRTH_CARRIER_CAPACITY, dtype=jnp.int32)[None, :] < compact_carrier_count[:, None]
-                ) & compact_stream_plan.active_mask[:, None]
-                compact_lane_indices = compact_stream_plan.lane_indices[:, None]
-                compact_trait_indices = jnp.take(
-                    candidate_inputs.lanes.flat_trait_indices,
-                    compact_stream_plan.lane_indices,
-                    axis=0,
-                )[:, None]
-                compact_genotype_matrix = candidate_inputs.genotype_matrix_by_variant[
-                    compact_lane_indices,
-                    compact_carrier_indices,
-                ]
-                compact_phenotype_matrix = candidate_inputs.lanes.phenotype_matrix[
-                    compact_trait_indices,
-                    compact_carrier_indices,
-                ]
-                compact_offset_matrix = candidate_inputs.null_firth_offset_matrix[
-                    compact_trait_indices,
-                    compact_carrier_indices,
-                ]
-                return compute_compact_sparse_firth_variantwise_fixed_batches_with_solver_parameters(
-                    phenotype_matrix=jnp.asarray(compact_phenotype_matrix, dtype=jnp.float64),
-                    genotype_matrix_by_variant=jnp.asarray(compact_genotype_matrix, dtype=jnp.float64),
-                    offset_matrix=jnp.asarray(compact_offset_matrix, dtype=jnp.float64),
-                    active_carrier_slot_mask=compact_carrier_slot_mask,
-                    full_null_deviance=jnp.take(
-                        candidate_inputs.full_null_deviance,
-                        compact_stream_plan.lane_indices,
-                        axis=0,
-                    ),
-                    active_mask=compact_stream_plan.active_mask,
-                    fallback_count=compact_stream_plan.active_count,
-                    firth_batch_size=firth_batch_size,
-                    null_failed_mask=jnp.take(
-                        candidate_inputs.null_failed_mask,
-                        compact_stream_plan.lane_indices,
-                        axis=0,
-                    ),
-                    solver_parameters=regenie2_binary_firth_scalar_approx.build_scalar_approximate_firth_solver_parameters(
-                        kernel_config
-                    ),
-                )
-
-            compact_fallback_result = regenie2_binary_firth_types.build_empty_firth_variant_result(
-                compact_stream_plan.active_mask.shape[0]
-            )
-
-            compact_result = jax.lax.cond(
-                compact_stream_has_lanes,
-                compute_compact_stream,
-                lambda _: compact_fallback_result,
-                operand=None,
-            )
-
-            scattered_dense_result = jax.lax.cond(
-                dense_stream_has_lanes,
-                lambda base: scatter_firth_variant_result_by_lane_stream(
-                    base_result=base,
+                return scatter_firth_variant_result_by_lane_stream(
+                    base_result=empty_result,
                     lane_indices=dense_stream_plan.lane_indices,
                     active_mask=dense_stream_plan.active_mask,
                     stream_result=dense_result,
-                ),
-                lambda base: base,
-                empty_result,
+                )
+
+            scattered_dense_result = jax.lax.cond(
+                dense_stream_plan.active_count > 0,
+                compute_dense_stream,
+                lambda _: empty_result,
+                operand=None,
             )
-            return jax.lax.cond(
-                compact_stream_has_lanes,
-                lambda base: scatter_firth_variant_result_by_lane_stream(
-                    base_result=base,
-                    lane_indices=compact_stream_plan.lane_indices,
-                    active_mask=compact_stream_plan.active_mask,
-                    stream_result=compact_result,
+
+            # The split path is entered only when at least one compact lane is active.
+            compact_carrier_sample_mask = jnp.take(
+                candidate_inputs.carrier_sample_mask,
+                compact_stream_plan.lane_indices,
+                axis=0,
+            )
+            compact_carrier_indices = build_compact_sparse_carrier_indices(
+                carrier_sample_mask=compact_carrier_sample_mask,
+            )
+            compact_carrier_count = jnp.take(carrier_count, compact_stream_plan.lane_indices, axis=0)
+            compact_carrier_slot_mask = (
+                jnp.arange(SPARSE_FIRTH_CARRIER_CAPACITY, dtype=jnp.int32)[None, :] < compact_carrier_count[:, None]
+            ) & compact_stream_plan.active_mask[:, None]
+            compact_lane_indices = compact_stream_plan.lane_indices[:, None]
+            compact_trait_indices = jnp.take(
+                candidate_inputs.lanes.flat_trait_indices,
+                compact_stream_plan.lane_indices,
+                axis=0,
+            )[:, None]
+            compact_genotype_matrix = candidate_inputs.genotype_matrix_by_variant[
+                compact_lane_indices,
+                compact_carrier_indices,
+            ]
+            compact_phenotype_matrix = candidate_inputs.lanes.phenotype_matrix[
+                compact_trait_indices,
+                compact_carrier_indices,
+            ]
+            compact_offset_matrix = candidate_inputs.null_firth_offset_matrix[
+                compact_trait_indices,
+                compact_carrier_indices,
+            ]
+            compact_result = compute_compact_sparse_firth_variantwise_fixed_batches_with_solver_parameters(
+                phenotype_matrix=jnp.asarray(compact_phenotype_matrix, dtype=jnp.float64),
+                genotype_matrix_by_variant=jnp.asarray(compact_genotype_matrix, dtype=jnp.float64),
+                offset_matrix=jnp.asarray(compact_offset_matrix, dtype=jnp.float64),
+                active_carrier_slot_mask=compact_carrier_slot_mask,
+                full_null_deviance=jnp.take(
+                    candidate_inputs.full_null_deviance,
+                    compact_stream_plan.lane_indices,
+                    axis=0,
                 ),
-                lambda base: base,
-                scattered_dense_result,
+                active_mask=compact_stream_plan.active_mask,
+                fallback_count=compact_stream_plan.active_count,
+                firth_batch_size=firth_batch_size,
+                null_failed_mask=jnp.take(
+                    candidate_inputs.null_failed_mask,
+                    compact_stream_plan.lane_indices,
+                    axis=0,
+                ),
+                solver_parameters=regenie2_binary_firth_scalar_approx.build_scalar_approximate_firth_solver_parameters(
+                    kernel_config
+                ),
+            )
+            return scatter_firth_variant_result_by_lane_stream(
+                base_result=scattered_dense_result,
+                lane_indices=compact_stream_plan.lane_indices,
+                active_mask=compact_stream_plan.active_mask,
+                stream_result=compact_result,
             )
 
         return jax.lax.cond(

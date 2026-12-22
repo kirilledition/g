@@ -25,7 +25,6 @@ from g.compute.regenie2_binary import score as regenie2_binary_score
 from g.compute.regenie2_binary import state as regenie2_binary_state
 from g.compute.regenie2_binary.firth import types as regenie2_binary_firth_types
 from g.compute.regenie2_binary.firth.batch import prepare as regenie2_binary_firth_prepare
-from g.compute.regenie2_binary.variant_major_correction import dispatch as variant_major_dispatch
 from g.compute.regenie2_binary.variant_major_correction import fixed_capacity
 
 # The production solver intentionally stops at a 2.5e-4 adjusted-score
@@ -219,10 +218,10 @@ def build_reordered_multi_trait_fixture() -> FirthPipelineFixture:
     )
 
 
-def build_over_capacity_sparse_fixture() -> FirthPipelineFixture:
-    """Build a legitimate sparse lane with 65 carriers, above compact capacity."""
+def build_sparse_capacity_fixture(carrier_count: int) -> FirthPipelineFixture:
+    """Build a single sparse candidate at the compact storage boundary."""
     sample_count = 72
-    carrier_start_index = 7
+    carrier_start_index = sample_count - carrier_count
     sample_indices = np.arange(sample_count, dtype=np.float64)
     phenotype_vector = np.zeros(sample_count, dtype=np.float64)
     phenotype_vector[:carrier_start_index] = 1.0
@@ -812,6 +811,27 @@ def test_production_approximate_firth_matches_independent_dense_and_sparse_oracl
     )
 
 
+def test_direct_firth_api_without_sparse_mask_uses_dense_corrections(
+    successful_firth_pipeline: SuccessfulFirthPipeline,
+) -> None:
+    """Keep dense-only correction available to callers of the public compute API."""
+    prepared = successful_firth_pipeline.prepared
+    observed = regenie2_binary_api.compute_regenie2_multi_binary_chunk_from_chromosome_state_variant_major(
+        chromosome_state=prepared.chromosome_state,
+        genotype_matrix_by_variant=jnp.asarray(prepared.fixture.genotype_matrix_by_variant),
+        correction_plan=types.BinaryCorrectionPlan(p_threshold=1.0, firth_se=False),
+        kernel_config=prepared.kernel_config,
+        sparse_candidate_mask=None,
+        native_genotype_mean=None,
+    )
+    references = [
+        compute_firth_reference(prepared=prepared, trait_index=0, variant_index=index, sparse_correction=False)
+        for index in range(2)
+    ]
+    assert int(observed.firth_candidate_count) == 2
+    assert_firth_association_matches_references(observed.association, [references])
+
+
 def test_packed8_pipeline_uses_native_mean_and_restores_flipped_alleles() -> None:
     """Cover packed delivery and both native and dosage-derived allele flips."""
     fixture = build_packed_firth_pipeline_fixture()
@@ -944,9 +964,10 @@ def test_zero_candidate_pipeline_retains_score_results(*, include_untestable_var
     np.testing.assert_array_equal(observed.association.correction_code, score_result.correction_code)
 
 
-def test_sparse_lane_above_compact_capacity_uses_carrier_only_dense_storage() -> None:
-    """Retain sparse semantics when 65 carriers cannot enter the compact stream."""
-    fixture = build_over_capacity_sparse_fixture()
+@pytest.mark.parametrize("expected_carrier_count", [64, 65], ids=["compact-only", "dense-only"])
+def test_sparse_lane_at_compact_capacity_boundary(expected_carrier_count: int) -> None:
+    """Retain carrier-only statistics when either stream is empty."""
+    fixture = build_sparse_capacity_fixture(expected_carrier_count)
     kernel_config = build_binary_kernel_config(candidate_capacity=1, batch_size=1)
     prepared = prepare_firth_pipeline(fixture=fixture, kernel_config=kernel_config)
     observed = run_production_firth_pipeline(
@@ -972,7 +993,7 @@ def test_sparse_lane_above_compact_capacity_uses_carrier_only_dense_storage() ->
         np.sum(fixture.genotype_matrix_by_variant[0] > kernel_config.approximate_firth.sparse_carrier_dosage_threshold)
     )
 
-    assert carrier_count == 65
+    assert carrier_count == expected_carrier_count
     assert int(np.asarray(observed.firth_candidate_count)) == 1
     assert observed.firth_candidate_capacity == 1
     assert abs(sparse_reference.beta - dense_reference.beta) > 1.0e-3
@@ -1101,13 +1122,13 @@ def test_packed_fractional_corrections_match_materialized_dosages(*, use_native_
         packed_probability_pairs,
         native_mean,
     )
-    expected = variant_major_dispatch.apply_static_capacity_corrections_multi_firth_variant_major_donating_result(
+    expected = fixed_capacity.compute_static_capacity_corrections_multi_firth_variant_major(
         chromosome_state=prepared.chromosome_state,
         genotype_values_by_variant=materialized_reference.genotype_matrix_by_variant,
         genotype_is_packed8=False,
         result=materialized_reference.score_result,
         firth_se=False,
-        kernel_config=kernel_config,
+        kernel_config=kernel_config.chunk_config,
         sparse_candidate_mask=sparse_mask,
         native_genotype_mean=native_mean,
     )
