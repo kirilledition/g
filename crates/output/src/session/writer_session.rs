@@ -46,20 +46,6 @@ impl OutputWriterSession {
         }
     }
 
-    pub(crate) fn finish(&self) -> Result<(), OutputError> {
-        let finish_start_time = start_optional_timing(self.config.collect_stage_timings);
-        self.flush_and_finalize(manifest::TerminalRunState::Completed)?;
-        self.record_finish_timing(finish_start_time)?;
-        self.write_stage_timing_snapshot()
-    }
-
-    pub(crate) fn finish_interrupted(&self, signal_name: &str) -> Result<(), OutputError> {
-        let finish_start_time = start_optional_timing(self.config.collect_stage_timings);
-        self.flush_and_finalize(manifest::TerminalRunState::Interrupted { signal_name })?;
-        self.record_finish_timing(finish_start_time)?;
-        self.write_stage_timing_snapshot()
-    }
-
     pub(crate) fn abort(&self) -> Result<(), OutputError> {
         let close_result = self.close_pending_part().map(drop);
         self.completion_tracker.wait()?;
@@ -75,7 +61,8 @@ impl OutputWriterSession {
         Ok(std::mem::take(&mut *worker_commits))
     }
 
-    fn flush_and_finalize(&self, terminal_state: manifest::TerminalRunState<'_>) -> Result<(), OutputError> {
+    fn finish(&self, terminal_state: manifest::TerminalRunState<'_>) -> Result<(), OutputError> {
+        let finish_start_time = start_optional_timing(self.config.collect_stage_timings);
         let flush_result = self.close_and_flush_pending_chunks();
         self.completion_tracker.wait()?;
         // A worker error can disconnect the stream before the coordinator seals it.
@@ -89,7 +76,8 @@ impl OutputWriterSession {
                 stage_timings.manifest_commit_count = stage_timings.manifest_commit_count.saturating_add(1);
             })?;
         }
-        Ok(())
+        self.record_finish_timing(finish_start_time)?;
+        self.write_stage_timing_snapshot()
     }
 
     pub(crate) fn write_regenie2_native_chunk_handle_arrays(
@@ -284,84 +272,41 @@ pub(crate) fn create_output_writer_sessions(
 /// Returns an error when a session cannot be closed, a writer task failed, a
 /// manifest commit fails or a finish thread panics.
 pub(crate) fn finish_output_writer_sessions(
-    writer_sessions: &[&OutputWriterSession],
+    writer_sessions: &[Arc<OutputWriterSession>],
     thread_count: usize,
+    terminal_state: manifest::TerminalRunState<'_>,
 ) -> Result<(), OutputError> {
     if thread_count <= 1 {
         for writer_session in writer_sessions {
-            writer_session.finish()?;
+            writer_session.finish(terminal_state)?;
         }
         return Ok(());
     }
+    let panic_message = match terminal_state {
+        manifest::TerminalRunState::Completed => "Output writer finish thread panicked.",
+        manifest::TerminalRunState::Interrupted { .. } => "Interrupted output writer finish thread panicked.",
+    };
     for writer_session_batch in writer_sessions.chunks(thread_count) {
-        finish_output_writer_session_batch(writer_session_batch)?;
+        std::thread::scope(|scope| -> Result<(), OutputError> {
+            let writer_handles = writer_session_batch
+                .iter()
+                .map(|writer_session| scope.spawn(move || writer_session.finish(terminal_state)))
+                .collect::<Vec<_>>();
+            for writer_handle in writer_handles {
+                writer_handle.join().map_err(|_| OutputError::Runtime(panic_message.to_string()))??;
+            }
+            Ok(())
+        })?;
     }
     Ok(())
-}
-
-/// Flush interrupted output writer sessions and mark their manifests interrupted.
-///
-/// # Errors
-///
-/// Returns an error when a session cannot be closed, a writer task failed, a
-/// manifest update fails, or an interrupted-finish thread panics.
-pub(crate) fn finish_interrupted_output_writer_sessions(
-    writer_sessions: &[&OutputWriterSession],
-    thread_count: usize,
-    signal_name: &str,
-) -> Result<(), OutputError> {
-    if thread_count <= 1 {
-        for writer_session in writer_sessions {
-            writer_session.finish_interrupted(signal_name)?;
-        }
-        return Ok(());
-    }
-    for writer_session_batch in writer_sessions.chunks(thread_count) {
-        finish_interrupted_output_writer_session_batch(writer_session_batch, signal_name)?;
-    }
-    Ok(())
-}
-
-fn finish_output_writer_session_batch(writer_sessions: &[&OutputWriterSession]) -> Result<(), OutputError> {
-    std::thread::scope(|scope| {
-        let writer_handles = writer_sessions
-            .iter()
-            .map(|writer_session| scope.spawn(move || writer_session.finish()))
-            .collect::<Vec<_>>();
-        for writer_handle in writer_handles {
-            writer_handle
-                .join()
-                .map_err(|_| OutputError::Runtime("Output writer finish thread panicked.".to_string()))??;
-        }
-        Ok(())
-    })
-}
-fn finish_interrupted_output_writer_session_batch(
-    writer_sessions: &[&OutputWriterSession],
-    signal_name: &str,
-) -> Result<(), OutputError> {
-    std::thread::scope(|scope| {
-        let writer_handles = writer_sessions
-            .iter()
-            .map(|writer_session| scope.spawn(move || writer_session.finish_interrupted(signal_name)))
-            .collect::<Vec<_>>();
-        for writer_handle in writer_handles {
-            writer_handle
-                .join()
-                .map_err(|_| OutputError::Runtime("Interrupted output writer finish thread panicked.".to_string()))??;
-        }
-        Ok(())
-    })
 }
 
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
 
-    use super::{
-        OutputWriterSession, create_output_writer_sessions, finish_interrupted_output_writer_sessions,
-        finish_output_writer_sessions,
-    };
+    use super::{create_output_writer_sessions, finish_output_writer_sessions};
+    use crate::manifest::TerminalRunState;
 
     fn output_plan(writer_thread_count: u32) -> g_plan::OutputPlan {
         g_plan::OutputPlan { output_run_root: "unused".to_string(), resume: false, writer_thread_count }
@@ -391,12 +336,11 @@ mod tests {
 
     #[test]
     fn empty_session_completion_is_valid_for_serial_and_parallel_paths() {
-        let sessions: [&OutputWriterSession; 0] = [];
-        finish_output_writer_sessions(&sessions, 1).expect("serial empty finish succeeds");
-        finish_output_writer_sessions(&sessions, 2).expect("parallel empty finish succeeds");
-        finish_interrupted_output_writer_sessions(&sessions, 1, "SIGTERM")
-            .expect("serial empty interrupted finish succeeds");
-        finish_interrupted_output_writer_sessions(&sessions, 2, "SIGTERM")
-            .expect("parallel empty interrupted finish succeeds");
+        for thread_count in [0, 1, 2] {
+            finish_output_writer_sessions(&[], thread_count, TerminalRunState::Completed)
+                .expect("empty finish succeeds");
+            finish_output_writer_sessions(&[], thread_count, TerminalRunState::Interrupted { signal_name: "SIGTERM" })
+                .expect("empty interrupted finish succeeds");
+        }
     }
 }

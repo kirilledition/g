@@ -578,6 +578,40 @@ fn interrupted_finish_flushes_pending_chunk_and_records_signal() {
 }
 
 #[test]
+fn parallel_interruption_finalizes_every_writer_including_the_last_partial_batch() {
+    let directory = TestDirectory::new("parallel-interrupted");
+    let phenotype_names = [PRIMARY_PHENOTYPE, "trait_beta", "trait_gamma"];
+    let inputs = test_inputs(&directory, &phenotype_names);
+    let plan = run_plan(&directory, &inputs, &phenotype_names, false, 2);
+    let run_directories = planned_run_directories(&plan);
+    let headers = phenotype_names.iter().map(|name| header(name, &inputs, 1)).collect();
+    let mut manager = OutputManager::open(plan, "# timing\n".to_string()).expect("manager opens");
+    manager.initialize(headers, &single_chunk_plan(0..1), true).expect("manager initializes with timing");
+    let sessions = manager
+        .delivery_state_for_phenotypes(&phenotype_names.map(str::to_string))
+        .expect("delivery state exists")
+        .writer_sessions;
+    let chunk = test_chunk(&metadata_store(1), 0..1, sessions.len());
+    write_regenie2_multi_trait_chunk_f32(&sessions, None, &chunk.handle, chunk.statistics).expect("chunk is accepted");
+    drop(sessions);
+
+    manager.finish_interrupted("SIGINT").expect("interrupted finish succeeds");
+    for run_directory in run_directories {
+        let manifest = read_manifest(&run_directory);
+        assert_eq!(manifest["status"], "interrupted");
+        assert_eq!(manifest["interrupted_signal"], "SIGINT");
+        assert_eq!(manifest["committed_chunks"][0]["chunk_identifier"], 0);
+        let timing: Value = serde_json::from_slice(
+            &std::fs::read(run_directory.join("output_stage_timings.json")).expect("timing snapshot reads"),
+        )
+        .expect("timing snapshot is valid JSON");
+        assert_eq!(timing["stage_counts"]["rust_output_manifest_commit"], 1);
+        assert_eq!(timing["stage_counts"]["rust_output_finish_total"], 1);
+        assert_eq!(timing["output_metrics"]["writer_row_count"], 1);
+    }
+}
+
+#[test]
 fn finish_reports_a_manifest_removed_after_initialization() {
     let directory = TestDirectory::new("removed-manifest");
     let phenotype_names = [PRIMARY_PHENOTYPE];

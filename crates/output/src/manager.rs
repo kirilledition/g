@@ -10,13 +10,12 @@ use serde::Serialize;
 
 use crate::error::{OutputError, OutputResult};
 use crate::manifest::{
-    CurrentRunManifestHeaderInput, ManifestFileFingerprintCache, OutputRunPaths, RunManifestMetadata,
+    CurrentRunManifestHeaderInput, ManifestFileFingerprintCache, OutputRunPaths, RunManifestMetadata, TerminalRunState,
     build_current_run_manifest_header_value_with_cache, initialize_output_run, inspect_output_run,
     read_run_manifest_gpu_genotype_format_from_text, reconcile_output_run_resume, resolve_output_run_paths,
 };
 use crate::session::{
-    OutputWriterSession, create_output_writer_sessions, finish_interrupted_output_writer_sessions,
-    finish_output_writer_sessions, validate_output_writer_settings,
+    OutputWriterSession, create_output_writer_sessions, finish_output_writer_sessions, validate_output_writer_settings,
 };
 const COMMAND_INTERFACE: &str = "g regenie";
 
@@ -317,10 +316,7 @@ impl OutputManager {
     ///
     /// Returns an error when a writer fails.
     pub fn finish(mut self) -> OutputResult<Vec<CompletedOutputRun>> {
-        let writer_sessions = self.writer_session_references()?;
-        let thread_count = finish_thread_count(&self.run_plan.output, writer_sessions.len())?;
-        finish_output_writer_sessions(&writer_sessions, thread_count)?;
-        self.terminal = true;
+        self.finish_writers(TerminalRunState::Completed)?;
         Ok(self.take_completion())
     }
 
@@ -330,9 +326,15 @@ impl OutputManager {
     ///
     /// Returns an error when interrupted output cannot be flushed.
     pub fn finish_interrupted(mut self, signal_name: &str) -> OutputResult<()> {
-        let writer_sessions = self.writer_session_references()?;
+        self.finish_writers(TerminalRunState::Interrupted { signal_name })
+    }
+
+    fn finish_writers(&mut self, terminal_state: TerminalRunState<'_>) -> OutputResult<()> {
+        let writer_sessions = self.writer_sessions.as_deref().ok_or_else(|| {
+            OutputError::InvalidInput("Output manager must be initialized before completion.".to_string())
+        })?;
         let thread_count = finish_thread_count(&self.run_plan.output, writer_sessions.len())?;
-        finish_interrupted_output_writer_sessions(&writer_sessions, thread_count, signal_name)?;
+        finish_output_writer_sessions(writer_sessions, thread_count, terminal_state)?;
         self.terminal = true;
         Ok(())
     }
@@ -390,13 +392,6 @@ impl OutputManager {
             }
         }
         Ok(())
-    }
-
-    fn writer_session_references(&self) -> OutputResult<Vec<&OutputWriterSession>> {
-        let writer_sessions = self.writer_sessions.as_ref().ok_or_else(|| {
-            OutputError::InvalidInput("Output manager must be initialized before completion.".to_string())
-        })?;
-        Ok(writer_sessions.iter().map(Arc::as_ref).collect())
     }
 
     fn take_completion(&mut self) -> Vec<CompletedOutputRun> {
