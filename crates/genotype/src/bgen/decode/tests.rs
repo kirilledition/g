@@ -407,6 +407,22 @@ fn zstandard_variant_major_decode_rejects_corruption_truncation_trailing_input_a
 }
 
 #[test]
+fn eight_bit_dosage_rejects_invalid_pairs_outside_selected_samples() {
+    // The middle 16 samples are valid. Exercise both excluded ranges, a
+    // complete vector, and the final scalar pair in a non-contiguous read.
+    for invalid_index in [0, 15, 32, 48] {
+        let mut probabilities = [0; 2 * 49];
+        probabilities[2 * invalid_index..2 * invalid_index + 2].copy_from_slice(&[255, 1]);
+        let block = probability_block(49, &[2; 49], 0, 8, &probabilities);
+        for selection in [(16..32).collect::<Vec<_>>(), vec![31, 16, 28]] {
+            let failure = decode_blocks(std::slice::from_ref(&block), 49, &selection, false)
+                .expect_err("discarding samples must not hide malformed probability pairs");
+            assert!(failure.source.to_string().contains("sum above 255"));
+        }
+    }
+}
+
+#[test]
 fn variant_major_eight_bit_decode_preserves_selection_order_and_imputes_missing_values() {
     let all_present_block = probability_block(3, &[2, 2, 2], 0, 8, &[255, 0, 0, 255, 0, 0]);
 

@@ -62,6 +62,10 @@ non-diploid or otherwise unsupported input fails instead
 of falling back. Compatibility validation and packed8 selection are internal
 policies rather than configuration keys.
 
+For unphased eight-bit dosage reads, a probability pair whose bytes sum
+to more than 255 invalidates the row even when the affected sample is
+excluded during alignment.
+
 When that validated representation is stored in zlib-compressed Layout-2
 blocks, the GPU path transfers the raw DEFLATE members and decodes them with
 nvCOMP on the active device. Uncompressed and Zstandard blocks remain fully

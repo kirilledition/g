@@ -5,8 +5,8 @@ use super::super::sample_selection::SampleSelection;
 use super::super::simd;
 use super::super::{BgenError, CompressionType};
 use super::matrix::{
-    ThreadScratch, VariantMajorTileStatsMut, exact_eight_bit_probability_pairs, read_eight_bit_probability_pair,
-    selected_sample_count_to_i32, unphased_eight_bit_dosage,
+    ThreadScratch, VariantMajorTileStatsMut, exact_eight_bit_probability_pairs, selected_sample_count_to_i32,
+    unphased_eight_bit_dosage,
 };
 use super::probability::{
     PackedProbabilityReader, layout_two_probability_byte_count, parse_layout_two_probability_block, read_exact_bytes,
@@ -237,9 +237,7 @@ fn decode_unphased_eight_bit_dosages_into_variant_major_row(
             output_row,
             collect_sparse_candidate_counts,
         )
-        .ok_or_else(|| {
-            BgenError::InvalidFormat("contains an 8-bit probability pair whose values sum above 255.".to_string())
-        })?;
+        .ok_or_else(invalid_eight_bit_probability_pair)?;
         return Ok(decode_summary);
     }
 
@@ -288,6 +286,10 @@ fn decode_unphased_eight_bit_dosages_into_variant_major_row(
     Ok(summary)
 }
 
+fn invalid_eight_bit_probability_pair() -> BgenError {
+    BgenError::InvalidFormat("contains an 8-bit probability pair whose values sum above 255.".to_string())
+}
+
 fn decode_all_present_unphased_eight_bit_subset(
     packed_probability_bytes: &[u8],
     sample_selection: &SampleSelection,
@@ -303,33 +305,37 @@ fn decode_all_present_unphased_eight_bit_subset(
         })?;
         let selected_probability_bytes =
             read_exact_bytes(packed_probability_bytes, probability_offset, selected_probability_byte_count)?;
+        // The decoder validates the selected span. Check the two discarded
+        // ranges as well, so filtering samples cannot hide a corrupt row.
+        if !simd::all_unphased_eight_bit_probability_pairs_valid_simd_or_scalar(
+            &packed_probability_bytes[..probability_offset],
+        ) || !simd::all_unphased_eight_bit_probability_pairs_valid_simd_or_scalar(
+            &packed_probability_bytes[probability_offset + selected_probability_byte_count..],
+        ) {
+            return Err(invalid_eight_bit_probability_pair());
+        }
         return simd::decode_unphased_eight_bit_identity_simd_or_scalar(
             selected_probability_bytes,
             output_row,
             collect_sparse_candidate_counts,
         )
-        .ok_or_else(|| {
-            BgenError::InvalidFormat("contains an 8-bit probability pair whose values sum above 255.".to_string())
-        });
+        .ok_or_else(invalid_eight_bit_probability_pair);
     }
 
+    // Validate in file order before gathering the selected pairs. This also
+    // removes per-sample validation branches from the indexed loop.
+    if !simd::all_unphased_eight_bit_probability_pairs_valid_simd_or_scalar(packed_probability_bytes) {
+        return Err(invalid_eight_bit_probability_pair());
+    }
+    let probability_pairs = exact_eight_bit_probability_pairs(packed_probability_bytes);
     let selected_file_indices = sample_selection
         .indexed_file_indices()
         .expect("non-identity, non-contiguous sample selections store explicit file indices");
     let mut integer_summary = simd::EightBitRawIntegerSummary::new(collect_sparse_candidate_counts);
     for (selected_index, file_sample_index) in selected_file_indices.iter().copied().enumerate() {
-        let probability_offset = file_sample_index.checked_mul(2).ok_or_else(|| {
-            BgenError::InvalidFormat("Integer overflow while indexing 8-bit BGEN probabilities.".to_string())
+        let probability_pair = *probability_pairs.get(file_sample_index).ok_or_else(|| {
+            BgenError::InvalidFormat("Selected sample index exceeds the 8-bit BGEN probability row.".to_string())
         })?;
-        let probability_pair = read_eight_bit_probability_pair(packed_probability_bytes, probability_offset)?;
-        validate_stored_probability_pair(
-            u32::from(probability_pair[0]),
-            u32::from(probability_pair[1]),
-            u64::from(u8::MAX),
-            0,
-            false,
-            file_sample_index,
-        )?;
         let dosage_value = unphased_eight_bit_dosage(probability_pair);
         output_row[selected_index].write(dosage_value);
         integer_summary.record_probability_pair(probability_pair);
