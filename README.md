@@ -14,6 +14,22 @@ association mathematics. Python embedding is not a supported API.
 `g` does not implement REGENIE Step 1. Use upstream `regenie` to produce Step 1
 prediction lists, then use `g` for Step 2 scans.
 
+## Planned licensing
+
+We plan to release the G application, including its CLI, Rust engine,
+Python/JAX backend and CUDA kernels, under the
+[PolyForm Noncommercial License 1.0.0](https://polyformproject.org/licenses/noncommercial/1.0.0).
+Uses outside those terms require a separate agreement.
+
+We plan to release our own auxiliary code in `tooling/` and `scripts/`,
+including wrappers that run REGENIE, and the scripts for reproducing the
+study analyses under the [MIT License](https://opensource.org/license/mit).
+[REGENIE](reference/regenie-patched/LICENSE), [OpenXLA](vendor/openxla/LICENSE)
+and other third-party components retain their original licenses.
+
+See [Software and data availability](licensing/availability.md) for the
+revision evaluated in the study.
+
 ## Current Capabilities
 
 | Area | Status |
