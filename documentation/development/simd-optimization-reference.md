@@ -8,11 +8,13 @@ Date: 2026-06-08
 Latest benchmark host: `landau`
 Original AVX2 selection host: `cantor`
 
-This document is the authoritative reference for SIMD work tried in the Rust BGEN and preprocessing paths. It merges the
-old planning notes, benchmark results, and follow-up opportunity audit so future work can quickly see what was tested,
-what was kept, and what should not be repeated without new profiling evidence.
+See the [December SIMD audit](simd-audit-2026-12-22.md) for the current
+BGEN implementation, safety checks and measurements. The remaining sections
+describe the June codebase. The former trusted reader and standalone AVX2
+preprocessing kernels are historical. The current reader counts observed calls,
+zeros and homozygous alternates, and scales FP32 dosages by a rounded reciprocal.
 
-## Current Policy
+## June policy
 
 - AVX2 is the only production x86 SIMD target.
 - Scalar fallbacks remain for non-AVX2 platforms.

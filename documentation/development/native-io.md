@@ -38,6 +38,13 @@ zlib, and BGEN v1.3 Zstandard variant blocks. Native code owns:
 Python/JAX kernels should receive already aligned dosage or validated packed8
 chunks and metadata, not parse file formats.
 
+For each decoded unphased eight-bit diploid dosage row with a nonempty
+selection, validation covers all file samples. An invalid probability
+sum in a sample excluded during alignment fails that row as well.
+The [SIMD audit](simd-audit-2026-12-22.md) describes dispatch, integer
+bounds, FP32 rounding and the distinction between dosage validation and
+copying already validated packed8 data.
+
 The BGEN index publishes variant metadata only through the validated
 `g-genotype-contracts` constructors. Store construction performs one-time,
 linear, always-on validation of parallel columns, identifier offsets, UTF-8
