@@ -14,9 +14,11 @@
 extern "C" __global__ void build_nvcomp_descriptors(const unsigned char* compressed_slab,
                                                     unsigned long long compressed_slab_bytes,
                                                     const unsigned int* compressed_metadata,
+                                                    unsigned int metadata_width,
                                                     unsigned long long input_alignment,
                                                     unsigned char* fallback_input,
                                                     unsigned char* output_slab,
+                                                    unsigned long long row_bytes,
                                                     unsigned long long output_stride,
                                                     const void** input_pointers,
                                                     unsigned long long* input_sizes,
@@ -37,8 +39,8 @@ extern "C" __global__ void build_nvcomp_descriptors(const unsigned char* compres
     fallback_input[3] = 0xff;
     fallback_input[4] = 0xff;
   }
-  const unsigned long long input_offset = compressed_metadata[chunk_index * 3];
-  const unsigned long long input_size = compressed_metadata[chunk_index * 3 + 1];
+  const unsigned long long input_offset = compressed_metadata[chunk_index * metadata_width];
+  const unsigned long long input_size = compressed_metadata[chunk_index * metadata_width + 1];
   const bool offset_in_bounds = input_offset <= compressed_slab_bytes;
   const bool size_in_bounds = offset_in_bounds && input_size <= compressed_slab_bytes - input_offset;
   const bool input_is_aligned = input_alignment != 0 && input_offset % input_alignment == 0;
@@ -48,7 +50,7 @@ extern "C" __global__ void build_nvcomp_descriptors(const unsigned char* compres
   input_pointers[chunk_index] = descriptor_is_valid ? compressed_slab + input_offset : fallback_input;
   input_sizes[chunk_index] = descriptor_is_valid ? input_size : 5;
   output_pointers[chunk_index] = output_slab + chunk_index * output_stride;
-  output_capacities[chunk_index] = output_stride;
+  output_capacities[chunk_index] = row_bytes;
 }
 
 __device__ __forceinline__ unsigned int load_u32_little_endian(const unsigned char* bytes) {
@@ -63,6 +65,7 @@ __device__ __forceinline__ void finalize_packed8_row(const unsigned char* decomp
                                                      const unsigned long long* actual_sizes,
                                                      const int* nvcomp_statuses,
                                                      const unsigned int* compressed_metadata,
+                                                     unsigned int metadata_width,
                                                      const unsigned int* descriptor_statuses,
                                                      const unsigned int* selected_sample_indices,
                                                      long long selection_start,
@@ -70,6 +73,7 @@ __device__ __forceinline__ void finalize_packed8_row(const unsigned char* decomp
                                                      unsigned long long compute_variant_count,
                                                      unsigned long long source_sample_count,
                                                      unsigned long long selected_sample_count,
+                                                     unsigned long long row_bytes,
                                                      unsigned long long output_stride,
                                                      unsigned char* probabilities,
                                                      unsigned long long* raw_dosage_sums,
@@ -114,14 +118,22 @@ __device__ __forceinline__ void finalize_packed8_row(const unsigned char* decomp
     return;
   }
 
+  // Each block owns one logical output. The optional fourth column only
+  // selects an inflated row to read, so duplicate indices cannot race.
+  __shared__ unsigned int physical_variant_index;
   __shared__ unsigned int row_gate_status;
   if (thread_index == 0) {
-    row_gate_status = descriptor_statuses[variant_index];
-    if (row_gate_status == 0 && nvcomp_statuses[variant_index] != 0) {
-      row_gate_status = STATUS_NVCOMP;
-    }
-    if (row_gate_status == 0 && actual_sizes[variant_index] != output_stride) {
-      row_gate_status = STATUS_LENGTH;
+    physical_variant_index = metadata_width == 4 ? compressed_metadata[variant_index * metadata_width + 3] : blockIdx.x;
+    if (physical_variant_index >= logical_variant_count) {
+      row_gate_status = STATUS_DESCRIPTOR;
+    } else {
+      row_gate_status = descriptor_statuses[physical_variant_index];
+      if (row_gate_status == 0 && nvcomp_statuses[physical_variant_index] != 0) {
+        row_gate_status = STATUS_NVCOMP;
+      }
+      if (row_gate_status == 0 && actual_sizes[physical_variant_index] != row_bytes) {
+        row_gate_status = STATUS_LENGTH;
+      }
     }
   }
   __syncthreads();
@@ -146,7 +158,7 @@ __device__ __forceinline__ void finalize_packed8_row(const unsigned char* decomp
     return;
   }
 
-  const unsigned char* row = decompressed_slab + variant_index * output_stride;
+  const unsigned char* row = decompressed_slab + physical_variant_index * output_stride;
   const unsigned long long probability_offset = 10 + source_sample_count;
   const bool identity_selection =
       !collect_moments || (selection_start == 0 && selected_sample_count == source_sample_count);
@@ -172,7 +184,7 @@ __device__ __forceinline__ void finalize_packed8_row(const unsigned char* decomp
     for (unsigned int header_index = 0; header_index < 8; ++header_index) {
       const unsigned long long byte_value = header_bytes[header_index];
       local_adler_sum += byte_value;
-      local_adler_weighted_sum += (output_stride - header_index) * byte_value;
+      local_adler_weighted_sum += (row_bytes - header_index) * byte_value;
     }
     const unsigned long long phase_index = 8 + source_sample_count;
     const unsigned long long bit_count_index = phase_index + 1;
@@ -185,7 +197,7 @@ __device__ __forceinline__ void finalize_packed8_row(const unsigned char* decomp
       local_status |= STATUS_BIT_COUNT;
     }
     local_adler_sum += phase + bit_count;
-    local_adler_weighted_sum += (output_stride - phase_index) * phase + (output_stride - bit_count_index) * bit_count;
+    local_adler_weighted_sum += (row_bytes - phase_index) * phase + (row_bytes - bit_count_index) * bit_count;
   }
 
   // Two iterations overlap independent loads on V100 in the moments-only path.
@@ -207,9 +219,9 @@ __device__ __forceinline__ void finalize_packed8_row(const unsigned char* decomp
       local_status |= STATUS_PAIR_SUM;
     }
     local_adler_sum += ploidy + first_probability + second_probability;
-    local_adler_weighted_sum += (output_stride - ploidy_index) * ploidy +
-                                (output_stride - first_probability_index) * first_probability +
-                                (output_stride - second_probability_index) * second_probability;
+    local_adler_weighted_sum += (row_bytes - ploidy_index) * ploidy +
+                                (row_bytes - first_probability_index) * first_probability +
+                                (row_bytes - second_probability_index) * second_probability;
 
     if (identity_selection) {
       probability_row[source_index * 2] = (unsigned char)first_probability;
@@ -322,9 +334,9 @@ __device__ __forceinline__ void finalize_packed8_row(const unsigned char* decomp
   }
 
   const unsigned long long first_adler_sum = (1 + local_adler_sum) % adler_modulus;
-  const unsigned long long second_adler_sum = (output_stride + local_adler_weighted_sum) % adler_modulus;
+  const unsigned long long second_adler_sum = (row_bytes + local_adler_weighted_sum) % adler_modulus;
   const unsigned int observed_adler32 = ((unsigned int)second_adler_sum << 16) | (unsigned int)first_adler_sum;
-  if (observed_adler32 != compressed_metadata[variant_index * 3 + 2]) {
+  if (observed_adler32 != compressed_metadata[variant_index * metadata_width + 2]) {
     local_status |= STATUS_ADLER32;
   }
   if constexpr (collect_moments) {
@@ -342,6 +354,7 @@ extern "C" __global__ void finalize_packed8(const unsigned char* decompressed_sl
                                             const unsigned long long* actual_sizes,
                                             const int* nvcomp_statuses,
                                             const unsigned int* compressed_metadata,
+                                            unsigned int metadata_width,
                                             const unsigned int* descriptor_statuses,
                                             const unsigned int* selected_sample_indices,
                                             long long selection_start,
@@ -349,6 +362,7 @@ extern "C" __global__ void finalize_packed8(const unsigned char* decompressed_sl
                                             unsigned long long compute_variant_count,
                                             unsigned long long source_sample_count,
                                             unsigned long long selected_sample_count,
+                                            unsigned long long row_bytes,
                                             unsigned long long output_stride,
                                             unsigned char* probabilities,
                                             unsigned long long* raw_dosage_sums,
@@ -360,6 +374,7 @@ extern "C" __global__ void finalize_packed8(const unsigned char* decompressed_sl
                                                         actual_sizes,
                                                         nvcomp_statuses,
                                                         compressed_metadata,
+                                                        metadata_width,
                                                         descriptor_statuses,
                                                         selected_sample_indices,
                                                         selection_start,
@@ -367,6 +382,7 @@ extern "C" __global__ void finalize_packed8(const unsigned char* decompressed_sl
                                                         compute_variant_count,
                                                         source_sample_count,
                                                         selected_sample_count,
+                                                        row_bytes,
                                                         output_stride,
                                                         probabilities,
                                                         raw_dosage_sums,
@@ -380,6 +396,7 @@ extern "C" __global__ void finalize_packed8_moments(const unsigned char* decompr
                                                     const unsigned long long* actual_sizes,
                                                     const int* nvcomp_statuses,
                                                     const unsigned int* compressed_metadata,
+                                                    unsigned int metadata_width,
                                                     const unsigned int* descriptor_statuses,
                                                     const unsigned int* selected_sample_indices,
                                                     long long selection_start,
@@ -387,6 +404,7 @@ extern "C" __global__ void finalize_packed8_moments(const unsigned char* decompr
                                                     unsigned long long compute_variant_count,
                                                     unsigned long long source_sample_count,
                                                     unsigned long long selected_sample_count,
+                                                    unsigned long long row_bytes,
                                                     unsigned long long output_stride,
                                                     unsigned char* probabilities,
                                                     unsigned long long* raw_dosage_sums,
@@ -398,6 +416,7 @@ extern "C" __global__ void finalize_packed8_moments(const unsigned char* decompr
                                          actual_sizes,
                                          nvcomp_statuses,
                                          compressed_metadata,
+                                         metadata_width,
                                          descriptor_statuses,
                                          selected_sample_indices,
                                          selection_start,
@@ -405,6 +424,7 @@ extern "C" __global__ void finalize_packed8_moments(const unsigned char* decompr
                                          compute_variant_count,
                                          source_sample_count,
                                          selected_sample_count,
+                                         row_bytes,
                                          output_stride,
                                          probabilities,
                                          raw_dosage_sums,
@@ -418,6 +438,7 @@ extern "C" __global__ void finalize_packed8_source(const unsigned char* decompre
                                                    const unsigned long long* actual_sizes,
                                                    const int* nvcomp_statuses,
                                                    const unsigned int* compressed_metadata,
+                                                   unsigned int metadata_width,
                                                    const unsigned int* descriptor_statuses,
                                                    const unsigned int* selected_sample_indices,
                                                    long long selection_start,
@@ -425,6 +446,7 @@ extern "C" __global__ void finalize_packed8_source(const unsigned char* decompre
                                                    unsigned long long compute_variant_count,
                                                    unsigned long long source_sample_count,
                                                    unsigned long long selected_sample_count,
+                                                   unsigned long long row_bytes,
                                                    unsigned long long output_stride,
                                                    unsigned char* probabilities,
                                                    unsigned long long* raw_dosage_sums,
@@ -436,6 +458,7 @@ extern "C" __global__ void finalize_packed8_source(const unsigned char* decompre
                                             actual_sizes,
                                             nvcomp_statuses,
                                             compressed_metadata,
+                                            metadata_width,
                                             descriptor_statuses,
                                             selected_sample_indices,
                                             selection_start,
@@ -443,6 +466,7 @@ extern "C" __global__ void finalize_packed8_source(const unsigned char* decompre
                                             compute_variant_count,
                                             source_sample_count,
                                             selected_sample_count,
+                                            row_bytes,
                                             output_stride,
                                             probabilities,
                                             raw_dosage_sums,

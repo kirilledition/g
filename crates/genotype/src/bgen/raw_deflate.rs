@@ -1,3 +1,5 @@
+mod schedule;
+
 use std::fmt;
 use std::sync::Arc;
 
@@ -22,6 +24,7 @@ const _: () = assert!(g_genotype_contracts::RAW_DEFLATE_MEMBER_ALIGNMENT == size
 pub(super) struct CompressedPacked8Storage {
     raw_deflate_words: Vec<u32>,
     member_metadata: Vec<u32>,
+    schedule: schedule::MemberSchedule,
 }
 
 pub(super) type CompressedPacked8BufferPool = SessionBufferPool<CompressedPacked8Storage>;
@@ -78,6 +81,14 @@ impl CompressedPacked8Batch {
     #[must_use]
     pub fn member_metadata(&self) -> &[u32] {
         &self.storage.member_metadata
+    }
+
+    /// Return the optional device schedule. Columns 0 and 1 hold physical
+    /// offsets and lengths. Columns 2 and 3 retain the expected checksum
+    /// and physical slot for each logical variant in its original order.
+    #[must_use]
+    pub fn scheduled_member_metadata(&self) -> Option<&[[u32; 4]]> {
+        (!self.storage.schedule.rows.is_empty()).then_some(&self.storage.schedule.rows)
     }
 }
 
@@ -255,7 +266,11 @@ impl BgenReadSession<'_> {
             storage.member_metadata.set_len(metadata_value_count);
         }
 
-        Ok(CompressedPacked8Batch { storage, pool: Arc::clone(&compressed_state.pool) })
+        let mut schedule = std::mem::take(&mut storage.schedule);
+        let mut batch = CompressedPacked8Batch { storage, pool: Arc::clone(&compressed_state.pool) };
+        schedule.build(batch.member_metadata(), batch.raw_deflate_slab())?;
+        batch.storage.schedule = schedule;
+        Ok(batch)
     }
 }
 
@@ -554,6 +569,7 @@ mod tests {
 
         let full_batch =
             session.pack_compressed_packed8_batch(&layout, 0, 2).expect("full compressed packed8 batch should pack");
+        assert!(full_batch.scheduled_member_metadata().is_none());
         assert_eq!(full_batch.member_metadata(), &[0, 17, 0x060B_0216, 20, 17, 0x0A07_0216]);
         assert_eq!(&full_batch.raw_deflate_slab()[0..17], &RAW_DEFLATE_FIRST);
         assert_eq!(&full_batch.raw_deflate_slab()[17..20], &[0_u8; 3]);

@@ -74,6 +74,17 @@ members. Device raw sums, square sums, and status codes are validated and
 converted to output allele frequency, observation count, and INFO through the
 same per-variant formula used by host preprocessing.
 
+`CompressedPacked8Batch::member_metadata()` always retains the three logical
+fields. For chunks of at least 1,024 variants, `scheduled_member_metadata()`
+also exposes a borrowed four-column schedule. The first two columns describe
+physical offset and length in descending length bins (lengths of 8,191 bytes
+or more share one bin). The last two columns hold each logical variant's
+expected Adler-32 and physical row index. A matching length and checksum
+nominate a candidate for reuse. The packer must also compare every compressed
+byte, excluding alignment padding. Collisions can cost a reuse opportunity
+without merging distinct payloads. Both the schedule and scratch space return
+to the session pool with the slab.
+
 ## This crate must not expose
 
 Sample/phenotype alignment, output schema/writers, runtime/JAX policy, engine

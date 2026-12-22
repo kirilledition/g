@@ -3,8 +3,8 @@
 `packed8_kernel.cu` is the maintained source for the embedded
 `packed8_kernel.compute_70.ptx` artifact. The frozen files have these hashes:
 
-- source: `sha256:fe34d2f8dca3a4e670161f8d4b96c5822562119e2d1cfe6bf67be75c0ceb7049`
-- PTX: `sha256:5ba01897afa911d5c174d68f767e1f03b9a4ea8fac04abc01737e813171dac76`
+- source: `sha256:fcffa34043bb699d36522ed4274361f54280256a0d74e627c936664abcc7d316`
+- PTX: `sha256:9004817ca266f84d56b2c4cc74082e705e721e9a1de6f475a26e7e20c530abfa`
 
 The crate build verifies both hashes before embedding the PTX. A source or PTX
 change therefore requires an explicit provenance-hash update after regeneration
@@ -25,16 +25,44 @@ inserts zero counts and homozygous-alternate counts before the statuses.
 Both paths derive floating-point means in Python from the same integer totals.
 The separate target names keep cached executables tied to their result layouts.
 
-The current PTX was generated twice in Slurm job 107250 with the options
-`--gpu-architecture=compute_70 --std=c++17`. The same procedure reproduced the
-previous PTX byte for byte in job 107227. CUDA 12.9 `ptxas -arch=sm_70 -v`
-reports 40 registers and 296 bytes of shared memory for the four-output kernel
-and 40 registers and 360 bytes for the six-output kernel, with no spills.
+Slurm job 107417 generated the same PTX twice with NVRTC 12.2.140 and
+`--gpu-architecture=compute_70 --std=c++17`. CUDA 12.9 `ptxas -arch=sm_70 -v`
+reports 40 registers and 296 bytes of shared memory for the four-output kernel,
+40 registers and 360 bytes for the six-output kernel, and 38 registers and 168
+bytes for the source-only kernel. No kernel spills registers or uses a stack
+frame.
+
+All three FFI targets accept a row-major `uint32` metadata matrix. With three
+columns, offset, compressed length, and Adler-32 share the logical row order.
+With four columns, offset and compressed length follow the physical nvCOMP
+batch order. Adler-32 and the zero-based index of the corresponding physical
+row follow the original logical order. Each physical row has its own output
+slot in the inflated slab. Each finalizer block owns one logical result row.
+Padding returns before reading metadata. A physical index outside the batch
+produces `STATUS_DESCRIPTOR` and neutral outputs before any mapped read.
+Valid indices select the descriptor status, nvCOMP status, inflated size, and
+inflated bytes. Even repeated indices only share reads. The existing row
+validation barrier also publishes the physical index within the block.
+
+Each invocation owns one workspace for descriptors, inflated rows, statuses
+and nvCOMP temporary storage. Devices with CUDA memory pools enqueue
+`cuMemAllocAsync`, the three processing stages and `cuMemFreeAsync` on the
+same XLA stream. Devices without pool support use `cuMemAlloc` and
+`cuMemFree`. The owner retains the original allocation across alignment and
+releases it on exceptional exits. No pointer is retained for future calls.
+
+The inflated slab and each output slot start on a 128-byte boundary. The
+physical stride rounds the row length plus 32 guard bytes up to the next
+multiple of 128. For 2,504 samples the logical length is 7,522 bytes, and
+the stride is 7,680 bytes. This separates adjacent nvCOMP output buffers.
+Only output addresses use the stride. The nvCOMP buffer capacities, temporary
+storage query, exact length checks, and Adler-32 weights use the logical length.
+The finalizer never reads the padding.
+
 Only the four-output specialization unrolls the sample loop twice. The
 sparse-count and source-only specializations disable automatic unrolling.
 In V100 tests, unrolling twice improved the moments-only kernel but slowed
-the sparse-count kernel. Disabling unrolling also reduced register usage
-from 43 to 32 for the source-only kernel.
+the sparse-count kernel.
 
 The source-only target `g.bgen.packed8_source_deflate.v1` returns just full-source
 probability pairs and validation statuses. Its finalizer specializes the same

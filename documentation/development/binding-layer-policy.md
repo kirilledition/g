@@ -86,6 +86,40 @@ XLA cache identity.
 | `g.bgen.packed8_deflate.v2` | Approximate Firth | The same pairs and moments, two genotype counts for sparse selection and validation statuses |
 | `g.bgen.packed8_source_deflate.v1` | Shared source | Full-source probability pairs and validation statuses |
 
+All three targets accept a single contiguous `uint32` metadata buffer. Small
+chunks use one row of offset, size and expected Adler-32 per logical variant.
+For chunks of at least 1,024 variants the binding lends the four-column
+schedule built by `g-genotype`. The first two columns index physical input
+slots in decode order. The final two index logical outputs in original order
+and carry the expected Adler-32 and the physical slot to read. This costs
+four extra transfer bytes per variant. Only one layout crosses the boundary.
+
+Identical compressed members can share one inflated row. Each physical slot
+has its own destination, and unused slots run the existing empty DEFLATE
+fallback. Output slots are aligned to 128 bytes and reserve at least 32 bytes
+after each row. Capacity, expected inflated length and checksum cover only
+the original BGEN row. For 2,504 samples this changes the slot stride from
+7,522 to 7,680 bytes, adding about 2.47 MiB per 16,384-row scratch buffer.
+Each logical CUDA block checks the slot index before reading the
+descriptor status, nvCOMP status and inflated length. It verifies the logical
+checksum and writes its own outputs. Invalid mappings get descriptor status
+2048 and neutral data. This preserves output order without a device sort,
+a gather of the full genotype matrix or a host round trip.
+
+The CUDA driver owns this per-call workspace. On devices with memory pools
+its allocation, descriptor setup, inflation, finalization and release execute
+in order on the same XLA stream. Devices without pool support use the
+synchronous driver allocator. Count the workspace separately from JAX's
+allocator metrics when sizing workloads. For a 16,384-row batch of 2,504
+samples the inflated rows alone require 120 MiB.
+
+The opt-in regression `test_scheduled_packed8_preserves_logical_rows_and_isolates_invalid_mappings`
+runs with `GWAS_ENGINE_TEST_NATIVE_CUDA_PACKED8=1` in a GPU pytest process.
+Run the full chromosome parity tests before the regression in the same
+process so the native backend registers the targets. The regression covers
+all three return layouts, shared reads, a bad checksum, an invalid index,
+unused slots and compute padding.
+
 The association decoders derive floating-point moments in JAX from the same
 exact integer totals. The static sparse-selection policy determines the target
 before execution. No per-chunk host decision or extra result transfer is required.

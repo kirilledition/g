@@ -64,10 +64,12 @@ pub(super) fn compressed_batch_arrays(
         PyArray1::borrow_from_array(&slab_view, owner.clone().into_any())
     };
     slab.readwrite().make_nonwriteable();
-    let metadata_view = ArrayView2::from_shape((logical_variant_count, 3), owner.get().batch.member_metadata())
-        .map_err(|error| {
-            PyJaxBackendError::InvalidInput(format!("invalid compressed packed8 metadata shape: {error}"))
-        })?;
+    let batch = &owner.get().batch;
+    let metadata_view = match batch.scheduled_member_metadata() {
+        Some(schedule) => ArrayView2::from_shape((logical_variant_count, 4), schedule.as_flattened()),
+        None => ArrayView2::from_shape((logical_variant_count, 3), batch.member_metadata()),
+    }
+    .map_err(|error| PyJaxBackendError::InvalidInput(format!("invalid compressed packed8 metadata shape: {error}")))?;
     let metadata = unsafe {
         // The same owner retains the metadata allocation until its final view
         // is released. Neither view permits Python-side mutation.

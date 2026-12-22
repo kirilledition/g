@@ -140,8 +140,8 @@ class BackendTransport:
         source_sample_count: int,
     ) -> contracts.DeviceSharedSourceBatch:
         """Decode full-source packed pairs while retaining only reusable buffers."""
-        if compressed_metadata.ndim != 2 or compressed_metadata.shape[1] != 3:
-            raise ValueError("Shared compressed metadata requires three columns per logical variant.")
+        if compressed_metadata.ndim != 2 or compressed_metadata.shape[1] not in (3, 4):
+            raise ValueError("Shared compressed metadata requires three or four columns per logical variant.")
         logical_variant_count = compressed_metadata.shape[0]
         if source_sample_count <= 0 or not 0 < logical_variant_count <= compute_variant_count:
             raise ValueError("Shared compressed input requires positive, consistent source geometry.")

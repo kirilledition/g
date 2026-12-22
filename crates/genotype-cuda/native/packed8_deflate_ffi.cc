@@ -1,6 +1,7 @@
 #include <xla/ffi/api/ffi.h>
 
 #include <algorithm>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -12,6 +13,7 @@
 #include <string_view>
 #include <type_traits>
 #include <unordered_map>
+#include <utility>
 
 #include "cuda_driver.h"
 #include "nvcomp_abi.h"
@@ -36,8 +38,10 @@ static_assert(std::is_standard_layout_v<GGenotypeCudaCapability>);
 namespace {
 
 using g::cuda_native::CudaContext;
+using g::cuda_native::CudaDevice;
 using g::cuda_native::CudaFunction;
 using g::cuda_native::CudaModule;
+using g::cuda_native::CudaResult;
 using g::cuda_native::CudaStream;
 using g::cuda_native::DynamicLibrary;
 using g::genotype_cuda::abi::NvcompAlignmentRequirements;
@@ -56,7 +60,6 @@ using xla::ffi::Error;
 using xla::ffi::ErrorCode;
 using xla::ffi::ResultBufferR1;
 using xla::ffi::ResultBufferR3;
-using xla::ffi::ScratchAllocator;
 
 constexpr char kDescriptorKernelName[] = "build_nvcomp_descriptors";
 constexpr char kFinalizeKernelName[] = "finalize_packed8";
@@ -65,6 +68,8 @@ constexpr char kFinalizeSourceKernelName[] = "finalize_packed8_source";
 constexpr std::int32_t kMinimumCudaDriverVersion = 12020;
 constexpr std::int32_t kMinimumComputeCapabilityMajor = 7;
 constexpr unsigned int kKernelBlockSize = 256;
+constexpr std::size_t kOutputSlotAlignment = 128;
+constexpr std::size_t kOutputSlotGuardBytes = 32;
 // For a row of n bytes, the unreduced Adler B numerator is bounded by
 // n + 255*n*(n+1)/2. This sample limit keeps that expression within uint64_t
 // for n = 3*source_sample_count + 10 while exceeding practical BGEN sizes.
@@ -158,6 +163,17 @@ using CudaDriverApi = g::cuda_native::CudaDriverApi<CudaErrorFactory>;
   return value != 0 && (value & (value - 1)) == 0;
 }
 
+// Keep consecutive nvCOMP output buffers in separate aligned slots.
+// Padding is private to the slab and never contributes to the row capacity.
+[[nodiscard]] constexpr std::size_t output_slot_stride(std::size_t row_bytes) noexcept {
+  return (row_bytes + kOutputSlotGuardBytes + kOutputSlotAlignment - 1) & ~(kOutputSlotAlignment - 1);
+}
+
+static_assert(is_power_of_two(kOutputSlotAlignment));
+static_assert(output_slot_stride(96) == 128);
+static_assert(output_slot_stride(97) == 256);
+static_assert(output_slot_stride(3 * 2'504 + 10) == 7'680);
+
 class NvcompApi {
  public:
   NvcompApi()
@@ -216,10 +232,10 @@ class NvcompApi {
   [[nodiscard]] const NvcompAlignmentRequirements& alignments() const noexcept { return alignments_; }
 
   [[nodiscard]] std::size_t temporary_size(std::size_t chunk_count,
-                                           std::size_t output_stride,
+                                           std::size_t row_bytes,
                                            std::size_t total_output_bytes) const {
     std::size_t temporary_bytes = 0;
-    check(get_temporary_size_(chunk_count, output_stride, options_, &temporary_bytes, total_output_bytes),
+    check(get_temporary_size_(chunk_count, row_bytes, options_, &temporary_bytes, total_output_bytes),
           "query nvCOMP DEFLATE temporary size");
     return temporary_bytes;
   }
@@ -279,6 +295,103 @@ struct SparseCountBuffers {
   ResultBufferR1<DataType::U32> homozygous_alternate_counts;
 };
 
+using CudaDevicePointer = unsigned long long;
+using CudaMemAlloc = CudaResult (*)(CudaDevicePointer*, std::size_t);
+using CudaMemFree = CudaResult (*)(CudaDevicePointer);
+using CudaMemAllocAsync = CudaResult (*)(CudaDevicePointer*, std::size_t, CudaStream);
+using CudaMemFreeAsync = CudaResult (*)(CudaDevicePointer, CudaStream);
+static_assert(sizeof(CudaDevicePointer) == sizeof(void*));
+
+void check_memory_status(CudaResult status, std::string_view operation) {
+  if (status != g::cuda_native::kCudaSuccess) {
+    fail_runtime(std::string(operation) + " failed with CUDA driver status " + std::to_string(status));
+  }
+}
+
+// One per cached CUDA context. The active device can differ between XLA threads.
+class StreamMemoryApi {
+ public:
+  StreamMemoryApi() {
+    constexpr g::cuda_native::CudaDeviceAttribute memory_pools_supported = 115;
+    const auto current_device = load<g::cuda_native::CudaContextGetDevice>("cuCtxGetDevice");
+    const auto device_attribute = load<g::cuda_native::CudaDeviceGetAttribute>("cuDeviceGetAttribute");
+    CudaDevice device = 0;
+    std::int32_t supported = 0;
+    check_memory_status(current_device(&device), "cuCtxGetDevice");
+    check_memory_status(device_attribute(&supported, memory_pools_supported, device), "cuDeviceGetAttribute");
+    if (supported != 0) {
+      allocate_async_ = load<CudaMemAllocAsync>("cuMemAllocAsync");
+      release_async_ = load<CudaMemFreeAsync>("cuMemFreeAsync");
+    } else {
+      // On devices without memory pools, cuMemFree waits for outstanding use.
+      allocate_ = load<CudaMemAlloc>("cuMemAlloc_v2");
+      release_ = load<CudaMemFree>("cuMemFree_v2");
+    }
+  }
+
+  [[nodiscard]] CudaDevicePointer allocate(std::size_t byte_count, CudaStream stream) const {
+    CudaDevicePointer address = 0;
+    if (allocate_async_ != nullptr) {
+      check_memory_status(allocate_async_(&address, byte_count, stream), "cuMemAllocAsync");
+    } else {
+      check_memory_status(allocate_(&address, byte_count), "cuMemAlloc");
+    }
+    if (address == 0) {
+      fail_runtime("CUDA returned a null packed8 workspace");
+    }
+    return address;
+  }
+
+  [[nodiscard]] CudaResult release(CudaDevicePointer address, CudaStream stream) const noexcept {
+    return release_async_ != nullptr ? release_async_(address, stream) : release_(address);
+  }
+
+ private:
+  template <typename Function>
+  Function load(const char* name) const {
+    return g::cuda_native::load_dynamic_library_symbol<Function, CudaErrorFactory>(
+        library_.get(),
+        "CUDA driver",
+        name,
+        InitializationStatus::kRequiredSymbolUnavailable);
+  }
+
+  DynamicLibrary library_ =
+      g::cuda_native::open_dynamic_library<CudaErrorFactory>("libcuda.so.1",
+                                                             InitializationStatus::kCudaDriverUnavailable);
+  CudaMemAllocAsync allocate_async_ = nullptr;
+  CudaMemFreeAsync release_async_ = nullptr;
+  CudaMemAlloc allocate_ = nullptr;
+  CudaMemFree release_ = nullptr;
+};
+
+class StreamWorkspace {
+ public:
+  StreamWorkspace(const StreamMemoryApi& memory, std::size_t byte_count, CudaStream stream)
+      : memory_(memory), stream_(stream), address_(memory.allocate(byte_count, stream)) {}
+
+  StreamWorkspace(const StreamWorkspace&) = delete;
+  StreamWorkspace& operator=(const StreamWorkspace&) = delete;
+
+  ~StreamWorkspace() noexcept {
+    if (address_ != 0) {
+      static_cast<void>(memory_.release(address_, stream_));
+    }
+  }
+
+  [[nodiscard]] void* data() const noexcept { return std::bit_cast<void*>(address_); }
+
+  void release() {
+    // A driver error may be asynchronous. Never enqueue a second free on unwind.
+    check_memory_status(memory_.release(std::exchange(address_, 0), stream_), "release packed8 workspace");
+  }
+
+ private:
+  const StreamMemoryApi& memory_;
+  CudaStream stream_;
+  CudaDevicePointer address_;
+};
+
 class Packed8Kernels {
  public:
   explicit Packed8Kernels(const CudaDriverApi& driver) : driver_(driver) {
@@ -292,12 +405,16 @@ class Packed8Kernels {
   Packed8Kernels(const Packed8Kernels&) = delete;
   Packed8Kernels& operator=(const Packed8Kernels&) = delete;
 
+  [[nodiscard]] const StreamMemoryApi& memory() const noexcept { return memory_; }
+
   void launch_descriptors(const std::uint8_t* compressed_slab,
                           std::size_t compressed_slab_bytes,
                           const std::uint32_t* compressed_metadata,
+                          std::uint32_t metadata_width,
                           std::size_t input_alignment,
                           std::uint8_t* fallback_input,
                           std::uint8_t* output_slab,
+                          std::size_t row_bytes,
                           std::size_t output_stride,
                           const void** input_pointers,
                           std::size_t* input_sizes,
@@ -313,14 +430,17 @@ class Packed8Kernels {
     std::uint64_t compressed_slab_bytes_argument = compressed_slab_bytes;
     std::uint64_t input_alignment_argument = input_alignment;
     std::uint64_t output_stride_argument = output_stride;
+    std::uint64_t row_bytes_argument = row_bytes;
     std::uint64_t chunk_count_argument = chunk_count;
     void* arguments[] = {
         &compressed_slab,
         &compressed_slab_bytes_argument,
         &compressed_metadata,
+        &metadata_width,
         &input_alignment_argument,
         &fallback_input,
         &output_slab,
+        &row_bytes_argument,
         &output_stride_argument,
         &input_pointers,
         &input_sizes,
@@ -341,6 +461,7 @@ class Packed8Kernels {
                        const std::size_t* actual_sizes,
                        const NvcompStatus* nvcomp_statuses,
                        const std::uint32_t* compressed_metadata,
+                       std::uint32_t metadata_width,
                        const std::uint32_t* descriptor_statuses,
                        const std::uint32_t* selected_sample_indices,
                        std::int64_t selection_start,
@@ -348,6 +469,7 @@ class Packed8Kernels {
                        std::size_t compute_variant_count,
                        std::size_t source_sample_count,
                        std::size_t selected_sample_count,
+                       std::size_t row_bytes,
                        std::size_t output_stride,
                        std::uint8_t* probabilities,
                        std::optional<MomentBuffers> moments,
@@ -362,6 +484,7 @@ class Packed8Kernels {
     std::uint64_t source_sample_count_argument = source_sample_count;
     std::uint64_t selected_sample_count_argument = selected_sample_count;
     std::uint64_t output_stride_argument = output_stride;
+    std::uint64_t row_bytes_argument = row_bytes;
     // The three kernels share one driver ABI. Absent outputs are compiled
     // out of their row finalizer and never need device scratch storage.
     auto* raw_dosage_sums = moments ? moments->dosage_sums->typed_data() : nullptr;
@@ -374,6 +497,7 @@ class Packed8Kernels {
         &actual_sizes,
         &nvcomp_statuses,
         &compressed_metadata,
+        &metadata_width,
         &descriptor_statuses,
         &selected_sample_indices,
         &selection_start,
@@ -381,6 +505,7 @@ class Packed8Kernels {
         &compute_variant_count_argument,
         &source_sample_count_argument,
         &selected_sample_count_argument,
+        &row_bytes_argument,
         &output_stride_argument,
         &probabilities,
         &raw_dosage_sums,
@@ -403,6 +528,7 @@ class Packed8Kernels {
 
  private:
   const CudaDriverApi& driver_;
+  StreamMemoryApi memory_;
   CudaModule module_ = nullptr;
   CudaFunction descriptor_function_ = nullptr;
   CudaFunction finalize_function_ = nullptr;
@@ -556,14 +682,16 @@ Error decode_packed8_members(BufferR1<DataType::U8> compressed_slab,
                              ResultBufferR1<DataType::U32> statuses,
                              std::int64_t source_sample_count_attribute,
                              std::int64_t selection_start,
-                             CudaStream stream,
-                             ScratchAllocator& scratch) {
+                             CudaStream stream) {
   try {
     const auto metadata_dimensions = compressed_metadata.dimensions();
-    if (metadata_dimensions.size() != 2 || metadata_dimensions[0] <= 0 || metadata_dimensions[1] != 3) {
-      return Error::InvalidArgument("compressed metadata must have shape [logical_variants, 3]");
+    if (metadata_dimensions.size() != 2 || metadata_dimensions[0] <= 0 ||
+        (metadata_dimensions[1] != 3 && metadata_dimensions[1] != 4)) {
+      return Error::InvalidArgument(
+          "compressed metadata must have shape [logical_variants, 3] or [logical_variants, 4]");
     }
     const std::size_t logical_variant_count = static_cast<std::size_t>(metadata_dimensions[0]);
+    const auto metadata_width = static_cast<std::uint32_t>(metadata_dimensions[1]);
     if (source_sample_count_attribute <= 0) {
       return Error::InvalidArgument("source_sample_count must be positive");
     }
@@ -572,10 +700,12 @@ Error decode_packed8_members(BufferR1<DataType::U8> compressed_slab,
       return Error::InvalidArgument(
           "source_sample_count exceeds the 126789562-sample exact CUDA Adler-32 accumulator limit");
     }
-    if (source_sample_count > (std::numeric_limits<std::size_t>::max() - 10) / 3) {
+    constexpr std::size_t maximum_slot_padding = kOutputSlotGuardBytes + kOutputSlotAlignment - 1;
+    if (source_sample_count > (std::numeric_limits<std::size_t>::max() - 10 - maximum_slot_padding) / 3) {
       return Error::InvalidArgument("packed8 output stride overflows size_t");
     }
-    const std::size_t output_stride = 3 * source_sample_count + 10;
+    const std::size_t row_bytes = 3 * source_sample_count + 10;
+    const std::size_t output_stride = output_slot_stride(row_bytes);
 
     const auto probability_dimensions = probabilities->dimensions();
     if (probability_dimensions.size() != 3 || probability_dimensions[0] < 0 || probability_dimensions[1] <= 0 ||
@@ -639,12 +769,12 @@ Error decode_packed8_members(BufferR1<DataType::U8> compressed_slab,
 
     const std::size_t decompressed_byte_count = logical_variant_count * output_stride;
     const std::size_t temporary_bytes =
-        nvcomp.temporary_size(logical_variant_count, output_stride, decompressed_byte_count);
+        nvcomp.temporary_size(logical_variant_count, row_bytes, logical_variant_count * row_bytes);
 
     WorkspaceLayout workspace_layout;
     const std::size_t fallback_input_offset = workspace_layout.append_bytes(5, alignments.input);
     const std::size_t decompressed_slab_offset =
-        workspace_layout.append_bytes(decompressed_byte_count, alignments.output);
+        workspace_layout.append_bytes(decompressed_byte_count, std::max(kOutputSlotAlignment, alignments.output));
     const std::size_t input_pointers_offset = workspace_layout.append_array<const void*>(logical_variant_count);
     const std::size_t input_sizes_offset = workspace_layout.append_array<std::size_t>(logical_variant_count);
     const std::size_t output_pointers_offset = workspace_layout.append_array<void*>(logical_variant_count);
@@ -654,12 +784,21 @@ Error decode_packed8_members(BufferR1<DataType::U8> compressed_slab,
     const std::size_t descriptor_statuses_offset = workspace_layout.append_array<std::uint32_t>(logical_variant_count);
     const std::size_t temporary_offset = workspace_layout.append_bytes(temporary_bytes, alignments.temporary);
 
-    std::optional<void*> workspace_allocation =
-        scratch.Allocate(workspace_layout.byte_count(), workspace_layout.alignment());
-    if (!workspace_allocation.has_value()) {
-      fail_runtime("XLA packed8 workspace allocation failed");
+    // Keep the allocation alive through all three GPU launches. Returning
+    // from the host handler alone does not signal completion of the stream.
+    const std::size_t padding = workspace_layout.alignment() - 1;
+    if (workspace_layout.byte_count() > std::numeric_limits<std::size_t>::max() - padding) {
+      fail_runtime("packed8 aligned workspace size overflows size_t");
     }
-    auto* workspace = static_cast<std::uint8_t*>(*workspace_allocation);
+    std::size_t available = workspace_layout.byte_count() + padding;
+    const Packed8Kernels& kernels = runtime.kernels();
+    StreamWorkspace workspace_allocation(kernels.memory(), available, stream);
+    void* storage = workspace_allocation.data();
+    void* aligned = std::align(workspace_layout.alignment(), workspace_layout.byte_count(), storage, available);
+    if (aligned == nullptr) {
+      fail_runtime("packed8 stream workspace alignment failed");
+    }
+    auto* workspace = static_cast<std::uint8_t*>(aligned);
     std::uint8_t* fallback_input = workspace + fallback_input_offset;
     std::uint8_t* decompressed_slab = workspace + decompressed_slab_offset;
     const void** input_pointers = reinterpret_cast<const void**>(workspace + input_pointers_offset);
@@ -671,13 +810,14 @@ Error decode_packed8_members(BufferR1<DataType::U8> compressed_slab,
     std::uint32_t* descriptor_statuses = reinterpret_cast<std::uint32_t*>(workspace + descriptor_statuses_offset);
     void* temporary = temporary_bytes == 0 ? nullptr : workspace + temporary_offset;
 
-    const Packed8Kernels& kernels = runtime.kernels();
     kernels.launch_descriptors(compressed_slab.typed_data(),
                                compressed_slab_bytes,
                                compressed_metadata.typed_data(),
+                               metadata_width,
                                alignments.input,
                                fallback_input,
                                decompressed_slab,
+                               row_bytes,
                                output_stride,
                                input_pointers,
                                input_sizes,
@@ -701,6 +841,7 @@ Error decode_packed8_members(BufferR1<DataType::U8> compressed_slab,
                             actual_sizes,
                             nvcomp_statuses,
                             compressed_metadata.typed_data(),
+                            metadata_width,
                             descriptor_statuses,
                             selected_sample_indices,
                             selection_start,
@@ -708,12 +849,14 @@ Error decode_packed8_members(BufferR1<DataType::U8> compressed_slab,
                             compute_variant_count,
                             source_sample_count,
                             selected_sample_count,
+                            row_bytes,
                             output_stride,
                             probabilities->typed_data(),
                             moments,
                             sparse_counts,
                             statuses->typed_data(),
                             stream);
+    workspace_allocation.release();
     return Error::Success();
   } catch (const HandlerFailure& failure) {
     return Error(failure.code(), failure.what());
@@ -735,8 +878,7 @@ Error decode_packed8(BufferR1<DataType::U8> compressed_slab,
                      ResultBufferR1<DataType::U32> statuses,
                      std::int64_t source_sample_count_attribute,
                      std::int64_t selection_start,
-                     CudaStream stream,
-                     ScratchAllocator scratch) {
+                     CudaStream stream) {
   return decode_packed8_members(compressed_slab,
                                 compressed_metadata,
                                 selected_sample_indices.typed_data(),
@@ -747,8 +889,7 @@ Error decode_packed8(BufferR1<DataType::U8> compressed_slab,
                                 statuses,
                                 source_sample_count_attribute,
                                 selection_start,
-                                stream,
-                                scratch);
+                                stream);
 }
 
 Error decode_packed8_moments(BufferR1<DataType::U8> compressed_slab,
@@ -760,8 +901,7 @@ Error decode_packed8_moments(BufferR1<DataType::U8> compressed_slab,
                              ResultBufferR1<DataType::U32> statuses,
                              std::int64_t source_sample_count_attribute,
                              std::int64_t selection_start,
-                             CudaStream stream,
-                             ScratchAllocator scratch) {
+                             CudaStream stream) {
   return decode_packed8_members(compressed_slab,
                                 compressed_metadata,
                                 selected_sample_indices.typed_data(),
@@ -772,8 +912,7 @@ Error decode_packed8_moments(BufferR1<DataType::U8> compressed_slab,
                                 statuses,
                                 source_sample_count_attribute,
                                 selection_start,
-                                stream,
-                                scratch);
+                                stream);
 }
 
 Error decode_packed8_source(BufferR1<DataType::U8> compressed_slab,
@@ -781,8 +920,7 @@ Error decode_packed8_source(BufferR1<DataType::U8> compressed_slab,
                             ResultBufferR3<DataType::U8> probabilities,
                             ResultBufferR1<DataType::U32> statuses,
                             std::int64_t source_sample_count_attribute,
-                            CudaStream stream,
-                            ScratchAllocator scratch) {
+                            CudaStream stream) {
   return decode_packed8_members(compressed_slab,
                                 compressed_metadata,
                                 nullptr,
@@ -793,8 +931,7 @@ Error decode_packed8_source(BufferR1<DataType::U8> compressed_slab,
                                 statuses,
                                 source_sample_count_attribute,
                                 0,
-                                stream,
-                                scratch);
+                                stream);
 }
 
 }  // namespace
@@ -843,8 +980,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(g_nvcomp_decode_packed8_ffi,
                                   .Ret<xla::ffi::BufferR1<DataType::U32>>()
                                   .Attr<std::int64_t>("source_sample_count")
                                   .Attr<std::int64_t>("selection_start")
-                                  .Ctx<xla::ffi::PlatformStream<CudaStream>>()
-                                  .Ctx<ScratchAllocator>());
+                                  .Ctx<xla::ffi::PlatformStream<CudaStream>>());
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(g_nvcomp_decode_packed8_moments_ffi,
                               decode_packed8_moments,
@@ -858,8 +994,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(g_nvcomp_decode_packed8_moments_ffi,
                                   .Ret<xla::ffi::BufferR1<DataType::U32>>()
                                   .Attr<std::int64_t>("source_sample_count")
                                   .Attr<std::int64_t>("selection_start")
-                                  .Ctx<xla::ffi::PlatformStream<CudaStream>>()
-                                  .Ctx<ScratchAllocator>());
+                                  .Ctx<xla::ffi::PlatformStream<CudaStream>>());
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(g_nvcomp_decode_packed8_source_ffi,
                               decode_packed8_source,
@@ -869,5 +1004,4 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(g_nvcomp_decode_packed8_source_ffi,
                                   .Ret<xla::ffi::BufferR3<DataType::U8>>()
                                   .Ret<xla::ffi::BufferR1<DataType::U32>>()
                                   .Attr<std::int64_t>("source_sample_count")
-                                  .Ctx<xla::ffi::PlatformStream<CudaStream>>()
-                                  .Ctx<ScratchAllocator>());
+                                  .Ctx<xla::ffi::PlatformStream<CudaStream>>());

@@ -1,8 +1,11 @@
-"""CPU-safe correctness tests for compressed packed8 device decoding."""
+"""CPU-safe unit tests and an opt-in CUDA regression for compressed packed8 decoding."""
 
 from __future__ import annotations
 
+import os
+import struct
 import typing
+import zlib
 
 import jax
 import jax.numpy as jnp
@@ -353,3 +356,82 @@ def test_source_decode_abstract_evaluation_exposes_no_statistic_buffers() -> Non
     assert observed.packed_probability_pairs_by_variant.dtype == np.dtype(np.uint8)
     assert observed.statuses.shape == (4,)
     assert observed.statuses.dtype == np.dtype(np.uint32)
+
+
+@pytest.mark.skipif(
+    os.environ.get("GWAS_ENGINE_TEST_NATIVE_CUDA_PACKED8") != "1",
+    reason="Run after a native packed8 GPU scan registers the CUDA FFI targets in this process.",
+)
+def test_scheduled_packed8_preserves_logical_rows_and_isolates_invalid_mappings() -> None:
+    """Keep checksums independent when multiple logical rows share one physical member."""
+    physical_pairs = np.asarray(
+        [
+            [[0, 0]] * 4,
+            [[0, 255]] * 4,
+            [[255, 0], [0, 255], [0, 0], [64, 127]],
+            [[10, 30]] * 4,
+            [[40, 50]] * 4,
+            [[90, 10]] * 4,
+        ],
+        dtype=np.uint8,
+    )
+    variant_count, sample_count, _ = physical_pairs.shape
+    header = struct.pack("<IHBB", sample_count, 2, 2, 2) + bytes([2]) * sample_count + bytes([0, 8])
+    slab = bytearray()
+    metadata = np.zeros((variant_count, 4), dtype=np.uint32)
+    checksums = np.empty(variant_count, dtype=np.uint32)
+    for physical_index, pairs in enumerate(physical_pairs):
+        source = header + pairs.tobytes()
+        member = zlib.compress(source, wbits=-15)
+        metadata[physical_index, :2] = [len(slab), len(member)]
+        checksums[physical_index] = zlib.adler32(source)
+        slab.extend(member)
+        slab.extend(bytes(-len(slab) % 4))
+
+    # The last two slots use the empty fallback stream, just as in a pooled batch.
+    metadata[4:, :2] = 0
+    # Logical rows 0, 2, and 3 alias physical row 2. Only row 2 has a bad checksum.
+    # Logical row 4 targets an unused slot and row 5 points past the physical buffer.
+    metadata[:, 3] = [2, 0, 2, 2, 4, variant_count]
+    metadata[:-1, 2] = checksums[metadata[:-1, 3]]
+    metadata[2, 2] ^= np.uint32(1)
+    expected_statuses = np.asarray([0, 0, 512, 0, 2048, 2048, 0, 0], dtype=np.uint32)
+    compute_variant_count = len(expected_statuses)
+    expected_pairs = np.empty((compute_variant_count, sample_count, 2), dtype=np.uint8)
+    expected_pairs[:4] = physical_pairs[[2, 0, 2, 2]]
+    expected_pairs[4:] = [255, 0]
+    dosage = 510 - 2 * expected_pairs[:, :, 0].astype(np.uint64) - expected_pairs[:, :, 1].astype(np.uint64)
+
+    device_slab = jnp.asarray(np.frombuffer(bytes(slab), dtype=np.uint8))
+    device_metadata = jnp.asarray(metadata)
+    decoded_source = compressed_genotype.decode_packed8_deflate_source(
+        device_slab,
+        device_metadata,
+        source_sample_count=sample_count,
+        compute_variant_count=compute_variant_count,
+    )
+    np.testing.assert_array_equal(np.asarray(decoded_source.statuses), expected_statuses, strict=True)
+    np.testing.assert_array_equal(
+        np.asarray(decoded_source.packed_probability_pairs_by_variant), expected_pairs, strict=True
+    )
+    for collect_sparse_mask in (False, True):
+        decoded = compressed_genotype.decode_packed8_deflate_batch(
+            device_slab,
+            device_metadata,
+            jnp.empty(0, dtype=jnp.uint32),
+            source_sample_count=sample_count,
+            selected_sample_count=sample_count,
+            selection_start=0,
+            compute_variant_count=compute_variant_count,
+            retain_imputed_dosage_square_sum=True,
+            collect_sparse_candidate_mask=collect_sparse_mask,
+        )
+        statistics = decoded.raw_packed8_statistics
+        np.testing.assert_array_equal(np.asarray(statistics.statuses), expected_statuses, strict=True)
+        np.testing.assert_array_equal(
+            np.asarray(decoded.packed_probability_pairs_by_variant), expected_pairs, strict=True
+        )
+        np.testing.assert_array_equal(np.asarray(statistics.dosage_sums), dosage.sum(axis=1), strict=True)
+        np.testing.assert_array_equal(
+            np.asarray(statistics.dosage_square_sums), (dosage * dosage).sum(axis=1), strict=True
+        )

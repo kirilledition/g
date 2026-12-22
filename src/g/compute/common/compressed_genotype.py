@@ -87,7 +87,8 @@ def decode_packed8_deflate_source(
 
     Args:
         compressed_slab: Trusted, aligned raw-DEFLATE members in one byte slab.
-        compressed_metadata: Logical member offsets, sizes, and Adler checksums.
+        compressed_metadata: Member offsets and sizes in decode order, followed by
+            logical Adler checksums and an optional logical-to-physical row index.
         source_sample_count: Sample count encoded in each source BGEN row.
         compute_variant_count: Padded variant count retained for group selection.
 
@@ -139,7 +140,8 @@ def decode_packed8_deflate_batch(
 
     Args:
         compressed_slab: Aligned raw-DEFLATE members in one byte slab.
-        compressed_metadata: Logical member offsets, sizes, and Adler checksums.
+        compressed_metadata: Member offsets and sizes in decode order, followed by
+            logical Adler checksums and an optional logical-to-physical row index.
         selected_sample_indices: Indexed selection, or an empty contiguous operand.
         source_sample_count: Sample count encoded in each source BGEN row.
         selected_sample_count: Number of output samples.

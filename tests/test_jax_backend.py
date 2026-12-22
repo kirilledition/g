@@ -445,12 +445,18 @@ def test_transfer_compressed_batch_maps_contiguous_selection(monkeypatch: pytest
     assert observed.raw_packed8_statistics.selected_sample_count == 100
 
 
+@pytest.mark.parametrize("scheduled", [False, True])
 def test_prepare_shared_source_decodes_identity_and_retains_only_source_buffers(
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    scheduled: bool,
 ) -> None:
     """Decode all source samples once while retaining only pairs, statuses and geometry."""
     foreign_outputs = tests.test_compressed_genotype.build_foreign_outputs()
     metadata = tests.test_compressed_genotype.build_compressed_metadata()[:3]
+    if scheduled:
+        # Physical rows 2, 0, 1 map back to logical order via slots 1, 2, 0.
+        metadata = np.asarray([[5, 4, 11, 1], [0, 3, 12, 2], [3, 2, 13, 0]], dtype=np.uint32)
     calls: list[int] = []
 
     def fake_ffi_call(
@@ -501,7 +507,7 @@ def test_prepare_shared_source_decodes_identity_and_retains_only_source_buffers(
 
 @pytest.mark.parametrize(
     ("metadata_shape", "compute_count", "source_count"),
-    [((3,), 4, 100), ((4, 2), 4, 100), ((0, 3), 4, 100), ((4, 3), 3, 100), ((4, 3), 4, 0)],
+    [((3,), 4, 100), ((4, 2), 4, 100), ((4, 5), 4, 100), ((0, 3), 4, 100), ((4, 3), 3, 100), ((4, 3), 4, 0)],
 )
 def test_prepare_shared_source_rejects_invalid_geometry_before_decode(
     metadata_shape: tuple[int, ...],
