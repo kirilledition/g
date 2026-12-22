@@ -49,10 +49,18 @@ impl NativeVariantMetadataHandle {
     /// width. Rejecting it here keeps the infallible lazy array construction
     /// from panicking on the output worker.
     pub fn try_new(metadata: &VariantMetadataColumns) -> Result<Self, OutputError> {
-        validate_utf8_column_width("CHROM", metadata.chromosomes())?;
-        validate_utf8_column_width("ID", metadata.variant_identifiers())?;
-        validate_utf8_column_width("ALLELE0", metadata.allele_ones())?;
-        validate_utf8_column_width("ALLELE1", metadata.allele_twos())?;
+        // A long dictionary value may occur outside this slice. Only walk the
+        // actual codes when the bound cannot prove all three columns fit.
+        let dictionary_byte_bound = metadata.len().saturating_mul(metadata.maximum_dictionary_value_bytes());
+        let check_dictionary_values = i32::try_from(dictionary_byte_bound).is_err();
+        if check_dictionary_values {
+            validate_dictionary_width("CHROM", metadata.chromosomes())?;
+        }
+        validate_utf8_column_width("ID", metadata.variant_identifier_byte_count())?;
+        if check_dictionary_values {
+            validate_dictionary_width("ALLELE0", metadata.allele_ones())?;
+            validate_dictionary_width("ALLELE1", metadata.allele_twos())?;
+        }
         Ok(Self {
             source: Arc::new(NativeVariantMetadataSource { metadata: metadata.clone(), arrays: OnceLock::new() }),
         })
@@ -77,14 +85,18 @@ impl NativeVariantMetadataHandle {
     }
 }
 
-fn validate_utf8_column_width<'value>(
+fn validate_dictionary_width<'value>(
     column_name: &str,
     mut values: impl Iterator<Item = &'value str>,
 ) -> Result<(), OutputError> {
-    let maximum_byte_count = usize::try_from(i32::MAX).expect("i32::MAX fits in usize");
     let byte_count = values.try_fold(0_usize, |total, value| total.checked_add(value.len())).ok_or_else(|| {
         OutputError::InvalidInput(format!("{column_name} UTF-8 byte count overflows the host index width."))
     })?;
+    validate_utf8_column_width(column_name, byte_count)
+}
+
+fn validate_utf8_column_width(column_name: &str, byte_count: usize) -> Result<(), OutputError> {
+    let maximum_byte_count = usize::try_from(i32::MAX).expect("i32::MAX fits in usize");
     if byte_count > maximum_byte_count {
         return Err(OutputError::InvalidInput(format!(
             "{column_name} contains {byte_count} UTF-8 bytes, exceeding Arrow's {maximum_byte_count}-byte Utf8 offset limit."
@@ -180,7 +192,7 @@ mod tests {
         ChunkOutputStatistics, NullableFloat32Column, VariantMetadataColumns, VariantMetadataStore,
     };
 
-    use super::{NativeChunkHandle, NativeVariantMetadataHandle};
+    use super::{NativeChunkHandle, NativeVariantMetadataHandle, validate_utf8_column_width};
 
     fn metadata_columns(row_count: usize) -> VariantMetadataColumns {
         let dictionary: Box<[Arc<str>]> = ["22", "A", "C", "G"].map(Arc::<str>::from).into();
@@ -219,6 +231,59 @@ mod tests {
             allele_one_frequency: vec![0.25; allele_frequency_count],
             observation_count: vec![12; observation_count],
             info_score: NullableFloat32Column { values: vec![0.9; info_count], validity_bytes },
+        }
+    }
+
+    #[test]
+    fn utf8_width_accepts_the_last_arrow_offset_and_rejects_the_next_byte() {
+        validate_utf8_column_width("ID", 2_147_483_647).expect("last Utf8 offset fits");
+        let error = validate_utf8_column_width("ID", 2_147_483_648).expect_err("Utf8 offset must fit int32");
+        assert_eq!(
+            error.to_string(),
+            "ID contains 2147483648 UTF-8 bytes, exceeding Arrow's 2147483647-byte Utf8 offset limit."
+        );
+    }
+
+    #[test]
+    fn dictionary_width_fallback_checks_only_selected_codes_in_column_order() {
+        // A 32 KiB entry repeated 65,536 times exceeds the Utf8 limit by one
+        // byte. Keep the dictionary encoded throughout this test.
+        let row_count = 65_536;
+        let long_value = "β".repeat(16_384);
+        for (codes, expected_column) in
+            [([1, 1, 1], Some("CHROM")), ([0, 1, 1], Some("ALLELE0")), ([0, 0, 1], Some("ALLELE1")), ([0, 0, 0], None)]
+        {
+            let column = |code| {
+                let mut values = vec![code; row_count + 1];
+                values[0] = 1;
+                values.into_boxed_slice()
+            };
+            let store = Arc::new(
+                VariantMetadataStore::from_parts(
+                    [Arc::from("A"), Arc::from(long_value.as_str())].into(),
+                    column(codes[0]),
+                    Box::from(""),
+                    vec![0; row_count + 2].into_boxed_slice(),
+                    vec![0; row_count + 1].into_boxed_slice(),
+                    column(codes[1]),
+                    column(codes[2]),
+                )
+                .expect("valid dictionary metadata"),
+            );
+            let metadata = VariantMetadataColumns::new(store, 1..row_count + 1).expect("valid slice");
+            let result = NativeVariantMetadataHandle::try_new(&metadata);
+            if let Some(column_name) = expected_column {
+                let error = result.expect_err("repeated dictionary entry must overflow");
+                assert_eq!(
+                    error.to_string(),
+                    format!(
+                        "{column_name} contains 2147483648 UTF-8 bytes, exceeding Arrow's 2147483647-byte Utf8 offset limit."
+                    )
+                );
+            } else {
+                let handle = result.expect("the long value is outside the selected rows");
+                assert!(handle.source.arrays.get().is_none());
+            }
         }
     }
 

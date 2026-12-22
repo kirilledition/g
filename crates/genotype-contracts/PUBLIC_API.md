@@ -28,6 +28,10 @@ packed validity bitmap. Consumers must move or share these allocations; they
 must not introduce row-wise mirrors or crate-boundary copies. Store construction
 performs one-time linear validation before publication. Range construction is
 constant-time, and accessors do not repeat invariant checks on the hot path.
+`VariantMetadataColumns::variant_identifier_byte_count()` reports the exact
+UTF-8 size of the selected identifier range. The cached
+`maximum_dictionary_value_bytes()` covers the entire shared dictionary,
+including entries outside that range. Both queries take constant time.
 
 ## Allowed downstream users
 

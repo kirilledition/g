@@ -120,6 +120,7 @@ pub struct VariantMetadataColumns {
 #[derive(Debug)]
 pub struct VariantMetadataStore {
     text_dictionary: Box<[Arc<str>]>,
+    maximum_dictionary_value_bytes: usize,
     chromosome_codes: Box<[u32]>,
     variant_identifier_text: Box<str>,
     variant_identifier_offsets: Box<[u32]>,
@@ -150,6 +151,27 @@ impl VariantMetadataColumns {
             });
         }
         Ok(Self { store, range })
+    }
+
+    /// Largest UTF-8 value in the dictionary shared by chromosome and both allele columns.
+    ///
+    /// This may include entries outside the selected range.
+    #[must_use]
+    pub fn maximum_dictionary_value_bytes(&self) -> usize {
+        self.store.maximum_dictionary_value_bytes
+    }
+
+    /// Exact UTF-8 byte count of the selected contiguous identifier range.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the byte count exceeds the host index width. Store validation
+    /// guarantees that every identifier offset fits the host address space.
+    #[must_use]
+    pub fn variant_identifier_byte_count(&self) -> usize {
+        let offsets = &self.store.variant_identifier_offsets;
+        usize::try_from(offsets[self.range.end] - offsets[self.range.start])
+            .expect("u32 metadata offset must fit usize")
     }
 
     #[must_use]
@@ -221,8 +243,10 @@ impl VariantMetadataStore {
         validate_parallel_column_lengths(&chromosome_codes, &position, &allele_one_codes, &allele_two_codes)?;
         validate_variant_identifier_offsets(&variant_identifier_text, &variant_identifier_offsets, position.len())?;
         validate_dictionary_codes(&text_dictionary, &chromosome_codes, &allele_one_codes, &allele_two_codes)?;
+        let maximum_dictionary_value_bytes = text_dictionary.iter().map(|value| value.len()).max().unwrap_or(0);
         Ok(Self {
             text_dictionary,
+            maximum_dictionary_value_bytes,
             chromosome_codes,
             variant_identifier_text,
             variant_identifier_offsets,

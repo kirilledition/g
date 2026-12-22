@@ -112,6 +112,11 @@ crate boundary adds no row copies, eager arrays, or adapter DTOs.
 Each tiled delivery clones one immutable metadata owner for its active groups.
 They share UTF-8 validation and lazy Arrow arrays; their numerical statistics
 remain independently owned.
+The output owner checks Arrow UTF-8 limits using the two boundary offsets
+for variant IDs and a cached maximum dictionary entry length for chromosome
+and allele columns. If the dictionary bound could exceed the signed 32-bit
+offset limit, the owner counts the bytes of the selected codes exactly.
+Long dictionary entries outside the chunk cannot cause a false rejection.
 
 The backend advertises a genotype-delivery capability to `g-engine`.
 `g-genotype` chooses either an owned host-decoded batch or a canonical

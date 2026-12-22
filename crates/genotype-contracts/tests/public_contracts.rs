@@ -100,6 +100,8 @@ fn metadata_columns_expose_the_selected_range_without_copying_dictionary_values(
     assert_eq!(chromosomes.next(), Some("22"));
     assert_eq!(chromosomes.next(), None);
     assert_eq!(cloned_columns.variant_identifiers().collect::<Vec<_>>(), vec!["β", ""]);
+    assert_eq!(cloned_columns.variant_identifier_byte_count(), "β".len());
+    assert_eq!(cloned_columns.maximum_dictionary_value_bytes(), "22".len());
     assert_eq!(cloned_columns.position(), &[202, 303]);
     assert_eq!(cloned_columns.allele_ones().collect::<Vec<_>>(), vec!["C", "G"]);
     assert_eq!(cloned_columns.allele_twos().collect::<Vec<_>>(), vec!["T", "A"]);
@@ -120,6 +122,7 @@ fn empty_metadata_range_has_empty_exact_size_views() {
     assert_eq!(fixture.columns.len(), 0);
     assert_eq!(fixture.columns.chromosomes().len(), 0);
     assert_eq!(fixture.columns.variant_identifiers().len(), 0);
+    assert_eq!(fixture.columns.variant_identifier_byte_count(), 0);
     assert_eq!(fixture.columns.allele_ones().len(), 0);
     assert_eq!(fixture.columns.allele_twos().len(), 0);
     assert_eq!(fixture.columns.position(), &[]);
@@ -166,6 +169,8 @@ fn metadata_store_accepts_valid_empty_parts() {
 
     assert!(columns.is_empty());
     assert_eq!(columns.variant_identifiers().collect::<Vec<_>>(), Vec::<&str>::new());
+    assert_eq!(columns.variant_identifier_byte_count(), 0);
+    assert_eq!(columns.maximum_dictionary_value_bytes(), 0);
 }
 
 #[test]
