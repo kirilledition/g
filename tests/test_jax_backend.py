@@ -736,17 +736,27 @@ def test_materialize_batch_supports_uncorrected_full_batch() -> None:
 
 
 @pytest.mark.parametrize("include_correction_codes", [False, True])
-def test_select_association_preserves_full_batch_device_buffers(*, include_correction_codes: bool) -> None:
-    """The full-batch path avoids additional device selection or conversion work."""
-    association = build_device_association(include_correction_codes=include_correction_codes)
-
-    observed = materialization.select_association(
-        association=association,
-        active_trait_indices=None,
-        logical_variant_count=4,
+def test_materialize_full_batch_transfers_original_tree_once(
+    monkeypatch: pytest.MonkeyPatch, *, include_correction_codes: bool
+) -> None:
+    """The native method should reuse the entire tree when no selection is needed."""
+    batch: contracts.DeviceAssociationBatch = contracts.AssociationBatch(
+        association=build_device_association(include_correction_codes=include_correction_codes),
+        raw_packed8_statistics=build_raw_statistics(),
+        firth_candidate_count=None,
+        firth_candidate_capacity=None,
     )
+    transferred: list[contracts.DeviceAssociationBatch] = []
+    device_get = jax.device_get
 
-    assert observed is association
+    def record_transfer(payload: contracts.DeviceAssociationBatch) -> contracts.HostMaterializedAssociationBatch:
+        transferred.append(payload)
+        return device_get(payload)
+
+    monkeypatch.setattr(jax, "device_get", record_transfer)
+    CompressedTestBackend().materialize_batch(batch, None, 4)
+    assert len(transferred) == 1
+    assert transferred[0] is batch
 
 
 def test_materialize_batch_truncates_uncorrected_association_without_raw_statistics() -> None:

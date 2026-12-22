@@ -180,15 +180,4 @@ class BackendTransport:
         )
         return device_genotype_batch_from_decoded(decoded_batch)
 
-    def materialize_batch(
-        self,
-        device_result: contracts.DeviceAssociationBatch,
-        active_trait_indices: npt.NDArray[np.int32] | None,
-        logical_variant_count: int,
-    ) -> contracts.HostMaterializedAssociationBatch:
-        """Materialize selected statistics through the common residency boundary."""
-        return materialization.materialize_batch(
-            device_result=device_result,
-            active_trait_indices=active_trait_indices,
-            logical_variant_count=logical_variant_count,
-        )
+    materialize_batch = staticmethod(materialization.materialize_batch)
