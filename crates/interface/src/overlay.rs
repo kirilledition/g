@@ -4,7 +4,6 @@ use super::partial::{
     PartialOutputConfig, PartialTraitConfig,
 };
 use super::resolved::{ConfigProvenance, RegenieConfigData};
-use super::validation::validate_config;
 use super::{ConfigError, ConfigResult};
 
 macro_rules! overlay_option {
@@ -44,19 +43,7 @@ pub(crate) fn resolve_config_layers(
         merged_config.overlay(explicit_layer.partial_config)?;
         merged_provenance.overlay(explicit_layer.provenance);
     }
-    resolve_partial_config(merged_config, merged_provenance, true)
-}
-
-pub(crate) fn resolve_partial_config(
-    partial_config: PartialConfig,
-    provenance: ConfigProvenance,
-    validate: bool,
-) -> ConfigResult<RegenieConfigData> {
-    let config = partial_config.resolve(provenance)?;
-    if validate {
-        validate_config(&config)?;
-    }
-    Ok(config)
+    merged_config.resolve(merged_provenance)
 }
 
 impl PartialConfig {

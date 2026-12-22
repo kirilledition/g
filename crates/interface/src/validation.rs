@@ -12,9 +12,8 @@ use super::{ConfigError, ConfigResult};
 /// Returns an error when required inputs are missing or options conflict semantically.
 pub(crate) fn validate_config(config: &RegenieConfigData) -> ConfigResult<()> {
     validate_required_input_config(config)?;
-    validate_compute_config(config)?;
-    validate_binary_config(config)?;
-    Ok(())
+    validate_quantitative_binary_config(config)?;
+    validate_binary_config(config)
 }
 
 fn validate_required_input_config(config: &RegenieConfigData) -> ConfigResult<()> {
@@ -40,11 +39,6 @@ fn validate_required_input_config(config: &RegenieConfigData) -> ConfigResult<()
     Ok(())
 }
 
-fn validate_compute_config(config: &RegenieConfigData) -> ConfigResult<()> {
-    validate_quantitative_binary_config(config)?;
-    Ok(())
-}
-
 fn validate_binary_config(config: &RegenieConfigData) -> ConfigResult<()> {
     if config.binary.firth_se && config.binary.fallback_method != plan::BinaryFallbackMethod::FirthApproximate {
         return Err(ConfigError::new("--firth-se requires --binary-fallback=firth_approximate."));
@@ -56,8 +50,8 @@ fn validate_unique_phenotype_names(phenotype_names: &[String]) -> ConfigResult<(
     let mut seen_phenotype_names = BTreeSet::new();
     let mut duplicate_phenotype_names = BTreeSet::new();
     for phenotype_name in phenotype_names {
-        if !seen_phenotype_names.insert(phenotype_name.clone()) {
-            duplicate_phenotype_names.insert(phenotype_name.clone());
+        if !seen_phenotype_names.insert(phenotype_name) {
+            duplicate_phenotype_names.insert(phenotype_name.as_str());
         }
     }
     if duplicate_phenotype_names.is_empty() {
@@ -73,23 +67,18 @@ fn validate_quantitative_binary_config(config: &RegenieConfigData) -> ConfigResu
     }
     let mut binary_only_option_names = Vec::new();
     if config.provenance.fallback_method {
-        binary_only_option_names.push("binary-fallback");
+        binary_only_option_names.push("--binary-fallback");
     }
     if config.provenance.firth_se {
-        binary_only_option_names.push("firth-se");
+        binary_only_option_names.push("--firth-se");
     }
     if config.provenance.p_threshold {
-        binary_only_option_names.push("pThresh");
+        binary_only_option_names.push("--pThresh");
     }
-    raise_for_quantitative_binary_only_options(&binary_only_option_names)
-}
-
-fn raise_for_quantitative_binary_only_options(option_names: &[&str]) -> ConfigResult<()> {
-    if option_names.is_empty() {
+    if binary_only_option_names.is_empty() {
         return Ok(());
     }
-    let formatted_option_names =
-        option_names.iter().map(|option_name| format!("--{option_name}")).collect::<Vec<_>>().join(", ");
+    let formatted_option_names = binary_only_option_names.join(", ");
     Err(ConfigError::new(format!(
         "{formatted_option_names} can only be used with --bt; omit binary-only options when using --qt."
     )))

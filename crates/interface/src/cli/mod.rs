@@ -171,7 +171,41 @@ fn root_help(program_name: &str) -> String {
 mod tests {
     use crate::test_support::TemporaryDirectory;
 
-    use super::resolve_output_root;
+    use super::{CliDispatch, dispatch_cli, resolve_output_root};
+
+    #[test]
+    fn semantic_config_errors_take_precedence_over_missing_paths() {
+        let directory = TemporaryDirectory::new("validation-order");
+        let missing_path = directory.path().join("missing.bgen");
+        let arguments = [
+            "regenie",
+            "--bgen",
+            missing_path.to_str().unwrap(),
+            "--sample",
+            "missing.sample",
+            "--phenoFile",
+            "missing.pheno",
+            "--phenoCol",
+            "trait-a",
+            "--pred",
+            "missing.pred",
+            "--out",
+            "unused",
+            "--qt",
+            "--firth-se",
+            "--pThresh",
+            "0.01",
+        ]
+        .map(str::to_owned);
+        assert_eq!(
+            dispatch_cli(&arguments),
+            CliDispatch::Exit {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: "Error: --firth-se, --pThresh can only be used with --bt; omit binary-only options when using --qt.\n".to_string(),
+            }
+        );
+    }
 
     #[test]
     fn output_roots_normalize_missing_components_without_creating_directories() {

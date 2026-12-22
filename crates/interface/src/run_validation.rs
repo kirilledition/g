@@ -11,10 +11,6 @@ use super::{ConfigError, ConfigResult};
 /// Returns an error when semantic validation fails or an input path does not exist.
 pub(crate) fn validate_config_for_run(config: &RegenieConfigData) -> ConfigResult<()> {
     validate_config(config)?;
-    validate_existing_input_paths(config)
-}
-
-fn validate_existing_input_paths(config: &RegenieConfigData) -> ConfigResult<()> {
     validate_existing_path("--bgen", config.input.bgen.as_ref())?;
     validate_existing_path("--sample", config.input.sample.as_ref())?;
     validate_existing_path("--phenoFile", config.input.pheno_file.as_ref())?;

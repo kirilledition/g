@@ -356,26 +356,15 @@ fn enforce_null_logistic_policy<BackendError, InterruptionError>(
     policy: g_plan::NullLogisticNonconvergencePolicy,
     warnings: &mut Vec<DeliveryWarning>,
 ) -> DeliveryResult<(), BackendError, InterruptionError> {
-    let plan = plan_null_logistic_nonconvergence(
-        chromosome,
-        convergence_flags,
-        false,
-        Some(phenotype_names),
-        policy.as_str(),
-    )?;
-    match plan.action {
+    match plan_null_logistic_nonconvergence(chromosome, convergence_flags, phenotype_names, policy)? {
         NullLogisticNonconvergenceAction::Continue => Ok(()),
-        NullLogisticNonconvergenceAction::Fail => Err(DeliveryError::NullLogisticNonconvergence(
-            plan.message.unwrap_or_else(|| "unknown null-logistic failure".to_string()),
-        )),
-        NullLogisticNonconvergenceAction::Warn => {
+        NullLogisticNonconvergenceAction::Fail(message) => Err(DeliveryError::NullLogisticNonconvergence(message)),
+        NullLogisticNonconvergenceAction::Warn { message, nonconverged_count } => {
             warnings.push(DeliveryWarning {
                 chromosome: chromosome.to_string(),
-                message: plan.warning_message.unwrap_or_else(|| {
-                    "Binary null logistic model did not converge; continuing under warning policy.".to_string()
-                }),
-                nonconverged_count: plan.nonconverged_count,
-                total_fit_count: plan.total_fit_count,
+                message,
+                nonconverged_count,
+                total_fit_count: convergence_flags.len(),
             });
             Ok(())
         }

@@ -778,53 +778,38 @@ fn jax_capacity_validation_covers_scalar_flattened_and_padded_domains() {
 }
 
 #[test]
-fn null_logistic_policy_handles_convergence_warnings_failures_and_names() {
-    let names = vec!["trait-a".to_string(), "trait-b".to_string(), "trait-c".to_string()];
-    let converged = plan_null_logistic_nonconvergence("22", &[true, true, true], false, Some(&names), "fail")
-        .expect("converged multi-trait plan succeeds");
-    assert_eq!(converged.action, NullLogisticNonconvergenceAction::Continue);
-    assert!(converged.failed_trait_indices.is_empty());
-    assert!(converged.message.is_none());
-
-    let warning = plan_null_logistic_nonconvergence("22", &[false, true, false], false, Some(&names), "warn")
-        .expect("warning plan succeeds");
-    assert_eq!(warning.action, NullLogisticNonconvergenceAction::Warn);
-    assert_eq!(warning.failed_trait_indices, vec![0, 2]);
-    assert_eq!(warning.nonconverged_count, 2);
-    assert_eq!(warning.total_fit_count, 3);
-    assert!(warning.message.as_deref().is_some_and(|message| message.contains("trait-a, trait-c")));
-    assert!(warning.warning_message.as_deref().is_some_and(|message| message.contains("Continuing")));
-
+fn null_logistic_policy_preserves_single_trait_name_and_message() {
+    let names = ["trait-a".to_string()];
     let failure =
-        plan_null_logistic_nonconvergence("7", &[false], true, None, "fail").expect("scalar failure plan succeeds");
-    assert_eq!(failure.action, NullLogisticNonconvergenceAction::Fail);
-    assert!(failure.scalar_convergence);
-    assert_eq!(failure.failed_trait_indices, vec![0]);
-    assert!(failure.message.as_deref().is_some_and(|message| message.contains("chromosome 7")));
+        plan_null_logistic_nonconvergence("7", &[false], &names, g_plan::NullLogisticNonconvergencePolicy::Fail)
+            .expect("single-trait policy succeeds");
+    assert_eq!(
+        failure,
+        NullLogisticNonconvergenceAction::Fail(
+            "Binary null logistic model did not converge for chromosome 7: trait-a.".to_string()
+        )
+    );
+    let converged =
+        plan_null_logistic_nonconvergence("7", &[true], &names, g_plan::NullLogisticNonconvergencePolicy::Warn)
+            .expect("converged trait under warning policy succeeds");
+    assert_eq!(converged, NullLogisticNonconvergenceAction::Continue);
 }
 
 #[test]
-fn null_logistic_policy_rejects_invalid_flag_and_policy_shapes() {
-    let names = vec!["trait-a".to_string()];
-    assert_eq!(
-        plan_null_logistic_nonconvergence("1", &[], false, None, "fail")
-            .expect_err("empty convergence flags are rejected"),
-        NullLogisticPolicyError::EmptyConvergenceFlags
-    );
-    assert_eq!(
-        plan_null_logistic_nonconvergence("1", &[true, false], true, None, "fail")
-            .expect_err("scalar convergence requires one flag"),
-        NullLogisticPolicyError::ScalarConvergenceFlagCount { observed_count: 2 }
-    );
-    assert_eq!(
-        plan_null_logistic_nonconvergence("1", &[true, false], false, Some(&names), "warn")
-            .expect_err("phenotype names must match flags"),
-        NullLogisticPolicyError::PhenotypeNameCountMismatch { phenotype_name_count: 1, convergence_flag_count: 2 }
-    );
-    assert_eq!(
-        plan_null_logistic_nonconvergence("1", &[true], false, None, "ignore").expect_err("unknown policy is rejected"),
-        NullLogisticPolicyError::UnsupportedNullLogisticPolicy { policy: "ignore".to_string() }
-    );
+fn null_logistic_policy_rejects_invalid_flags_before_applying_policy() {
+    let names = ["trait-a".to_string()];
+    for policy in [g_plan::NullLogisticNonconvergencePolicy::Fail, g_plan::NullLogisticNonconvergencePolicy::Warn] {
+        assert_eq!(
+            plan_null_logistic_nonconvergence("1", &[], &names, policy)
+                .expect_err("empty flags take precedence over mismatched lengths"),
+            NullLogisticPolicyError::EmptyConvergenceFlags
+        );
+        assert_eq!(
+            plan_null_logistic_nonconvergence("1", &[true, true], &names, policy)
+                .expect_err("phenotype names must match flags even if all traits converged"),
+            NullLogisticPolicyError::PhenotypeNameCountMismatch { phenotype_name_count: 1, convergence_flag_count: 2 }
+        );
+    }
 }
 
 #[test]
