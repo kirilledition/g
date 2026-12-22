@@ -77,13 +77,18 @@ materialize_batch
 Backend construction receives the canonical `g-plan::Device` separately from
 the mode-specific kernel plan. CPU and host-delivered GPU runs never import or
 initialize nvCOMP. The first compressed packed8 group registers the
-process-global private targets once. The association decoder uses
-`g.bgen.packed8_deflate.v2`, which returns six buffers and derives floating
-moments from exact integer totals. The immutable source decoder uses
-`g.bgen.packed8_source_deflate.v1`, which returns only probability pairs and
-validation statuses; it does not allocate or reduce group statistics. Each
-versioned target has its own XLA cache identity, preventing old seven-result
-executables from calling the new six-result handler.
+process-global private targets once. Each return signature has a distinct
+XLA cache identity.
+
+| Private target | Consumer | Device buffers |
+| --- | --- | --- |
+| `g.bgen.packed8_moments_deflate.v1` | Single-group linear and binary score-only association | Probability pairs, two exact dosage moments and validation statuses |
+| `g.bgen.packed8_deflate.v2` | Approximate Firth | The same pairs and moments, two genotype counts for sparse selection and validation statuses |
+| `g.bgen.packed8_source_deflate.v1` | Shared source | Full-source probability pairs and validation statuses |
+
+The association decoders derive floating-point moments in JAX from the same
+exact integer totals. The static sparse-selection policy determines the target
+before execution. No per-chunk host decision or extra result transfer is required.
 
 Compressed GPU linear backends also advertise immutable source sharing. The
 engine owns eligibility, memory admission, two-group scheduling, resume masks,
@@ -116,7 +121,10 @@ Python extension namespace or exchange-object compatibility surface.
 Its private `g.backend` package owns residency payloads in `contracts`,
 persistent sample selections and genotype transfers in `transport`, and
 logical output selection plus the combined host transfer in `materialization`.
-These helpers do not schedule work or own input/output lifetimes. Shared-source
+Complete batches pass directly to `jax.device_get`. For a padded tail or a
+resumed subset, one compiled selection trims the arrays and preserves the
+requested phenotype order. Both paths check the full Firth candidate count
+after the transfer. These helpers do not schedule work or own input/output lifetimes. Shared-source
 preparation retains validated packed pairs and statuses only; each consumer
 derives its own numerical statistics without donating the source buffers.
 

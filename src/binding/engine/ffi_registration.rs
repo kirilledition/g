@@ -65,6 +65,10 @@ fn register_nvcomp_ffi_target_once(py: Python<'_>) -> PyResult<()> {
     for (target, handler) in [
         (g_genotype_cuda::PACKED8_DEFLATE_FFI_TARGET, g_genotype_cuda::packed8_deflate_ffi_handler(&capability)),
         (
+            g_genotype_cuda::PACKED8_MOMENTS_DEFLATE_FFI_TARGET,
+            g_genotype_cuda::packed8_moments_deflate_ffi_handler(&capability),
+        ),
+        (
             g_genotype_cuda::PACKED8_SOURCE_DEFLATE_FFI_TARGET,
             g_genotype_cuda::packed8_source_deflate_ffi_handler(&capability),
         ),

@@ -3,8 +3,8 @@
 `packed8_kernel.cu` is the maintained source for the embedded
 `packed8_kernel.compute_70.ptx` artifact. The frozen files have these hashes:
 
-- source: `sha256:5d08dac719a190b201f9c11cdf4a031fb69e4f02b4a20adef1e4837b6842b180`
-- PTX: `sha256:3e89b8d8277de8b10113c4d0d27979a1449e34593c4141c9dc1a230137fdba32`
+- source: `sha256:fe34d2f8dca3a4e670161f8d4b96c5822562119e2d1cfe6bf67be75c0ceb7049`
+- PTX: `sha256:5ba01897afa911d5c174d68f767e1f03b9a4ea8fac04abc01737e813171dac76`
 
 The crate build verifies both hashes before embedding the PTX. A source or PTX
 change therefore requires an explicit provenance-hash update after regeneration
@@ -16,12 +16,25 @@ tool only and is not a build-time or runtime dependency of this crate. Native
 initialization requires CUDA driver API version 12020 or newer because the
 embedded artifact uses the CUDA 12.2 PTX ISA.
 
-The association finalizer returns six buffers: probability pairs, exact dosage
-sums, exact dosage-square sums, zero counts, homozygous-alternate counts, and
-validation statuses. Floating-point means are derived in Python from the exact
-integer totals; the old float32 native mean was unused and is no longer emitted.
-The private target version is `g.bgen.packed8_deflate.v2`, so previously cached
-seven-result executables cannot be paired with its changed result signature.
+Linear and binary score-only scans use `g.bgen.packed8_moments_deflate.v1`.
+Its four outputs are probability pairs, exact dosage sums, exact dosage-square
+sums, and validation statuses. The `finalize_packed8_moments` specialization
+omits the two sparse counters at compile time, including their reductions and
+stores. Firth keeps the six outputs of `g.bgen.packed8_deflate.v2`, which
+inserts zero counts and homozygous-alternate counts before the statuses.
+Both paths derive floating-point means in Python from the same integer totals.
+The separate target names keep cached executables tied to their result layouts.
+
+The current PTX was generated twice in Slurm job 107250 with the options
+`--gpu-architecture=compute_70 --std=c++17`. The same procedure reproduced the
+previous PTX byte for byte in job 107227. CUDA 12.9 `ptxas -arch=sm_70 -v`
+reports 40 registers and 296 bytes of shared memory for the four-output kernel
+and 40 registers and 360 bytes for the six-output kernel, with no spills.
+Only the four-output specialization unrolls the sample loop twice. The
+sparse-count and source-only specializations disable automatic unrolling.
+In V100 tests, unrolling twice improved the moments-only kernel but slowed
+the sparse-count kernel. Disabling unrolling also reduced register usage
+from 43 to 32 for the source-only kernel.
 
 The source-only target `g.bgen.packed8_source_deflate.v1` returns just full-source
 probability pairs and validation statuses. Its finalizer specializes the same
@@ -71,7 +84,7 @@ Full and partial 16,384-variant batches matched the canonical host decoder
 bit-for-bit for probability bytes, integer summaries, status values, neutral
 compute-tail rows, and genotype means.
 
-The current fused finalizer PTX was execution-validated on a V100 in SLURM
+An earlier fused finalizer PTX was execution-validated on a V100 in SLURM
 jobs 45291 and 45293. The production-path diagnostic matched canonical host
 inputs, decoded dosage, score results, and full approximate-Firth results
 bit-for-bit. The direct FFI diagnostic covered full and tail batches,

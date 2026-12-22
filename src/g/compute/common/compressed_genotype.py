@@ -13,6 +13,7 @@ import numpy as np
 from g.compute.common import genotype
 
 PACKED8_DEFLATE_FFI_TARGET = "g.bgen.packed8_deflate.v2"
+PACKED8_MOMENTS_DEFLATE_FFI_TARGET = "g.bgen.packed8_moments_deflate.v1"
 PACKED8_SOURCE_DEFLATE_FFI_TARGET = "g.bgen.packed8_source_deflate.v1"
 RARE_SPARSE_FIRTH_MINOR_ALLELE_COUNT = 50
 PACKED8_EARLY_FAILURE_STATUS_MASK = 1 | 2 | 2048
@@ -151,17 +152,18 @@ def decode_packed8_deflate_batch(
         Decoded packed8 operands and summaries for association and materialization.
 
     """
+    # The target and output arity are static, so score-only and linear scans
+    # never provision the two Firth count buffers inside the opaque CUDA call.
+    target = PACKED8_DEFLATE_FFI_TARGET if collect_sparse_candidate_mask else PACKED8_MOMENTS_DEFLATE_FFI_TARGET
+    count_shape = jax.ShapeDtypeStruct((compute_variant_count,), np.uint32)
+    sparse_count_shapes = (count_shape, count_shape) if collect_sparse_candidate_mask else ()
     foreign_outputs = jax.ffi.ffi_call(
-        PACKED8_DEFLATE_FFI_TARGET,
+        target,
         (
-            jax.ShapeDtypeStruct(
-                (compute_variant_count, selected_sample_count, 2),
-                np.uint8,
-            ),
+            jax.ShapeDtypeStruct((compute_variant_count, selected_sample_count, 2), np.uint8),
             jax.ShapeDtypeStruct((compute_variant_count,), np.uint64),
             jax.ShapeDtypeStruct((compute_variant_count,), np.uint64),
-            jax.ShapeDtypeStruct((compute_variant_count,), np.uint32),
-            jax.ShapeDtypeStruct((compute_variant_count,), np.uint32),
+            *sparse_count_shapes,
             jax.ShapeDtypeStruct((compute_variant_count,), np.uint32),
         ),
     )(
@@ -171,25 +173,33 @@ def decode_packed8_deflate_batch(
         source_sample_count=source_sample_count,
         selection_start=selection_start,
     )
-    (
-        packed_probability_pairs_by_variant,
-        raw_dosage_sums,
-        raw_dosage_square_sums,
-        zero_counts,
-        homozygous_alternate_counts,
-        statuses,
-    ) = foreign_outputs
+    if collect_sparse_candidate_mask:
+        (
+            packed_probability_pairs_by_variant,
+            raw_dosage_sums,
+            raw_dosage_square_sums,
+            zero_counts,
+            homozygous_alternate_counts,
+            statuses,
+        ) = foreign_outputs
+        sparse_candidate_mask = compute_packed8_sparse_candidate_mask(
+            raw_dosage_sums=raw_dosage_sums,
+            zero_counts=zero_counts,
+            homozygous_alternate_counts=homozygous_alternate_counts,
+            selected_sample_count=selected_sample_count,
+        )
+    else:
+        packed_probability_pairs_by_variant, raw_dosage_sums, raw_dosage_square_sums, statuses = foreign_outputs
+        sparse_candidate_mask = None
 
     return build_decoded_packed8_batch(
         packed_probability_pairs_by_variant=packed_probability_pairs_by_variant,
         raw_dosage_sums=raw_dosage_sums,
         raw_dosage_square_sums=raw_dosage_square_sums,
-        zero_counts=zero_counts,
-        homozygous_alternate_counts=homozygous_alternate_counts,
+        sparse_candidate_mask=sparse_candidate_mask,
         statuses=statuses,
         selected_sample_count=selected_sample_count,
         retain_imputed_dosage_square_sum=retain_imputed_dosage_square_sum,
-        collect_sparse_candidate_mask=collect_sparse_candidate_mask,
     )
 
 
@@ -293,18 +303,48 @@ def select_shared_packed8_batch(
     ).astype(jnp.uint64)
     raw_dosage_sums = jnp.sum(raw_dosage, axis=1, dtype=jnp.uint64)
     raw_dosage_square_sums = jnp.sum(raw_dosage * raw_dosage, axis=1, dtype=jnp.uint64)
-    zero_counts = jnp.where(selected_rows, jnp.sum(raw_dosage == 0, axis=1, dtype=jnp.uint32), jnp.uint32(0))
-    homozygous_alternate_counts = jnp.sum(raw_dosage >= 383, axis=1, dtype=jnp.uint32)
+    sparse_candidate_mask = None
+    if collect_sparse_candidate_mask:
+        sparse_candidate_mask = compute_packed8_sparse_candidate_mask(
+            raw_dosage_sums=raw_dosage_sums,
+            zero_counts=jnp.where(selected_rows, jnp.sum(raw_dosage == 0, axis=1, dtype=jnp.uint32), jnp.uint32(0)),
+            homozygous_alternate_counts=jnp.sum(raw_dosage >= 383, axis=1, dtype=jnp.uint32),
+            selected_sample_count=selected_sample_count,
+        )
     return build_decoded_packed8_batch(
         packed_probability_pairs_by_variant=selected_pairs,
         raw_dosage_sums=raw_dosage_sums,
         raw_dosage_square_sums=raw_dosage_square_sums,
-        zero_counts=zero_counts,
-        homozygous_alternate_counts=homozygous_alternate_counts,
+        sparse_candidate_mask=sparse_candidate_mask,
         statuses=statuses,
         selected_sample_count=selected_sample_count,
         retain_imputed_dosage_square_sum=retain_imputed_dosage_square_sum,
-        collect_sparse_candidate_mask=collect_sparse_candidate_mask,
+    )
+
+
+def compute_packed8_sparse_candidate_mask(
+    *,
+    raw_dosage_sums: jax.Array,
+    zero_counts: jax.Array,
+    homozygous_alternate_counts: jax.Array,
+    selected_sample_count: int,
+) -> jax.Array:
+    """Compute exact REGENIE sparse decisions in the chosen allele orientation."""
+    selected_sample_count_unsigned = jnp.asarray(selected_sample_count, dtype=jnp.uint64)
+    allele_flip_mask = raw_dosage_sums > (genotype.EIGHT_BIT_PROBABILITY_DENOMINATOR * selected_sample_count_unsigned)
+    regenie_zero_counts = jnp.where(
+        allele_flip_mask,
+        homozygous_alternate_counts,
+        zero_counts,
+    )
+    dense_zero_mask = jnp.asarray(regenie_zero_counts, dtype=jnp.uint64) * 2 >= selected_sample_count_unsigned
+    reference_allele_raw_counts = genotype.PACKED8_DIPLOID_NUMERATOR * selected_sample_count_unsigned - raw_dosage_sums
+    minor_allele_raw_counts = jnp.minimum(
+        raw_dosage_sums,
+        reference_allele_raw_counts,
+    )
+    return dense_zero_mask & (
+        minor_allele_raw_counts < RARE_SPARSE_FIRTH_MINOR_ALLELE_COUNT * genotype.EIGHT_BIT_PROBABILITY_DENOMINATOR
     )
 
 
@@ -313,14 +353,12 @@ def build_decoded_packed8_batch(
     packed_probability_pairs_by_variant: jax.Array,
     raw_dosage_sums: jax.Array,
     raw_dosage_square_sums: jax.Array,
-    zero_counts: jax.Array,
-    homozygous_alternate_counts: jax.Array,
+    sparse_candidate_mask: jax.Array | None,
     statuses: jax.Array,
     selected_sample_count: int,
     retain_imputed_dosage_square_sum: bool,
-    collect_sparse_candidate_mask: bool,
 ) -> DecodedPacked8DeflateBatch:
-    """Derive identical compute moments and sparse decisions from exact totals."""
+    """Derive compute moments from exact totals and attach any sparse decisions."""
     # Narrow only after deriving compute moments from exact integer totals.
     # Converting a raw total to float32 first biases moments in large cohorts.
     dosage_sums = jnp.asarray(raw_dosage_sums, dtype=jnp.float64) / genotype.EIGHT_BIT_PROBABILITY_DENOMINATOR
@@ -335,29 +373,6 @@ def build_decoded_packed8_batch(
     else:
         imputed_dosage_square_sum = None
 
-    if collect_sparse_candidate_mask:
-        selected_sample_count_unsigned = jnp.asarray(selected_sample_count, dtype=jnp.uint64)
-        allele_flip_mask = raw_dosage_sums > (
-            genotype.EIGHT_BIT_PROBABILITY_DENOMINATOR * selected_sample_count_unsigned
-        )
-        regenie_zero_counts = jnp.where(
-            allele_flip_mask,
-            homozygous_alternate_counts,
-            zero_counts,
-        )
-        dense_zero_mask = jnp.asarray(regenie_zero_counts, dtype=jnp.uint64) * 2 >= selected_sample_count_unsigned
-        reference_allele_raw_counts = (
-            genotype.PACKED8_DIPLOID_NUMERATOR * selected_sample_count_unsigned - raw_dosage_sums
-        )
-        minor_allele_raw_counts = jnp.minimum(
-            raw_dosage_sums,
-            reference_allele_raw_counts,
-        )
-        sparse_candidate_mask = dense_zero_mask & (
-            minor_allele_raw_counts < RARE_SPARSE_FIRTH_MINOR_ALLELE_COUNT * genotype.EIGHT_BIT_PROBABILITY_DENOMINATOR
-        )
-    else:
-        sparse_candidate_mask = None
     return DecodedPacked8DeflateBatch(
         packed_probability_pairs_by_variant=packed_probability_pairs_by_variant,
         genotype_mean=genotype_mean,

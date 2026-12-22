@@ -56,7 +56,9 @@ __device__ __forceinline__ unsigned int load_u32_little_endian(const unsigned ch
          ((unsigned int)bytes[3] << 24);
 }
 
-template <bool CollectStatistics>
+enum class Summary { SourceOnly, Moments, MomentsAndSparseCounts };
+
+template <Summary Outputs>
 __device__ __forceinline__ void finalize_packed8_row(const unsigned char* decompressed_slab,
                                                      const unsigned long long* actual_sizes,
                                                      const int* nvcomp_statuses,
@@ -75,6 +77,8 @@ __device__ __forceinline__ void finalize_packed8_row(const unsigned char* decomp
                                                      unsigned int* zero_counts,
                                                      unsigned int* homozygous_alternate_counts,
                                                      unsigned int* statuses) {
+  constexpr bool collect_moments = Outputs != Summary::SourceOnly;
+  constexpr bool collect_sparse_counts = Outputs == Summary::MomentsAndSparseCounts;
   constexpr unsigned int adler_modulus = 65521;
   constexpr unsigned int kernel_block_size = 256;
   constexpr unsigned int warp_size = 32;
@@ -97,9 +101,11 @@ __device__ __forceinline__ void finalize_packed8_row(const unsigned char* decomp
       probability_row[selected_index * 2 + 1] = 0;
     }
     if (thread_index == 0) {
-      if constexpr (CollectStatistics) {
+      if constexpr (collect_moments) {
         raw_dosage_sums[variant_index] = 0;
         raw_dosage_square_sums[variant_index] = 0;
+      }
+      if constexpr (collect_sparse_counts) {
         zero_counts[variant_index] = 0;
         homozygous_alternate_counts[variant_index] = 0;
       }
@@ -127,9 +133,11 @@ __device__ __forceinline__ void finalize_packed8_row(const unsigned char* decomp
       probability_row[selected_index * 2 + 1] = 0;
     }
     if (thread_index == 0) {
-      if constexpr (CollectStatistics) {
+      if constexpr (collect_moments) {
         raw_dosage_sums[variant_index] = 0;
         raw_dosage_square_sums[variant_index] = 0;
+      }
+      if constexpr (collect_sparse_counts) {
         zero_counts[variant_index] = 0;
         homozygous_alternate_counts[variant_index] = 0;
       }
@@ -141,7 +149,7 @@ __device__ __forceinline__ void finalize_packed8_row(const unsigned char* decomp
   const unsigned char* row = decompressed_slab + variant_index * output_stride;
   const unsigned long long probability_offset = 10 + source_sample_count;
   const bool identity_selection =
-      !CollectStatistics || (selection_start == 0 && selected_sample_count == source_sample_count);
+      !collect_moments || (selection_start == 0 && selected_sample_count == source_sample_count);
   unsigned long long local_sum = 0;
   unsigned long long local_square_sum = 0;
   unsigned long long local_adler_sum = 0;
@@ -180,6 +188,10 @@ __device__ __forceinline__ void finalize_packed8_row(const unsigned char* decomp
     local_adler_weighted_sum += (output_stride - phase_index) * phase + (output_stride - bit_count_index) * bit_count;
   }
 
+  // Two iterations overlap independent loads on V100 in the moments-only path.
+  // Unrolling the path with sparse counts slows down the Firth kernel.
+  constexpr int source_loop_unroll_factor = Outputs == Summary::Moments ? 2 : 1;
+#pragma unroll source_loop_unroll_factor
   for (unsigned long long source_index = thread_index; source_index < source_sample_count;
        source_index += kernel_block_size) {
     const unsigned long long ploidy_index = 8 + source_index;
@@ -202,12 +214,14 @@ __device__ __forceinline__ void finalize_packed8_row(const unsigned char* decomp
     if (identity_selection) {
       probability_row[source_index * 2] = (unsigned char)first_probability;
       probability_row[source_index * 2 + 1] = (unsigned char)second_probability;
-      if constexpr (CollectStatistics) {
+      if constexpr (collect_moments) {
         const unsigned long long raw_dosage = 510 - 2 * first_probability - second_probability;
         local_sum += raw_dosage;
         local_square_sum += raw_dosage * raw_dosage;
-        local_zero_count += raw_dosage == 0;
-        local_homozygous_alternate_count += raw_dosage >= 383;
+        if constexpr (collect_sparse_counts) {
+          local_zero_count += raw_dosage == 0;
+          local_homozygous_alternate_count += raw_dosage >= 383;
+        }
       }
     }
   }
@@ -228,24 +242,26 @@ __device__ __forceinline__ void finalize_packed8_row(const unsigned char* decomp
       }
       probability_row[selected_index * 2] = (unsigned char)first_probability;
       probability_row[selected_index * 2 + 1] = (unsigned char)second_probability;
-      if constexpr (CollectStatistics) {
+      if constexpr (collect_moments) {
         const unsigned long long raw_dosage = 510 - 2 * first_probability - second_probability;
         local_sum += raw_dosage;
         local_square_sum += raw_dosage * raw_dosage;
-        local_zero_count += raw_dosage == 0;
-        local_homozygous_alternate_count += raw_dosage >= 383;
+        if constexpr (collect_sparse_counts) {
+          local_zero_count += raw_dosage == 0;
+          local_homozygous_alternate_count += raw_dosage >= 383;
+        }
       }
     }
   }
 
   for (unsigned int offset = warp_size / 2; offset != 0; offset /= 2) {
-    if constexpr (CollectStatistics) {
+    if constexpr (collect_moments) {
       local_sum += __shfl_down_sync(full_warp_mask, local_sum, offset);
       local_square_sum += __shfl_down_sync(full_warp_mask, local_square_sum, offset);
     }
     local_adler_sum += __shfl_down_sync(full_warp_mask, local_adler_sum, offset);
     local_adler_weighted_sum += __shfl_down_sync(full_warp_mask, local_adler_weighted_sum, offset);
-    if constexpr (CollectStatistics) {
+    if constexpr (collect_sparse_counts) {
       local_zero_count += __shfl_down_sync(full_warp_mask, local_zero_count, offset);
       local_homozygous_alternate_count += __shfl_down_sync(full_warp_mask, local_homozygous_alternate_count, offset);
     }
@@ -260,13 +276,13 @@ __device__ __forceinline__ void finalize_packed8_row(const unsigned char* decomp
   __shared__ unsigned int warp_homozygous_alternate_counts[warp_count];
   __shared__ unsigned int warp_statuses[warp_count];
   if (lane_index == 0) {
-    if constexpr (CollectStatistics) {
+    if constexpr (collect_moments) {
       warp_sums[warp_index] = local_sum;
       warp_square_sums[warp_index] = local_square_sum;
     }
     warp_adler_sums[warp_index] = local_adler_sum;
     warp_adler_weighted_sums[warp_index] = local_adler_weighted_sum;
-    if constexpr (CollectStatistics) {
+    if constexpr (collect_sparse_counts) {
       warp_zero_counts[warp_index] = local_zero_count;
       warp_homozygous_alternate_counts[warp_index] = local_homozygous_alternate_count;
     }
@@ -277,25 +293,25 @@ __device__ __forceinline__ void finalize_packed8_row(const unsigned char* decomp
   if (warp_index != 0) {
     return;
   }
-  if constexpr (CollectStatistics) {
+  if constexpr (collect_moments) {
     local_sum = lane_index < warp_count ? warp_sums[lane_index] : 0;
     local_square_sum = lane_index < warp_count ? warp_square_sums[lane_index] : 0;
   }
   local_adler_sum = lane_index < warp_count ? warp_adler_sums[lane_index] : 0;
   local_adler_weighted_sum = lane_index < warp_count ? warp_adler_weighted_sums[lane_index] : 0;
-  if constexpr (CollectStatistics) {
+  if constexpr (collect_sparse_counts) {
     local_zero_count = lane_index < warp_count ? warp_zero_counts[lane_index] : 0;
     local_homozygous_alternate_count = lane_index < warp_count ? warp_homozygous_alternate_counts[lane_index] : 0;
   }
   local_status = lane_index < warp_count ? warp_statuses[lane_index] : 0;
   for (unsigned int offset = warp_size / 2; offset != 0; offset /= 2) {
-    if constexpr (CollectStatistics) {
+    if constexpr (collect_moments) {
       local_sum += __shfl_down_sync(full_warp_mask, local_sum, offset);
       local_square_sum += __shfl_down_sync(full_warp_mask, local_square_sum, offset);
     }
     local_adler_sum += __shfl_down_sync(full_warp_mask, local_adler_sum, offset);
     local_adler_weighted_sum += __shfl_down_sync(full_warp_mask, local_adler_weighted_sum, offset);
-    if constexpr (CollectStatistics) {
+    if constexpr (collect_sparse_counts) {
       local_zero_count += __shfl_down_sync(full_warp_mask, local_zero_count, offset);
       local_homozygous_alternate_count += __shfl_down_sync(full_warp_mask, local_homozygous_alternate_count, offset);
     }
@@ -311,9 +327,11 @@ __device__ __forceinline__ void finalize_packed8_row(const unsigned char* decomp
   if (observed_adler32 != compressed_metadata[variant_index * 3 + 2]) {
     local_status |= STATUS_ADLER32;
   }
-  if constexpr (CollectStatistics) {
+  if constexpr (collect_moments) {
     raw_dosage_sums[variant_index] = local_sum;
     raw_dosage_square_sums[variant_index] = local_square_sum;
+  }
+  if constexpr (collect_sparse_counts) {
     zero_counts[variant_index] = local_zero_count;
     homozygous_alternate_counts[variant_index] = local_homozygous_alternate_count;
   }
@@ -338,24 +356,62 @@ extern "C" __global__ void finalize_packed8(const unsigned char* decompressed_sl
                                             unsigned int* zero_counts,
                                             unsigned int* homozygous_alternate_counts,
                                             unsigned int* statuses) {
-  finalize_packed8_row<true>(decompressed_slab,
-                             actual_sizes,
-                             nvcomp_statuses,
-                             compressed_metadata,
-                             descriptor_statuses,
-                             selected_sample_indices,
-                             selection_start,
-                             logical_variant_count,
-                             compute_variant_count,
-                             source_sample_count,
-                             selected_sample_count,
-                             output_stride,
-                             probabilities,
-                             raw_dosage_sums,
-                             raw_dosage_square_sums,
-                             zero_counts,
-                             homozygous_alternate_counts,
-                             statuses);
+  finalize_packed8_row<Summary::MomentsAndSparseCounts>(decompressed_slab,
+                                                        actual_sizes,
+                                                        nvcomp_statuses,
+                                                        compressed_metadata,
+                                                        descriptor_statuses,
+                                                        selected_sample_indices,
+                                                        selection_start,
+                                                        logical_variant_count,
+                                                        compute_variant_count,
+                                                        source_sample_count,
+                                                        selected_sample_count,
+                                                        output_stride,
+                                                        probabilities,
+                                                        raw_dosage_sums,
+                                                        raw_dosage_square_sums,
+                                                        zero_counts,
+                                                        homozygous_alternate_counts,
+                                                        statuses);
+}
+
+extern "C" __global__ void finalize_packed8_moments(const unsigned char* decompressed_slab,
+                                                    const unsigned long long* actual_sizes,
+                                                    const int* nvcomp_statuses,
+                                                    const unsigned int* compressed_metadata,
+                                                    const unsigned int* descriptor_statuses,
+                                                    const unsigned int* selected_sample_indices,
+                                                    long long selection_start,
+                                                    unsigned long long logical_variant_count,
+                                                    unsigned long long compute_variant_count,
+                                                    unsigned long long source_sample_count,
+                                                    unsigned long long selected_sample_count,
+                                                    unsigned long long output_stride,
+                                                    unsigned char* probabilities,
+                                                    unsigned long long* raw_dosage_sums,
+                                                    unsigned long long* raw_dosage_square_sums,
+                                                    unsigned int* zero_counts,
+                                                    unsigned int* homozygous_alternate_counts,
+                                                    unsigned int* statuses) {
+  finalize_packed8_row<Summary::Moments>(decompressed_slab,
+                                         actual_sizes,
+                                         nvcomp_statuses,
+                                         compressed_metadata,
+                                         descriptor_statuses,
+                                         selected_sample_indices,
+                                         selection_start,
+                                         logical_variant_count,
+                                         compute_variant_count,
+                                         source_sample_count,
+                                         selected_sample_count,
+                                         output_stride,
+                                         probabilities,
+                                         raw_dosage_sums,
+                                         raw_dosage_square_sums,
+                                         zero_counts,
+                                         homozygous_alternate_counts,
+                                         statuses);
 }
 
 extern "C" __global__ void finalize_packed8_source(const unsigned char* decompressed_slab,
@@ -376,22 +432,22 @@ extern "C" __global__ void finalize_packed8_source(const unsigned char* decompre
                                                    unsigned int* zero_counts,
                                                    unsigned int* homozygous_alternate_counts,
                                                    unsigned int* statuses) {
-  finalize_packed8_row<false>(decompressed_slab,
-                              actual_sizes,
-                              nvcomp_statuses,
-                              compressed_metadata,
-                              descriptor_statuses,
-                              selected_sample_indices,
-                              selection_start,
-                              logical_variant_count,
-                              compute_variant_count,
-                              source_sample_count,
-                              selected_sample_count,
-                              output_stride,
-                              probabilities,
-                              raw_dosage_sums,
-                              raw_dosage_square_sums,
-                              zero_counts,
-                              homozygous_alternate_counts,
-                              statuses);
+  finalize_packed8_row<Summary::SourceOnly>(decompressed_slab,
+                                            actual_sizes,
+                                            nvcomp_statuses,
+                                            compressed_metadata,
+                                            descriptor_statuses,
+                                            selected_sample_indices,
+                                            selection_start,
+                                            logical_variant_count,
+                                            compute_variant_count,
+                                            source_sample_count,
+                                            selected_sample_count,
+                                            output_stride,
+                                            probabilities,
+                                            raw_dosage_sums,
+                                            raw_dosage_square_sums,
+                                            zero_counts,
+                                            homozygous_alternate_counts,
+                                            statuses);
 }

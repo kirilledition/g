@@ -21,6 +21,7 @@ type Packed8ForeignOutputs = tuple[
     jax.Array,
     jax.Array,
 ]
+type Packed8MomentsForeignOutputs = tuple[jax.Array, jax.Array, jax.Array, jax.Array]
 
 
 class Packed8ForeignCall(typing.Protocol):
@@ -34,7 +35,7 @@ class Packed8ForeignCall(typing.Protocol):
         *,
         source_sample_count: int,
         selection_start: int,
-    ) -> Packed8ForeignOutputs:
+    ) -> Packed8ForeignOutputs | Packed8MomentsForeignOutputs:
         """Return deterministic native outputs for one abstract FFI call."""
 
 
@@ -85,6 +86,7 @@ def install_fake_packed8_ffi(
     *,
     expected_selected_sample_indices: npt.NDArray[np.uint32],
     expected_selection_start: int,
+    expect_sparse_counts: bool = True,
 ) -> None:
     """Replace only the external JAX FFI boundary with deterministic outputs."""
     expected_outputs = build_foreign_outputs()
@@ -93,23 +95,14 @@ def install_fake_packed8_ffi(
         target_name: str,
         result_shape_dtypes: tuple[jax.ShapeDtypeStruct, ...],
     ) -> Packed8ForeignCall:
-        assert target_name == compressed_genotype.PACKED8_DEFLATE_FFI_TARGET
-        assert tuple(output.shape for output in result_shape_dtypes) == (
-            (4, 100, 2),
-            (4,),
-            (4,),
-            (4,),
-            (4,),
-            (4,),
-        )
-        assert tuple(output.dtype for output in result_shape_dtypes) == (
-            np.dtype(np.uint8),
-            np.dtype(np.uint64),
-            np.dtype(np.uint64),
-            np.dtype(np.uint32),
-            np.dtype(np.uint32),
-            np.dtype(np.uint32),
-        )
+        if expect_sparse_counts:
+            assert target_name == "g.bgen.packed8_deflate.v2"
+            outputs = expected_outputs
+        else:
+            assert target_name == "g.bgen.packed8_moments_deflate.v1"
+            outputs = (expected_outputs[0], expected_outputs[1], expected_outputs[2], expected_outputs[5])
+        assert tuple(output.shape for output in result_shape_dtypes) == tuple(output.shape for output in outputs)
+        assert tuple(output.dtype for output in result_shape_dtypes) == tuple(output.dtype for output in outputs)
 
         def foreign_call(
             compressed_slab: jax.Array,
@@ -118,7 +111,7 @@ def install_fake_packed8_ffi(
             *,
             source_sample_count: int,
             selection_start: int,
-        ) -> Packed8ForeignOutputs:
+        ) -> Packed8ForeignOutputs | Packed8MomentsForeignOutputs:
             assert compressed_slab.shape == (12,)
             assert compressed_slab.dtype == jnp.uint8
             assert compressed_metadata.shape == (4, 3)
@@ -136,7 +129,7 @@ def install_fake_packed8_ffi(
             )
             assert source_sample_count == 120
             assert selection_start == expected_selection_start
-            return expected_outputs
+            return outputs
 
         return foreign_call
 
@@ -158,6 +151,7 @@ def test_decode_packed8_deflate_batch_derives_optional_outputs(
         monkeypatch,
         expected_selected_sample_indices=np.arange(100, dtype=np.uint32),
         expected_selection_start=-1,
+        expect_sparse_counts=collect_sparse_mask,
     )
 
     with jax.disable_jit():
@@ -242,7 +236,8 @@ def test_large_packed8_cohort_moments_narrow_only_after_float64_arithmetic(
         target_name: str,
         result_shape_dtypes: tuple[jax.ShapeDtypeStruct, ...],
     ) -> Packed8ForeignCall:
-        assert target_name == compressed_genotype.PACKED8_DEFLATE_FFI_TARGET
+        assert target_name == "g.bgen.packed8_moments_deflate.v1"
+        assert len(result_shape_dtypes) == 4
         assert result_shape_dtypes[0].shape == (4, sample_count, 2)
 
         def foreign_call(
@@ -252,15 +247,13 @@ def test_large_packed8_cohort_moments_narrow_only_after_float64_arithmetic(
             *,
             source_sample_count: int,
             selection_start: int,
-        ) -> Packed8ForeignOutputs:
+        ) -> Packed8MomentsForeignOutputs:
             assert source_sample_count == sample_count
             assert selection_start == 0
             return (
                 jnp.zeros((4, sample_count, 2), dtype=jnp.uint8),
                 jnp.asarray(raw_sums),
                 jnp.asarray(raw_square_sums),
-                jnp.zeros(4, dtype=jnp.uint32),
-                jnp.zeros(4, dtype=jnp.uint32),
                 jnp.zeros(4, dtype=jnp.uint32),
             )
 

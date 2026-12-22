@@ -63,6 +63,25 @@ Changing binary correction behavior requires tests for score-only, approximate
 Firth, diagnostics, failure-code mapping, and public documentation updates when
 user-visible statistics or tuning semantics change.
 
+### Candidate selection and dispatch
+
+One device reduction computes the full Firth candidate count before the
+capacity limit. The fixed-capacity plan keeps flat indices and an activity
+mask. Padded slots stay inactive even on overflow. The solver uses the same
+count that the host receives for its capacity check. The immutable chunk
+policy excludes settings used only for fitting the null model.
+
+A split batch always contains at least one compact candidate. The compact
+stream therefore runs unconditionally within this branch. One conditional
+covers both the solve and scatter for the potentially empty dense stream.
+The compact limit remains 64 carriers. Variants above that limit retain
+their carrier mask in dense storage.
+
+For compressed input, only the Firth finalizer accumulates the two counts
+used to decide sparse eligibility. The linear and binary score-only kernels
+retain the exact moments and the same row validation. See the
+[private target contracts](binding-layer-policy.md) for the buffer layouts.
+
 ## Numerical Configuration
 
 Numerical thresholds and iteration policies are canonical TOML options and must
