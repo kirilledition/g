@@ -9,6 +9,10 @@ distinguishes the first analysis of a file in a warm process from a second
 analysis of the same genotypes. The latter can reuse work even when both
 analyses have a hot compilation cache.
 
+The original review describes the pre-change engine. See
+[implementation results](#implementation-results) for the subsequent
+production changes, independent experiments and controls.
+
 ## Decision
 
 Keep the Rust reader and writers, the JAX statistical reference and the CUDA
@@ -361,3 +365,347 @@ and quantitative outputs matched the ordinary full-width hashes. The
 routing test in `tests/test_compact_packed8.py` includes the observed
 13,264-slot case and the 13,312-slot boundary. Job 108417 separately
 passed three GPU comparisons with REGENIE v4.1 and three scheduled packed8 tests.
+
+## Implementation results
+
+The follow-up starts at `65fc13a6`. The hardware, inputs, 16,384-variant
+blocks and completed-output timing boundary are as described above. Each
+comparison uses the same GPU for both arms. Other Slurm jobs sometimes
+used the second GPU. Paired savings are positive for less time. Keep
+warmup, trace and cold compilation times out of the tables. The
+[per-run observations](gpu-implementation-2026-12-23.csv) contain
+milliseconds, ordered by job and arm. In paired experiments match the
+observation and mode within one job and chromosome. `adopted` denotes
+the control. For the group experiment the numeric prefix denotes
+process order. Repetitions in a process share the same compilation
+and allocation history.
+
+### Approximate Firth
+
+With CUDA components, capacity 1,024 and batches of 512, 85 of 93
+chr10 blocks could send one nonempty dense and one nonempty compact
+batch straight to their solvers. One selector replaced four decisions
+for those blocks. A separate XPlane capture counted 372 versus 117
+correction transfers to the host. The counts of Newton, dense pseudo-step
+and compact pseudo-step kernels were unchanged. This changes scheduling
+only. The solver, precision, stopping conditions and correction criteria
+are unchanged.
+
+In job 108477 the full native scan fell from 665.68 to 620.26 ms
+over 48 alternating pairs. The paired median saving was 46.06 ms
+(6.96%, sign interval 30.70 to 56.13 ms). The new path won 39 pairs.
+Replaying the correction phase of 24 captured blocks reduced the median
+from 22.35 to 17.09 ms across 32 pairs. This smaller workload excludes
+scoring and input delivery.
+
+All 1,515,830 rows and 62,875 corrections matched, with zero failures
+and byte-identical Parquet. An additional 412 comparisons on the GPU
+covered 64 and 65 carriers, empty, partial and overflowing plans, failed
+null fits, multiple traits, three batches and both standard error settings.
+The test in `tests/test_regenie2_binary_pipeline.py` covers interleaved
+streams that fill, partially fill or exceed a batch.
+
+### Separate packing thread
+
+The experimental Rust worker packed one future block while the producer
+delivered the current one. Job 108503 used 24 alternating pairs per cell.
+All 288 outputs matched their reference hashes. Only the Firth result
+on chr10 excluded zero and it was a slowdown. Keep the existing producer.
+
+| Chromosome | Mode | Median saved ms | 95% sign interval ms |
+| --- | --- | ---: | ---: |
+| 10 | Binary score | 3.51 | -12.25 to 19.14 |
+| 10 | Firth | -9.71 | -21.79 to -4.30 |
+| 10 | Quantitative | 0.71 | -8.92 to 21.03 |
+| 22 | Binary score | -3.51 | -5.47 to 0.89 |
+| 22 | Firth | -1.31 | -8.10 to 4.89 |
+| 22 | Quantitative | -0.50 | -9.72 to 5.70 |
+
+### Binding and output costs
+
+In job 108488 the diagnostic build recorded Rust and Python activity
+alongside a separate XPlane capture of each chr10 mode. The overlap
+of compute-side binding work and relevant waits in adjacent workers
+with GPU idle intervals was 0.13 ms for binary score, 0.12 ms for
+quantitative and 6.61 ms for Firth. The corresponding GPU gaps were
+18.59, 25.65 and 189.85 ms. Waiting to enqueue writes took less than
+0.1 ms in each mode. Completion of the writer pool took a further
+13–18 ms. The measurements do not justify replacing PyO3 or the writers.
+
+In Firth, 71.92 ms of the 80.71 ms of GPU gaps while waiting for the
+current upload also overlapped the Python transfer of the following
+block. This correlation alone cannot predict the gain from changing
+the upload buffers. Across 12 pairs per mode, the instrumented Firth
+build itself was 19.54 ms faster in the median. Treat these diagnostic
+durations as attribution clues only.
+
+### Ordinary single-group control
+
+Jobs 108519 and 108520 compared the baseline and the combined input
+session and Firth changes. They used two separate processes, empty JAX
+compilation caches at process start and two warmup rounds per mode.
+No resident cache was active. The later multi-mask change takes the
+same ordinary path for one group. These runs provide no evidence of a
+speedup in the ordinary score-only or quantitative paths. The chr10
+intervals for these controls also allow a slowdown.
+
+| Chromosome | Mode | Baseline ms | Changed ms | Paired saving | 95% sign interval ms | Wins |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 10 | Binary score | 446.24 | 460.23 | -4.56% | -35.92 to 11.44 | 7/18 |
+| 10 | Firth | 658.16 | 613.95 | 7.84% | 17.88 to 75.36 | 17/18 |
+| 10 | Quantitative | 422.60 | 442.00 | -2.05% | -55.92 to 20.34 | 6/18 |
+| 22 | Binary score | 175.93 | 176.46 | -1.00% | -4.50 to 1.52 | 9/20 |
+| 22 | Firth | 221.62 | 204.16 | 6.57% | 11.01 to 22.40 | 19/20 |
+| 22 | Quantitative | 160.77 | 167.06 | -0.59% | -15.83 to 10.54 | 10/20 |
+
+The chr10 hashes agreed across builds for all three modes. On chr22,
+the quantitative results matched exactly. In both binary modes the
+independently compiled runs differed by at most 0.00000164 in BETA,
+0.00000123 in SE, 0.00001264 in CHISQ and 0.00000364 in LOG10P.
+These are within the existing limits. All 418,943 rows agreed on
+metadata, order, finite masks, flags and decisions at 0.05 and 5e-8.
+There were 17,938 Firth corrections and zero failures in both arms.
+
+### Different sample masks within one run
+
+The earlier engine shared input only between pairs of quantitative
+groups. The candidate shares one immutable decoded block across at most
+eight eligible groups in all three modes. Each consumer selects its own
+samples and computes private statistics. If only one group still needs
+a particular block after resume, it uses the ordinary transfer path.
+See [admission limits](../public/performance-guide.md#share-a-decoded-block-across-different-sample-masks)
+for the source, state and private payload budgets.
+
+The first comparison, job 108490, used a single baseline process followed
+by a single trial process, each running the cases in the same order on
+chr22. Every case discarded its first scan. The standard eight masks
+each selected 2,379 samples. The heterogeneous masks selected 2,379,
+2,254, 2,129 and 2,004 samples twice each. There were five hot calls per
+arm and three for the heterogeneous case. No hot call added a compilation
+cache entry.
+
+| Workload | Earlier median ms | Shared median ms |
+| --- | ---: | ---: |
+| Quantitative, eight masks | 1,449.30 | 736.51 |
+| Binary score, eight masks | 1,106.26 | 771.88 |
+| Firth, eight masks | 1,583.70 | 1,050.37 |
+| Quantitative, heterogeneous masks | 1,457.13 | 824.68 |
+| Quantitative, one mask | 190.23 | 229.85 |
+
+All 149 phenotype comparisons over 23 hot pairs passed bit for bit
+(job 108512). A separate GPU check covered 12 combinations of mode
+and selection, including malformed rows, padding and duplicate slots.
+Cumulative peak live JAX allocation rose from 699 to 2,075 MB, excluding
+external device allocations. The last case ran through the same
+single-group path on both sides. It was slower after the preceding
+multi-group runs. This sequence cannot separate the effect of process
+history from the change in delivery.
+
+Job 108523 repeated each case in four fresh processes in baseline, trial,
+trial, baseline order. Each process discarded one full warmup. Use the
+mean of the two within-process medians on each side. The two adjacent
+comparisons also check the direction of change after reversing the order.
+
+| Workload | Earlier ms | Trial ms | Decision |
+| --- | ---: | ---: | --- |
+| Quantitative, eight masks | 1,434.11 | 761.29 | Allow up to eight masks within budget |
+| Quantitative, two masks | 421.85 | 422.69 | Preserve previous two-group behavior |
+| Binary score, eight masks | 1,051.58 | 774.70 | Allow eight consumers with identical pending ranges |
+| Binary score, two masks | 320.35 | 444.71 | Stream groups independently |
+| Firth, eight masks | 1,646.86 | 1,066.63 | Reject concurrent correction |
+| Firth, two masks | 444.68 | 518.92 | Stream groups independently |
+
+Both eight-mask quantitative and binary score comparisons passed all
+120 phenotype checks per mode (jobs 108539 and 108541). The eight-mask
+Firth trial failed one of 120 checks (job 108545). In the third hot scan
+of the second trial process, phenotype 03 had 11 successful corrections
+turn into failures. All four reported statistics became missing. The block
+starting at 245,760 contained 706 corrections, 523 compact and 183 dense.
+The affected variants were exactly zero-based compact ranks 512–522.
+The rest of the block, including 15,678 score-only results, matched.
+The positions agree with losing a second compact batch, but do not
+identify the failing operation. This trial used the original Firth
+implementation, before the independent dispatch change. A compact
+stream of 523 candidates also exceeds the new paired path's limit.
+
+The shipping policy excludes group sharing for approximate Firth, even
+where it appeared faster. Binary score uses sharing only for a complete
+eight-group tile within budget. A partial resume that changes which
+binary groups require a block uses ordinary delivery for that tile.
+A fully completed group never opens a new device session.
+
+### Compilation controls
+
+On chr10 the original and changed binaries each produced two distinct
+binary-score hashes across independent fresh compilations (job 108531).
+Repeat scans of each executable were stable. Swapping only the compiled
+packed8 score entry in private copies of the JAX cache reproduced the
+change in both directions. In the corresponding optimized HLO the
+cuBLASLt algorithm for the float32 product of shapes 16,384 × 2,504
+and 2,504 × 4 differed, along with a fingerprint. The Firth control also
+changed when recompiling that score alone. The largest CHISQ differences
+were 0.000829 for score and 0.000122 for Firth. All 1,515,830 rows
+preserved the existing tolerances, finite masks and threshold decisions.
+The quantitative hashes were identical. This localizes the observed
+chr10 variation. The chr22 experiment did not inspect HLO.
+
+### Prepared input reuse
+
+Jobs 108532 and 108533 used the same binary and compiled programs
+for the ordinary and resident arms, alternating the order within one
+process. Both arms include the dispatch improvement. The optional
+[resident scope](../public/performance-guide.md#reuse-decoded-batches-across-python-calls)
+allowed 9 GiB of array payloads. Each measured hit skipped native
+packing, device upload of the genotype slab and inflation. Each call
+still fit the requested model and wrote its own output.
+
+| Chromosome | Mode | Ordinary ms | Prepared ms | Paired saving | 95% sign interval ms | Wins |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 10 | Binary score | 471.92 | 237.48 | 50.04% | 183.28 to 245.91 | 15/16 |
+| 10 | Firth | 608.95 | 250.15 | 59.19% | 330.34 to 392.34 | 16/16 |
+| 10 | Quantitative | 437.00 | 235.19 | 47.63% | 180.47 to 236.21 | 16/16 |
+| 22 | Binary score | 182.76 | 116.86 | 37.60% | 55.94 to 77.82 | 18/18 |
+| 22 | Firth | 214.93 | 128.40 | 38.93% | 68.32 to 94.84 | 18/18 |
+| 22 | Quantitative | 174.82 | 113.73 | 36.88% | 58.86 to 66.74 | 18/18 |
+
+All 102 pairs matched the corresponding historical Parquet hashes using
+copies of the same JAX compilation cache. All 93 or 26 blocks hit before
+packing. The retained arrays occupied 7,674,937,344 and 2,145,681,408
+bytes. Process memory sampled by nvidia-smi every 200 ms peaked at
+8,994 MiB and 4,898 MiB respectively. These observations can miss short
+peaks and do not bound memory for different sample counts or solver plans.
+
+Job 108563 read separate XPlane captures. Across the three chr10 modes,
+host-to-device traffic fell from 466.34 MB to 0.05 MB per scan and
+nvCOMP kernel calls fell from 185 to zero. On chr22, transfers fell
+from 126.01 MB to 0.05 MB and calls from 51 to zero. Result columns
+and other summaries still move back to the host. The absolute time in
+this table excludes filling the cache, so do not apply the savings to
+an isolated CLI invocation or add them to the Firth percentages above.
+
+### Including the first fill
+
+Jobs 108534 and 108535 started a new 9 GiB scope in each of ten rounds
+per chromosome. They alternated eight ordinary scans with eight cached
+scans as whole sequences, reversing the order next round and rotating
+the starting phenotype. Executables and the native input index were
+already warm. The first scan inside each scope had only misses. The
+second checked the status and bounds of every retained block. The
+median time inside that validation was 51.14 ms and 17.78 ms for chr10
+and chr22, included in the measurements.
+
+The rows below are cumulative prefixes of the same sequences. They
+include entry into the scope. One close after the eighth scan took
+5.28 ms and 1.81 ms respectively in the median. Including that close,
+eight calls saved 1,707.56 and 443.78 ms in paired medians. The CSV
+records close separately. These results do not include a fresh BGEN
+index or the wait between calls while an index is still on probation.
+
+| Chromosome | Scans | Ordinary ms | With scope ms | Paired saving | 95% sign interval ms | Wins |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 10 | 1 | 459.24 | 666.99 | -43.84% | -254.85 to -69.43 | 0/10 |
+| 10 | 2 | 991.36 | 873.68 | 9.35% | -7.93 to 156.16 | 8/10 |
+| 10 | 4 | 1,975.00 | 1,313.77 | 32.75% | 537.86 to 759.50 | 10/10 |
+| 10 | 8 | 3,884.75 | 2,165.90 | 44.13% | 1,575.30 to 1,795.59 | 10/10 |
+| 22 | 1 | 178.05 | 221.09 | -22.26% | -55.93 to -19.28 | 0/10 |
+| 22 | 2 | 371.10 | 334.01 | 9.41% | 8.59 to 43.32 | 9/10 |
+| 22 | 4 | 723.09 | 553.68 | 23.18% | 150.55 to 197.68 | 10/10 |
+| 22 | 8 | 1,434.08 | 992.45 | 31.13% | 433.28 to 462.47 | 10/10 |
+
+Leave caching disabled for a one-off scan. With two analyses the result
+was positive on chr22 and uncertain on chr10. Four and eight analyses
+benefited in all measured rounds. The result assumes that the input
+fits the selected budget.
+
+### Release comparison with matched compilation caches
+
+Job 108542 used the release built from `1dc13d98` and the `65fc13a6`
+control. Python worker processes loaded separate native libraries
+(`3bbb407fb8f9` and `49a6d5c55a14` SHA-256 prefixes, respectively).
+Each worker started from a private copy of the same JAX cache and
+completed two warmup rounds per chromosome and mode. The resident
+scope was disabled. All 144 alternating pairs produced matching Parquet
+hashes. The comparison also checked every field, the manifest, correction
+counts, finite masks and significance decisions. The Firth timing
+improvement persisted. Intervals for the ordinary quantitative and
+binary score controls include zero.
+
+| Chromosome | Mode | Baseline ms | Release ms | Paired saving | 95% sign interval ms | Wins |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 10 | Binary score | 425.78 | 435.32 | -0.96% | -22.53 to 6.67 | 10/24 |
+| 10 | Firth | 656.39 | 607.43 | 8.31% | 38.82 to 67.35 | 23/24 |
+| 10 | Quantitative | 388.92 | 392.66 | 0.52% | -19.36 to 20.61 | 13/24 |
+| 22 | Binary score | 166.40 | 162.25 | 3.71% | -3.58 to 17.10 | 15/24 |
+| 22 | Firth | 219.92 | 199.36 | 8.68% | 12.85 to 22.25 | 22/24 |
+| 22 | Quantitative | 160.33 | 156.15 | 3.20% | -1.54 to 14.63 | 16/24 |
+
+### Integration with eight sample masks
+
+Job 108538 combined the accepted dispatch and delivery policies on chr22.
+It used fresh output directories and the library with SHA-256 prefix
+`7b3700da523d`, before the final resume guard. One baseline process ran
+first, followed by one changed process. Each discarded the first scan of
+each workload. No measured scan added a JAX compilation entry. Savings
+here compare the two medians. The second experiment ran the final
+release first. The tables keep both process orders separate because
+the builds differ in their handling of partial resume.
+
+| Mode | Hot scans per build | Baseline ms | Integrated ms | Time saved |
+| --- | ---: | ---: | ---: | ---: |
+| Quantitative | 3 | 1,363.22 | 829.05 | 39.18% |
+| Binary score | 3 | 1,070.26 | 779.16 | 27.20% |
+| Firth, sequential groups | 10 | 1,572.46 | 1,441.56 | 8.32% |
+
+Job 108540 checked all 128 paired phenotype outputs of 418,943 rows
+each, including 80 Firth outputs. Every numeric bit, null position,
+ordered variant, correction method and status matched. The schema and
+semantic manifest fields also agreed. Job 108566 confirmed the first
+baseline Firth scan matched each later scan across all eight masks
+(72 comparisons). Peak live JAX allocation increased from 699 to
+1,560 MB, excluding allocations outside JAX. The final resume guard
+has separate Rust tests. These timing results cover fresh runs only.
+
+Job 108571 repeated the same cases in reverse process order, starting
+with the release at `1dc13d98` and then running the same control as
+job 108538. The table keeps the baseline column first. The CSV records
+execution order in the arm names. Peak live JAX allocation reached
+2,153 MB in the release and 699 MB in the control. No measured scan
+added a JAX compilation entry.
+
+| Mode | Hot scans per build | Baseline ms | Release ms | Time saved |
+| --- | ---: | ---: | ---: | ---: |
+| Quantitative | 3 | 1,423.97 | 708.69 | 50.23% |
+| Binary score | 3 | 1,074.65 | 732.74 | 31.82% |
+| Firth, sequential groups | 10 | 1,490.63 | 1,397.45 | 6.25% |
+
+Job 108572 confirmed all 128 paired phenotype outputs in the second
+experiment matched bit for bit, including the 80 Firth comparisons.
+Both process orders favored the new delivery policies. The spread in
+elapsed time, especially for quantitative analyses, limits the
+precision of a prediction for another cohort.
+
+### Release validation
+
+The GPU suite in job 108562 checked the release against REGENIE v4.1
+on all 418,943 chr22 rows for each of the three workflows. The largest
+absolute CHISQ difference in approximate Firth was 0.0000860 with the
+existing limit of 0.003. The same release passed the three scheduled
+packed8 tests, the cross-workflow resident test with room for one block
+and six interleaved Firth dispatch tests. Repeating the near-constant
+16,384-row panel in both orders reproduced the full-width binary and
+quantitative hashes.
+
+Jobs 108567 and 108569 exercised the cache on private chr22 copies. A
+same-length replacement preserving inode and modification time changed
+the reference output. The next scan missed all 26 blocks, matched that
+new reference and later reused all 26. Changing the sample selection
+also prevented stale hits. The tests covered a one-byte budget, one
+retained block, an indexed selection and recovery after a failed scan.
+With the resident scope active, native preparation rejected corrupted
+Adler checksums in the first variant and at zero-based index 1,000.
+Separate CUDA checks injected a bad checksum into one of several logical
+rows sharing the same compressed member and verified per-row statuses.
+
+The release passed `just check` (108557), `just rust-test` (108556,
+427 passed and two ignored) and `just test` (108564, 650 passed and
+34 skipped). The CPU suite reported seven JAX buffer donation warnings.
