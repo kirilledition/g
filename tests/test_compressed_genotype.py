@@ -406,10 +406,92 @@ def test_scheduled_packed8_preserves_logical_rows_and_isolates_invalid_mappings(
     expected_pairs = np.empty((compute_variant_count, sample_count, 2), dtype=np.uint8)
     expected_pairs[:4] = physical_pairs[[2, 0, 2, 2]]
     expected_pairs[4:] = [255, 0]
+    assert_scheduled_packed8_outputs(bytes(slab), metadata, expected_pairs, expected_statuses)
+
+
+@pytest.mark.skipif(
+    os.environ.get("GWAS_ENGINE_TEST_NATIVE_CUDA_PACKED8") != "1",
+    reason="Run after a native packed8 GPU scan registers the CUDA FFI targets in this process.",
+)
+def test_scheduled_packed8_preserves_rows_across_inflate_split() -> None:
+    """Check both sides of the 4,096-member split in a full scheduled batch."""
+    variant_count = 16_384
+    split = 4_096
+    sample_count = 8
+    slab = bytearray()
+    metadata = np.zeros((variant_count, 4), dtype=np.uint32)
+    physical_pairs = np.empty((variant_count, sample_count, 2), dtype=np.uint8)
+    physical_checksums = np.empty(variant_count, dtype=np.uint32)
+    physical_statuses = np.zeros(variant_count, dtype=np.uint32)
+
+    def install_member(
+        slots: int | slice,
+        pair: tuple[int, int],
+        *,
+        first_ploidy: int = 2,
+        short: bool = False,
+    ) -> None:
+        """Share a valid compressed member across physical slots with independent output buffers."""
+        header = struct.pack("<IHBB", sample_count, 2, 2, 2)
+        ploidy = bytes([first_ploidy]) + bytes([2]) * (sample_count - 1)
+        row = header + ploidy + bytes([0, 8]) + bytes(pair) * sample_count
+        if short:
+            row = row[:-1]
+        member = zlib.compress(row, wbits=-15)
+        metadata[slots, :2] = [len(slab), len(member)]
+        physical_checksums[slots] = zlib.adler32(row)
+        physical_pairs[slots] = pair
+        if first_ploidy != 2:
+            physical_statuses[slots] = 32
+        if short:
+            physical_statuses[slots] = 2
+            physical_pairs[slots] = [255, 0]
+        slab.extend(member)
+        slab.extend(bytes(-len(slab) % 4))
+
+    install_member(slice(0, split), (0, 255))
+    install_member(slice(split, None), (0, 0))
+    install_member(split - 2, (128, 55), first_ploidy=1)
+    install_member(split - 1, (255, 0))
+    install_member(split, (35, 90))
+    install_member(split + 1, (60, 40), first_ploidy=3)
+    # Valid raw DEFLATE with a short result catches an unshifted actual_sizes pointer.
+    install_member(split + 2, (102, 34), short=True)
+
+    # Nonempty descriptors starting past the slab must never reach nvCOMP.
+    invalid_slots = [split - 3, split + 3]
+    metadata[invalid_slots, 0] = len(slab)
+    physical_statuses[invalid_slots] = 2048
+    physical_pairs[invalid_slots] = [255, 0]
+
+    # Alias the boundary rows across the split. Only the aliases have bad checksums.
+    physical_indices = np.arange(variant_count, dtype=np.uint32)
+    aliases = [0, 1, variant_count - 2, variant_count - 1]
+    physical_indices[aliases] = [split, split + 1, split - 1, split - 2]
+    # Move the displaced rows so only the four trailing physical slots are empty.
+    physical_indices[-4:-2] = [0, 1]
+    metadata[-4:, :2] = 0
+    metadata[:, 3] = physical_indices
+    metadata[:, 2] = physical_checksums[physical_indices]
+    metadata[aliases, 2] ^= np.uint32(1)
+    expected_statuses = physical_statuses[physical_indices]
+    expected_statuses[aliases] |= np.uint32(512)
+    assert_scheduled_packed8_outputs(bytes(slab), metadata, physical_pairs[physical_indices], expected_statuses)
+
+
+def assert_scheduled_packed8_outputs(
+    slab: bytes,
+    metadata: npt.NDArray[np.uint32],
+    expected_pairs: npt.NDArray[np.uint8],
+    expected_statuses: npt.NDArray[np.uint32],
+) -> None:
+    """Compare all three finalizer signatures with the logical CPU reference."""
+    compute_variant_count, sample_count, _ = expected_pairs.shape
     dosage = 510 - 2 * expected_pairs[:, :, 0].astype(np.uint64) - expected_pairs[:, :, 1].astype(np.uint64)
 
-    device_slab = jnp.asarray(np.frombuffer(bytes(slab), dtype=np.uint8))
-    device_metadata = jnp.asarray(metadata)
+    device_slab, device_metadata = jax.block_until_ready(
+        (jnp.asarray(np.frombuffer(slab, dtype=np.uint8)), jnp.asarray(metadata))
+    )
     decoded_source = compressed_genotype.decode_packed8_deflate_source(
         device_slab,
         device_metadata,
@@ -441,3 +523,12 @@ def test_scheduled_packed8_preserves_logical_rows_and_isolates_invalid_mappings(
         np.testing.assert_array_equal(
             np.asarray(statistics.dosage_square_sums), (dosage * dosage).sum(axis=1), strict=True
         )
+        if collect_sparse_mask:
+            # In both fixtures the minor allele count is below 50 for every row.
+            flip = dosage.sum(axis=1) > 255 * sample_count
+            zero_counts = np.where(flip, (dosage >= 383).sum(axis=1), (dosage == 0).sum(axis=1))
+            expected_sparse = (zero_counts * 2 >= sample_count) & ((expected_statuses & (1 | 2 | 2048)) == 0)
+            expected_sparse[metadata.shape[0] :] = False
+            np.testing.assert_array_equal(np.asarray(decoded.sparse_candidate_mask), expected_sparse, strict=True)
+        else:
+            assert decoded.sparse_candidate_mask is None

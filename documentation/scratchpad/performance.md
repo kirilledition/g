@@ -10,6 +10,65 @@
 - Exact stage timings/trace mode diagnostic; can perturb perf.
 - GPU via SLURM on `landau`; broad CPU via configured CPU SLURM.
 
+## Two nvCOMP launches for scheduled packed8 input on V100
+
+On chr10 the previous release spent about 258 ms of cumulative GPU time
+inflating 1,515,830 zlib members including empty slots for duplicates.
+The scheduled path now submits the first 4,096 physical slots of a
+16,384-variant batch separately from the other 12,288. Descriptors,
+validation, memory transfers and finalization stay common. The stream
+orders both calls and reuses a single temporary allocation.
+
+Each mode in job 107954 had 92 full blocks and a tail of 8,502 variants.
+JAX Profiler counted 185 nvCOMP launches in place of 93. The number of
+transfers in each direction stayed constant. Cumulative inflate time fell
+from 258.56 to 224.48 ms for binary score, 257.59 to 225.26 ms for Firth
+and 258.20 to 223.89 ms for quantitative. These are single traces.
+
+Across 14 additional real blocks in job 107948, the selected split won
+168 of 168 CUDA event pairs with a median saving of 10.89%. All decoded
+bytes matched zlib. Among six blocks with unusually long members in the
+second launch (107958), one took 3.75% longer. A synthetic batch with
+only 256 nonempty slots also took 8.76% longer, about 24 microseconds.
+Recheck timing with other input distributions, GPUs and library versions.
+
+The boundary sweep in job 107961 covered all 117 full blocks across 1KG
+chr10 and chr22. The sum of per-block median CUDA times fell from 307.94
+to 283.19 ms with the 4,096 cut, the lowest total among the six cuts.
+Two blocks took longer (1.86% and 7.72%). A cut at 5,120 improved all
+117 blocks but raised the sum to 284.99 ms.
+
+Job 107959 compared the release to the preceding dense Firth release on
+chr10 with 2,504 samples and 1,515,830 variants. Both processes warmed
+twice per mode, then ran 32 pairs with alternating order, four writers,
+eight physical host cores, tmpfs input and Parquet output. No resident
+genotype cache, GPU preallocation or profiler was active. Positive savings
+mean shorter wall time. The last column uses conservative two-sided 95%
+sign intervals for the median paired saving in milliseconds.
+
+| Analysis | Prior median (ms) | Split median (ms) | Median paired saving | Faster pairs | Paired interval (ms) |
+|---|---:|---:|---:|---:|---:|
+| Binary score | 460.41 | 423.80 | 7.67% | 30/32 | 21.12 to 46.83 |
+| Approximate Firth | 674.32 | 649.80 | 2.82% | 30/32 | 11.88 to 33.68 |
+| Quantitative | 431.73 | 425.97 | 1.66% | 17/32 | −14.06 to 24.92 |
+
+All 96 pairs had identical Parquet digests. Values, masks, threshold
+decisions and all 62,875 Firth corrections matched the previous release.
+The quantitative wall-time interval includes zero in this mixed run.
+
+In the separate quantitative-only replication (107970), the two
+versions ran 64 hot pairs. Median elapsed times were 436.69 and 418.47 ms.
+The median paired saving was 4.55% or 19.77 ms, with a 95% sign interval
+of 9.93 to 30.58 ms. The split won 48 pairs. All Parquet digests matched.
+Omitting any one pair gave savings between 4.37% and 4.74%. Keep these
+estimates separate because the first run rotated all three modes.
+
+In job 107962 the full chr22 comparisons against REGENIE v4.1 passed
+for all three modes. The native regression exercises the slot boundary
+in all three packed8 targets, including aliased rows with distinct checksum
+expectations, invalid descriptors, wrong ploidy and a short second-range
+output.
+
 ## Dense Firth and packed8 validation on V100
 
 The two dense pseudo-Firth loops share a CUDA launch per batch at widths

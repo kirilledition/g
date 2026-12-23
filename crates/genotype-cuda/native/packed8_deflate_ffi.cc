@@ -1,6 +1,7 @@
 #include <xla/ffi/api/ffi.h>
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -768,8 +769,18 @@ Error decode_packed8_members(BufferR1<DataType::U8> compressed_slab,
     }
 
     const std::size_t decompressed_byte_count = logical_variant_count * output_stride;
-    const std::size_t temporary_bytes =
-        nvcomp.temporary_size(logical_variant_count, row_bytes, logical_variant_count * row_bytes);
+    // Scheduled descriptors are sorted by decreasing compressed size.
+    // On full 16K batches, isolate the long members in the first quarter
+    // from the short streams and empty slots. Keep other shapes in one launch.
+    const bool split_batch = metadata_width == 4 && logical_variant_count == 16'384;
+    const std::size_t first_count = split_batch ? logical_variant_count / 4 : logical_variant_count;
+    const std::array batch_counts = {first_count, logical_variant_count - first_count};
+    std::size_t temporary_bytes = 0;
+    for (const std::size_t count : batch_counts) {
+      if (count != 0) {
+        temporary_bytes = std::max(temporary_bytes, nvcomp.temporary_size(count, row_bytes, count * row_bytes));
+      }
+    }
 
     WorkspaceLayout workspace_layout;
     const std::size_t fallback_input_offset = workspace_layout.append_bytes(5, alignments.input);
@@ -826,16 +837,26 @@ Error decode_packed8_members(BufferR1<DataType::U8> compressed_slab,
                                descriptor_statuses,
                                logical_variant_count,
                                stream);
-    nvcomp.decompress(input_pointers,
-                      input_sizes,
-                      output_capacities,
-                      actual_sizes,
-                      logical_variant_count,
-                      temporary,
-                      temporary_bytes,
-                      output_pointers,
-                      nvcomp_statuses,
-                      stream);
+
+    // The same XLA stream orders workspace reuse and the single finalizer.
+    // Advance by physical slot, leaving logical row indices unchanged.
+    std::size_t first_slot = 0;
+    for (const std::size_t count : batch_counts) {
+      if (count == 0) {
+        break;
+      }
+      nvcomp.decompress(input_pointers + first_slot,
+                        input_sizes + first_slot,
+                        output_capacities + first_slot,
+                        actual_sizes + first_slot,
+                        count,
+                        temporary,
+                        temporary_bytes,
+                        output_pointers + first_slot,
+                        nvcomp_statuses + first_slot,
+                        stream);
+      first_slot += count;
+    }
 
     kernels.launch_finalize(decompressed_slab,
                             actual_sizes,

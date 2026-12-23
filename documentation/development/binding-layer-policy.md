@@ -108,6 +108,15 @@ slots in decode order. The final two index logical outputs in original order
 and carry the expected Adler-32 and the physical slot to read. This costs
 four extra transfer bytes per variant. Only one layout crosses the boundary.
 
+A scheduled batch of 16,384 variants uses two consecutive nvCOMP launches.
+The first covers the 4,096 longest physical members. The second covers the
+remaining 12,288 slots, including empty streams for duplicates. All other
+batch sizes and three-column inputs use one launch. Both ranges share one
+descriptor setup, one output slab and one finalizer on the XLA stream.
+Each range uses its own slice of the pointer, size and status arrays.
+The temporary buffer holds the larger of the two workspace requirements.
+No count or boundary is read back from the GPU.
+
 Identical compressed members can share one inflated row. Each physical slot
 has its own destination, and unused slots run the existing empty DEFLATE
 fallback. Output slots are aligned to 128 bytes and reserve at least 32 bytes
@@ -140,7 +149,10 @@ runs with `GWAS_ENGINE_TEST_NATIVE_CUDA_PACKED8=1` in a GPU pytest process.
 Run the full chromosome parity tests before the regression in the same
 process so the native backend registers the targets. The regression covers
 all three return layouts, shared reads, a bad checksum, an invalid index,
-unused slots and compute padding.
+unused slots and compute padding. With the same opt-in,
+`test_scheduled_packed8_preserves_rows_across_inflate_split` checks aliases
+across the boundary, including invalid descriptors on either side and
+a valid stream with a short result in the second launch.
 
 The association decoders derive floating-point moments in JAX from the same
 exact integer totals. The static sparse-selection policy determines the target
