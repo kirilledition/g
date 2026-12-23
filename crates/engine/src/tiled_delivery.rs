@@ -1,4 +1,4 @@
-//! Bounded two-group reuse of one immutable GPU genotype source chunk.
+//! Bounded multi-group reuse of one immutable GPU genotype source chunk.
 
 use std::sync::Arc;
 
@@ -15,9 +15,7 @@ use crate::delivery_execution::{
 };
 use crate::genotype_buffer::homogeneous_chunk_chromosome;
 use crate::output_schedule::{ActiveTraitSelection, active_trait_selection_for_chunk};
-use crate::tiled_delivery_plan::{
-    TiledGroupGeometry, has_shared_pending_chunk, merge_pending_chunks, within_retained_memory_limits,
-};
+use crate::tiled_delivery_plan::{TiledGroupGeometry, merge_pending_chunks, tile_width};
 
 struct PlannedDelivery {
     request: AssociationDeliveryRequest,
@@ -77,7 +75,7 @@ impl<Backend: AssociationBackend> Drop for SharedSourceGuard<'_, Backend> {
     }
 }
 
-/// Execute at most two groups, sharing only admitted compressed linear input.
+/// Share compressed GPU input across consecutive groups within the payload budgets.
 ///
 /// All eligibility and fallback decisions precede backend state preparation.
 /// Once execution starts, backend failures remain failures instead of replaying
@@ -86,7 +84,7 @@ impl<Backend: AssociationBackend> Drop for SharedSourceGuard<'_, Backend> {
 /// # Errors
 ///
 /// Returns the same typed delivery failures as ordinary group execution.
-pub(crate) fn run_association_delivery_tile<Backend, CheckInterruption, InterruptionError>(
+pub(crate) fn run_association_delivery_tiles<Backend, CheckInterruption, InterruptionError>(
     genotype_input: &PreparedGenotypeInput,
     backend: Option<&Arc<Backend>>,
     requests: Vec<AssociationDeliveryRequest>,
@@ -97,34 +95,40 @@ where
     CheckInterruption: FnMut() -> Result<(), InterruptionError>,
 {
     let compute_variant_count = genotype_input.chunk_size.min(genotype_input.reader.variant_count());
-    let geometries = requests
-        .iter()
-        .map(|request| TiledGroupGeometry {
+    let mut reports = Vec::with_capacity(requests.len());
+    let mut remaining = requests.into_iter();
+    while !remaining.as_slice().is_empty() {
+        let geometries = remaining.as_slice().iter().map(|request| TiledGroupGeometry {
             samples: request.group.sample_indices.len(),
             covariates: request.group.covariate_names.len(),
             traits: request.group.phenotype_group.phenotype_names.len(),
-        })
-        .collect::<Vec<_>>();
-    let eligible_backend = backend.filter(|backend| {
-        backend.supports_shared_source_batches()
-            && backend.genotype_delivery_capability() == GenotypeDeliveryCapability::RawDeflatePacked8
-    });
-    let eligible_requests = requests.iter().all(|request| {
-        request.settings.gpu_genotype_format == g_plan::GpuGenotypeFormat::Packed8
-            && request.settings.statistics_policy.retain_imputed_dosage_square_sum
-            && !request.settings.statistics_policy.collect_sparse_candidate_mask
-    });
-    let Some(shared_backend) = eligible_backend.filter(|_| {
-        eligible_requests
-            && within_retained_memory_limits(compute_variant_count, genotype_input.reader.sample_count(), &geometries)
-    }) else {
-        return requests
-            .into_iter()
-            .map(|request| run_association_delivery(genotype_input, backend, request, &mut check_interruption))
-            .collect();
-    };
+            binary: !request.settings.statistics_policy.retain_imputed_dosage_square_sum,
+        });
+        let width = tile_width(compute_variant_count, genotype_input.reader.sample_count(), geometries);
+        let Some(shared_backend) = backend.filter(|backend| {
+            width >= 2 && backend.genotype_delivery_capability() == GenotypeDeliveryCapability::RawDeflatePacked8
+        }) else {
+            let request = remaining.next().expect("at least one delivery remains");
+            reports.push(run_association_delivery(genotype_input, backend, request, &mut check_interruption)?);
+            continue;
+        };
+        let tile = remaining.by_ref().take(width);
+        reports.extend(run_association_delivery_tile(genotype_input, shared_backend, tile, &mut check_interruption)?);
+    }
+    Ok(reports)
+}
 
-    let mut deliveries = Vec::with_capacity(2);
+fn run_association_delivery_tile<Backend, CheckInterruption, InterruptionError>(
+    genotype_input: &PreparedGenotypeInput,
+    shared_backend: &Arc<Backend>,
+    requests: impl ExactSizeIterator<Item = AssociationDeliveryRequest>,
+    mut check_interruption: CheckInterruption,
+) -> DeliveryResult<Vec<AssociationDeliveryReport>, Backend::Error, InterruptionError>
+where
+    Backend: AssociationBackend + 'static,
+    CheckInterruption: FnMut() -> Result<(), InterruptionError>,
+{
+    let mut deliveries = Vec::with_capacity(requests.len());
     for mut request in requests {
         validate_delivery_request::<Backend::Error, InterruptionError>(&request)?;
         let chunks = plan_association_delivery(genotype_input, &mut request)?;
@@ -135,13 +139,18 @@ where
             report: AssociationDeliveryReport { processed_chunk_count: 0, warnings: Vec::new() },
         });
     }
-    if !has_shared_pending_chunk(&deliveries[0].chunks, &deliveries[1].chunks) {
-        return run_planned_sequential(genotype_input, backend, deliveries, &mut check_interruption);
+    let chunks = merge_pending_chunks(deliveries.iter().flat_map(|delivery| &delivery.chunks))
+        .map_err(DeliveryError::InvalidInput)?;
+    // Never open a session or prepare device state for a completed group.
+    // A binary tile also needs all eight consumers for every pending block.
+    let binary = !deliveries[0].request.settings.statistics_policy.retain_imputed_dosage_square_sum;
+    if deliveries.iter().any(|delivery| delivery.chunks.is_empty() || (binary && delivery.chunks.len() != chunks.len()))
+        || chunks.len() == deliveries.iter().map(|delivery| delivery.chunks.len()).sum::<usize>()
+    {
+        return run_planned_sequential(genotype_input, Some(shared_backend), deliveries, &mut check_interruption);
     }
-    let chunks =
-        merge_pending_chunks(&deliveries[0].chunks, &deliveries[1].chunks).map_err(DeliveryError::InvalidInput)?;
     let Some(layout) = genotype_input.compressed_layout_for_chunks(&chunks)? else {
-        return run_planned_sequential(genotype_input, backend, deliveries, &mut check_interruption);
+        return run_planned_sequential(genotype_input, Some(shared_backend), deliveries, &mut check_interruption);
     };
     let sessions = deliveries
         .iter()
@@ -208,7 +217,7 @@ where
     Backend: AssociationBackend + 'static,
     CheckInterruption: FnMut() -> Result<(), InterruptionError>,
 {
-    let mut groups = GroupStatesGuard { backend: backend.as_ref(), states: Vec::with_capacity(2) };
+    let mut groups = GroupStatesGuard { backend: backend.as_ref(), states: Vec::with_capacity(deliveries.len()) };
     for (delivery, session) in deliveries.iter_mut().zip(sessions) {
         check_interruption().map_err(DeliveryError::Interrupted)?;
         let transfer = GenotypeTransferPreparation::CompressedPacked8(session.compressed_packed8_transfer().clone());
@@ -219,9 +228,9 @@ where
     }
     // Declaration order is intentional: all pipeline workers abort/join before
     // the shared source is released, and group state is released last. This
-    // also covers a failure while starting the second pipeline.
+    // also covers a failure while starting a later pipeline.
     let mut source = SharedSourceGuard { backend: backend.as_ref(), source: None };
-    let mut pipelines = Vec::with_capacity(2);
+    let mut pipelines = Vec::with_capacity(deliveries.len());
     for state in &groups.states {
         pipelines.push(AssociationBatchPipeline::new(Arc::clone(backend), state)?);
     }
@@ -251,7 +260,7 @@ where
             &chromosome,
             check_interruption,
         )?;
-        let shared = active_groups.iter().all(|active| *active);
+        let shared = active_groups.iter().filter(|active| **active).nth(1).is_some();
         if shared {
             // Compressed members do not depend on a session's sample selection.
             // Decode them with the full file count, then select each group from

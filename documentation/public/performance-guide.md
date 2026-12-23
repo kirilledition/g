@@ -200,7 +200,7 @@ both per-chromosome worker churn and overlapping chromosome-state device
 memory. Group-level device state is created at first use and released after its
 final chromosome preparation. Fully resumed phenotype groups initialize
 progress but do not select BGEN samples, prepare JAX state, or start scheduler
-workers. Eligible linear GPU groups can also use the bounded source-sharing
+workers. Eligible GPU groups can also use the bounded source-sharing
 strategy below.
 
 Within a run, successive groups reuse the compressed packed8 layout plan when
@@ -209,31 +209,31 @@ share that geometry, while different resume subsets replace the one cached
 plan. This plan cache retains only chunk metadata; statistical state remains
 specific to each aligned sample group.
 
-For compatible compressed packed8 linear GPU input, the engine can process two
-sample groups together. It decodes a shared pending chunk once with all source
-samples, then selects each group's exact samples and computes its own statistics.
-Only one source chunk and two groups' states are retained. Each active group
-submits one private selection, then both results drain before the next source
-chunk. This permits overlap between one group's association and the other
-group's selection and materialization. Each output keeps its original variant
-order and resume coverage, and the output writer-pool size is unchanged.
+### Share a decoded block across different sample masks
 
-This internal strategy admits at most 128 MiB of retained source pairs and
-statuses, and 64 MiB of combined linear group, chromosome, and sample-selection
-array payloads. The two groups' selected inputs and association results can
-overlap beyond these limits. Preparation temporaries, compiled workspaces, and
-allocator reserves are also excluded; these are not total GPU-memory limits.
-Singleton groups, unsupported modes or input, disjoint pending plans, and
-geometries above either budget use ordinary delivery. The extra selection work
-and scheduling barriers make the benefit workload-dependent.
+For compatible zlib packed8 GPU input, quantitative analyses can share
+a decode across two to eight groups with different sample masks. Binary
+score requires eight groups with the same pending blocks. Smaller binary
+tiles and approximate Firth use sequential group delivery. Traits with
+identical masks already belong to one group. For each shared block the
+engine decodes all source pairs once. Each consumer selects its own samples, computes its
+own moments and receives private results. The engine waits for all consumers
+before releasing the source. Writer count, variant order and resume coverage
+stay unchanged. A range needed by just one group uses ordinary delivery.
 
-In the 2,504-source-sample chromosome-22 qualification, hot scans with eight to
-32 distinct masks took 9.5–10.7% less time. Peak live JAX allocation increased
-by about 75–153 MiB, and the retained allocator pool grew from 522 to 1,034 MiB.
-Those allocator counters exclude native allocations outside JAX and do not
-measure total GPU memory. See the
-[profiling review](../development/performance-review-2026-09-25.md) for the
-workloads, controls, and measurement limits.
+A tile contains at most eight consecutive groups. The engine limits one
+shared source to 128 MiB, combined group state to 64 MiB and estimated
+private batches to 768 MiB per tile. The source limit allows at most
+4,094 source samples with a block width of 16,384. Larger inputs may fit
+with smaller blocks. If the next groups cannot share, the first runs
+alone. Mixed delivery, unsupported backends and tiles with a fully
+completed group or disjoint pending plans use ordinary delivery. These limits cover specific array payloads. Leave room
+for temporary buffers, solver workspaces and allocator reservations.
+
+A shared source lives for one block. The optional cache below applies to
+the ordinary compressed transfer path. A run with multiple sample masks
+can therefore benefit from reuse within that run even when the cache
+counters remain at zero.
 
 ### Reuse decoded batches across Python calls
 

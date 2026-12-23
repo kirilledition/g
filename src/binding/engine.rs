@@ -149,8 +149,7 @@ impl native_engine::AssociationBackend for PyJaxBackend {
     }
 
     fn supports_shared_source_batches(&self) -> bool {
-        matches!(self.kind, BackendKind::Linear)
-            && self.genotype_delivery_capability == native_engine::GenotypeDeliveryCapability::RawDeflatePacked8
+        self.genotype_delivery_capability == native_engine::GenotypeDeliveryCapability::RawDeflatePacked8
     }
 
     fn prepare_shared_source(

@@ -1,62 +1,84 @@
-//! Checked admission and pending-range planning for two-group source reuse.
+//! Checked admission and pending-range planning for shared GPU source batches.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 const SHARED_SOURCE_BYTE_LIMIT: usize = 128 * 1024 * 1024;
 const RETAINED_STATE_BYTE_LIMIT: usize = 64 * 1024 * 1024;
+const PRIVATE_BATCH_BYTE_LIMIT: usize = 768 * 1024 * 1024;
+// Each group owns two pipeline workers, including for tiny sample masks.
+const MAX_GROUPS: usize = 8;
 
-/// Dimensions of one group's retained linear association state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct TiledGroupGeometry {
     pub(crate) samples: usize,
     pub(crate) covariates: usize,
     pub(crate) traits: usize,
+    pub(crate) binary: bool,
 }
 
-/// Admit exactly two positive groups within the retained array payload budgets.
+/// Return the longest qualified prefix fitting a single shared source.
 ///
-/// The source charge includes full-source probability pairs and variant statuses.
-/// State charges include both groups, their chromosome arrays, and indexed sample
-/// selections. These limits exclude preparation temporaries and allocator reserves.
+/// The source charge includes full-source packed pairs and verification statuses.
+/// Charge one private selected batch, statistics and results per pipeline. All
+/// pipelines drain before selecting another block. Compiler temporaries, solver
+/// workspaces and allocator reserves are outside these payload budgets.
 #[must_use]
-pub(crate) fn within_retained_memory_limits(
+pub(crate) fn tile_width(
     compute_variant_count: usize,
     file_sample_count: usize,
-    groups: &[TiledGroupGeometry],
-) -> bool {
-    if compute_variant_count == 0 || file_sample_count == 0 || groups.len() != 2 {
-        return false;
-    }
-    let Some(source_bytes) = file_sample_count
+    groups: impl IntoIterator<Item = TiledGroupGeometry>,
+) -> usize {
+    let source_bytes = file_sample_count
         .checked_mul(2)
         .and_then(|sample_bytes| sample_bytes.checked_add(4))
-        .and_then(|variant_bytes| variant_bytes.checked_mul(compute_variant_count))
-    else {
-        return false;
-    };
-    if source_bytes > SHARED_SOURCE_BYTE_LIMIT {
-        return false;
+        .and_then(|variant_bytes| variant_bytes.checked_mul(compute_variant_count));
+    if file_sample_count == 0
+        || compute_variant_count == 0
+        || source_bytes.is_none_or(|bytes| bytes > SHARED_SOURCE_BYTE_LIMIT)
+    {
+        return 0;
     }
-    let mut retained_state_bytes = 0_usize;
-    for group in groups {
+    let mut state_budget = RETAINED_STATE_BYTE_LIMIT;
+    let mut batch_budget = PRIVATE_BATCH_BYTE_LIMIT;
+    let mut admitted = 0;
+    let mut binary = false;
+    for group in groups.into_iter().take(MAX_GROUPS) {
         if group.samples == 0 || group.samples > file_sample_count || group.covariates == 0 || group.traits == 0 {
-            return false;
+            break;
         }
-        let Some(group_bytes) = retained_group_bytes(group) else {
-            return false;
+        let Some(state_remaining) = retained_group_bytes(&group).and_then(|bytes| state_budget.checked_sub(bytes))
+        else {
+            break;
         };
-        let Some(combined_bytes) = retained_state_bytes.checked_add(group_bytes) else {
-            return false;
+        let Some(batch_remaining) =
+            private_batch_bytes(&group, compute_variant_count).and_then(|bytes| batch_budget.checked_sub(bytes))
+        else {
+            break;
         };
-        if combined_bytes > RETAINED_STATE_BYTE_LIMIT {
-            return false;
-        }
-        retained_state_bytes = combined_bytes;
+        state_budget = state_remaining;
+        batch_budget = batch_remaining;
+        admitted += 1;
+        binary |= group.binary;
     }
-    true
+    // The binary score path amortized the per-block drain with eight
+    // consumers. Two groups were slower than independent streaming.
+    if binary && admitted < MAX_GROUPS { 0 } else { admitted }
+}
+
+fn private_batch_bytes(group: &TiledGroupGeometry, variants: usize) -> Option<usize> {
+    // Two uint8 probabilities per sample, up to 32 bytes for per-variant
+    // statistics and masks, then 32 bytes per trait for association fields.
+    group.samples.checked_mul(2)?.checked_add(32)?.checked_add(group.traits.checked_mul(32)?)?.checked_mul(variants)
 }
 
 fn retained_group_bytes(group: &TiledGroupGeometry) -> Option<usize> {
+    if group.binary {
+        // Conservatively allow eight bytes per element for projections,
+        // weights, offsets and summary scalars.
+        let trait_rows = group.covariates.checked_mul(2)?.checked_add(6)?.checked_mul(group.traits)?;
+        let sample_rows = trait_rows.checked_add(group.covariates)?.checked_add(1)?;
+        return sample_rows.checked_mul(group.samples)?.checked_mul(8)?.checked_add(group.traits.checked_mul(24)?);
+    }
     let sample_array_bytes = group.covariates.checked_add(group.traits)?.checked_mul(group.samples)?.checked_mul(12)?;
     let projection_bytes = group.traits.checked_mul(group.covariates)?.checked_mul(4)?;
     let trait_summary_bytes = group.traits.checked_mul(4)?;
@@ -70,18 +92,17 @@ fn retained_group_bytes(group: &TiledGroupGeometry) -> Option<usize> {
 
 /// Return the ascending union of pending chunks, deduplicating exact ranges.
 ///
-/// Input order need not match, and either input may be empty.
+/// Plans may be empty or have different pending subsets.
 ///
 /// # Errors
 ///
 /// Rejects empty or reversed ranges, conflicting stops for the same start, and
 /// overlaps between distinct ranges. Adjacent ranges remain separate chunks.
-pub(crate) fn merge_pending_chunks(
-    left: &[g_genotype::ChunkSpec],
-    right: &[g_genotype::ChunkSpec],
+pub(crate) fn merge_pending_chunks<'chunk>(
+    chunks: impl IntoIterator<Item = &'chunk g_genotype::ChunkSpec>,
 ) -> Result<Vec<g_genotype::ChunkSpec>, String> {
     let mut ranges = BTreeMap::new();
-    for chunk in left.iter().chain(right) {
+    for chunk in chunks {
         if chunk.variant_start_index >= chunk.variant_stop_index {
             return Err(format!(
                 "Invalid pending chunk range {}..{}: start must precede stop.",
@@ -113,25 +134,23 @@ pub(crate) fn merge_pending_chunks(
     Ok(merged)
 }
 
-/// Return whether both plans contain an identical nonempty pending range.
-///
-/// This tests common work only; callers validate the complete union separately.
-#[must_use]
-pub(crate) fn has_shared_pending_chunk(left: &[g_genotype::ChunkSpec], right: &[g_genotype::ChunkSpec]) -> bool {
-    let left_ranges = left
-        .iter()
-        .filter(|chunk| chunk.variant_start_index < chunk.variant_stop_index)
-        .map(|chunk| (chunk.variant_start_index, chunk.variant_stop_index))
-        .collect::<BTreeSet<_>>();
-    right.iter().any(|chunk| left_ranges.contains(&(chunk.variant_start_index, chunk.variant_stop_index)))
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{TiledGroupGeometry, has_shared_pending_chunk, merge_pending_chunks, within_retained_memory_limits};
+    use super::{TiledGroupGeometry, tile_width};
+
+    fn within_retained_memory_limits(variants: usize, samples: usize, groups: &[TiledGroupGeometry]) -> bool {
+        groups.len() >= 2 && tile_width(variants, samples, groups.iter().copied()) == groups.len()
+    }
+
+    fn merge_pending_chunks(
+        left: &[g_genotype::ChunkSpec],
+        right: &[g_genotype::ChunkSpec],
+    ) -> Result<Vec<g_genotype::ChunkSpec>, String> {
+        super::merge_pending_chunks(left.iter().chain(right))
+    }
 
     fn geometry(samples: usize) -> TiledGroupGeometry {
-        TiledGroupGeometry { samples, covariates: 1, traits: 1 }
+        TiledGroupGeometry { samples, covariates: 1, traits: 1, binary: false }
     }
 
     fn chunk(variant_start_index: usize, variant_stop_index: usize) -> g_genotype::ChunkSpec {
@@ -141,8 +160,8 @@ mod tests {
     #[test]
     fn source_budget_accepts_exact_ceiling_and_rejects_next_variant() {
         let groups = [geometry(1); 2];
-        assert!(within_retained_memory_limits(16_777_216, 2, &groups));
-        assert!(!within_retained_memory_limits(16_777_217, 2, &groups));
+        assert!(within_retained_memory_limits(65_536, 1_022, &groups));
+        assert!(!within_retained_memory_limits(65_537, 1_022, &groups));
     }
 
     #[test]
@@ -155,11 +174,12 @@ mod tests {
     }
 
     #[test]
-    fn admission_requires_exactly_two_positive_consistent_groups() {
+    fn admission_requires_bounded_positive_consistent_groups() {
         let valid = geometry(1);
         assert!(!within_retained_memory_limits(1, 1, &[]));
         assert!(!within_retained_memory_limits(1, 1, &[valid]));
-        assert!(!within_retained_memory_limits(1, 1, &[valid; 3]));
+        assert!(within_retained_memory_limits(1, 1, &[valid; 8]));
+        assert!(!within_retained_memory_limits(1, 1, &[valid; 9]));
         assert!(!within_retained_memory_limits(0, 1, &[valid; 2]));
         assert!(!within_retained_memory_limits(1, 0, &[valid; 2]));
         for invalid in [
@@ -194,7 +214,6 @@ mod tests {
         let expected = vec![chunk(0, 4), chunk(4, 8), chunk(8, 12), chunk(20, 24)];
         assert_eq!(merge_pending_chunks(&left, &right).unwrap(), expected);
         assert_eq!(merge_pending_chunks(&right, &left).unwrap(), expected);
-        assert!(has_shared_pending_chunk(&left, &right));
     }
 
     #[test]
@@ -205,9 +224,6 @@ mod tests {
         assert_eq!(merge_pending_chunks(&left, &[]).unwrap(), left);
         assert_eq!(merge_pending_chunks(&[], &right).unwrap(), right);
         assert_eq!(merge_pending_chunks(&left, &right).unwrap(), vec![chunk(0, 4), chunk(8, 12)]);
-        assert!(!has_shared_pending_chunk(&[], &left));
-        assert!(!has_shared_pending_chunk(&left, &[]));
-        assert!(!has_shared_pending_chunk(&left, &right));
     }
 
     #[test]
@@ -218,15 +234,25 @@ mod tests {
         assert!(merge_pending_chunks(&[chunk(0, 4)], &[chunk(2, 6)]).is_err());
         assert!(merge_pending_chunks(&[chunk(0, 8)], &[chunk(2, 4)]).is_err());
         assert!(merge_pending_chunks(&[chunk(0, 4), chunk(2, 6)], &[]).is_err());
-        assert!(!has_shared_pending_chunk(&[chunk(4, 4)], &[chunk(4, 4)]));
-        assert!(!has_shared_pending_chunk(&[chunk(0, 4)], &[chunk(0, 5)]));
-        assert!(!has_shared_pending_chunk(&[chunk(0, 4)], &[chunk(2, 6)]));
     }
 
     #[test]
     fn merges_maximum_index_without_arithmetic_overflow() {
         let last = [chunk(usize::MAX - 1, usize::MAX)];
         assert_eq!(merge_pending_chunks(&last, &last).unwrap(), last);
-        assert!(has_shared_pending_chunk(&last, &last));
+    }
+
+    #[test]
+    fn width_accounts_for_private_batches_and_binary_projection_state() {
+        assert_eq!(tile_width(16_384, 2_504, [geometry(2_379); 32]), 8);
+        assert_eq!(tile_width(16_384, 4_094, [geometry(4_094); 8]), 5);
+        assert_eq!(tile_width(16_384, 4_095, [geometry(4_094); 8]), 0);
+        let large_binary = TiledGroupGeometry { samples: 2_379, covariates: 31, traits: 35, binary: true };
+        let binary = TiledGroupGeometry { binary: true, ..geometry(2_379) };
+        assert_eq!(tile_width(16_384, 2_504, [binary; 2]), 0);
+        assert_eq!(tile_width(16_384, 2_504, [binary; 7]), 0);
+        assert_eq!(tile_width(16_384, 2_504, [binary; 8]), 8);
+        assert_eq!(tile_width(16_384, 2_504, [large_binary; 8]), 0);
+        assert_eq!(tile_width(16_384, 2_504, [TiledGroupGeometry { covariates: usize::MAX, ..large_binary }; 8]), 0);
     }
 }

@@ -176,8 +176,10 @@ A trimmed tail can require one extra transfer of these small arrays.
 A hit creates fresh copies of donated mean and square-sum operands. It does
 not retain Rust-owned input buffers or reuse association results.
 
-Compressed GPU linear backends also advertise immutable source sharing. The
-engine owns eligibility, memory admission, two-group scheduling, resume masks,
+The compressed GPU adapter supports immutable source sharing. The engine
+enables it for up to eight linear groups or exactly eight binary score
+groups sharing all pending ranges. Approximate Firth keeps sequential
+group delivery. The engine owns eligibility, memory admission, resume masks,
 and all cleanup ordering. The binding only adapts one owned compressed payload
 to immutable NumPy views, retains the Python source handle, and converts each
 group's selection to an ordinary transferred batch. Group-specific statistics

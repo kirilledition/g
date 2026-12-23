@@ -1087,3 +1087,90 @@ fn mixed_opt_in_cannot_downgrade_a_packed8_manifest() {
     let prepared = crate::run::RunEngine::open(plan, String::new()).unwrap().prepare();
     assert!(matches!(prepared, Err(RunPreparationError::ResumedPacked8Incompatible)));
 }
+
+fn three_mask_fixture() -> RunPreparationFixture {
+    let fixture = compressed_fixture(&["1", "2", "1"]);
+    fixture.write(
+        "phenotypes.tsv",
+        "FID\tIID\ttrait-a\ttrait-a2\ttrait-b\nfamily-1\tindividual-1\t1\t2\tNA\nfamily-2\tindividual-2\t2\tNA\t1\nfamily-3\tindividual-3\t1\t1\t2\nfamily-4\tindividual-4\tNA\t2\t1\n",
+    );
+    fixture
+        .write("predictions.list", "trait-a predictions.loco\ntrait-a2 predictions.loco\ntrait-b predictions.loco\n");
+    fixture
+}
+
+#[test]
+fn three_distinct_masks_share_linear_input_and_stream_binary_input() {
+    use g_plan::{AssociationMode, BinaryFallbackMethod};
+    for (mode, correction) in [
+        (AssociationMode::Regenie2Linear, BinaryFallbackMethod::ScoreOnly),
+        (AssociationMode::Regenie2Binary, BinaryFallbackMethod::ScoreOnly),
+        (AssociationMode::Regenie2Binary, BinaryFallbackMethod::FirthApproximate),
+    ] {
+        let fixture = three_mask_fixture();
+        let mut plan = three_trait_run_plan(&fixture);
+        plan.association_mode = mode;
+        plan.correction.method = correction;
+        let backend = Arc::new(SharedBackend::new(SharedFailure::None));
+        let artifacts = execute_shared(plan, &backend, None).expect("three distinct selections complete");
+        assert_eq!(artifacts.len(), 3);
+        let events = backend.events();
+        let shared = mode == AssociationMode::Regenie2Linear;
+        assert_eq!(event_count(&events, "source:"), if shared { 3 } else { 0 }, "{events:?}");
+        assert_eq!(event_count(&events, "select:"), if shared { 9 } else { 0 }, "{events:?}");
+        assert_eq!(event_count(&events, "transfer:"), if shared { 0 } else { 9 }, "{events:?}");
+        assert_eq!(event_count(&events, "release_source:"), if shared { 3 } else { 0 }, "{events:?}");
+        if shared {
+            assert_released_groups(&events, 3);
+        } else {
+            assert_eq!(event_count(&events, "release_group:"), 3);
+            for identifier in 0..2 {
+                assert!(
+                    event_position(&events, &format!("release_group:{identifier}"))
+                        < event_position(&events, &format!("group:{}", identifier + 1))
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn resume_reuses_pending_subsets_even_when_the_first_group_skips_a_chunk() {
+    let fixture = three_mask_fixture();
+    seed_committed_chunks(three_trait_run_plan(&fixture), &[&[0, 1], &[1], &[]]);
+    let mut plan = three_trait_run_plan(&fixture);
+    plan.output.resume = true;
+    let backend = Arc::new(SharedBackend::new(SharedFailure::None));
+    execute_shared(plan, &backend, None).expect("overlapping subsets resume");
+    let events = backend.events();
+    assert_eq!(event_count(&events, "source:"), 2, "{events:?}");
+    assert_eq!(event_count(&events, "select:"), 5, "{events:?}");
+    assert_eq!(event_count(&events, "transfer:"), 1, "{events:?}");
+    assert!(events.contains(&"transfer:2:1".to_string()));
+    assert_eq!(event_count(&events, "release_source:"), 2, "{events:?}");
+    assert_released_groups(&events, 3);
+    for phenotype_name in ["trait-a", "trait-a2", "trait-b"] {
+        let manifest = fixture.manifest(phenotype_name);
+        assert_eq!(manifest["status"], "completed");
+        assert_eq!(manifest["committed_chunks"].as_array().expect("commit array").len(), 3);
+    }
+}
+
+#[test]
+fn completed_mask_skips_device_preparation_when_other_masks_overlap() {
+    let fixture = three_mask_fixture();
+    seed_committed_chunks(three_trait_run_plan(&fixture), &[&[0, 1, 2], &[], &[]]);
+    let mut plan = three_trait_run_plan(&fixture);
+    plan.output.resume = true;
+    let backend = Arc::new(SharedBackend::new(SharedFailure::None));
+    execute_shared(plan, &backend, None).expect("resume with one complete mask");
+    let events = backend.events();
+    assert_eq!(event_count(&events, "group:"), 2, "{events:?}");
+    assert_eq!(event_count(&events, "release_group:"), 2);
+    assert!(event_position(&events, "release_group:0") < event_position(&events, "group:1"));
+    for phenotype_name in ["trait-a", "trait-a2", "trait-b"] {
+        let manifest = fixture.manifest(phenotype_name);
+        assert_eq!(manifest["status"], "completed");
+        assert_eq!(manifest["committed_chunks"].as_array().expect("commit array").len(), 3);
+    }
+}
