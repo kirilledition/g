@@ -77,7 +77,7 @@ class DecodeRequest:
         decoded = self.prepare(square=square, sparse=sparse)
         if isinstance(decoded, packed8_cache.CacheEntry):
             full = self.decode(retain_imputed_dosage_square_sum=True, collect_sparse_candidate_mask=True)
-            decoded.fill(full)
+            decoded.fill(full, None)
             decoded = packed8_cache.select_operands(
                 full, retain_imputed_dosage_square_sum=square, collect_sparse_candidate_mask=sparse
             )
@@ -478,7 +478,7 @@ def test_late_decode_cannot_replace_a_new_reservation(batch: DecodeRequest, next
         batch.start = 0
         batch.generation = next_generation
         retry = batch.run()
-        pending.fill(batch.decode(retain_imputed_dosage_square_sum=True, collect_sparse_candidate_mask=True))
+        pending.fill(batch.decode(retain_imputed_dosage_square_sum=True, collect_sparse_candidate_mask=True), None)
         hit = batch.run()
         assert hit.packed_probability_pairs_by_variant is retry.packed_probability_pairs_by_variant
         assert cache.resident_bytes == BATCH_BYTES
@@ -489,11 +489,11 @@ def test_incomplete_or_late_fill_does_not_publish(batch: DecodeRequest) -> None:
     with packed8_cache.resident_packed8(maximum_bytes=BATCH_BYTES) as cache:
         pending = batch.prepare()
         assert isinstance(pending, packed8_cache.CacheEntry)
-        pending.fill(batch.decode(retain_imputed_dosage_square_sum=True, collect_sparse_candidate_mask=False))
+        pending.fill(batch.decode(retain_imputed_dosage_square_sum=True, collect_sparse_candidate_mask=False), None)
         replacement = batch.prepare()
         assert isinstance(replacement, packed8_cache.CacheEntry)
         assert cache.hits == 0 and cache.misses == 2
-    replacement.fill(batch.decode(retain_imputed_dosage_square_sum=True, collect_sparse_candidate_mask=True))
+    replacement.fill(batch.decode(retain_imputed_dosage_square_sum=True, collect_sparse_candidate_mask=True), None)
     assert cache.resident_bytes == 0
 
 
@@ -531,3 +531,80 @@ def test_unready_verified_entry_preserves_both_budget_charges(
         batch.slab[1] += 1
         batch.run()
         assert cache.resident_bytes == BATCH_BYTES
+
+
+def test_full_block_validation_survives_promotion_but_not_array_deletion(
+    batch: DecodeRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only an exact, live payload can skip first-reuse validation."""
+    batch.compute_variant_count = len(batch.metadata)
+    backend = transport.BackendTransport()
+    backend.retain_compressed_imputed_dosage_square_sum = False
+    backend.collect_compressed_sparse_candidate_mask = False
+    group = contracts.DeviceGroupState(association_state=object(), compressed_transfer_selection=batch.selection)
+    with packed8_cache.resident_packed8(maximum_bytes=BATCH_BYTES) as cache:
+        pending = batch.prepare()
+        assert isinstance(pending, packed8_cache.CacheEntry)
+        full = jax.block_until_ready(
+            batch.decode(retain_imputed_dosage_square_sum=True, collect_sparse_candidate_mask=True)
+        )
+        pending.fill(full, backend.packed8_validation)
+        backend.packed8_validation.complete = True
+        monkeypatch.setattr(packed8_cache, "valid_statistics", lambda _: pytest.fail("already validated"))
+        monkeypatch.setattr(packed8_cache, "array_is_ready", lambda _: pytest.fail("already materialized"))
+        batch.generation = 9
+        assert batch.run().raw_packed8_statistics is full.raw_packed8_statistics
+        assert backend.reuse_compressed_batch(group, 9, 0, 3, 3, 16) is not None
+        full.raw_packed8_statistics.statuses.delete()
+        assert backend.reuse_compressed_batch(group, 9, 0, 3, 3, 16) is None
+        assert cache.resident_bytes == 0
+
+
+def test_local_check_after_failure_cannot_confirm_other_entries(batch: DecodeRequest) -> None:
+    """An interrupted run can contain both successful and unprocessed full blocks."""
+    batch.generation = 7
+    batch.compute_variant_count = len(batch.metadata)
+    with packed8_cache.resident_packed8(maximum_bytes=2 * BATCH_BYTES) as cache:
+        interrupted = transport.BackendTransport()
+        for offset in (0, 3):
+            batch.start = offset
+            batch.status = offset
+            pending = batch.prepare()
+            assert isinstance(pending, packed8_cache.CacheEntry)
+            decoded = batch.decode(retain_imputed_dosage_square_sum=True, collect_sparse_candidate_mask=True)
+            pending.fill(jax.block_until_ready(decoded), interrupted.packed8_validation)
+        # A different backend finishing successfully cannot confirm this run.
+        transport.BackendTransport().packed8_validation.complete = True
+        batch.start = 0
+        batch.status = 0
+        batch.run()
+        assert cache.hits == 1
+        assert not interrupted.packed8_validation.complete
+        batch.start = 3
+        retry = batch.run()
+        assert cache.hits == 1 and cache.misses == 3
+        np.testing.assert_array_equal(retry.raw_packed8_statistics.statuses, [0, 0, 0])
+
+
+def test_successful_run_still_checks_unmaterialized_padding(
+    batch: DecodeRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An invalid status only in the last padded slot must still prevent a hit."""
+    backend = transport.BackendTransport()
+    backend.retain_compressed_imputed_dosage_square_sum = False
+    backend.collect_compressed_sparse_candidate_mask = False
+    group = contracts.DeviceGroupState(association_state=object(), compressed_transfer_selection=batch.selection)
+    full = batch.decode(retain_imputed_dosage_square_sum=True, collect_sparse_candidate_mask=True)
+    statistics = dataclasses.replace(
+        full.raw_packed8_statistics, statuses=jax.device_put(np.array([0, 0, 0, 1], np.uint32))
+    )
+    invalid = dataclasses.replace(full, raw_packed8_statistics=statistics)
+    with packed8_cache.resident_packed8(maximum_bytes=BATCH_BYTES) as cache:
+        with monkeypatch.context() as decoder:
+            decoder.setattr(transport.CompressedUpload, "decode", lambda *_args, **_kwargs: invalid)
+            pending = backend.transfer_compressed_batch(group, batch.slab, batch.metadata, 4, 1, 0)
+            backend.resolve_genotypes(pending)
+        jax.block_until_ready(statistics)
+        backend.packed8_validation.complete = True
+        assert backend.reuse_compressed_batch(group, 1, 0, 3, 4, 16) is None
+        assert cache.resident_bytes == 0 and cache.hits == 0

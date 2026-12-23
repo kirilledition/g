@@ -179,11 +179,27 @@ a valid stream with a short result in the second launch.
 The association decoders derive floating-point moments in JAX from the same
 exact integer totals. The static sparse-selection policy determines the target
 before execution. With the optional in-process cache enabled, eligible
-entries retain all moments and sparse counts for reuse across modes. On
-first reuse the cache checks completed integer summaries and row statuses.
-A trimmed tail can require one extra transfer of these small arrays.
-A hit creates fresh copies of donated mean and square-sum operands. It does
-not retain Rust-owned input buffers or reuse association results.
+entries retain all moments and sparse counts for reuse across modes.
+A hit creates fresh copies of donated mean and square-sum operands.
+The cache never retains Rust-owned input buffers or association results.
+
+Rust checks the status of every logical row and the bounds on both integer
+sums during output materialization. A full-width cache entry records the
+validation flag of the backend that decoded it. The flag holds no arrays.
+For resident GPU backends the Python run host retains those flags until
+the native CLI returns. Only a successful zero exit code marks them
+complete. All pipelines have then drained, including the output checks.
+A command containing several configurations confirms its flags together
+after the last one succeeds.
+
+On first reuse, a matching complete flag avoids another device readiness
+query, host read and validation of these summaries. Padded entries always
+require a local check because Rust sees only the logical prefix. The same
+local check applies to unconfirmed entries, including a retry after failure
+or interruption and reuse within the same CLI invocation. A successful
+local check attaches a new flag to that entry alone. The cache checks
+identity and buffer liveness on every lookup. Shared Firth sources keep
+their separate full-source status check.
 
 The compressed GPU adapter supports immutable source sharing. The engine
 enables it for up to eight linear groups or exactly eight binary score
@@ -236,8 +252,8 @@ uncached parses cannot reuse an old generation. The engine asks the backend
 for a resident input before packing the range. A hit requires that generation,
 logical range, padded width, slab size, device and full contiguous sample
 geometry. A miss uses normal packing. A matching byte entry can be promoted
-after exact comparison, releasing the host copies. Array readiness, status
-bits, integer bounds and donation rules still apply. An unverified caller
+after exact comparison, releasing the host copies. Promotion preserves
+the entry's validation state and donation rules. An unverified caller
 must pass `None` for the generation. Neither a path nor a user-provided file
 identifier authorizes the fast path.
 

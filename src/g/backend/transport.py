@@ -138,6 +138,7 @@ class BackendTransport:
     def __init__(self) -> None:
         """Release incomplete reservations left by an earlier interrupted analysis."""
         packed8_cache.discard_unfinished_transfers()
+        self.packed8_validation = packed8_cache.StatisticsValidation(complete=False)
 
     def transfer_batch(
         self,
@@ -272,7 +273,10 @@ class BackendTransport:
         if isinstance(batch, CompressedUpload):
             if batch.reservation is not None:
                 decoded = batch.decode(retain_imputed_dosage_square_sum=True, collect_sparse_candidate_mask=True)
-                batch.reservation.fill(decoded)
+                # Native materialization trims padding. Only complete blocks
+                # have every cached row checked by Rust before a successful exit.
+                full_width = batch.metadata.shape[0] == batch.compute_variant_count
+                batch.reservation.fill(decoded, self.packed8_validation if full_width else None)
                 selected = packed8_cache.select_operands(
                     decoded,
                     retain_imputed_dosage_square_sum=self.retain_compressed_imputed_dosage_square_sum,

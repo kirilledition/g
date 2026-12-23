@@ -18,7 +18,11 @@ pub(crate) struct NativeCliRunResult {
     inner: native_runner::CliRunResult,
 }
 
-struct PythonRunHost;
+#[derive(Default)]
+struct PythonRunHost {
+    // Per-backend flags only. Keeping the backends themselves would pin device state.
+    pending_validations: Vec<Py<PyAny>>,
+}
 
 // A named adapter keeps the callback generic over the attached Python
 // lifetime; the method item alone is not higher-ranked enough for `attach`.
@@ -57,7 +61,13 @@ impl native_runner::NativeRunHost for PythonRunHost {
         device: g_plan::Device,
         plan: native_runner::JaxAssociationBackendPlan<'_>,
     ) -> PyResult<Arc<Self::Backend>> {
-        Python::attach(|py| create_jax_backend(py, device, plan).map(Arc::new))
+        Python::attach(|py| {
+            let backend = create_jax_backend(py, device, plan)?;
+            if let Some(validation) = backend.packed8_validation(py)? {
+                self.pending_validations.push(validation);
+            }
+            Ok(Arc::new(backend))
+        })
     }
 
     fn check_interruption(&mut self) -> PyResult<()> {
@@ -162,9 +172,18 @@ impl NativeCliRunResult {
 // PyO3 extracts a Python list into an owned vector at this boundary; the
 // runner borrows that storage for the duration of the native call.
 #[allow(clippy::needless_pass_by_value)]
-pub(crate) fn run(arguments: Vec<String>) -> PyResult<NativeCliRunResult> {
-    let mut host = PythonRunHost;
-    native_runner::run_cli(&arguments, &mut host).map(|inner| NativeCliRunResult { inner })
+pub(crate) fn run(py: Python<'_>, arguments: Vec<String>) -> PyResult<NativeCliRunResult> {
+    let mut host = PythonRunHost::default();
+    let inner = native_runner::run_cli(&arguments, &mut host)?;
+    // A successful CLI has drained every scheduler and checked the raw
+    // statistics of every logical row. A failed or interrupted CLI may
+    // have decoded batches that never reached the materialization worker.
+    if inner.exit_code == 0 {
+        for validation in host.pending_validations {
+            validation.bind(py).setattr("complete", true)?;
+        }
+    }
+    Ok(NativeCliRunResult { inner })
 }
 
 pub(crate) fn register_module(module: &Bound<'_, PyModule>) -> PyResult<()> {

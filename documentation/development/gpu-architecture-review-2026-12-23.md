@@ -16,6 +16,8 @@ production changes, independent experiments and controls. The
 the remaining Firth transfer stalls after those changes. The
 [resident cache follow-up](#deferred-decoding-for-the-resident-cache)
 covers faster first fills and sequential source reuse across sample masks.
+See [reuse of validated statistics](#reuse-of-validated-statistics) for
+the subsequent first-hit measurements.
 
 ## Decision
 
@@ -1029,3 +1031,108 @@ In the separate chr10 profile the accumulated time for the dense
 initialization fusion fell from 12.92 to 11.38 ms with precomputed
 contributions. The end-to-end data did not establish a gain across
 chromosomes. All four alternatives remain outside the production path.
+
+## Reuse of validated statistics
+
+The previous implementation checked the status and two integer bounds
+when Rust produced output, then ran a second check in Python on the
+first cache hit. The [binding policy](binding-layer-policy.md) describes
+how a successful native invocation now confirms all full-width entries
+created by each of its backends. Rust sees only the logical rows of
+a partial final block, so the cache still checks it locally. Every new
+association continues to run the native output checks.
+
+### Method
+
+The first three experiments compare a release build of the change with
+`45a44114` on a 16 GiB V100. Both builds use eight physical CPU cores, four
+output writers and tmpfs. The input has 2,504 samples and blocks of
+16,384 variants. Each side of a pair starts with a fresh 9 GiB cache
+and a warmed native index. A sequence fills the cache in one mode, reuses
+it in the next and closes the scope. The starting modes rotate through
+Firth, binary score and quantitative. Both calls include completed Parquet
+output. Every measured first pass must miss all 93 blocks on chr10 or
+all 26 on chr22. All blocks must hit before packing on the repeat.
+The harness checks each output against the two reference releases in
+job 108542. It rejects a new JAX backend compilation or any change to
+the populated compilation cache after three warmup sequences per worker.
+
+In jobs 108700 and 108706 two warm workers alternate order on chr22.
+Two resident chr10 copies would leave too little headroom on the GPU, so job 108701
+uses four successive workers in baseline, candidate, candidate, baseline
+order. Each of the four workers measures 24 sequences.
+
+Jobs 108708 and 108713 isolate the effect within a single warm process
+per chromosome. Both sides use the candidate build. After each fill,
+the harness checks that only the padded entry lacks confirmation. Outside
+the timed calls it clears the full blocks' validation flags on the control
+side, forcing the local checks. The candidate keeps its flags. The two
+sides alternate order after every pair. These jobs and job 108706
+disable the per-check timer.
+
+In job 108708 the highest sampled GPU memory use for the worker was
+8,866 MiB (200 ms sampling period). Shorter peaks can fall between
+samples.
+
+Repeated measurements within one process can be correlated. The table
+gives the two marginal medians, median paired savings in milliseconds
+and percent, descriptive 95% sign intervals for the paired differences
+and the number of pairs in which the candidate finished sooner.
+A positive saving favors the candidate.
+
+### First reuse and complete sequences
+
+| Job | Chromosome | Phase | Pairs | Baseline ms | Candidate ms | Saved ms | Saved % | Interval ms | Wins |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 108700 | 22 | reuse | 48 | 107.35 | 104.57 | 1.96 | 1.93% | 0.68 to 4.76 | 32 |
+| 108700 | 22 | total | 48 | 285.85 | 285.89 | 4.86 | 1.61% | -2.59 to 10.18 | 28 |
+| 108701 | 10 | reuse | 48 | 204.84 | 198.10 | 6.68 | 3.39% | 3.10 to 11.30 | 33 |
+| 108701 | 10 | total | 48 | 676.86 | 665.84 | 4.32 | 0.60% | -0.39 to 17.34 | 30 |
+| 108706 | 22 | reuse | 96 | 108.96 | 105.84 | 3.41 | 3.30% | 0.79 to 5.46 | 62 |
+| 108706 | 22 | total | 96 | 286.16 | 282.19 | 3.30 | 1.10% | 0.21 to 6.63 | 61 |
+| 108708 | 10 | reuse | 60 | 205.87 | 202.73 | 2.86 | 1.40% | 0.72 to 4.17 | 39 |
+| 108708 | 10 | total | 60 | 674.60 | 669.85 | 1.41 | 0.20% | -5.50 to 5.48 | 34 |
+| 108713 | 22 | reuse | 96 | 106.55 | 103.58 | 1.85 | 1.84% | 0.40 to 3.72 | 62 |
+| 108713 | 22 | total | 96 | 278.07 | 278.18 | 0.92 | 0.34% | -2.81 to 5.62 | 51 |
+
+Jobs 108700 and 108701 time the local checks in both builds. On chr22
+the count fell from 26 to 1 and the median cumulative check time fell
+from 15.92 to 1.46 ms. On chr10 the count fell from 93 to 1 and the
+corresponding times were 45.87 and 0.94 ms. These checks run concurrently
+with other pipeline work. The paired time saved on the repeat was 1.96 ms
+and 6.68 ms respectively. In those two experiments the intervals for
+the full two-call sequence include zero.
+
+In both single-process controls the first repeat was faster in the
+aggregate and in either execution order. The table below groups these
+pairs by the mode of the second call. The counts are too small to claim
+a gain for every mode separately. Neither control establishes a time
+saving for a full fill and repeat sequence. Only job 108706 showed an
+interval above zero for that total. The change targets first reuse
+across successful invocations in the same resident scope.
+
+| Repeat mode | chr10 saved ms (20 pairs) | chr22 saved ms (32 pairs) |
+| --- | ---: | ---: |
+| Binary score | 2.63 | 0.40 |
+| Quantitative | 3.10 | 1.77 |
+| Approximate Firth | 2.77 | 3.45 |
+
+The [paired timings](gpu-validation-2026-12-24.csv) include the mode
+order and opening and closing overhead in the two-call totals. Empty
+validation fields denote measurements without an internal timer.
+
+### Correctness checks
+
+All 1,392 timed native calls across 348 pairs produced the reference
+Parquet hashes for their chromosome and mode. Job 108705 also checked
+all 418,943 chr22 rows against REGENIE in each workflow with unchanged
+tolerances. For approximate Firth the largest absolute chi-square
+difference was 0.000086 against a 0.003 absolute tolerance.
+
+A GPU test injected a nonzero status into a decoded block. The native
+call failed and a retry decoded the block again with zero cache hits,
+matching the ordinary scan. Additional checks covered a changed file
+with the same length, changed sample selection, constrained budgets,
+invalid compressed data and interleaved Firth runs. Unit tests cover
+a failed backend with both valid and invalid blocks, deleted arrays,
+promotion from a byte match and an invalid status confined to padding.

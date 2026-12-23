@@ -116,6 +116,9 @@ reader assigns a process-local generation. An explicitly scoped
 can reuse validated contiguous selections by generation and block geometry.
 The producer reserves payload bytes and enqueues an upload. The compute
 worker completes the reservation while preparing the association operands.
+On a successful CLI return, the native host confirms the backend's full
+blocks after Rust has checked their statistics. Padded or unconfirmed
+blocks keep the [local first-reuse checks](binding-layer-policy.md).
 For sequential Firth groups with different sample masks the caller can
 instead retain full source pairs and row statuses within the same budget.
 Each group selects its own samples and computes fresh summaries. Both modes

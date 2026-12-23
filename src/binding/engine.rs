@@ -20,6 +20,12 @@ pub(crate) struct PyJaxBackend {
     resident_packed8: bool,
 }
 
+impl PyJaxBackend {
+    pub(super) fn packed8_validation(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+        self.resident_packed8.then(|| self.backend.getattr(py, "packed8_validation")).transpose()
+    }
+}
+
 #[derive(Clone, Copy)]
 enum BackendKind {
     Linear,

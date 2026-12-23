@@ -286,6 +286,13 @@ path. A changed file or evicted index cannot use an earlier generation's
 prepared blocks. Reuse also requires the same device, contiguous selection,
 variant range and block geometry. A new process starts over.
 
+After a successful native call the first repeat can use the checks
+Rust performed on every row of a full block. Padded tails and entries
+from an unsuccessful or unfinished call still receive a separate check
+before reuse. This [first-repeat optimization](../development/gpu-architecture-review-2026-12-23.md#reuse-of-validated-statistics)
+requires no additional settings. It applies to the ordinary resident
+cache across calls in the same Python process.
+
 The budget covers retained array payloads. Leave room for the association
 working set, temporary copies, allocator reservations and CUDA workspaces.
 A batch needs approximately `variants × (2 × selected_samples + 29)` bytes

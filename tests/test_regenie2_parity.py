@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import datetime
 import hashlib
 import importlib.metadata
@@ -17,10 +18,13 @@ import pytest
 
 import g._core
 import g.backend.packed8_cache
+import g.backend.transport
 import tests.parity.harness
 
 if typing.TYPE_CHECKING:
     import polars as pl
+
+    from g.compute.common import compressed_genotype
 
 REPOSITORY_ROOT = Path(__file__).resolve().parent.parent
 DATA_DIRECTORY = Path(os.environ.get("GWAS_ENGINE_DATA_DIR", str(REPOSITORY_ROOT / "data")))
@@ -661,6 +665,7 @@ def test_binary_approximate_firth_full_chr22_matches_upstream_regenie(
 )
 def test_resident_packed8_preserves_all_three_workflows(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     parity_jax_cache_directory: Path,
     binary_score_only_parity_results: RegenieParityResults,
     quantitative_parity_results: RegenieParityResults,
@@ -672,7 +677,11 @@ def test_resident_packed8_preserves_all_three_workflows(
         (QUANTITATIVE_WORKFLOW, quantitative_parity_results),
         (BINARY_APPROXIMATE_FIRTH_WORKFLOW, binary_approximate_firth_parity_results),
     )
-    # One full block fits. The rest must stream normally, including the tail.
+    # Only a complete block fits. Its statistics were already checked by
+    # Rust on the first successful scan, even before index publication.
+    monkeypatch.setattr(
+        g.backend.packed8_cache, "valid_statistics", lambda _: pytest.fail("rechecked a confirmed full block")
+    )
     with g.backend.packed8_cache.resident_packed8(maximum_bytes=128 * 1024**2) as cache:
         for index, (workflow, ordinary) in enumerate(workflows):
             output_root = tmp_path / workflow.identifier
@@ -695,3 +704,54 @@ def test_resident_packed8_preserves_all_three_workflows(
             if index == 2:
                 assert cache.prepared_hits == previous_prepared + 1
     assert cache.resident_bytes == 0
+
+
+@pytest.mark.skipif(
+    os.environ.get("GWAS_ENGINE_TEST_NATIVE_CUDA_PACKED8") != "1"
+    or configured_workflow_device(BINARY_SCORE_ONLY_WORKFLOW) != "gpu",
+    reason="Requires a CUDA packed8 parity run.",
+)
+def test_resident_packed8_rejects_a_failed_native_fill(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    parity_jax_cache_directory: Path,
+    binary_score_only_parity_results: RegenieParityResults,
+) -> None:
+    """An error after decode must leave the failed block subject to validation on retry."""
+    original = g.backend.transport.CompressedUpload.decode
+
+    def corrupt_status(
+        upload: g.backend.transport.CompressedUpload,
+        *,
+        retain_imputed_dosage_square_sum: bool,
+        collect_sparse_candidate_mask: bool,
+    ) -> compressed_genotype.DecodedPacked8DeflateBatch:
+        decoded = original(
+            upload,
+            retain_imputed_dosage_square_sum=retain_imputed_dosage_square_sum,
+            collect_sparse_candidate_mask=collect_sparse_candidate_mask,
+        )
+        if upload.reservation is None:
+            return decoded
+        statistics = decoded.raw_packed8_statistics
+        invalid = dataclasses.replace(statistics, statuses=statistics.statuses.at[0].set(1))
+        return dataclasses.replace(decoded, raw_packed8_statistics=invalid)
+
+    def run_scan(name: str) -> g._core.cli.NativeCliRunResult:
+        config_path = write_native_cli_config(
+            BINARY_SCORE_ONLY_WORKFLOW, output_root=tmp_path / name, jax_cache_directory=parity_jax_cache_directory
+        )
+        return g._core.cli.run(["regenie", "--config", str(config_path)])
+
+    with g.backend.packed8_cache.resident_packed8(maximum_bytes=128 * 1024**2) as cache:
+        with monkeypatch.context() as decoder:
+            decoder.setattr(g.backend.transport.CompressedUpload, "decode", corrupt_status)
+            failed = run_scan("failed")
+        assert failed.exit_code != 0
+        assert "status 0x00000001" in "".join(failed.stderr_chunks)
+        assert cache.resident_bytes > 0
+        retry = run_scan("retry")
+        assert retry.exit_code == 0, retry.stderr_chunks
+        assert cache.hits == 0
+        observed = tests.parity.harness.read_direct_parquet_dataset(tmp_path / "retry")
+        assert observed.equals(binary_score_only_parity_results.observed_results)

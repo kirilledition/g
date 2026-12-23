@@ -62,6 +62,13 @@ class _SourceEntry:
 
 
 @dataclass(slots=True)
+class StatisticsValidation:
+    """Record completion of all row checks without holding any device buffers."""
+
+    complete: bool
+
+
+@dataclass(slots=True)
 class CacheEntry:
     """Reserve bytes on the producer before the compute worker submits decoding.
 
@@ -75,9 +82,11 @@ class CacheEntry:
     device: jax.Device
     selected_sample_count: int
     decoded: compressed_genotype.DecodedPacked8DeflateBatch | None
-    validated: bool
+    validation: StatisticsValidation | None
 
-    def fill(self, decoded: compressed_genotype.DecodedPacked8DeflateBatch) -> None:
+    def fill(
+        self, decoded: compressed_genotype.DecodedPacked8DeflateBatch, validation: StatisticsValidation | None
+    ) -> None:
         """Retain only complete device batches matching the reserved payload."""
         arrays = jax.tree.leaves(decoded)
         if (
@@ -88,6 +97,7 @@ class CacheEntry:
             and decoded.raw_packed8_statistics.selected_sample_count == self.selected_sample_count
             and all(array.device == self.device for array in arrays)
         ):
+            self.validation = validation
             self.decoded = decoded
 
 
@@ -259,13 +269,15 @@ class Packed8Cache:
         decoded = batch.decoded
         try:
             if matches and decoded is not None and not any(array.is_deleted() for array in jax.tree.leaves(decoded)):
-                if batch.validated:
+                if batch.validation is not None and batch.validation.complete:
                     return decoded
                 statistics = decoded.raw_packed8_statistics
                 if not all(array_is_ready(array) for array in jax.tree.leaves(statistics)):
                     return None
                 if valid_statistics(statistics):
-                    batch.validated = True
+                    # Local validation covers only this entry. Never acknowledge
+                    # other blocks from an incomplete native run.
+                    batch.validation = StatisticsValidation(complete=True)
                     return decoded
         except Exception:
             # A failed device query must not leave the entry eligible again.
@@ -324,7 +336,7 @@ class Packed8Cache:
             device=key.device,
             selected_sample_count=key.selected_sample_count,
             decoded=None,
-            validated=False,
+            validation=None,
         )
         self._remaining_bytes -= expected_bytes
         entries[key] = reservation
@@ -400,8 +412,7 @@ def array_is_ready(array: jax.Array) -> bool:
 
 def valid_statistics(statistics: contracts.DevicePacked8RawStatistics) -> bool:
     """Check the same per-row status bits and diploid bounds as Rust output validation."""
-    # Only on first reuse. Full batches have already materialized these same
-    # three arrays. A trimmed tail may require one small additional copy.
+    # A padded tail or an incomplete run may still need a host copy.
     host = typing.cast("contracts.HostPacked8RawStatistics", jax.device_get(statistics))
     maximum_dosage = 2 * 255
     return (
