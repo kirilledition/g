@@ -66,12 +66,12 @@ def build_compact_operands(*, hard_calls: bool) -> dict[str, jax.Array]:
     beta = generator.normal(0.0, 0.5, size=batch_size)
     budget = generator.choice(np.array([0, 1, 2, 3, 30, 30, 30, 30], dtype=np.int32), size=batch_size)
 
-    genotype[:16] = 1.0
-    beta[:16] = 0.0
-    offset[:16] = 0.0
-    phenotype[:16] = np.arange(64) % 2
+    genotype[:19] = 1.0
+    beta[:19] = 0.0
+    offset[:19] = 0.0
+    phenotype[:19] = np.arange(64) % 2
     budget[:16] = 30
-    active[:16] = True
+    active[:19] = True
     probability = 1 / (1 + np.exp(-(offset + beta[:, None] * genotype)))
     diagonal = np.where(active, genotype * genotype * probability * (1 - probability), 0.0)
     information = diagonal.sum(axis=1)
@@ -102,6 +102,10 @@ def build_compact_operands(*, hard_calls: bool) -> dict[str, jax.Array]:
     offset[14] = -120.0
     adjustment[15] = 1.0e-8
     budget[15] = 1
+    # Information is exactly 16. Exercise the two neighboring FP64 values
+    # and the exact tie at the step limit before any further iteration.
+    score[16:19] = [np.nextafter(80.0, 0.0), 80.0, np.nextafter(80.0, np.inf)]
+    budget[16:19] = 1
     return {
         "genotype_vector": jnp.asarray(genotype),
         "active_sample_mask": jnp.asarray(active),

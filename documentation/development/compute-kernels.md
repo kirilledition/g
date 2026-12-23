@@ -133,7 +133,9 @@ GPU approximate Firth uses a private CUDA component reduction when the Linux
 CUDA driver reports API 12.2 or newer and the selected device has compute
 capability 7.0 or newer. The checked-in compute-70 PTX is loaded lazily into
 the XLA execution context. Component evaluation preserves the established
-`float64` reductions, probability clipping and validity rules.
+`float64` reductions, probability clipping and validity rules. For up to
+64 or 128 sample positions it launches 64 or 128 threads respectively.
+Larger inputs retain 256 threads. Missing warp partials contribute zeros.
 
 For lanes with exactly 64 sample positions, the same module executes the
 inner pseudo-logistic loop on one warp per candidate. Each thread processes
@@ -141,6 +143,9 @@ two adjacent samples. Separate FP32 multiply and add instructions, the
 reciprocal instruction and the FP64 reduction order match the JAX 0.11.0
 GPU implementation tested on V100. The warp checks the iteration budget,
 rejects increasing or invalid steps and tests convergence on the device.
+A step strictly within the configured limit reuses the original FP64
+quotient. Clipped steps, ties and NaNs keep the original division order.
+Frequent clipping can offset the speed benefit of this check.
 The outer pseudo-Firth loop and Newton fallback stay in JAX. All other
 sample widths use the JAX inner loop. CPU runs and unsupported GPU
 environments retain the pure JAX implementation automatically.

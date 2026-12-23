@@ -170,7 +170,10 @@ impl Packed8RawStatistics {
         let variant_count = statuses.len();
         validate_summary_length("packed8 dosage sum", dosage_sums.len(), variant_count)?;
         validate_summary_length("packed8 dosage square sum", dosage_square_sums.len(), variant_count)?;
-        if let Some((variant_index, status)) = statuses.iter().copied().enumerate().find(|(_, status)| *status != 0) {
+        // Vectorize the common all-clear scan and locate the first error only on failure.
+        if statuses.iter().fold(0_u32, |combined, &status| combined | status) != 0
+            && let Some((variant_index, status)) = statuses.iter().copied().enumerate().find(|(_, status)| *status != 0)
+        {
             return Err(GenotypeError::InvalidInput(format!(
                 "Compressed packed8 device row {variant_index} failed with status 0x{status:08x}."
             )));
@@ -525,6 +528,7 @@ mod tests {
         let mut raw = valid_batch();
         raw.dosage_sums[0] = u64::MAX;
         raw.statuses[16] = 7;
+        raw.statuses[18] = u32::MAX;
         assert!(raw.into_output_statistics().unwrap_err().to_string().contains("row 16 failed with status 0x00000007"));
 
         let mut raw = valid_batch();

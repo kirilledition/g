@@ -53,7 +53,16 @@ two-second observation window as index admission. The bitmap is independent
 of chunk size and sample selection. With `compute.mixed_genotype_delivery`
 enabled, the engine may deliver compatible zlib chunks through raw DEFLATE
 and decode the other chunks as dosage on the host. The reader checks each
-compressed range during layout planning and again before packing.
+compressed range during layout planning and again before packing. Each
+nonempty member occupies a multiple of four bytes. Rust clears the final
+word before copying the member so up to three padding bytes remain zero
+when the host reuses a buffer.
+
+For a full sample selection, the CUDA finalizer writes each pair of packed
+probabilities together on even output addresses. Odd addresses and indexed
+selections use separate byte stores. Adjacent bytes contribute to Adler-32
+with weights that differ by one. The finalizer uses that identity to save
+a multiplication while retaining the 64-bit weighted sum and all row checks.
 
 The BGEN index publishes variant metadata only through the validated
 `g-genotype-contracts` constructors. Store construction performs one-time,
@@ -69,7 +78,9 @@ fully functional without an external index; future support is tracked in the
 ### Packed8 output statistics
 
 After materialization, Rust checks the device statuses and bounds on the
-integer dosage totals. On x86-64 with AVX2, complete groups of eight rows
+integer dosage totals. A bitwise OR across the status column detects any
+error. Only on failure does Rust scan again to locate the first failing row
+and report its original status. On x86-64 with AVX2, complete groups of eight rows
 use two four-lane double-precision vectors to compute allele frequency and
 INFO, including one validity byte per group. Valid totals fit exactly in
 the 52-bit fraction used for conversion. The calculation keeps the scalar

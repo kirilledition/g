@@ -219,13 +219,22 @@ __device__ __forceinline__ void finalize_packed8_row(const unsigned char* decomp
       local_status |= STATUS_PAIR_SUM;
     }
     local_adler_sum += ploidy + first_probability + second_probability;
+    // Adjacent probability bytes have weights w and w - 1 in Adler-32.
     local_adler_weighted_sum += (row_bytes - ploidy_index) * ploidy +
-                                (row_bytes - first_probability_index) * first_probability +
-                                (row_bytes - second_probability_index) * second_probability;
+                                (row_bytes - first_probability_index) * (first_probability + second_probability) -
+                                second_probability;
 
     if (identity_selection) {
-      probability_row[source_index * 2] = (unsigned char)first_probability;
-      probability_row[source_index * 2 + 1] = (unsigned char)second_probability;
+      // Even row addresses permit one little-endian 16-bit store per pair.
+      // memcpy keeps the byte buffer free of type-aliasing assumptions.
+      const unsigned short pair = (unsigned short)(first_probability | (second_probability << 8));
+      unsigned char* destination = probability_row + 2 * source_index;
+      if (((unsigned long long)probability_row & 1) == 0) {
+        memcpy(__builtin_assume_aligned(destination, 2), &pair, 2);
+      } else {
+        destination[0] = (unsigned char)first_probability;
+        destination[1] = (unsigned char)second_probability;
+      }
       if constexpr (collect_moments) {
         const unsigned long long raw_dosage = 510 - 2 * first_probability - second_probability;
         local_sum += raw_dosage;
@@ -316,7 +325,9 @@ __device__ __forceinline__ void finalize_packed8_row(const unsigned char* decomp
     local_homozygous_alternate_count = lane_index < warp_count ? warp_homozygous_alternate_counts[lane_index] : 0;
   }
   local_status = lane_index < warp_count ? warp_statuses[lane_index] : 0;
-  for (unsigned int offset = warp_size / 2; offset != 0; offset /= 2) {
+  // Only lanes [0, warp_count) carry partials in this second reduction.
+  static_assert((warp_count & (warp_count - 1)) == 0 && warp_count <= warp_size);
+  for (unsigned int offset = warp_count / 2; offset != 0; offset /= 2) {
     if constexpr (collect_moments) {
       local_sum += __shfl_down_sync(full_warp_mask, local_sum, offset);
       local_square_sum += __shfl_down_sync(full_warp_mask, local_square_sum, offset);

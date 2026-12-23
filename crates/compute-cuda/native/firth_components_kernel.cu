@@ -12,9 +12,10 @@ extern "C" __global__ void compute_firth_components(const double* phenotype,
                                                     double* penalized_deviance,
                                                     double* score,
                                                     bool* valid) {
-  constexpr unsigned int kernel_block_size = 256;
+  // The host launches 64, 128 or 256 threads. Only complete warps participate.
+  constexpr unsigned int maximum_block_size = 256;
   constexpr unsigned int warp_size = 32;
-  constexpr unsigned int warp_count = kernel_block_size / warp_size;
+  constexpr unsigned int maximum_warp_count = maximum_block_size / warp_size;
   constexpr unsigned int full_warp_mask = 0xffffffffu;
   const unsigned long long lane_index = blockIdx.x;
   const unsigned int thread_index = threadIdx.x;
@@ -30,7 +31,7 @@ extern "C" __global__ void compute_firth_components(const double* phenotype,
   double adjustment_numerator_sum = 0.0;
   double score_sum = 0.0;
   double deviance_sum = 0.0;
-  for (unsigned long long sample_index = thread_index; sample_index < sample_count; sample_index += kernel_block_size) {
+  for (unsigned long long sample_index = thread_index; sample_index < sample_count; sample_index += blockDim.x) {
     const unsigned long long element_index = row_offset + sample_index;
     if (!active_sample_mask[element_index]) {
       continue;
@@ -61,10 +62,10 @@ extern "C" __global__ void compute_firth_components(const double* phenotype,
     deviance_sum += __shfl_down_sync(full_warp_mask, deviance_sum, offset_width);
   }
 
-  __shared__ double warp_information[warp_count];
-  __shared__ double warp_adjustment_numerator[warp_count];
-  __shared__ double warp_score[warp_count];
-  __shared__ double warp_deviance[warp_count];
+  __shared__ double warp_information[maximum_warp_count];
+  __shared__ double warp_adjustment_numerator[maximum_warp_count];
+  __shared__ double warp_score[maximum_warp_count];
+  __shared__ double warp_deviance[maximum_warp_count];
   if (warp_lane_index == 0) {
     warp_information[warp_index] = information_sum;
     warp_adjustment_numerator[warp_index] = adjustment_numerator_sum;
@@ -76,10 +77,11 @@ extern "C" __global__ void compute_firth_components(const double* phenotype,
   if (warp_index != 0) {
     return;
   }
-  information_sum = warp_lane_index < warp_count ? warp_information[warp_lane_index] : 0.0;
-  adjustment_numerator_sum = warp_lane_index < warp_count ? warp_adjustment_numerator[warp_lane_index] : 0.0;
-  score_sum = warp_lane_index < warp_count ? warp_score[warp_lane_index] : 0.0;
-  deviance_sum = warp_lane_index < warp_count ? warp_deviance[warp_lane_index] : 0.0;
+  const unsigned int active_warp_count = blockDim.x / warp_size;
+  information_sum = warp_lane_index < active_warp_count ? warp_information[warp_lane_index] : 0.0;
+  adjustment_numerator_sum = warp_lane_index < active_warp_count ? warp_adjustment_numerator[warp_lane_index] : 0.0;
+  score_sum = warp_lane_index < active_warp_count ? warp_score[warp_lane_index] : 0.0;
+  deviance_sum = warp_lane_index < active_warp_count ? warp_deviance[warp_lane_index] : 0.0;
   for (unsigned int offset_width = warp_size / 2; offset_width != 0; offset_width /= 2) {
     information_sum += __shfl_down_sync(full_warp_mask, information_sum, offset_width);
     adjustment_numerator_sum += __shfl_down_sync(full_warp_mask, adjustment_numerator_sum, offset_width);
@@ -189,14 +191,20 @@ extern "C" __global__ void fit_compact_pseudo_logistic(const double* genotype,
     const double threshold = tolerance[candidate];
     const double step_limit = maximum_step_size[candidate];
     while (iteration < budget) {
-      const double magnitude = fabs(score / information);
+      const double unscaled_step = score / information;
+      const double magnitude = fabs(unscaled_step);
       const bool increased = magnitude > previous_step;
       previous_step = magnitude;
       ++iteration;
-      // XLA combines the two divisions in the clipped step. Propagate NaN as jnp.maximum does.
-      const double ratio = magnitude / step_limit;
-      const double scale = ratio < 1.0 ? 1.0 : ratio;
-      const double updated_beta = beta + score / (information * scale);
+      // Below the limit the scale is exactly one. Keep the XLA division
+      // order for clipping, equality and unordered comparisons (NaN).
+      double step = unscaled_step;
+      if (!(magnitude < step_limit)) {
+        const double ratio = magnitude / step_limit;
+        const double scale = ratio < 1.0 ? 1.0 : ratio;
+        step = score / (information * scale);
+      }
+      const double updated_beta = beta + step;
       const Contribution updated = reduce_samples(first, second, static_cast<float>(updated_beta));
       const double updated_score = updated.score + adjustment;
       if (increased || !isfinite(updated_beta) || !isfinite(updated_score) || !isfinite(updated.information) ||

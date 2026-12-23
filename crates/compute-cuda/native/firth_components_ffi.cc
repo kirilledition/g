@@ -47,7 +47,7 @@ using MaskBuffer = xla::ffi::Buffer<DataType::PRED>;
 constexpr char kKernelName[] = "compute_firth_components";
 constexpr std::int32_t kMinimumCudaDriverVersion = 12020;
 constexpr std::int32_t kMinimumComputeCapabilityMajor = 7;
-constexpr unsigned int kKernelBlockSize = 256;
+constexpr unsigned int kMaximumBlockSize = 256;
 
 constexpr char kFirthComponentsKernelPtx[] =
 #include "firth_components_kernel_ptx.inc"
@@ -201,9 +201,11 @@ class FirthComponentsKernel {
         &score,
         &valid,
     };
+    // Threads omitted from small blocks would contribute only zeros.
+    const unsigned int block_size = sample_count <= 64 ? 64u : sample_count <= 128 ? 128u : kMaximumBlockSize;
     driver_.launch_kernel(function_,
                           static_cast<unsigned int>(lane_count),
-                          kKernelBlockSize,
+                          block_size,
                           stream,
                           arguments,
                           "launch Firth component kernel");

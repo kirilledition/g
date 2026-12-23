@@ -227,21 +227,16 @@ impl BgenReadSession<'_> {
                 .map_err(|_| BgenError::Range("Raw-DEFLATE member length exceeds uint32.".to_string()))?;
             let metadata_offset = relative_variant_index * MEMBER_METADATA_VALUE_COUNT;
             // SAFETY: prepare_storage reserves the fixed slab and three
-            // metadata values per member. The checked next offset proves this
-            // member and its alignment gap fit before the disjoint writes.
-            // Clear even a pooled gap so the used prefix compares byte-for-byte
-            // across scans. The unused slab tail is outside the comparison.
-            // Three scalar writes initialize every published metadata value.
+            // metadata values per member. parse_zlib_member rejects empty
+            // members, so each checked, word-aligned span holds at least
+            // one word. Clear the last word before copying the payload to
+            // initialize up to three padding bytes, including in pooled slabs.
             unsafe {
+                std::ptr::write_bytes(slab_pointer.add(next_member_offset - size_of::<u32>()), 0, size_of::<u32>());
                 std::ptr::copy_nonoverlapping(
                     member.raw_deflate_bytes.as_ptr(),
                     slab_pointer.add(member_offset),
                     member_length,
-                );
-                std::ptr::write_bytes(
-                    slab_pointer.add(member_offset + member_length),
-                    0,
-                    aligned_member_length - member_length,
                 );
                 std::ptr::write(metadata_pointer.add(metadata_offset), member_offset_u32);
                 std::ptr::write(metadata_pointer.add(metadata_offset + 1), member_length_u32);
@@ -617,6 +612,31 @@ mod tests {
         let error = reader.packed8_compatibility_with_cache().expect_err("bad checksum must fail the scan");
         assert!(error.to_string().contains("rs-1"), "{error}");
         assert!(!reader.supports_compressed_packed8(2..3));
+    }
+
+    #[test]
+    fn compressed_members_preserve_the_final_word_at_every_padding_length() {
+        // Prefix a valid stream with empty non-final stored blocks. Five bytes
+        // per block exercise every four-byte alignment with the same payload.
+        for block_count in 0..4 {
+            let mut framed = ZLIB_FIRST[..2].to_vec();
+            for _ in 0..block_count {
+                framed.extend_from_slice(&[0, 0, 0, 255, 255]);
+            }
+            framed.extend_from_slice(&ZLIB_FIRST[2..]);
+            let fixture = write_independent_zlib_bgen(&framed, &ZLIB_SECOND);
+            let reader = BgenReaderCore::open(fixture.path()).expect("valid zlib BGEN should open");
+            assert_eq!(reader.packed8_compatibility_with_cache().unwrap(), Packed8Compatibility::Compatible);
+            let chunks = [ChunkSpec { variant_start_index: 0, variant_stop_index: 2 }];
+            let layout = reader.plan_compressed_packed8_batch_layout(&chunks).unwrap().unwrap();
+            let session = reader.read_session(&[0, 1, 2]).unwrap();
+            let batch = session.pack_compressed_packed8_batch(&layout, 0, 2).unwrap();
+            let mut expected = framed[2..framed.len() - 4].to_vec();
+            expected.resize(expected.len().next_multiple_of(4), 0);
+            expected.extend_from_slice(&RAW_DEFLATE_SECOND);
+            expected.resize(expected.len().next_multiple_of(4), 0);
+            assert_eq!(batch.raw_deflate_slab(), expected);
+        }
     }
 
     #[test]

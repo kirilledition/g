@@ -3,8 +3,8 @@
 `packed8_kernel.cu` is the maintained source for the embedded
 `packed8_kernel.compute_70.ptx` artifact. The frozen files have these hashes:
 
-- source: `sha256:fcffa34043bb699d36522ed4274361f54280256a0d74e627c936664abcc7d316`
-- PTX: `sha256:9004817ca266f84d56b2c4cc74082e705e721e9a1de6f475a26e7e20c530abfa`
+- source: `sha256:8e5a8951b3cbd19d78783f97124ab47b663df531ea506ef22b7a03a634c3bb2a`
+- PTX: `sha256:0f0bc8dfa9edf185082b3c777a211626bbaf61c5da47231be632ce05e77a4c32`
 
 The crate build verifies both hashes before embedding the PTX. A source or PTX
 change therefore requires an explicit provenance-hash update after regeneration
@@ -25,12 +25,18 @@ inserts zero counts and homozygous-alternate counts before the statuses.
 Both paths derive floating-point means in Python from the same integer totals.
 The separate target names keep cached executables tied to their result layouts.
 
-Slurm job 107417 generated the same PTX twice with NVRTC 12.2.140 and
+Slurm job 107839 generated the same PTX twice with NVRTC 12.2.140 and
 `--gpu-architecture=compute_70 --std=c++17`. CUDA 12.9 `ptxas -arch=sm_70 -v`
 reports 40 registers and 296 bytes of shared memory for the four-output kernel,
-40 registers and 360 bytes for the six-output kernel, and 38 registers and 168
+40 registers and 360 bytes for the six-output kernel, and 40 registers and 168
 bytes for the source-only kernel. No kernel spills registers or uses a stack
 frame.
+
+Aligned identity outputs use one little-endian 16-bit store for a pair of
+probabilities. Misaligned buffers and indexed output keep byte stores.
+The two adjacent Adler-32 weights differ by one, so one product and one
+subtraction suffice for their combined contribution. The final inter-warp
+reduction combines eight partials with shuffle distances 4, 2 and 1.
 
 All three FFI targets accept a row-major `uint32` metadata matrix. With three
 columns, offset, compressed length, and Adler-32 share the logical row order.

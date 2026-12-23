@@ -4,8 +4,8 @@
 `firth_components_kernel.compute_70.ptx` artifact. The frozen files have these
 hashes:
 
-- source: `sha256:5ecb0fbf973164c175270b5abf15ef39d2f65ca3031a4a63d74338ee04ec121f`
-- PTX: `sha256:fad867293815105b74458013703a64ebe9f19cb72574cf87b0540ad4fcd85896`
+- source: `sha256:6e787c32e98c56382e73b25b866112dba041e3d6deef4dd22a3da3009e8f0757`
+- PTX: `sha256:f4710fefc88c5075e817e3dd59a672d921953806ee3bdbd493b6d736731a4d68`
 
 The PTX was generated twice reproducibly with the official
 `nvidia-cuda-nvrtc-cu12==12.2.140` wheel using NVRTC options
@@ -19,10 +19,15 @@ newer; unsupported configurations retain the pure-JAX implementation.
 
 CUDA 12.9.86 `ptxas` reports 38 registers, one barrier and 256 bytes of static
 shared memory for `compute_firth_components` on `sm_70`. The compact
-`fit_compact_pseudo_logistic` kernel uses 50 registers and no barriers.
+`fit_compact_pseudo_logistic` kernel uses 52 registers and no barriers.
 Neither kernel needs a stack frame or spills registers. Both use one PTX
 module per process-long XLA CUDA context. A partially
 constructed module is unloaded if symbol lookup fails.
+
+The host launches 64 threads for at most 64 sample positions, 128 for up to
+128 positions and 256 otherwise. These are complete warps. The final reduction
+reads only the partials produced by those warps and supplies zero elsewhere.
+Each thread keeps its previous sample assignment for all nonempty inputs.
 
 The component kernel evaluates clipped logistic probability, genotype information,
 score adjustment, score, and penalized deviance with `f64` accumulation. It
@@ -34,7 +39,10 @@ The compact kernel uses one warp per 64-sample lane. Each thread sums two
 adjacent contributions before the five shuffle reductions. The FP32 predictor
 rounds the product and sum separately. The sigmoid uses `rcp.approx.f32`
 to match the JAX 0.11.0 V100 executable. The accumulator, iteration state,
-step clipping and stopping tests use FP64. Recheck all seven state fields
+step clipping and stopping tests use FP64. If the unscaled step magnitude
+is strictly below the limit, the clipping scale is one and the quotient is
+reused. Equality, unordered comparisons and clipping retain the original
+division order. Recheck all seven state fields
 with `tests/test_regenie2_binary_cuda_pseudo.py` after changing the compiler,
 JAX version or GPU architecture.
 
