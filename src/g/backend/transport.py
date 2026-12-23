@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 from dataclasses import dataclass
 
 import jax
@@ -70,6 +71,7 @@ class CompressedUpload:
         metadata: Per-row offsets, sizes, checksums and optional physical slots.
         selection: Persistent group selection for this batch.
         compute_variant_count: Number of rows including computation padding.
+        ready: Whether the device runtime has confirmed all three operands.
 
     """
 
@@ -77,6 +79,11 @@ class CompressedUpload:
     metadata: jax.Array
     selection: contracts.DeviceCompressedTransferSelection
     compute_variant_count: int
+    ready: bool = dataclasses.field(init=False, compare=False)
+
+    def __post_init__(self) -> None:
+        """Require a fresh readiness check for every new or replaced set of operands."""
+        object.__setattr__(self, "ready", False)
 
     @property
     def compact(self) -> bool:
@@ -85,7 +92,11 @@ class CompressedUpload:
 
     def wait_until_ready(self) -> None:
         """Wait on the uploaded descriptors before nvCOMP may dereference them."""
-        jax.block_until_ready((self.slab, self.metadata, self.selection.selected_sample_indices))
+        # Rust transfers ownership to the consumer only after a successful
+        # wait. A failed wait must never mark the operands usable.
+        if not self.ready:
+            jax.block_until_ready((self.slab, self.metadata, self.selection.selected_sample_indices))
+            object.__setattr__(self, "ready", True)
 
     def decode(
         self,
@@ -178,7 +189,7 @@ class BackendTransport:
         index_generation: int | None,
         variant_start: int,
     ) -> TransferredGenotypes:
-        """Start both uploads on the producer and leave the wait to the consumer."""
+        """Start both uploads on the producer and leave readiness to the scheduler."""
         selection = group_state.compressed_transfer_selection
         if selection is None:
             raise ValueError("Compressed transfer requires a prepared compressed group selection.")

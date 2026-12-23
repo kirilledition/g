@@ -2,7 +2,7 @@
 
 | Status | Applies to | Owner |
 | --- | --- | --- |
-| Active production architecture | Production code as of 2026-10-06 | Development maintainers |
+| Active production architecture | Production code as of 2026-12-23 | Development maintainers |
 
 `g` is a Rust host application with a Python/JAX numerical backend. Rust owns
 configuration, planning, input, scheduling, lifecycle, telemetry, shutdown,
@@ -36,6 +36,12 @@ The backend operations are `prepare_group`, `prepare_chromosome`,
 `materialize_batch`. Delivery
 capability selects host-decoded, compressed, or shared-source transfer. These
 operations retain opaque JAX state while Rust owns scheduling and lifetimes.
+For ordinary compressed approximate-Firth batches without a resident cache,
+`prefetch_uploads` opts into a Rust worker that calls `wait_for_upload` while
+the previous batch runs. The pending input occupies the existing compute
+queue slot. The worker hands off the upload only after a successful wait.
+See the [binding policy](binding-layer-policy.md) for ownership and errors.
+
 Materialization performs one batched device-to-host transfer and returns typed
 arrays to Rust.
 

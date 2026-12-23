@@ -87,18 +87,27 @@ XLA cache identity.
 | `g.bgen.packed8_source_deflate.v1` | Shared source | Full-source probability pairs and validation statuses |
 
 For ordinary compressed batches the producer submits both device uploads.
-The bounded compute queue carries the device arrays and sample selection.
+The compute queue holds either the input or a receiver for that input.
 When that queue fills, the Rust producer waits for either a free compute
 slot or a completed host result. A free slot allows the next transfer while
 the previous result is still being materialized. Only the producer fills
 this queue, and it checks capacity before transferring each batch.
 Completed batches remain in FIFO order, and chromosome release still waits
 for every outstanding batch.
-The consumer waits for those inputs immediately before invoking the decoder.
-This ordering allows the producer to start the next upload. Shared-source
-preparation and explicit cache population wait for their own inputs at the
-point of decode. An upload error aborts dispatch before nvCOMP can read an
-incomplete descriptor or DEFLATE stream.
+
+For ordinary compressed approximate-Firth batches outside the resident cache,
+Rust starts one upload worker on first use. The queue slot holds the batch
+context and a single-use receiver while the worker checks the slab, metadata
+and sample indices together with `jax.block_until_ready`. On success it moves
+the same upload to the receiver. The compute worker can process the previous
+batch during that wait. Each completion channel holds one value so cancellation
+cannot strand the worker on a send. The pipeline joins it on shutdown.
+
+The decoder checks readiness on every path. Only a successful wait on this
+exact upload allows the decoder to skip a second wait. New and replaced
+uploads always start unchecked. Other modes, shared sources and resident
+cache fills still wait at decode. An upload error aborts dispatch before
+nvCOMP can read an incomplete descriptor or DEFLATE stream.
 
 All three targets accept a single contiguous `uint32` metadata buffer. Small
 chunks use one row of offset, size and expected Adler-32 per logical variant.

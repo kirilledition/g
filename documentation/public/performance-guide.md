@@ -2,7 +2,7 @@
 
 | Status | Applies to | Owner |
 | --- | --- | --- |
-| Pre-release draft; guidance, not a benchmark guarantee | CPU and GPU Step 2 implementation as of 2026-12-22 | Public user docs |
+| Pre-release draft; guidance, not a benchmark guarantee | CPU and GPU Step 2 implementation as of 2026-12-23 | Public user docs |
 
 Performance depends on genotype format, trait mode, phenotype count, BGEN
 decode cost, host-device transfer, JAX compilation, Parquet writing, storage, and
@@ -338,6 +338,12 @@ materializing a host dosage matrix. CPU runs, non-zlib BGEN encodings, and
 inputs requiring dosage retain the native host decoder. The nvCOMP library and
 private JAX FFI target are initialized lazily only when a compressed packed8
 group is prepared, so those fallback paths do not pay its initialization cost.
+
+For ordinary compressed packed8 runs with approximate Firth, the scheduler
+can check the next upload while the GPU processes the previous block. This
+happens automatically outside the resident cache. The benefit depends on
+the workload. See the [warm GPU measurements](../development/gpu-architecture-review-2026-12-23.md#overlapping-upload-checks-with-firth-computation)
+for the two chromosome sizes tested.
 
 Current default values are in `crates/interface/src/config.default.toml`.
 Older pre-release configurations may contain

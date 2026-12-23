@@ -1,5 +1,9 @@
 //! Bounded two-stage association batch scheduler.
 
+// The private scheduler is also included by path in the Criterion benchmark.
+#[path = "association_scheduler/upload.rs"]
+mod upload;
+
 use std::any::Any;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -146,6 +150,7 @@ enum ComputeCommand<ChromosomeState, TransferredInput> {
     PrepareChromosome { state: ChromosomeState },
     ReleaseChromosome,
     ComputeBatch { batch: TransferredAssociationBatch<TransferredInput> },
+    PendingUpload { context: AssociationBatchContext, ready: Receiver<TransferredInput> },
 }
 
 #[derive(Debug, Default)]
@@ -206,6 +211,7 @@ where
     group: &'group Backend::GroupState,
     compute_sender: Option<Sender<ComputeCommand<Backend::ChromosomeState, Backend::TransferredInput>>>,
     event_receiver: Receiver<AssociationSchedulerEvent>,
+    upload_worker: Option<upload::Worker<Backend::TransferredInput>>,
     compute_worker: Option<thread::JoinHandle<()>>,
     materialization_worker: Option<thread::JoinHandle<()>>,
     control: Arc<SchedulerControl<Backend::Error>>,
@@ -291,6 +297,7 @@ where
             group,
             compute_sender: Some(compute_sender),
             event_receiver,
+            upload_worker: None,
             compute_worker: Some(compute_worker),
             materialization_worker: Some(materialization_worker),
             control,
@@ -394,9 +401,21 @@ where
             .transfer_batch(self.group, genotypes)
             .map_err(|source| SchedulerError::Backend { stage: TRANSFER_STAGE, source })?;
         let context = AssociationBatchContext { variant_start_index, metadata, active_trait_selection };
-        sender
-            .send(ComputeCommand::ComputeBatch { batch: TransferredAssociationBatch { context, input } })
-            .map_err(|_| self.current_or_channel_error(TRANSFERRED_BATCH_QUEUE))?;
+        // Reserve the same compute slot for a pending upload. A separate
+        // readiness check must never increase the number of resident batches.
+        let command = if self.backend.prefetch_uploads(&input) {
+            let worker = match &self.upload_worker {
+                Some(worker) => worker,
+                None => self
+                    .upload_worker
+                    .insert(upload::Worker::start(Arc::clone(&self.backend), Arc::clone(&self.control))?),
+            };
+            let ready = worker.submit(input).map_err(|()| self.current_or_channel_error(upload::STAGE))?;
+            ComputeCommand::PendingUpload { context, ready }
+        } else {
+            ComputeCommand::ComputeBatch { batch: TransferredAssociationBatch { context, input } }
+        };
+        sender.send(command).map_err(|_| self.current_or_channel_error(TRANSFERRED_BATCH_QUEUE))?;
         self.state.submitted_batch_count = next_submitted_batch_count;
         Ok(None)
     }
@@ -619,6 +638,9 @@ where
     }
 
     fn join_workers(&mut self) {
+        if let Some(worker) = self.upload_worker.take() {
+            worker.join(&self.control);
+        }
         if let Some(worker) = self.compute_worker.take()
             && let Err(payload) = worker.join()
         {
@@ -686,6 +708,18 @@ fn run_compute_worker<Backend>(
                 continue;
             }
             ComputeCommand::ComputeBatch { batch } => batch,
+            ComputeCommand::PendingUpload { context, ready } => {
+                let Ok(input) = ready.recv() else {
+                    if !control.is_aborted() {
+                        control.record_error(SchedulerError::ChannelDisconnected { queue: upload::STAGE });
+                    }
+                    break;
+                };
+                if control.is_aborted() {
+                    break;
+                }
+                TransferredAssociationBatch { context, input }
+            }
         };
         let Some(active_chromosome_state) = chromosome.state.as_ref() else {
             control.record_error(SchedulerError::ChromosomeNotPrepared);

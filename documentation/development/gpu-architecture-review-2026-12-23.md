@@ -11,7 +11,9 @@ analyses have a hot compilation cache.
 
 The original review describes the pre-change engine. See
 [implementation results](#implementation-results) for the subsequent
-production changes, independent experiments and controls.
+production changes, independent experiments and controls. The
+[upload study](#overlapping-upload-checks-with-firth-computation) evaluates
+the remaining Firth transfer stalls after those changes.
 
 ## Decision
 
@@ -709,3 +711,149 @@ rows sharing the same compressed member and verified per-row statuses.
 The release passed `just check` (108557), `just rust-test` (108556,
 427 passed and two ignored) and `just test` (108564, 650 passed and
 34 skipped). The CPU suite reported seven JAX buffer donation warnings.
+
+## Overlapping upload checks with Firth computation
+
+The producer already supplies independent device arrays for successive
+blocks. In the earlier chr10 trace (108488), both the slab copy and its
+metadata copy had finished before the consumer started waiting in 92 of
+93 blocks. The full 71.92 ms of GPU idle time shared by that wait and
+the following Python transfer fell **after** the current pair of copies.
+The trace cannot identify which host activity caused the delay. It does
+rule out budgeting 71.92 ms of savings from faster copies alone.
+
+For ordinary compressed approximate Firth, a Rust worker now checks
+readiness as soon as the producer submits the upload. It passes ownership
+to compute through the existing queue slot after all three inputs have
+successfully completed. The decoder still enforces readiness. This lets
+the previous batch run during the check without deepening the queue,
+copying the slab again or adding a CUDA stream. Resident cache runs,
+shared sources, host inputs, binary score and quantitative runs retain
+their previous scheduling.
+
+### Alternatives tested
+
+The [timing CSV](gpu-upload-2026-12-23.csv) covers independent scans
+outside the resident cache. Pair rows by job, chromosome, mode and
+observation. Each single-phenotype job uses its own `adopted` control
+from the preceding implementation at `492a02c3` and follows the
+[measurement contract](#measurement-contract). Jobs with three arms
+rotate the starting arm every two rounds and reverse order within
+the pair of rounds.
+
+| Job | chr10 Firth arm | Change | Pairs | Time saved | Paired interval ms |
+| --- | --- | --- | ---: | ---: | ---: |
+| 108581 | `alias` | Allow the default JAX alias policy | 12 | 2.01% | -22.22 to 63.11 |
+| 108583 | `aligned` | Copy the slab into a fresh NumPy allocation | 16 | -1.41% | -32.30 to 14.76 |
+| 108583 | `separate` | Wait for each operand separately | 16 | -0.38% | -27.66 to 4.69 |
+| 108586 | `early` | Wait on the producer | 16 | 0.79% | -24.92 to 21.04 |
+| 108586 | `queue` | Queue two batches | 16 | 2.26% | -63.70 to 38.03 |
+| 108588 | `pinned` | Stage the slab through JAX pinned host memory | 16 | 1.92% | -4.91 to 52.93 |
+| 108591 | `ready` | Skip waits based on `is_ready()` | 24 | 3.91% | 14.10 to 39.32 |
+| 108591 | `future` | Wait on a dedicated Python thread | 24 | 4.05% | 13.36 to 38.84 |
+
+In separate traces from 108586, waiting on the producer reduced overlap
+between host-to-device copies and kernels from 43.14 to 17.22 ms. A deeper
+queue shifted the overlap of idle time and readiness checks from the next
+transfer to the one two batches ahead. The `ready` shortcut omitted explicit
+confirmation of success. Production keeps the full check and lets Rust own
+the worker and its shutdown. Job 108598 repeated the Python experiment in
+all six cases. Only chr10 Firth had an interval entirely above zero.
+
+The exploratory series retain two exceptional observations, 38.63 s for
+`ready` in 108581 and 21.47 s for the control in 108586. Other GPU jobs
+were starting on the same node around those times. The cause is unknown.
+The later confirmation runs were scheduled separately from our GPU tests.
+
+### Native worker results
+
+Job 108605 compared the Rust worker (`guarded`) with the control using
+24 hot pairs per case. The release rebuild (`release`) includes the explicit
+module path needed by the Criterion benchmark and a Python docstring fix.
+Its separate Firth runs used the same control. Positive values favor the
+worker. Binary score and quantitative are controls for run-to-run variation.
+
+| Job | Chromosome | Mode | Control ms | Candidate ms | Paired ms saved | Time saved | Paired interval ms | Wins |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 108605 | 10 | Binary score | 449.43 | 440.00 | 13.00 | 2.90% | -10.56 to 17.69 | 14/24 |
+| 108605 | 10 | Firth | 608.30 | 575.90 | 31.25 | 5.03% | 20.92 to 48.71 | 21/24 |
+| 108605 | 10 | Quantitative | 406.67 | 399.61 | 3.36 | 0.85% | -3.78 to 17.88 | 14/24 |
+| 108605 | 22 | Binary score | 162.64 | 168.45 | -2.57 | -1.57% | -15.81 to 1.95 | 8/24 |
+| 108605 | 22 | Firth | 201.40 | 195.51 | 6.96 | 3.25% | -2.00 to 12.28 | 15/24 |
+| 108605 | 22 | Quantitative | 153.69 | 157.39 | -4.49 | -2.93% | -12.76 to 3.43 | 10/24 |
+| 108616 | 10 | Firth | 602.37 | 575.20 | 24.16 | 4.00% | 19.03 to 30.70 | 36/36 |
+| 108617 | 22 | Firth | 202.61 | 197.51 | 6.25 | 3.15% | 1.47 to 10.36 | 46/64 |
+
+The shorter chr22 case was inconclusive in the first series. The 64-pair
+repeat resolved a smaller absolute saving. Neither control mode showed a
+clear improvement. Peak live JAX memory reported by each
+process in the confirmation runs was 421,779,712 bytes, excluding memory
+outside JAX. The measurements cover a V100 and this cohort.
+
+All 916 unprofiled hot single-phenotype scans in the CSV, including the
+exploratory arms, matched their reference Parquet digests and left the
+populated compilation cache unchanged. Comparing representative outputs
+for each native case gave zero differences in BETA, SE, CHISQ and LOG10P.
+All decisions, row order, schemas and correction statuses matched. Firth
+corrected 62,875 rows on chr10 and 17,938 on chr22 with zero failures.
+
+### Where the time went
+
+After the 36 pairs in 108616, a separate XPlane capture of each build
+recorded 93 slab copies, 93 metadata copies and 93 decoder launches.
+Both sent 466.344 MB in 192 host-to-device copies and recorded 981
+device-to-host copies.
+The capture includes Python markers around upload, wait and compute.
+Pairing a check with the preceding compute callback uses FIFO order.
+
+| chr10 Firth trace | Control | Release |
+| --- | ---: | ---: |
+| Checks overlapping the previous compute callback | 0 of 92 | 92 of 92 |
+| Checks finished before their own compute callback | 0 of 93 | 93 of 93 |
+| Readiness checks on the host, ms | 103.12 | 245.72 |
+| Checks overlapping GPU kernels, ms | 9.63 | 202.70 |
+| GPU idle during a check and the following transfer callback, ms | 74.50 | 16.33 |
+| GPU idle across all streams, ms | 156.77 | 98.44 |
+| GPU kernels active, ms | 416.19 | 416.75 |
+| Host-to-device copies active, ms | 53.85 | 52.50 |
+| Host-to-device copies overlapping kernels, ms | 38.72 | 44.98 |
+
+Checks start earlier and spend longer waiting, mostly while kernels run.
+The activity window spans the first input submission through the last
+device event. Intersections overlap and cannot be added. Each column comes
+from one instrumented scan. Use the uninstrumented pairs above for elapsed
+time savings.
+
+### Upload validation and recovery
+
+Job 108610 ran 128 consecutive hot chr10 Firth scans after two warmups.
+Every scan reproduced the reference Parquet digest. An injected exception
+on the third readiness check reached the caller with the upload error.
+Only the first two uploads reached the decoder. A fresh scan in the same
+process reproduced the reference. This injection exercises the software
+error path. It does not simulate a CUDA device reset.
+
+Job 108613 checked all 418,943 chr22 rows against REGENIE v4.1 in all
+three modes. The maximum absolute CHISQ difference for Firth was 0.000086
+against the existing 0.003 limit. Three scheduled packed8 tests, a
+partial-residency test and six interleaved Firth tests also passed.
+The release passed `just check` (108612), `just rust-test` (108615,
+429 passed and two ignored) and `just test` (108614, 651 passed and
+34 skipped, with seven JAX buffer donation warnings).
+
+### Eight sample masks
+
+Job 108619 used the same eight-mask chr22 Firth case as the earlier
+integration study. Groups still execute sequentially. The release
+(`01-trial`) ran first and the preceding implementation (`02-base`)
+ran second in a separate process. Each process discarded its first
+run and completed ten hot scans without adding JAX cache files.
+Median elapsed time was 1,326.98 ms for the release and 1,370.57 ms
+for the control. The 3.18% difference compares two medians in a single
+process order and is sensitive to drift.
+
+Job 108620 compared all 80 paired phenotype outputs, each with 418,943
+rows. The numeric bits, null positions, ordered variants, correction
+methods, statuses and semantic manifest fields matched. Job 108621
+verified the first hot release result against all nine later results
+for each of the eight masks. All 72 comparisons passed.

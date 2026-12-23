@@ -388,6 +388,45 @@ def test_compressed_transfer_waits_at_consumption_before_invoking_decoder(monkey
     assert isinstance(upload, transport.CompressedUpload)
     with pytest.raises(RuntimeError, match="incomplete compressed upload"):
         backend.resolve_genotypes(upload)
+    assert not upload.ready
+
+
+def test_prefetched_compressed_upload_waits_only_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only a successful check lets the consumer proceed without blocking again."""
+    backend = CompressedTestBackend()
+    selection = transport.prepare_compressed_transfer_selection(
+        source_sample_count=120,
+        selected_sample_count=100,
+        selection_start=10,
+        selected_sample_indices=None,
+    )
+    assert selection is not None
+    upload = backend.transfer_compressed_batch(
+        group_state=contracts.DeviceGroupState(association_state=object(), compressed_transfer_selection=selection),
+        compressed_slab=tests.test_compressed_genotype.build_compressed_slab(),
+        compressed_metadata=tests.test_compressed_genotype.build_compressed_metadata(),
+        compute_variant_count=4,
+        index_generation=None,
+        variant_start=0,
+    )
+    assert isinstance(upload, transport.CompressedUpload)
+    assert not upload.ready
+    upload.wait_until_ready()
+    assert upload.ready
+    replacement = dataclasses.replace(upload, slab=upload.slab.copy())
+    assert not replacement.ready
+
+    def unexpected_wait(_operands: object) -> typing.Never:
+        raise AssertionError("The upload worker already validated these inputs.")
+
+    tests.test_compressed_genotype.install_fake_packed8_ffi(
+        monkeypatch,
+        expected_selected_sample_indices=np.empty(0, dtype=np.uint32),
+        expected_selection_start=10,
+    )
+    monkeypatch.setattr(jax, "block_until_ready", unexpected_wait)
+    with jax.disable_jit():
+        assert backend.resolve_genotypes(upload).packed8
 
 
 def test_transfer_compressed_batch_maps_indexed_selection(monkeypatch: pytest.MonkeyPatch) -> None:

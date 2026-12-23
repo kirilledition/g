@@ -312,6 +312,20 @@ impl native_engine::AssociationBackend for PyJaxBackend {
         Python::attach(|py| transfer_genotype_batch(py, self.backend.bind(py), group.bind(py), input))
     }
 
+    fn prefetch_uploads(&self, input: &Self::TransferredInput) -> bool {
+        matches!(self.kind, BackendKind::BinaryFirth)
+            && !self.resident_packed8
+            && matches!(input, TransferredGenotypeInput::CompressedPacked8(_))
+    }
+
+    fn wait_for_upload(&self, input: &Self::TransferredInput) -> Result<(), Self::Error> {
+        if let TransferredGenotypeInput::CompressedPacked8(upload) = input {
+            Python::attach(|py| upload.bind(py).call_method0("wait_until_ready").map(|_| ()))
+                .map_err(PyJaxBackendError::Python)?;
+        }
+        Ok(())
+    }
+
     fn compute_batch(
         &self,
         chromosome: &Self::ChromosomeState,

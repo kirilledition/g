@@ -39,6 +39,8 @@ const TEST_VARIANT_COUNT: usize = 2;
 enum TestFailureStage {
     None,
     Transfer,
+    Upload,
+    UploadPanic,
     Compute,
     Materialize,
     ComputePanic,
@@ -81,12 +83,18 @@ impl Drop for StageGateRelease {
     }
 }
 
+struct UploadGate {
+    started: Sender<()>,
+    release: Receiver<()>,
+}
+
 struct TestBackend {
     failure_stage: TestFailureStage,
     events: Mutex<Vec<String>>,
     transfer_count: AtomicUsize,
     chromosome_release_count: AtomicUsize,
     materialized_trait_indices: Mutex<Vec<Option<Vec<usize>>>>,
+    second_upload_gate: Option<UploadGate>,
     compute_started_sender: Option<Sender<usize>>,
     compute_gate_receiver: Option<Receiver<()>>,
     gated_compute_start: Option<usize>,
@@ -101,6 +109,7 @@ impl TestBackend {
             transfer_count: AtomicUsize::new(0),
             chromosome_release_count: AtomicUsize::new(0),
             materialized_trait_indices: Mutex::new(Vec::new()),
+            second_upload_gate: None,
             compute_started_sender: None,
             compute_gate_receiver: None,
             gated_compute_start: None,
@@ -170,6 +179,26 @@ impl AssociationBackend for TestBackend {
             return Err(TestBackendError("transfer"));
         }
         Ok(input)
+    }
+
+    fn prefetch_uploads(&self, _input: &Self::TransferredInput) -> bool {
+        self.second_upload_gate.is_some()
+            || matches!(self.failure_stage, TestFailureStage::Upload | TestFailureStage::UploadPanic)
+    }
+
+    fn wait_for_upload(&self, input: &Self::TransferredInput) -> Result<(), Self::Error> {
+        assert_ne!(self.failure_stage, TestFailureStage::UploadPanic, "intentional upload panic");
+        if self.failure_stage == TestFailureStage::Upload {
+            return Err(TestBackendError("upload"));
+        }
+        if input.variant_start_index == TEST_VARIANT_COUNT
+            && let Some(gate) = &self.second_upload_gate
+        {
+            gate.started.send_timeout((), TEST_SYNCHRONIZATION_TIMEOUT).expect("second upload starts");
+            gate.release.recv_timeout(TEST_SYNCHRONIZATION_TIMEOUT).expect("test releases the upload gate");
+        }
+        self.record_event(format!("ready:{}", input.variant_start_index));
+        Ok(())
     }
 
     fn compute_batch(
@@ -378,6 +407,76 @@ fn scheduler_preserves_batch_order_context_and_chromosome_lifecycle() {
         vec![Some(vec![1, 0]), None]
     );
     assert!(matches!(pipeline.try_receive(), Ok(None)));
+}
+
+#[test]
+fn scheduler_overlaps_upload_validation_with_compute_without_exposing_pending_inputs() {
+    let (compute_started, computing) = crossbeam_channel::bounded(1);
+    let (release_compute, compute_gate) = crossbeam_channel::bounded(1);
+    let (upload_started, uploading) = crossbeam_channel::bounded(1);
+    let (release_upload, upload_gate) = crossbeam_channel::bounded(1);
+    let backend = Arc::new(TestBackend {
+        gated_compute_start: Some(0),
+        compute_started_sender: Some(compute_started),
+        compute_gate_receiver: Some(compute_gate),
+        second_upload_gate: Some(UploadGate { started: upload_started, release: upload_gate }),
+        ..TestBackend::new(TestFailureStage::None)
+    });
+    let mut pipeline = AssociationBatchPipeline::new(Arc::clone(&backend), &()).expect("scheduler starts");
+    pipeline.prepare_chromosome(22).expect("chromosome is prepared");
+    let mut compute = StageGateRelease::new(release_compute);
+    let mut upload = StageGateRelease::new(release_upload);
+    let batch = |start| build_scheduled_batch(start, 2, 2, ActiveTraitSelection::All);
+
+    assert!(pipeline.try_submit(batch(0)).expect("first batch is submitted").is_none());
+    assert_eq!(computing.recv_timeout(TEST_SYNCHRONIZATION_TIMEOUT).expect("first compute starts"), 0);
+    assert!(pipeline.try_submit(batch(2)).expect("second batch is submitted").is_none());
+    uploading.recv_timeout(TEST_SYNCHRONIZATION_TIMEOUT).expect("validation overlaps the first compute");
+    assert!(pipeline.try_submit(batch(4)).expect("queue is full").is_some());
+    assert_eq!(backend.transfer_count.load(Ordering::SeqCst), 2);
+
+    compute.release();
+    assert_eq!(pipeline.receive().expect("first batch completes during validation").context.variant_start_index, 0);
+    upload.release();
+    assert_eq!(pipeline.receive().expect("second batch completes after validation").context.variant_start_index, 2);
+    finish_pipeline(&mut pipeline);
+    let events = backend.events.lock().expect("test events are available");
+    let ordering =
+        events.iter().filter(|event| event.starts_with("ready:") || event.starts_with("compute:")).collect::<Vec<_>>();
+    assert_eq!(ordering, ["ready:0", "compute:22:0", "ready:2", "compute:22:2"]);
+}
+
+#[test]
+fn scheduler_upload_errors_abort_before_compute_and_release_the_chromosome() {
+    for failure in [TestFailureStage::Upload, TestFailureStage::UploadPanic] {
+        let backend = Arc::new(TestBackend::new(failure));
+        let mut pipeline = AssociationBatchPipeline::new(Arc::clone(&backend), &()).expect("scheduler starts");
+        pipeline.prepare_chromosome(22).expect("chromosome is prepared");
+        let submission = pipeline.try_submit(build_scheduled_batch(0, 2, 2, ActiveTraitSelection::All));
+        let error = match submission {
+            Ok(None) => pipeline.receive().expect_err("upload failure reaches receiver"),
+            Ok(Some(_)) => panic!("first submission unexpectedly blocked"),
+            Err(error) => error,
+        };
+        if failure == TestFailureStage::Upload {
+            assert!(matches!(error, SchedulerError::Backend { stage: "upload", source: TestBackendError("upload") }));
+        } else {
+            assert!(
+                matches!(error, SchedulerError::WorkerPanicked { worker: "upload", message } if message.contains("intentional upload panic"))
+            );
+        }
+        assert!(matches!(pipeline.try_receive(), Err(SchedulerError::Aborted)));
+        drop(pipeline);
+        assert_eq!(backend.chromosome_release_count.load(Ordering::SeqCst), 1);
+        assert!(
+            !backend
+                .events
+                .lock()
+                .expect("test events are available")
+                .iter()
+                .any(|event| event.starts_with("compute:"))
+        );
+    }
 }
 
 #[test]

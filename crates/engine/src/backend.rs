@@ -184,6 +184,20 @@ pub trait AssociationBackend: Send + Sync {
         input: g_genotype::GenotypeBatch,
     ) -> Result<Self::TransferredInput, Self::Error>;
 
+    /// Opt an ordinary transfer into early validation on the pipeline's upload worker.
+    fn prefetch_uploads(&self, _input: &Self::TransferredInput) -> bool {
+        false
+    }
+
+    /// Wait only for this input. The compute worker receives it exclusively after success.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if an asynchronous upload failed.
+    fn wait_for_upload(&self, _input: &Self::TransferredInput) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
     /// Submit one transferred genotype batch and return an opaque device result.
     ///
     /// # Errors
