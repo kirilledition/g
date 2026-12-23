@@ -15,11 +15,11 @@ const TRACKED_KERNEL_ARTIFACTS: [(&str, &str); 4] = [
     ),
     (
         "crates/compute-cuda/native/firth_components_kernel.cu",
-        "1d15fd1aad609023c849942478764c8d2c67a74ff5acd0909652f2dfa180fce0",
+        "5ecb0fbf973164c175270b5abf15ef39d2f65ca3031a4a63d74338ee04ec121f",
     ),
     (
         "crates/compute-cuda/native/firth_components_kernel.compute_70.ptx",
-        "a22c9866447f21c7f7cd484ec1e12c3c249a5a84acf3850cb3eb3a56697c736f",
+        "fad867293815105b74458013703a64ebe9f19cb72574cf87b0540ad4fcd85896",
     ),
 ];
 

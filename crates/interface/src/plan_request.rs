@@ -56,6 +56,7 @@ fn build_compute_plan(config: &RegenieConfigData) -> plan::ComputePlan {
         cpu_thread_count: config.g_compute.cpu_threads.map(std::num::NonZeroU32::get),
         jax_cache_directory: config.g_compute.jax_cache_dir.clone(),
         multi_phenotype_sample_mode: config.g_compute.multi_phenotype_sample_mode,
+        mixed_genotype_delivery: config.g_compute.mixed_genotype_delivery,
         kernels: plan::KernelPlan {
             linear: plan::LinearKernelPlan {
                 minimum_variance: config.g_compute.linear_minimum_variance,

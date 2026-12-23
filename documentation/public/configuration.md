@@ -179,7 +179,7 @@ out = "/path/to/output/g_binary_firth_regenie2"
 | `[input]` | Genotype, sample, phenotype, covariate, prediction-list paths, and selected columns. |
 | `[trait]` | Quantitative/binary mode and block size. |
 | `[binary]` | Binary fallback method, p-value threshold, and Firth standard-error output. |
-| `[compute]` | Device, native CPU threads, multi-phenotype sample selection, JAX, numerical, and approximate-Firth tuning. |
+| `[compute]` | Device, genotype delivery, native CPU threads, multi-phenotype sample selection, JAX, numerical, and approximate-Firth tuning. |
 | `[output]` | Output prefix, writer concurrency, and resume controls. |
 | `[diagnostics]` | Telemetry selection. |
 | `[metadata]` | Optional metadata accepted by the TOML parser but not treated as a `g regenie` option. |
@@ -214,6 +214,7 @@ Important keys include:
 | Concern | TOML |
 | --- | --- |
 | Device and native workers | `[compute] device`, `cpu_threads` |
+| GPU genotype delivery | `[compute] mixed_genotype_delivery` |
 | Multi-phenotype sample selection | `[compute] multi_phenotype_sample_mode` |
 | Binary compute | `[compute] firth_batch_size`, `firth_candidate_capacity`, and the documented null/Firth tolerances |
 | JAX cache | `[compute] jax_cache_dir` |
@@ -228,10 +229,34 @@ trait count. Larger values enlarge the compiled approximate-Firth executable.
 If a batch exceeds the aggregate capacity, the run fails after normal batch
 synchronization instead of truncating candidates; increase the value and rerun.
 
-Decode tiling, scheduler queue depths, Parquet grouping/compression, packed8
-BGEN compatibility validation, and packed8-versus-dosage delivery are internal
-implementation policies owned by the genotype, engine, and output crates. They
-are intentionally not accepted as configuration keys.
+The engine controls decode tiling, scheduler queue depths, Parquet grouping
+and compression, and packed8 compatibility checks internally.
+
+## Mixed Genotype Delivery
+
+By default, GPU runs use one genotype format for the whole input. For
+zlib-compressed BGEN Layout 2 files, you can let the engine choose the format
+for each variant block.
+
+```toml
+[compute]
+device = "gpu"
+mixed_genotype_delivery = true
+```
+
+A block qualifies for packed8 delivery only if every variant contains valid
+unphased 8-bit probabilities with no missing genotypes across all source
+samples, including samples excluded from the analysis. The CPU decodes other
+supported blocks to dosages. Invalid records still fail validation. CPU runs,
+other compression formats, and inputs where all blocks use the same format
+keep their usual delivery path.
+
+Floating-point rounding can differ between the two paths. For binary traits,
+check results close to decision thresholds, including the threshold for
+approximate Firth correction, before comparing runs.
+
+To resume a mixed run, keep `mixed_genotype_delivery = true` and the original
+block plan. Existing runs that used one format retain that format on resume.
 
 ## Trait And Column Semantics
 

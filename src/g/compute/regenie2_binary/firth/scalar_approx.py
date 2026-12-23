@@ -225,7 +225,12 @@ def run_initialized_scalar_pseudo_firth_solver(
             inner_budget = inner_maximum_iteration_count
             if parameters.use_cuda_components:
                 inner_budget = jnp.where(should_continue(state) & (~converged), inner_budget, 0)
-            logistic_state = fit_scalar_pseudo_logistic_step(
+            inner_solver = fit_scalar_pseudo_logistic_step
+            if parameters.use_cuda_components and initial_state.genotype_vector.shape == (
+                regenie2_binary_firth_cuda_components.COMPACT_PSEUDO_SAMPLE_COUNT,
+            ):
+                inner_solver = regenie2_binary_firth_cuda_components.fit_compact_pseudo_logistic_step
+            logistic_state = inner_solver(
                 genotype_vector=initial_state.genotype_vector,
                 active_sample_mask=initial_state.active_sample_mask,
                 offset_vector=initial_state.offset_vector,

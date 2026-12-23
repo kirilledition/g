@@ -527,3 +527,29 @@ def test_finalization_uses_chi_square_tail_without_changing_status() -> None:
 
     tests.numerical.assert_absolute_difference_less_than(observed.log10_p_value, reference_log10_p_value, 1.0e-12)
     np.testing.assert_array_equal(np.asarray(observed.valid_mask), np.asarray([True, False]))
+
+
+@pytest.mark.parametrize("sample_count", [63, 64, 65])
+@pytest.mark.parametrize("use_cuda_components", [False, True])
+def test_compact_pseudo_dispatch_respects_static_capability_and_width(
+    sample_count: int, *, use_cuda_components: bool
+) -> None:
+    """Trace the actual outer solver without executing a GPU custom call on the CPU test host."""
+    solver = regenie2_binary_firth_scalar_approx
+    parameters = solver.build_scalar_approximate_firth_solver_parameters(build_binary_kernel_config())
+    initial = solver.initialize_compact_carrier_regenie_approximate_firth(
+        phenotype_vector=jnp.arange(sample_count) % 2,
+        genotype_vector=jnp.ones(sample_count),
+        offset_vector=jnp.zeros(sample_count),
+        active_carrier_slot_mask=jnp.ones(sample_count, dtype=jnp.bool_),
+        full_null_deviance=jnp.asarray(2.0 * sample_count * math.log(2.0)),
+        solver_parameters=parameters,
+    )
+    initial = dataclasses.replace(
+        initial,
+        solver_parameters=dataclasses.replace(parameters, use_cuda_components=use_cuda_components),
+    )
+    lowered = jax.jit(solver.run_initialized_scalar_pseudo_firth_solver).lower(initial).as_text()
+    targets = regenie2_binary_firth_cuda_components
+    assert (targets.FIRTH_COMPONENTS_FFI_TARGET in lowered) == use_cuda_components
+    assert (targets.FIRTH_COMPACT_PSEUDO_FFI_TARGET in lowered) == (use_cuda_components and sample_count == 64)

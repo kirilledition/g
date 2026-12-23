@@ -103,18 +103,22 @@ fn register_firth_components_ffi_target_once(py: Python<'_>) -> PyResult<bool> {
     let Ok(capability) = g_compute_cuda::initialize_firth_components_runtime(0) else {
         return Ok(false);
     };
-    let handler = g_compute_cuda::firth_components_ffi_handler(&capability);
-    // SAFETY: The linked typed-XLA FFI handler has process lifetime, and the
-    // capsule has no destructor or borrowed storage.
-    let capsule = unsafe { PyCapsule::new_with_pointer(py, handler, c"xla._CUSTOM_CALL_TARGET")? };
     let keyword_arguments = PyDict::new(py);
     keyword_arguments.set_item("platform", "CUDA")?;
     keyword_arguments.set_item("api_version", 1)?;
-    PyModule::import(py, "jax")?.getattr("ffi")?.call_method(
-        "register_ffi_target",
-        (g_compute_cuda::FIRTH_COMPONENTS_FFI_TARGET, capsule),
-        Some(&keyword_arguments),
-    )?;
+    let jax_ffi = PyModule::import(py, "jax")?.getattr("ffi")?;
+    for (target, handler) in [
+        (g_compute_cuda::FIRTH_COMPONENTS_FFI_TARGET, g_compute_cuda::firth_components_ffi_handler(&capability)),
+        (
+            g_compute_cuda::FIRTH_COMPACT_PSEUDO_FFI_TARGET,
+            g_compute_cuda::firth_compact_pseudo_ffi_handler(&capability),
+        ),
+    ] {
+        // SAFETY: Each linked typed-XLA FFI handler has process lifetime, and the
+        // capsule has no destructor or borrowed storage.
+        let capsule = unsafe { PyCapsule::new_with_pointer(py, handler, c"xla._CUSTOM_CALL_TARGET")? };
+        jax_ffi.call_method("register_ffi_target", (target, capsule), Some(&keyword_arguments))?;
+    }
     Ok(true)
 }
 

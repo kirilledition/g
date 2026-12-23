@@ -40,7 +40,7 @@ Python namespace or add wrappers around domain-crate services.
 - GPU-only loading of the official nvCOMP Python wheel and private typed-XLA
   FFI target registration around the capability-checked crate handler.
 - GPU binary-Firth registration of the private `g-compute-cuda` typed-XLA FFI
-  target after its independent driver and device capability check.
+  targets after their shared driver and device capability check.
 - Supplying the current Python thread name to `g-runner` for telemetry labels.
 - Checked conversion between Python/NumPy values and crate-owned types.
 
@@ -86,6 +86,14 @@ XLA cache identity.
 | `g.bgen.packed8_deflate.v2` | Approximate Firth | The same pairs and moments, two genotype counts for sparse selection and validation statuses |
 | `g.bgen.packed8_source_deflate.v1` | Shared source | Full-source probability pairs and validation statuses |
 
+For ordinary compressed batches the producer submits both device uploads.
+The bounded compute queue carries the device arrays and sample selection.
+The consumer waits for those inputs immediately before invoking the decoder.
+This ordering allows the producer to start the next upload. Shared-source
+preparation and explicit cache population wait for their own inputs at the
+point of decode. An upload error aborts dispatch before nvCOMP can read an
+incomplete descriptor or DEFLATE stream.
+
 All three targets accept a single contiguous `uint32` metadata buffer. Small
 chunks use one row of offset, size and expected Adler-32 per logical variant.
 For chunks of at least 1,024 variants the binding lends the four-column
@@ -122,7 +130,12 @@ unused slots and compute padding.
 
 The association decoders derive floating-point moments in JAX from the same
 exact integer totals. The static sparse-selection policy determines the target
-before execution. No per-chunk host decision or extra result transfer is required.
+before execution. With the optional in-process cache enabled, eligible
+entries retain all moments and sparse counts for reuse across modes. On
+first reuse the cache checks completed integer summaries and row statuses.
+A trimmed tail can require one extra transfer of these small arrays.
+A hit creates fresh copies of donated mean and square-sum operands. It does
+not retain Rust-owned input buffers or reuse association results.
 
 Compressed GPU linear backends also advertise immutable source sharing. The
 engine owns eligibility, memory admission, two-group scheduling, resume masks,
@@ -133,9 +146,10 @@ are private because compute kernels may donate them. Source release attaches
 Python after the engine has drained every consumer; it does not introduce a
 second scheduler or Python-owned input lifetime policy.
 
-Only GPU binary-Firth backend construction probes the optional CUDA component
-target. The binding passes the resulting static capability into the typed JAX
-configuration; it does not expose an environment or user configuration knob.
+Only GPU binary-Firth backend construction registers the optional component
+and compact pseudo-logistic targets. The binding enables the static CUDA
+capability in the typed JAX configuration only when both registrations
+succeed. Selection is automatic.
 Capability or registration failure selects the JAX implementation and does
 not affect packed8 target registration.
 
@@ -158,8 +172,10 @@ logical output selection plus the combined host transfer in `materialization`.
 Complete batches pass directly to `jax.device_get`. For a padded tail or a
 resumed subset, one compiled selection trims the arrays and preserves the
 requested phenotype order. Both paths check the full Firth candidate count
-after the transfer. These helpers do not schedule work or own input/output lifetimes. Shared-source
-preparation retains validated packed pairs and statuses only; each consumer
+after the transfer. The optional `packed8_cache` scope retains its own
+decoded arrays and independent copies of the used host bytes. The engine
+continues to schedule work and own native input/output lifetimes.
+Shared-source preparation retains validated packed pairs and statuses only. Each consumer
 derives its own numerical statistics without donating the source buffers.
 
 ## Placement Test

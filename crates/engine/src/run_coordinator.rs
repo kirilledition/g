@@ -196,10 +196,6 @@ where
     let preparation_start_time = Instant::now();
     let prepared_run = RunEngine::open(run_plan, effective_config_toml)?.prepare()?;
     let resolved_gpu_genotype_format = prepared_run.resolved_gpu_genotype_format();
-    let association_backend_kind = match resolved_gpu_genotype_format {
-        g_plan::GpuGenotypeFormat::Dosage => "jax_dosage",
-        g_plan::GpuGenotypeFormat::Packed8 => "jax_packed8",
-    };
     let execution_plan_fields = ExecutionPlanPreparedTelemetryFields {
         association_mode: association_mode.as_str(),
         trait_type,
@@ -228,7 +224,7 @@ where
         "info",
         &AssociationBackendSelectedTelemetryFields {
             association_mode: association_mode.as_str(),
-            association_backend_kind,
+            association_backend_kind: resolved_gpu_genotype_format.association_backend_kind(),
             device: device.as_str(),
             genotype_format: resolved_gpu_genotype_format.as_str(),
             phenotype: single_phenotype_name.as_deref(),

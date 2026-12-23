@@ -1,7 +1,8 @@
 //! Best-effort persistent cache for packed8 BGEN compatibility scans.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read, Write};
+use std::ops::Range;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -11,18 +12,49 @@ use sha2::{Digest, Sha256};
 
 use g_genotype_contracts::BgenSourceIdentity;
 
+use crate::common::Packed8Compatibility;
+
 use super::reader::BgenReaderCore;
 
 const CACHE_APPLICATION_DIRECTORY: &str = "g";
 const CACHE_DIRECTORY_NAME: &str = "packed8_validation";
-const CACHE_SCHEMA_VERSION: i64 = 5;
-const COMPATIBLE_MARKER: &[u8] = b"compatible\n";
-const REQUIRES_DOSAGE_MARKER: &[u8] = b"requires_dosage\n";
+// Earlier marker files recorded only a whole-file verdict. They cannot
+// authorize packed8 delivery for any subset of a dosage-required source.
+const CACHE_SCHEMA_VERSION: i64 = 6;
+const CHECKSUM_BYTES: usize = 32;
+pub(super) const VARIANTS_PER_BYTE: usize = 8;
 static TEMPORARY_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// One bit per source variant, independent of chunk geometry and sample selection.
+/// Set bits mark variants requiring dosage. Only a completed scan or a verified
+/// cache entry may populate the reader's immutable validation result.
+#[derive(Debug)]
+pub(super) struct Packed8Validation {
+    dosage_bitmap: Box<[u8]>,
+    pub(super) compatibility: Packed8Compatibility,
+}
+
+impl Packed8Validation {
+    pub(super) fn from_bitmap(dosage_bitmap: Vec<u8>) -> Self {
+        let compatibility = if dosage_bitmap.iter().all(|byte| *byte == 0) {
+            Packed8Compatibility::Compatible
+        } else {
+            Packed8Compatibility::RequiresDosage
+        };
+        Self { dosage_bitmap: dosage_bitmap.into_boxed_slice(), compatibility }
+    }
+
+    pub(super) fn compatible_range(&self, mut variants: Range<usize>) -> bool {
+        self.compatibility == Packed8Compatibility::Compatible
+            || variants
+                .all(|index| self.dosage_bitmap[index / VARIANTS_PER_BYTE] & (1 << (index % VARIANTS_PER_BYTE)) == 0)
+    }
+}
 
 pub(super) struct ValidationCacheEntry {
     cache_path: PathBuf,
     fingerprint: String,
+    variant_count: usize,
 }
 
 #[derive(Debug)]
@@ -129,33 +161,44 @@ impl ValidationCacheEntry {
         fingerprint_hash.update(source.identity.file_size.to_le_bytes());
         fingerprint_hash.update(variant_count.to_le_bytes());
         let fingerprint = hex::encode(fingerprint_hash.finalize());
-        Ok(Some(Self { cache_path: cache_directory.join(format!("{fingerprint}.marker")), fingerprint }))
+        Ok(Some(Self {
+            cache_path: cache_directory.join(format!("{fingerprint}.bitmap")),
+            fingerprint,
+            variant_count: reader.variant_count(),
+        }))
     }
 
-    pub(super) fn read(&self) -> std::io::Result<Option<crate::common::Packed8Compatibility>> {
-        let marker = match fs::read(&self.cache_path) {
-            Ok(marker) => marker,
+    fn checksum(&self, bitmap: &[u8]) -> [u8; CHECKSUM_BYTES] {
+        Sha256::new().chain_update(self.fingerprint.as_bytes()).chain_update(bitmap).finalize().into()
+    }
+
+    pub(super) fn read(&self) -> std::io::Result<Option<Packed8Validation>> {
+        let mut file = match File::open(&self.cache_path) {
+            Ok(file) => file,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
-        match marker.as_slice() {
-            COMPATIBLE_MARKER => Ok(Some(crate::common::Packed8Compatibility::Compatible)),
-            REQUIRES_DOSAGE_MARKER => Ok(Some(crate::common::Packed8Compatibility::RequiresDosage)),
-            _ => Err(std::io::Error::new(
-                ErrorKind::InvalidData,
-                "Packed8 validation cache marker has an unknown value.",
-            )),
+        let bitmap_length = self.variant_count.div_ceil(VARIANTS_PER_BYTE);
+        if usize::try_from(file.metadata()?.len()) != Ok(CHECKSUM_BYTES + bitmap_length) {
+            return Ok(None);
         }
+        let mut checksum = [0; CHECKSUM_BYTES];
+        file.read_exact(&mut checksum)?;
+        let mut bitmap = vec![0; bitmap_length];
+        file.read_exact(&mut bitmap)?;
+        let tail_bits = self.variant_count % VARIANTS_PER_BYTE;
+        if (tail_bits != 0 && bitmap.last().is_some_and(|byte| byte >> tail_bits != 0))
+            || self.checksum(&bitmap) != checksum
+        {
+            return Ok(None);
+        }
+        Ok(Some(Packed8Validation::from_bitmap(bitmap)))
     }
 
-    pub(super) fn write(self, compatibility: crate::common::Packed8Compatibility) -> std::io::Result<()> {
+    pub(super) fn write(self, validation: &Packed8Validation) -> std::io::Result<()> {
         if let Some(parent_path) = self.cache_path.parent() {
             fs::create_dir_all(parent_path)?;
         }
-        let marker = match compatibility {
-            crate::common::Packed8Compatibility::Compatible => COMPATIBLE_MARKER,
-            crate::common::Packed8Compatibility::RequiresDosage => REQUIRES_DOSAGE_MARKER,
-        };
         let temporary_file_counter = TEMPORARY_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
         let temporary_cache_path = self.cache_path.with_file_name(format!(
             ".{}.{}.{}.tmp",
@@ -165,7 +208,8 @@ impl ValidationCacheEntry {
         ));
         let write_result = OpenOptions::new().write(true).create_new(true).open(&temporary_cache_path).and_then(
             |mut temporary_cache_file| {
-                temporary_cache_file.write_all(marker)?;
+                temporary_cache_file.write_all(&self.checksum(&validation.dosage_bitmap))?;
+                temporary_cache_file.write_all(&validation.dosage_bitmap)?;
                 temporary_cache_file.sync_all()
             },
         );
@@ -202,4 +246,43 @@ fn default_cache_directory() -> Option<PathBuf> {
 
 fn non_empty_environment_path(variable_name: &str) -> Option<PathBuf> {
     std::env::var_os(variable_name).filter(|value| !value.is_empty()).map(PathBuf::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validated_bitmap_round_trips_and_rejects_corruption_and_mismatched_sources() {
+        let cache_path = std::env::temp_dir().join(format!("g-packed8-bitmap-{}", std::process::id()));
+        let entry = |fingerprint: &str| ValidationCacheEntry {
+            cache_path: cache_path.clone(),
+            fingerprint: fingerprint.to_owned(),
+            variant_count: 19,
+        };
+        let dosage_indices = [0, 6, 7, 8, 17];
+        let validation = Packed8Validation::from_bitmap(vec![0b1100_0001, 1, 2]);
+        entry("source").write(&validation).unwrap();
+        let loaded = entry("source").read().unwrap().unwrap();
+        assert_eq!(loaded.compatibility, Packed8Compatibility::RequiresDosage);
+        for start in 0..19 {
+            for stop in start + 1..=19 {
+                let expected = !dosage_indices.iter().any(|index| (start..stop).contains(index));
+                assert_eq!(loaded.compatible_range(start..stop), expected);
+            }
+        }
+        assert!(entry("other").read().unwrap().is_none());
+        let mut bytes = fs::read(&cache_path).unwrap();
+        bytes[CHECKSUM_BYTES] ^= 1;
+        fs::write(&cache_path, &bytes).unwrap();
+        assert!(entry("source").read().unwrap().is_none());
+        fs::write(&cache_path, &bytes[..CHECKSUM_BYTES]).unwrap();
+        assert!(entry("source").read().unwrap().is_none());
+        fs::write(&cache_path, b"compatible\n").unwrap();
+        assert!(entry("source").read().unwrap().is_none());
+        let invalid_tail = Packed8Validation::from_bitmap(vec![0, 0, 8]);
+        entry("source").write(&invalid_tail).unwrap();
+        assert!(entry("source").read().unwrap().is_none());
+        fs::remove_file(&cache_path).unwrap();
+    }
 }

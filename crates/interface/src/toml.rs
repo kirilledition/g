@@ -10,6 +10,10 @@ use super::partial::PartialConfig;
 use super::resolved::{ConfigProvenance, RegenieConfigData};
 use super::{ConfigError, ConfigResult, OPTION_SCHEMA_VERSION};
 
+// The previous schema-0 template had the same binary defaults and omitted mixed_genotype_delivery.
+// Its generated quantitative configs also include the auto-populated binary section.
+const PRE_MIXED_DELIVERY_HASH: &str = "1767ce71ef841be96ae9eb0187d5fae1dff22817b2c9409b34d62aafec0c7759";
+
 pub(crate) fn partial_config_from_toml_text(toml_text: &str, source: &str) -> ConfigResult<PartialConfig> {
     ::toml::from_str::<PartialConfig>(toml_text)
         .map_err(|error| ConfigError::new(format!("Invalid TOML config {source}: {error}")))
@@ -27,13 +31,13 @@ pub(crate) fn decode_toml_file_layer(path: Option<&Path>) -> ConfigResult<Config
 
 fn config_layer_from_toml_partial_config(partial_config: PartialConfig) -> ConfigResult<ConfigLayer> {
     let mut provenance = ConfigProvenance::from_partial_config(&partial_config);
-    if is_current_effective_toml_metadata(partial_config.metadata.as_ref())? {
+    if has_compatible_binary_defaults(partial_config.metadata.as_ref())? {
         clear_effective_default_binary_provenance(&partial_config, &mut provenance)?;
     }
     Ok(ConfigLayer::from_partial_config_with_provenance(partial_config, provenance))
 }
 
-fn is_current_effective_toml_metadata(metadata: Option<&Table>) -> ConfigResult<bool> {
+fn has_compatible_binary_defaults(metadata: Option<&Table>) -> ConfigResult<bool> {
     let Some(metadata_table) = metadata else {
         return Ok(false);
     };
@@ -43,8 +47,9 @@ fn is_current_effective_toml_metadata(metadata: Option<&Table>) -> ConfigResult<
     let Some(option_schema_version) = metadata_table.get("option-schema-version").and_then(Value::as_integer) else {
         return Ok(false);
     };
-    Ok(default_config_hash == load_default_config_data()?.default_config_hash
-        && option_schema_version == OPTION_SCHEMA_VERSION)
+    Ok((option_schema_version == OPTION_SCHEMA_VERSION
+        && default_config_hash == load_default_config_data()?.default_config_hash)
+        || (option_schema_version == 0 && default_config_hash == PRE_MIXED_DELIVERY_HASH))
 }
 
 fn clear_effective_default_binary_provenance(

@@ -1,6 +1,5 @@
 use std::collections::BTreeSet;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use memmap2::{Mmap, MmapOptions};
@@ -15,6 +14,7 @@ use super::decode::{ThreadScratch, VariantDecodeFailure, read_exact_bytes, read_
 use super::error::{BgenError, contextualize_variant_metadata_invariant};
 use super::format::CompressionType;
 use super::metadata::VariantRecord;
+use super::packed8_cache::{Packed8Validation, VARIANTS_PER_BYTE, ValidationCacheEntry};
 use super::sample_selection::{SampleSelection, build_sample_selection};
 use super::{index, index_cache, packed8};
 
@@ -27,7 +27,8 @@ pub struct BgenReaderCore {
     sample_count: usize,
     variant_count: usize,
     pub(super) compression_type: CompressionType,
-    packed8_validation_complete: AtomicBool,
+    packed8_validation: OnceLock<Packed8Validation>,
+    can_persist_validation: bool,
     pub(super) variant_records: Arc<[VariantRecord]>,
     variant_metadata: Arc<VariantMetadataStore>,
     chromosome_boundary_indices: Arc<[usize]>,
@@ -113,6 +114,12 @@ impl BgenReaderCore {
             index::validate_sample_identifier_block(&mmap, sample_block_offset, first_variant_offset, sample_count)?;
         }
 
+        // A whole-second ctime may alias a same-size replacement with restored
+        // mtime on BeeGFS. Only publish validation from a fresh or cached index
+        // admitted after the existing monotonic source observation window.
+        let can_persist_validation = source.identity.change_time_nanoseconds % 1_000_000_000 != 0
+            || cached_variant_index.index.is_some()
+            || cached_variant_index.admission_observed_at.is_some();
         let parsed_variant_index = match cached_variant_index.index {
             Some(cached_index) => cached_index,
             None => {
@@ -138,7 +145,8 @@ impl BgenReaderCore {
             sample_count,
             variant_count,
             compression_type,
-            packed8_validation_complete: AtomicBool::new(false),
+            packed8_validation: OnceLock::new(),
+            can_persist_validation,
             variant_records: parsed_variant_index.variant_records,
             variant_metadata: parsed_variant_index.variant_metadata,
             chromosome_boundary_indices: parsed_variant_index.chromosome_boundary_indices,
@@ -193,36 +201,32 @@ impl BgenReaderCore {
         })
     }
 
-    fn scan_packed8_compatibility(&self) -> Result<Packed8Compatibility, BgenError> {
-        if self.packed8_validation_complete.load(Ordering::Acquire) {
-            return Ok(Packed8Compatibility::Compatible);
-        }
-        self.variant_records
-            .par_iter()
+    fn scan_packed8_compatibility(&self) -> Result<Packed8Validation, BgenError> {
+        let dosage_bitmap = self
+            .variant_records
+            .par_chunks(VARIANTS_PER_BYTE)
             .enumerate()
-            .map_init(ThreadScratch::default, |thread_scratch, (variant_index, variant_record)| {
-                packed8::validate_variant_compatible_with_packed8(
-                    &self.mmap,
-                    self.compression_type,
-                    variant_record,
-                    self.sample_count,
-                    thread_scratch,
-                )
-                .map_err(|error| self.contextualize_variant_error(variant_index, error))
-            })
-            .try_reduce(
-                || Packed8Compatibility::Compatible,
-                |left, right| {
-                    Ok(
-                        if left == Packed8Compatibility::RequiresDosage || right == Packed8Compatibility::RequiresDosage
-                        {
-                            Packed8Compatibility::RequiresDosage
-                        } else {
-                            Packed8Compatibility::Compatible
-                        },
+            .map_init(ThreadScratch::default, |thread_scratch, (byte_index, records)| {
+                let mut dosage_bits = 0_u8;
+                for (bit_index, variant_record) in records.iter().enumerate() {
+                    let compatibility = packed8::validate_variant_compatible_with_packed8(
+                        &self.mmap,
+                        self.compression_type,
+                        variant_record,
+                        self.sample_count,
+                        thread_scratch,
                     )
-                },
-            )
+                    .map_err(|error| {
+                        self.contextualize_variant_error(byte_index * VARIANTS_PER_BYTE + bit_index, error)
+                    })?;
+                    if compatibility == Packed8Compatibility::RequiresDosage {
+                        dosage_bits |= 1 << bit_index;
+                    }
+                }
+                Ok(dosage_bits)
+            })
+            .collect::<Result<Vec<_>, BgenError>>()?;
+        Ok(Packed8Validation::from_bitmap(dosage_bitmap))
     }
 
     /// Resolve packed8 compatibility, reusing a matching persistent scan when available.
@@ -237,26 +241,37 @@ impl BgenReaderCore {
     /// Returns an error when the BGEN stream is corrupt or unsupported by both
     /// packed8 and dosage delivery.
     pub fn packed8_compatibility_with_cache(&self) -> Result<Packed8Compatibility, BgenError> {
-        if self.packed8_validation_complete.load(Ordering::Acquire) {
-            return Ok(Packed8Compatibility::Compatible);
-        }
         self.ensure_source_unchanged("BGEN source changed before packed8 compatibility validation began.")?;
-        let cache_entry = super::packed8_cache::ValidationCacheEntry::build(self, &self.source).ok().flatten();
-        if let Some(cached_compatibility) = cache_entry.as_ref().and_then(|entry| entry.read().ok().flatten()) {
-            if cached_compatibility == Packed8Compatibility::Compatible {
-                self.packed8_validation_complete.store(true, Ordering::Release);
+        if let Some(validation) = self.packed8_validation.get() {
+            return Ok(validation.compatibility);
+        }
+        let cache_entry = ValidationCacheEntry::build(self, &self.source).ok().flatten();
+        let cached = cache_entry.as_ref().and_then(|entry| entry.read().ok().flatten());
+        let validation = if let Some(validation) = cached {
+            self.ensure_source_unchanged("BGEN source changed while reading its packed8 validation cache.")?;
+            validation
+        } else {
+            let validation = self.scan_packed8_compatibility()?;
+            self.ensure_source_unchanged("BGEN source changed while packed8 compatibility was being validated.")?;
+            if self.can_persist_validation
+                && let Some(cache_entry) = cache_entry
+            {
+                let _ = cache_entry.write(&validation);
             }
-            return Ok(cached_compatibility);
-        }
-        let compatibility = self.scan_packed8_compatibility()?;
-        self.ensure_source_unchanged("BGEN source changed while packed8 compatibility was being validated.")?;
-        if compatibility == Packed8Compatibility::Compatible {
-            self.packed8_validation_complete.store(true, Ordering::Release);
-        }
-        if let Some(cache_entry) = cache_entry {
-            let _ = cache_entry.write(compatibility);
-        }
-        Ok(compatibility)
+            validation
+        };
+        Ok(self.packed8_validation.get_or_init(|| validation).compatibility)
+    }
+
+    /// Whether every source sample in this zlib range has passed packed8 validation.
+    ///
+    /// Unvalidated, empty and out-of-bounds ranges are never eligible for compressed delivery.
+    #[must_use]
+    pub fn supports_compressed_packed8(&self, variants: std::ops::Range<usize>) -> bool {
+        self.compression_type == CompressionType::Zlib
+            && !variants.is_empty()
+            && variants.end <= self.variant_count
+            && self.packed8_validation.get().is_some_and(|validation| validation.compatible_range(variants))
     }
 
     /// Return shared metadata for a validated half-open variant range.
@@ -278,7 +293,11 @@ impl BgenReaderCore {
     }
 
     pub(super) fn validate_packed8_probability_pair_preconditions(&self) -> Result<(), BgenError> {
-        if self.packed8_validation_complete.load(Ordering::Acquire) {
+        if self
+            .packed8_validation
+            .get()
+            .is_some_and(|validation| validation.compatibility == Packed8Compatibility::Compatible)
+        {
             return Ok(());
         }
         Err(BgenError::UnsupportedFormat(

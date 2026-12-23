@@ -70,7 +70,20 @@ string_enum!(PhenotypeComputeGroupMode {
 string_enum!(GpuGenotypeFormat {
     Dosage => "dosage",
     Packed8 => "packed8",
+    Mixed => "mixed",
 });
+
+impl GpuGenotypeFormat {
+    /// Backend identifier shared by telemetry and the resumable execution plan.
+    #[must_use]
+    pub const fn association_backend_kind(self) -> &'static str {
+        match self {
+            Self::Dosage => "jax_dosage",
+            Self::Packed8 => "jax_packed8",
+            Self::Mixed => "jax_mixed",
+        }
+    }
+}
 
 string_enum!(BinaryFallbackMethod {
     ScoreOnly => "score_only",

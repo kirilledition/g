@@ -4,7 +4,7 @@
 
 Python-free GWAS orchestration: association backend execution, bounded batch
 scheduling, consuming run preparation/execution, BGEN/input ownership,
-preflight, output lifecycle, resume, packed8-versus-dosage negotiation, and
+preflight, output lifecycle, resume, genotype delivery negotiation, and
 terminal writer completion/abort policy. Terminal rendering belongs to
 `g-runner`.
 
@@ -60,9 +60,15 @@ batches receive the native genotype mean directly; output observation counts
 are not duplicated into the compute payload. Binary correction codes use their
 natural one-byte domain until output maps them to dictionary labels.
 
-The backend advertises compressed-delivery capability once. The engine selects
-raw-DEFLATE only for a requested packed8 run on a compatible zlib source and
-derives its fixed slab from the actual resume-aware chunk plan. The pipeline
+The backend advertises compressed-delivery capability once. Compatible zlib
+sources use raw-DEFLATE packed8 transfer. With `compute.mixed_genotype_delivery`
+enabled on GPU, a zlib source with both compatible and dosage-required chunks
+uses the mixed backend. The engine resolves that choice against the entire
+chromosome-aware chunk plan and records it in the manifest. Each pending chunk
+with a dosage-required variant receives host dosage decoding. The other
+pending chunks determine the compressed slab shape. A group with only dosage
+chunks left needs no compressed transfer preparation. Mixed groups execute
+individually, each with its own aligned sample selection. The pipeline
 borrows group state so sample selection is prepared once and reused by every
 transfer without another allocation or reference count. Host-decoded statistics
 travel through the backend's opaque

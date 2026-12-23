@@ -5,6 +5,10 @@ use g_genotype_contracts::{ChunkOutputStatistics, NullableFloat32Column};
 use crate::common::{ChunkComputeStatistics, ChunkStatisticsPolicy, ChunkStats, Packed8RawStatistics};
 use crate::error::{GenotypeError, GenotypeResult};
 
+#[cfg(target_arch = "x86_64")]
+mod packed8_avx2;
+
+const PACKED8_PROBABILITY_SCALE: f64 = 255.0;
 const ZERO_DOSAGE_UPPER_BOUND: f32 = 1.0e-4;
 const HOMOZYGOUS_ALTERNATE_DOSAGE_THRESHOLD: f32 = 1.5;
 const SPARSE_ZERO_DENSITY_THRESHOLD: f64 = 0.5;
@@ -162,7 +166,7 @@ impl Packed8RawStatistics {
     /// selected sample count exceeds the output domain, or integer summaries
     /// exceed the bounds implied by the selected sample count.
     pub fn into_output_statistics(self) -> GenotypeResult<ChunkOutputStatistics> {
-        let Self { dosage_sums, dosage_square_sums, statuses, selected_sample_count } = self;
+        let Self { dosage_sums, dosage_square_sums, statuses, selected_sample_count } = &self;
         let variant_count = statuses.len();
         validate_summary_length("packed8 dosage sum", dosage_sums.len(), variant_count)?;
         validate_summary_length("packed8 dosage square sum", dosage_square_sums.len(), variant_count)?;
@@ -171,8 +175,8 @@ impl Packed8RawStatistics {
                 "Compressed packed8 device row {variant_index} failed with status 0x{status:08x}."
             )));
         }
-        let output_observation_count = checked_selected_sample_count(selected_sample_count)?;
-        let bound_sample_count = u64::try_from(selected_sample_count).map_err(|_| {
+        let output_observation_count = checked_selected_sample_count(*selected_sample_count)?;
+        let bound_sample_count = u64::try_from(*selected_sample_count).map_err(|_| {
             GenotypeError::InvalidInput(format!(
                 "Selected sample count {selected_sample_count} exceeds the supported u64 statistics range."
             ))
@@ -184,40 +188,62 @@ impl Packed8RawStatistics {
             bound_sample_count.checked_mul(MAXIMUM_PACKED8_RAW_DOSAGE_SQUARE).ok_or_else(|| {
                 GenotypeError::InvalidInput("Packed8 dosage-square-sum bound overflowed u64.".to_string())
             })?;
-        let mut allele_one_frequency = Vec::with_capacity(variant_count);
-        let observation_count = vec![output_observation_count; variant_count];
-        let mut info_score = NullableFloat32Column {
-            values: Vec::with_capacity(variant_count),
-            validity_bytes: Vec::with_capacity(variant_count.div_ceil(8)),
+        let mut output = ChunkOutputStatistics {
+            allele_one_frequency: vec![0.0; variant_count],
+            observation_count: vec![output_observation_count; variant_count],
+            info_score: NullableFloat32Column {
+                values: vec![0.0; variant_count],
+                validity_bytes: vec![0; variant_count.div_ceil(8)],
+            },
         };
-        for (variant_index, (raw_dosage_sum, raw_dosage_square_sum)) in
-            dosage_sums.into_iter().zip(dosage_square_sums).enumerate()
-        {
+        let count_float = f64::from(output_observation_count);
+        #[cfg(target_arch = "x86_64")]
+        let first_scalar_variant =
+            if variant_count >= 8 && output_observation_count > 0 && std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 support was checked above. All memory accesses use fixed-size arrays.
+                unsafe {
+                    packed8_avx2::write_prefix(
+                        &self,
+                        &mut output,
+                        count_float,
+                        maximum_dosage_sum,
+                        maximum_dosage_square_sum,
+                    )
+                }
+            } else {
+                0
+            };
+        #[cfg(not(target_arch = "x86_64"))]
+        let first_scalar_variant = 0;
+
+        for variant_index in first_scalar_variant..variant_count {
+            let raw_dosage_sum = dosage_sums[variant_index];
+            let raw_dosage_square_sum = dosage_square_sums[variant_index];
             if raw_dosage_sum > maximum_dosage_sum || raw_dosage_square_sum > maximum_dosage_square_sum {
                 return Err(GenotypeError::InvalidInput(format!(
                     "Compressed packed8 device row {variant_index} returned summaries outside the selected-sample bounds."
                 )));
             }
             if output_observation_count == 0 {
-                allele_one_frequency.push(0.0);
-                info_score.push(0.0, false);
                 continue;
             }
             // The enforced i32 sample bound keeps both integer totals exactly
             // representable in f64. INFO subtracts large nearby moments, so
             // narrow only the final output columns, never the moments.
             #[allow(clippy::cast_precision_loss)]
-            let dosage_sum = raw_dosage_sum as f64 / 255.0;
+            let dosage_sum = raw_dosage_sum as f64 / PACKED8_PROBABILITY_SCALE;
             #[allow(clippy::cast_precision_loss)]
-            let dosage_square_sum = raw_dosage_square_sum as f64 / (255.0 * 255.0);
-            let count_float = f64::from(output_observation_count);
+            let dosage_square_sum =
+                raw_dosage_square_sum as f64 / (PACKED8_PROBABILITY_SCALE * PACKED8_PROBABILITY_SCALE);
             let dosage_mean = dosage_sum / count_float;
             let output_statistics =
                 calculate_output_variant_statistics(dosage_sum, dosage_square_sum, count_float, dosage_mean);
-            allele_one_frequency.push(output_statistics.allele_one_frequency);
-            info_score.push(output_statistics.info_score, output_statistics.info_score_is_valid);
+            output.allele_one_frequency[variant_index] = output_statistics.allele_one_frequency;
+            output.info_score.values[variant_index] = output_statistics.info_score;
+            output.info_score.validity_bytes[variant_index / 8] |=
+                u8::from(output_statistics.info_score_is_valid) << (variant_index % 8);
         }
-        Ok(ChunkOutputStatistics { allele_one_frequency, observation_count, info_score })
+        Ok(output)
     }
 }
 
@@ -411,6 +437,104 @@ mod tests {
         .into_output_statistics()
         .expect_err("out-of-range device summary should fail");
         assert!(bound_error.to_string().contains("outside the selected-sample bounds"));
+    }
+
+    #[test]
+    fn packed8_vectors_and_tails_match_scalar_output_bits() {
+        // Rotate the special cases through both halves of a byte. Include
+        // rare alleles in both orientations and near-cancelling moments.
+        for selected_count in [0_u32, 1, 2, 2504, 500_000, i32::MAX.unsigned_abs()] {
+            let selected_sample_count = usize::try_from(selected_count).unwrap();
+            let count = u64::from(selected_count);
+            for variant_count in (0..=24).chain([16_384]) {
+                let mut raw = Packed8RawStatistics {
+                    dosage_sums: Vec::with_capacity(variant_count),
+                    dosage_square_sums: Vec::with_capacity(variant_count),
+                    statuses: vec![0; variant_count],
+                    selected_sample_count,
+                };
+                for index in 0..variant_count {
+                    let variant = u64::try_from(index).unwrap();
+                    let [first, second, copies] = match variant % 11 {
+                        0 => [0, 0, 0],
+                        1 => [510, 510, 0],
+                        2 => [255, 0, count.min(1)],
+                        3 => [255, 510, count.min(1)],
+                        4 => [1, 0, count.min(1)],
+                        5 => [509, 510, count.min(1)],
+                        6 => [0, 510, count / 2],
+                        _ => [variant % 511, (variant * 137) % 511, (variant * 7927) % (count + 1)],
+                    };
+                    raw.dosage_sums.push(copies * first + (count - copies) * second);
+                    raw.dosage_square_sums.push(copies * first * first + (count - copies) * second * second);
+                }
+
+                // The host summary path is scalar and packs validity via NullableFloat32Column::push.
+                #[allow(clippy::cast_precision_loss)]
+                let expected = build_chunk_stats_from_summaries(
+                    raw.dosage_sums.iter().map(|&value| value as f64 / 255.0).collect(),
+                    raw.dosage_square_sums.iter().map(|&value| value as f64 / 65_025.0).collect(),
+                    vec![i32::try_from(selected_count).unwrap(); variant_count],
+                    None,
+                    None,
+                    selected_sample_count,
+                    ChunkStatisticsPolicy {
+                        retain_imputed_dosage_square_sum: false,
+                        collect_sparse_candidate_mask: false,
+                    },
+                )
+                .unwrap()
+                .output;
+                let actual = raw.into_output_statistics().unwrap();
+                assert_eq!(actual.observation_count, expected.observation_count);
+                assert_eq!(actual.info_score.validity_bytes, expected.info_score.validity_bytes);
+                for index in 0..variant_count {
+                    assert_eq!(
+                        actual.allele_one_frequency[index].to_bits(),
+                        expected.allele_one_frequency[index].to_bits()
+                    );
+                    assert_eq!(actual.info_score.values[index].to_bits(), expected.info_score.values[index].to_bits());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn packed8_invalid_totals_preserve_the_first_error_in_every_lane_and_tail() {
+        let valid_batch = || Packed8RawStatistics {
+            dosage_sums: vec![255; 19],
+            dosage_square_sums: vec![65_025; 19],
+            statuses: vec![0; 19],
+            selected_sample_count: 1,
+        };
+        for index in 0..19 {
+            for invalid in [511, 1_u64 << 63, u64::MAX] {
+                let mut raw = valid_batch();
+                raw.dosage_sums[index] = invalid;
+                raw.dosage_square_sums[18] = u64::MAX;
+                let error = raw.into_output_statistics().unwrap_err();
+                assert!(error.to_string().contains(&format!("row {index} returned summaries")));
+            }
+            for invalid in [260_101, 1_u64 << 63, u64::MAX] {
+                let mut raw = valid_batch();
+                raw.dosage_square_sums[index] = invalid;
+                let error = raw.into_output_statistics().unwrap_err();
+                assert!(error.to_string().contains(&format!("row {index} returned summaries")));
+            }
+        }
+        let mut raw = valid_batch();
+        raw.dosage_sums[0] = u64::MAX;
+        raw.statuses[16] = 7;
+        assert!(raw.into_output_statistics().unwrap_err().to_string().contains("row 16 failed with status 0x00000007"));
+
+        let mut raw = valid_batch();
+        raw.dosage_square_sums.truncate(7);
+        raw.statuses[0] = 1;
+        assert!(raw.into_output_statistics().unwrap_err().to_string().contains("square sum contains 7 values"));
+
+        let mut raw = valid_batch();
+        raw.selected_sample_count = usize::try_from(i32::MAX).unwrap() + 1;
+        assert!(raw.into_output_statistics().unwrap_err().to_string().contains("exceeds the supported i32"));
     }
 
     #[test]

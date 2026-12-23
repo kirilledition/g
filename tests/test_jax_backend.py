@@ -368,6 +368,37 @@ def test_transfer_compressed_batch_requires_prepared_selection() -> None:
         )
 
 
+def test_compressed_transfer_waits_at_consumption_before_invoking_decoder(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An upload failure must surface on the compute worker before the opaque DEFLATE call."""
+    backend = CompressedTestBackend()
+    selection = transport.prepare_compressed_transfer_selection(
+        source_sample_count=120,
+        selected_sample_count=100,
+        selection_start=10,
+        selected_sample_indices=None,
+    )
+    assert selection is not None
+    group = contracts.DeviceGroupState(association_state=object(), compressed_transfer_selection=selection)
+
+    def reject_upload(operands: tuple[jax.Array, ...]) -> typing.Never:
+        assert isinstance(upload, transport.CompressedUpload)
+        assert operands[0] is upload.slab
+        assert operands[1] is upload.metadata
+        assert operands[2] is selection.selected_sample_indices
+        raise RuntimeError("incomplete compressed upload")
+
+    monkeypatch.setattr(jax, "block_until_ready", reject_upload)
+    upload = backend.transfer_compressed_batch(
+        group_state=group,
+        compressed_slab=tests.test_compressed_genotype.build_compressed_slab(),
+        compressed_metadata=tests.test_compressed_genotype.build_compressed_metadata(),
+        compute_variant_count=4,
+    )
+    assert isinstance(upload, transport.CompressedUpload)
+    with pytest.raises(RuntimeError, match="incomplete compressed upload"):
+        backend.resolve_genotypes(upload)
+
+
 def test_transfer_compressed_batch_maps_indexed_selection(monkeypatch: pytest.MonkeyPatch) -> None:
     tests.test_compressed_genotype.install_fake_packed8_ffi(
         monkeypatch,
@@ -387,12 +418,15 @@ def test_transfer_compressed_batch_maps_indexed_selection(monkeypatch: pytest.Mo
     )
 
     with jax.disable_jit():
-        observed = CompressedTestBackend().transfer_compressed_batch(
+        backend = CompressedTestBackend()
+        uploaded = backend.transfer_compressed_batch(
             group_state=group_state,
             compressed_slab=tests.test_compressed_genotype.build_compressed_slab(),
             compressed_metadata=tests.test_compressed_genotype.build_compressed_metadata(),
             compute_variant_count=4,
         )
+        assert isinstance(uploaded, transport.CompressedUpload)
+        observed = backend.resolve_genotypes(uploaded)
 
     assert observed.packed8
     assert observed.genotype_values.shape == (4, 100, 2)
@@ -432,12 +466,15 @@ def test_transfer_compressed_batch_maps_contiguous_selection(monkeypatch: pytest
     )
 
     with jax.disable_jit():
-        observed = CompressedTestBackend().transfer_compressed_batch(
+        backend = CompressedTestBackend()
+        uploaded = backend.transfer_compressed_batch(
             group_state=group_state,
             compressed_slab=tests.test_compressed_genotype.build_compressed_slab(),
             compressed_metadata=tests.test_compressed_genotype.build_compressed_metadata(),
             compute_variant_count=4,
         )
+        assert isinstance(uploaded, transport.CompressedUpload)
+        observed = backend.resolve_genotypes(uploaded)
 
     assert observed.packed8
     assert observed.genotype_values.shape == (4, 100, 2)

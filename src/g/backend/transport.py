@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import jax
 import numpy as np
 import numpy.typing as npt
 
-from g.backend import contracts, materialization
+from g.backend import contracts, materialization, packed8_cache
 from g.compute.common import compressed_genotype
 
 
@@ -79,6 +81,49 @@ def prepare_compressed_transfer_selection(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class CompressedUpload:
+    """In-flight compressed operands passed through the bounded compute queue.
+
+    Attributes:
+        slab: Raw DEFLATE input on the device.
+        metadata: Per-row offsets, sizes, checksums and optional physical slots.
+        selection: Persistent group selection for this batch.
+        compute_variant_count: Number of rows including computation padding.
+
+    """
+
+    slab: jax.Array
+    metadata: jax.Array
+    selection: contracts.DeviceCompressedTransferSelection
+    compute_variant_count: int
+
+    def decode(
+        self,
+        *,
+        retain_imputed_dosage_square_sum: bool,
+        collect_sparse_candidate_mask: bool,
+    ) -> compressed_genotype.DecodedPacked8DeflateBatch:
+        """Wait for this batch's uploads before nvCOMP can dereference the descriptors."""
+        # Queueing device_put alone was insufficient under concurrent Firth
+        # dispatch. Wait on just these inputs, never on the whole device.
+        jax.block_until_ready((self.slab, self.metadata, self.selection.selected_sample_indices))
+        return compressed_genotype.decode_packed8_deflate_batch(
+            compressed_slab=self.slab,
+            compressed_metadata=self.metadata,
+            selected_sample_indices=self.selection.selected_sample_indices,
+            source_sample_count=self.selection.source_sample_count,
+            selected_sample_count=self.selection.selected_sample_count,
+            selection_start=self.selection.selection_start,
+            compute_variant_count=self.compute_variant_count,
+            retain_imputed_dosage_square_sum=retain_imputed_dosage_square_sum,
+            collect_sparse_candidate_mask=collect_sparse_candidate_mask,
+        )
+
+
+type TransferredGenotypes = contracts.DeviceGenotypeBatch | CompressedUpload
+
+
 class BackendTransport:
     """Shared device transport lifecycle for concrete association backends."""
 
@@ -114,23 +159,54 @@ class BackendTransport:
         compressed_slab: npt.NDArray[np.uint8],
         compressed_metadata: npt.NDArray[np.uint32],
         compute_variant_count: int,
-    ) -> contracts.DeviceGenotypeBatch:
-        """Transfer and decode one trusted raw-DEFLATE packed8 batch."""
-        transfer_selection = group_state.compressed_transfer_selection
-        if transfer_selection is None:
+    ) -> TransferredGenotypes:
+        """Start both uploads on the producer and leave the wait to the consumer."""
+        selection = group_state.compressed_transfer_selection
+        if selection is None:
             raise ValueError("Compressed transfer requires a prepared compressed group selection.")
-        decoded_batch = compressed_genotype.decode_packed8_deflate_batch(
-            compressed_slab=jax.device_put(compressed_slab, may_alias=False),
-            compressed_metadata=jax.device_put(compressed_metadata, may_alias=False),
-            selected_sample_indices=transfer_selection.selected_sample_indices,
-            source_sample_count=transfer_selection.source_sample_count,
-            selected_sample_count=transfer_selection.selected_sample_count,
-            selection_start=transfer_selection.selection_start,
+
+        def upload() -> CompressedUpload:
+            return CompressedUpload(
+                slab=jax.device_put(compressed_slab, may_alias=False),
+                metadata=jax.device_put(compressed_metadata, may_alias=False),
+                selection=selection,
+                compute_variant_count=compute_variant_count,
+            )
+
+        if not packed8_cache.cache_active():
+            return upload()
+
+        # Cache access stays in the initiating context. Hits skip both uploads.
+        def decode(
+            *,
+            retain_imputed_dosage_square_sum: bool,
+            collect_sparse_candidate_mask: bool,
+        ) -> compressed_genotype.DecodedPacked8DeflateBatch:
+            return upload().decode(
+                retain_imputed_dosage_square_sum=retain_imputed_dosage_square_sum,
+                collect_sparse_candidate_mask=collect_sparse_candidate_mask,
+            )
+
+        decoded = packed8_cache.decode_with_cache(
+            compressed_slab=compressed_slab,
+            compressed_metadata=compressed_metadata,
+            transfer_selection=selection,
             compute_variant_count=compute_variant_count,
             retain_imputed_dosage_square_sum=self.retain_compressed_imputed_dosage_square_sum,
             collect_sparse_candidate_mask=self.collect_compressed_sparse_candidate_mask,
+            decode=decode,
         )
-        return device_genotype_batch_from_decoded(decoded_batch)
+        return device_genotype_batch_from_decoded(decoded)
+
+    def resolve_genotypes(self, batch: TransferredGenotypes) -> contracts.DeviceGenotypeBatch:
+        """Finish a pending compressed upload before running the association kernel."""
+        if isinstance(batch, CompressedUpload):
+            decoded = batch.decode(
+                retain_imputed_dosage_square_sum=self.retain_compressed_imputed_dosage_square_sum,
+                collect_sparse_candidate_mask=self.collect_compressed_sparse_candidate_mask,
+            )
+            return device_genotype_batch_from_decoded(decoded)
+        return batch
 
     def prepare_shared_source(
         self,
@@ -145,9 +221,12 @@ class BackendTransport:
         logical_variant_count = compressed_metadata.shape[0]
         if source_sample_count <= 0 or not 0 < logical_variant_count <= compute_variant_count:
             raise ValueError("Shared compressed input requires positive, consistent source geometry.")
+        device_slab = jax.device_put(compressed_slab, may_alias=False)
+        device_metadata = jax.device_put(compressed_metadata, may_alias=False)
+        jax.block_until_ready((device_slab, device_metadata))
         decoded_source = compressed_genotype.decode_packed8_deflate_source(
-            compressed_slab=jax.device_put(compressed_slab, may_alias=False),
-            compressed_metadata=jax.device_put(compressed_metadata, may_alias=False),
+            compressed_slab=device_slab,
+            compressed_metadata=device_metadata,
             source_sample_count=source_sample_count,
             compute_variant_count=compute_variant_count,
         )

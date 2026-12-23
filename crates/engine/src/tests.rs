@@ -865,6 +865,7 @@ fn valid_run_plan() -> g_plan::RunPlan {
             cpu_thread_count: None,
             jax_cache_directory: None,
             multi_phenotype_sample_mode: g_plan::MultiPhenotypeSampleMode::CompleteCase,
+            mixed_genotype_delivery: false,
             kernels: g_plan::KernelPlan {
                 linear: g_plan::LinearKernelPlan {
                     minimum_variance: g_plan::PositiveF32::try_from(1.0e-8).expect("positive test value"),

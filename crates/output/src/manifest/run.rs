@@ -68,13 +68,11 @@ pub(crate) fn read_run_manifest_gpu_genotype_format_from_text(
                 "Run manifest execution_plan.association_backend.genotype_format is missing.".to_string(),
             )
         })?;
-    match genotype_format {
-        "dosage" => Ok(g_plan::GpuGenotypeFormat::Dosage),
-        "packed8" => Ok(g_plan::GpuGenotypeFormat::Packed8),
-        unsupported_format => Err(OutputError::InvalidInput(format!(
-            "Run manifest has unsupported execution-plan GPU genotype format '{unsupported_format}'."
-        ))),
-    }
+    genotype_format.parse().map_err(|_| {
+        OutputError::InvalidInput(format!(
+            "Run manifest has unsupported execution-plan GPU genotype format '{genotype_format}'."
+        ))
+    })
 }
 
 /// Descriptive fields that can change on resume without changing the execution plan.
@@ -435,9 +433,11 @@ mod tests {
 
     #[test]
     fn manifest_gpu_format_reader_accepts_public_formats_and_rejects_unknown_or_missing() {
-        for (format, expected) in
-            [("dosage", g_plan::GpuGenotypeFormat::Dosage), ("packed8", g_plan::GpuGenotypeFormat::Packed8)]
-        {
+        for (format, expected) in [
+            ("dosage", g_plan::GpuGenotypeFormat::Dosage),
+            ("packed8", g_plan::GpuGenotypeFormat::Packed8),
+            ("mixed", g_plan::GpuGenotypeFormat::Mixed),
+        ] {
             let manifest = json!({"execution_plan": {"association_backend": {"genotype_format": format}}});
             assert_eq!(
                 read_run_manifest_gpu_genotype_format_from_text(&manifest.to_string()).expect("format reads"),

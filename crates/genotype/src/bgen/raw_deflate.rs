@@ -169,14 +169,13 @@ impl BgenReadSession<'_> {
         variant_start: usize,
         variant_stop: usize,
     ) -> Result<CompressedPacked8Batch, BgenError> {
-        validate_variant_bounds(variant_start, variant_stop, self.reader.variant_count())?;
-        let logical_variant_count = variant_stop - variant_start;
         if self.reader.compression_type != CompressionType::Zlib {
             return Err(BgenError::UnsupportedFormat(
                 "Compressed packed8 delivery requires a zlib-compressed BGEN source.".to_string(),
             ));
         }
-        self.reader.validate_packed8_probability_pair_preconditions()?;
+        self.reader.validate_compressed_packed8_range(variant_start, variant_stop)?;
+        let logical_variant_count = variant_stop - variant_start;
         let compressed_state = self.compressed_packed8_session_state();
 
         let variant_records = &self.reader.variant_records[variant_start..variant_stop];
@@ -229,23 +228,21 @@ impl BgenReadSession<'_> {
             let metadata_offset = relative_variant_index * MEMBER_METADATA_VALUE_COUNT;
             // SAFETY: prepare_storage reserves the fixed slab and three
             // metadata values per member. The checked next offset proves this
-            // member and its alignment gap fit before the disjoint writes. A
-            // fresh slab initializes its gap explicitly; a pooled slab retains
-            // initialized bytes from its previous fixed-shape packing. Three
-            // scalar writes initialize every published metadata value.
+            // member and its alignment gap fit before the disjoint writes.
+            // Clear even a pooled gap so the used prefix compares byte-for-byte
+            // across scans. The unused slab tail is outside the comparison.
+            // Three scalar writes initialize every published metadata value.
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     member.raw_deflate_bytes.as_ptr(),
                     slab_pointer.add(member_offset),
                     member_length,
                 );
-                if !slab_is_initialized {
-                    std::ptr::write_bytes(
-                        slab_pointer.add(member_offset + member_length),
-                        0,
-                        aligned_member_length - member_length,
-                    );
-                }
+                std::ptr::write_bytes(
+                    slab_pointer.add(member_offset + member_length),
+                    0,
+                    aligned_member_length - member_length,
+                );
                 std::ptr::write(metadata_pointer.add(metadata_offset), member_offset_u32);
                 std::ptr::write(metadata_pointer.add(metadata_offset + 1), member_length_u32);
                 std::ptr::write(metadata_pointer.add(metadata_offset + 2), member.expected_adler32);
@@ -275,6 +272,16 @@ impl BgenReadSession<'_> {
 }
 
 impl super::reader::BgenReaderCore {
+    fn validate_compressed_packed8_range(&self, start: usize, stop: usize) -> Result<(), BgenError> {
+        validate_variant_bounds(start, stop, self.variant_count())?;
+        if !self.supports_compressed_packed8(start..stop) {
+            return Err(BgenError::UnsupportedFormat(
+                "Compressed packed8 delivery requires a fully validated, compatible variant range.".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Derive one fixed compressed slab shape from the actual run chunk plan.
     ///
     /// # Errors
@@ -289,15 +296,13 @@ impl super::reader::BgenReaderCore {
         if self.compression_type != CompressionType::Zlib {
             return Ok(None);
         }
-        self.validate_packed8_probability_pair_preconditions()?;
+        if chunk_specs.is_empty() {
+            return Ok(None);
+        }
 
         let mut maximum_slab_byte_count = 0_usize;
         for chunk_spec in chunk_specs {
-            validate_variant_bounds(
-                chunk_spec.variant_start_index,
-                chunk_spec.variant_stop_index,
-                self.variant_count(),
-            )?;
+            self.validate_compressed_packed8_range(chunk_spec.variant_start_index, chunk_spec.variant_stop_index)?;
             let slab_byte_count = aligned_slab_byte_count(
                 &self.variant_records[chunk_spec.variant_start_index..chunk_spec.variant_stop_index],
             )?;
@@ -488,7 +493,7 @@ mod tests {
         bytes.extend_from_slice(zlib_payload);
     }
 
-    fn write_independent_zlib_bgen() -> TemporaryBgenFile {
+    fn write_independent_zlib_bgen(first: &[u8], second: &[u8]) -> TemporaryBgenFile {
         let path = temporary_bgen_path();
         let mut bytes = vec![0_u8; 24];
         bytes[0..4].copy_from_slice(&20_u32.to_le_bytes());
@@ -497,8 +502,8 @@ mod tests {
         bytes[12..16].copy_from_slice(&3_u32.to_le_bytes());
         bytes[16..20].copy_from_slice(b"bgen");
         bytes[20..24].copy_from_slice(&(1_u32 | (2_u32 << 2)).to_le_bytes());
-        append_zlib_variant(&mut bytes, 0, &ZLIB_FIRST);
-        append_zlib_variant(&mut bytes, 1, &ZLIB_SECOND);
+        append_zlib_variant(&mut bytes, 0, first);
+        append_zlib_variant(&mut bytes, 1, second);
         append_zlib_variant(&mut bytes, 2, &ZLIB_THIRD);
         fs::write(&path, bytes).expect("independent zlib BGEN fixture should be written");
         TemporaryBgenFile { path }
@@ -548,9 +553,75 @@ mod tests {
         assert!(align_member_length(usize::MAX).is_err());
     }
 
+    // First sample of ZLIB_FIRST is missing, with both probability bytes zero.
+    const ZLIB_MISSING: [u8; 25] =
+        [120, 156, 99, 102, 96, 96, 96, 98, 96, 98, 106, 98, 98, 98, 224, 96, 96, 248, 15, 68, 0, 11, 139, 2, 150];
+
+    #[test]
+    fn compressed_delivery_requires_every_variant_in_the_requested_range_to_pass_validation() {
+        let fixture = write_independent_zlib_bgen(&ZLIB_FIRST, &ZLIB_MISSING);
+        for _ in 0..2 {
+            let reader = BgenReaderCore::open(fixture.path()).expect("mixed source opens");
+            let first = [ChunkSpec { variant_start_index: 0, variant_stop_index: 1 }];
+            assert!(!reader.supports_compressed_packed8(0..1));
+            assert!(reader.plan_compressed_packed8_batch_layout(&first).is_err());
+            assert_eq!(reader.packed8_compatibility_with_cache().unwrap(), Packed8Compatibility::RequiresDosage);
+            assert!(reader.supports_compressed_packed8(0..1));
+            assert!(reader.supports_compressed_packed8(2..3));
+            for range in [0..2, 1..2, 1..3, 0..3, 1..1, 2..4] {
+                assert!(!reader.supports_compressed_packed8(range));
+            }
+            assert!(reader.validate_packed8_probability_pair_preconditions().is_err());
+            let spanning = [ChunkSpec { variant_start_index: 0, variant_stop_index: 2 }];
+            assert!(reader.plan_compressed_packed8_batch_layout(&spanning).is_err());
+            let layout = reader.plan_compressed_packed8_batch_layout(&first).unwrap().unwrap();
+            // The omitted sample is the only one carrying the missing call.
+            let session = reader.read_session(&[1, 2]).expect("subset session opens");
+            assert!(session.pack_compressed_packed8_batch(&layout, 0, 1).is_ok());
+            assert!(session.pack_compressed_packed8_batch(&layout, 1, 2).is_err());
+            assert!(session.pack_compressed_packed8_batch(&layout, 0, 2).is_err());
+            session.finish().unwrap();
+        }
+    }
+
+    #[test]
+    fn validation_tracks_the_opened_source_when_the_missing_variant_moves() {
+        let original = write_independent_zlib_bgen(&ZLIB_FIRST, &ZLIB_MISSING);
+        let reader = BgenReaderCore::open(original.path()).unwrap();
+        reader.packed8_compatibility_with_cache().unwrap();
+        assert!(reader.supports_compressed_packed8(0..1));
+        let replacement = write_independent_zlib_bgen(&ZLIB_MISSING, &ZLIB_SECOND);
+        let original_metadata = fs::metadata(original.path()).unwrap();
+        assert_eq!(original_metadata.len(), fs::metadata(replacement.path()).unwrap().len());
+        fs::OpenOptions::new()
+            .write(true)
+            .open(replacement.path())
+            .unwrap()
+            .set_modified(original_metadata.modified().unwrap())
+            .unwrap();
+        fs::rename(replacement.path(), original.path()).unwrap();
+        assert!(reader.packed8_compatibility_with_cache().is_err());
+        assert!(reader.read_session(&[0, 1, 2]).is_err());
+        let replaced = BgenReaderCore::open(original.path()).unwrap();
+        replaced.packed8_compatibility_with_cache().unwrap();
+        assert!(!replaced.supports_compressed_packed8(0..1));
+        assert!(replaced.supports_compressed_packed8(1..2));
+    }
+
+    #[test]
+    fn dosage_variant_does_not_mask_corruption_in_a_later_variant() {
+        let mut corrupt = ZLIB_SECOND;
+        corrupt[22] ^= 1;
+        let fixture = write_independent_zlib_bgen(&ZLIB_MISSING, &corrupt);
+        let reader = BgenReaderCore::open(fixture.path()).unwrap();
+        let error = reader.packed8_compatibility_with_cache().expect_err("bad checksum must fail the scan");
+        assert!(error.to_string().contains("rs-1"), "{error}");
+        assert!(!reader.supports_compressed_packed8(2..3));
+    }
+
     #[test]
     fn compressed_packed8_batch_packs_independent_full_tail_and_pooled_members() {
-        let fixture = write_independent_zlib_bgen();
+        let fixture = write_independent_zlib_bgen(&ZLIB_FIRST, &ZLIB_SECOND);
         let reader = BgenReaderCore::open(fixture.path()).expect("independent zlib BGEN should open");
         assert_eq!(
             reader.packed8_compatibility_with_cache().expect("independent zlib BGEN compatibility should validate"),
@@ -592,6 +663,7 @@ mod tests {
         assert_eq!(pooled_full_batch.raw_deflate_slab().as_ptr(), pooled_storage_pointer);
         assert_eq!(pooled_full_batch.member_metadata(), &[0, 17, 0x060B_0216, 20, 17, 0x0A07_0216]);
         assert_eq!(&pooled_full_batch.raw_deflate_slab()[0..17], &RAW_DEFLATE_FIRST);
+        assert_eq!(&pooled_full_batch.raw_deflate_slab()[17..20], &[0_u8; 3]);
         assert_eq!(&pooled_full_batch.raw_deflate_slab()[20..37], &RAW_DEFLATE_SECOND);
         drop(pooled_full_batch);
 

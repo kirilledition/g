@@ -1,8 +1,9 @@
 # g-compute-cuda public API
 
-The crate exposes only the stable internal Firth FFI target name, an opaque
-device-capability proof, capability initialization, its error type, and the
-capability-gated handler address. CUDA driver loading, PTX modules, kernel
+The crate exposes stable internal target names and handler addresses for
+Firth components and compact pseudo-logistic updates. Both handlers require
+the same opaque proof from capability initialization. The crate also exposes
+the initialization error type. CUDA driver loading, PTX modules, kernel
 launches, and XLA buffer validation remain private.
 
 The repository-private `native/cuda-driver` header is implementation support,

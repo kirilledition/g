@@ -77,6 +77,7 @@ pub(crate) struct GComputeConfigData {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cpu_threads: Option<NonZeroU32>,
     pub multi_phenotype_sample_mode: plan::MultiPhenotypeSampleMode,
+    pub mixed_genotype_delivery: bool,
     pub firth_batch_size: NonZeroU32,
     pub firth_candidate_capacity: NonZeroU32,
     pub binary_null_maximum_iterations: NonZeroU32,

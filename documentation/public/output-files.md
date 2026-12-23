@@ -88,6 +88,10 @@ table = results.to_table()
 
 Part files are committed atomically and carry chunk-commit metadata in their
 Parquet footer. The run manifest records the same commits for resume.
+With [mixed genotype delivery](configuration.md#mixed-genotype-delivery),
+`execution_plan.association_backend.genotype_format` in the manifest is
+`mixed`. Host-decoded and GPU-decoded chunks share the same Parquet dataset,
+column types and chunk numbering.
 In-progress part files use hidden temporary names, so the directory reader
 above excludes them. After every selected run passes resume compatibility,
 recognized stale temporary part files are removed before writing resumes.

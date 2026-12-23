@@ -155,20 +155,20 @@ Important runtime knobs include:
 | --- | --- |
 | `--bsize` / `[trait].bsize` | Variants per chunk. |
 | `[compute].device` | JAX execution target. |
+| `[compute].mixed_genotype_delivery` | Allow [per-block format selection](configuration.md#mixed-genotype-delivery) for zlib BGEN on GPU. |
 | `[compute].cpu_threads` | Native Rayon worker count. |
 | `[compute].multi_phenotype_sample_mode` | Per-phenotype or shared complete-case sample alignment. |
 | `[output].writer_threads` | Output writer worker count. |
 | `[compute].firth_batch_size` | Binary approximate-Firth batch size. |
 | `[compute].jax_cache_dir` | Override for the always-enabled persistent JAX compilation cache directory. |
 
-Scheduler queue depths, packed8 BGEN compatibility validation, decode tiling,
-packed8 selection, and Parquet grouping/compression are internal
-genotype/engine/output policies.
+The engine controls scheduler queue depths, packed8 compatibility checks,
+decode tiling, and Parquet grouping and compression internally.
 
-Compatible zlib-compressed packed8 BGEN groups use the installed nvCOMP runtime
-path automatically. The runtime is loaded only for a group that can use this
-path; CPU runs and GPU groups using host dosage or a non-zlib encoding do not
-initialize it. A source installation must therefore preserve the locked
+GPU runs that use packed8 for zlib-compressed BGEN blocks require the
+installed nvCOMP runtime. This includes mixed runs with eligible blocks.
+CPU runs and GPU groups using only host dosage or a non-zlib encoding
+skip nvCOMP initialization. A source installation must therefore preserve the locked
 `nvidia-libnvcomp-cu12` 5.3 dependency for Linux x86-64 GPU execution. This path
 requires an NVIDIA driver exposing CUDA driver API 12.2 or newer and a device
 with compute capability 7.0 or newer. An eligible zlib packed8 run fails with a
@@ -182,12 +182,13 @@ R535 driver; JAX's CUDA 13 wheels require compute capability 7.5 and an
 R580-or-newer driver. Upgrade the cluster hardware and driver before changing
 the project to the CUDA 13 extra.
 
-Binary approximate-Firth GPU runs also use a private raw-CUDA component kernel
-when the CUDA driver exposes API 12.2 or newer and the device has compute
-capability 7.0 or newer. This compute path is independent from nvCOMP and does
-not add a user-facing switch. If its capability check or private target
-registration fails, `g` transparently retains the numerically equivalent JAX
-component reduction; the requested GPU association run continues.
+Binary approximate-Firth GPU runs use CUDA for component evaluation and
+for the inner pseudo-logistic loop on batches with 64 sample positions.
+Other sample widths retain the JAX inner loop. The CUDA kernels require
+driver API 12.2 or newer and compute capability 7.0 or newer. Selection is
+automatic and independent of nvCOMP. If the capability check or either
+target registration fails, `g` continues the GPU run with JAX for both
+operations.
 An unexpected CUDA module or launch failure after that selection is reported
 as an execution error; `g` does not change implementations inside a compiled
 solver lifecycle.

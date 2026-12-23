@@ -2,7 +2,7 @@
 
 | Status | Applies to | Owner |
 | --- | --- | --- |
-| Pre-release draft; guidance, not a benchmark guarantee | CPU and GPU Step 2 implementation as of 2026-12-21 | Public user docs |
+| Pre-release draft; guidance, not a benchmark guarantee | CPU and GPU Step 2 implementation as of 2026-12-22 | Public user docs |
 
 Performance depends on genotype format, trait mode, phenotype count, BGEN
 decode cost, host-device transfer, JAX compilation, Parquet writing, storage, and
@@ -231,6 +231,43 @@ measure total GPU memory. See the
 [profiling review](../development/performance-review-2026-09-25.md) for the
 workloads, controls, and measurement limits.
 
+### Reuse decoded batches across Python calls
+
+For repeated, sequential calls in one Python process, an optional cache can
+keep packed probability pairs and their integer summaries on the GPU. Use
+separate output directories for each configuration. The following example
+allows up to 4 GiB for retained arrays.
+
+```python
+from g import cli
+from g.backend import packed8_cache
+
+with packed8_cache.resident_packed8(maximum_bytes=4 * 1024**3) as cache:
+    for configuration in ("binary.toml", "quantitative.toml"):
+        exit_code = cli.run(["regenie", "--config", configuration])
+        if exit_code:
+            raise SystemExit(exit_code)
+    print(cache.hits, cache.misses, cache.resident_bytes)
+```
+
+Use this internal Python helper within a single execution context. A
+separate CLI process starts with an empty cache. Ordinary runs leave the
+cache disabled. The first pass pays the upload, decode and retention costs.
+Later hits skip the upload and inflation, and recompute the association and
+its outputs. Only contiguous sample selections through the ordinary
+compressed GPU batch route are eligible. Indexed selections and the shared
+source route bypass reuse. Changing the selection, device, batch geometry,
+compressed bytes or metadata prevents reuse of a different batch.
+
+The budget covers retained array payloads. Leave room for the association
+working set, temporary copies, allocator reservations and CUDA workspaces.
+A batch needs approximately `variants × (2 × selected_samples + 29)` bytes
+including padding. Host memory also holds a copy of the corresponding
+compressed bytes and metadata for exact comparison. When the budget fills,
+later batches run normally. Leaving the context releases all retained
+references, including on an exception. This cache is independent of the
+persistent JAX compilation cache.
+
 ## Runtime Knobs
 
 Use the current packaged defaults first. Override only with measurements.
@@ -239,6 +276,7 @@ Use the current packaged defaults first. Override only with measurements.
 | --- | --- |
 | `--bsize` | Variants per chunk; affects memory, JAX shapes, compilation, and per-chunk overhead. |
 | `[compute] device` | JAX execution target, `cpu` or `gpu`. |
+| `[compute] mixed_genotype_delivery` | Allow packed8 delivery for compatible GPU blocks in zlib files that also need dosage. |
 | `[compute] cpu_threads` | Native Rayon worker count for Rust-owned work. |
 | `[compute] multi_phenotype_sample_mode` | Per-phenotype or shared complete-case sample alignment. |
 | `[output] writer_threads` | Output writer worker count. |
@@ -247,13 +285,17 @@ Use the current packaged defaults first. Override only with measurements.
 | `[compute] jax_cache_dir` | Optional location override for the always-enabled persistent JAX compilation cache. |
 | `[diagnostics] telemetry` | `off`, `progress`, or `profile`; profile mode can perturb timing. |
 
-The BGEN decode tile and GPU genotype representation are internal runtime
-policies, not configuration keys. The current reader uses 32-variant decode
-tiles. Linear and binary GPU runs use packed8 delivery when no-missing diploid
-compatibility validation passes, including multi-phenotype groups. CPU and
-otherwise-supported biallelic diploid Layout-2 inputs that are not
-packed8-compatible use dosage delivery. Multiallelic, non-diploid,
-or otherwise unsupported input fails instead.
+The BGEN reader uses internal 32-variant decode tiles. Linear and binary GPU
+runs use packed8 delivery when the entire input passes compatibility checks,
+including for multi-phenotype groups. CPU runs and other supported inputs
+use dosage delivery by default. Multiallelic, non-diploid, or otherwise
+unsupported input fails validation.
+
+For zlib BGEN Layout 2 files, [mixed genotype delivery](configuration.md#mixed-genotype-delivery)
+can keep eligible blocks on the packed8 path. A single variant requiring
+dosage sends its entire block through the CPU decoder, so the benefit depends
+on `--bsize` and how those variants are distributed. Warm up both delivery
+paths before measuring throughput.
 
 Approximate Firth uses an aggregate hard static JAX capacity of the configured
 value, capped by the static compute chunk width, multiplied by the trait count.

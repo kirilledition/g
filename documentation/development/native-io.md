@@ -45,6 +45,16 @@ The [SIMD audit](simd-audit-2026-12-22.md) describes dispatch, integer
 bounds, FP32 rounding and the distinction between dosage validation and
 copying already validated packed8 data.
 
+The GPU compatibility scan records one bit per source variant requiring
+dosage. The reader stores a checksum of the source fingerprint and bitmap
+alongside the bitmap. A cache miss or invalid entry triggers full validation.
+For files with whole-second change timestamps, new entries require the same
+two-second observation window as index admission. The bitmap is independent
+of chunk size and sample selection. With `compute.mixed_genotype_delivery`
+enabled, the engine may deliver compatible zlib chunks through raw DEFLATE
+and decode the other chunks as dosage on the host. The reader checks each
+compressed range during layout planning and again before packing.
+
 The BGEN index publishes variant metadata only through the validated
 `g-genotype-contracts` constructors. Store construction performs one-time,
 linear, always-on validation of parallel columns, identifier offsets, UTF-8
@@ -55,6 +65,17 @@ validation. A parser-created invariant failure is surfaced as contextual
 Optional `.bgi` input is deliberately deferred. The current runtime must remain
 fully functional without an external index; future support is tracked in the
 [Roadmap](roadmap.md) and must retain exact BGEN/index identity validation.
+
+### Packed8 output statistics
+
+After materialization, Rust checks the device statuses and bounds on the
+integer dosage totals. On x86-64 with AVX2, complete groups of eight rows
+use two four-lane double-precision vectors to compute allele frequency and
+INFO, including one validity byte per group. Valid totals fit exactly in
+the 52-bit fraction used for conversion. The calculation keeps the scalar
+order of the moment divisions and rounds to float32 only at output. The
+scalar path handles unsupported CPUs, tails and the first group that fails
+a bounds check, preserving the first offending row and error priority.
 
 ## Alignment Contract
 
@@ -104,7 +125,11 @@ input loading and manifest preparation.
 
 Manifest construction records `association_backend.kind` from the
 engine-resolved delivery format so resume and review tooling can distinguish
-`jax_dosage` and `jax_packed8`; it is not a `RunPlan` field.
+`jax_dosage`, `jax_packed8` and `jax_mixed`. The engine determines the format
+from the full chromosome-aware chunk plan before filtering committed chunks.
+A mixed resume requires the same explicit opt-in, including when only one
+kind of pending chunk remains. A dosage resume keeps dosage delivery even
+when the opt-in has since been enabled.
 
 Resume always reconciles manifest chunk commits with files on disk. It reads
 chunk commit metadata from Parquet footer metadata, compares every part to the

@@ -147,6 +147,7 @@ fn defaults_toml_and_cli_layers_follow_precedence() {
     assert_eq!(compiled_run.run_plan.association_mode, g_plan::AssociationMode::Regenie2Linear);
     assert_eq!(compiled_run.run_plan.chunk_size, 4096);
     assert_eq!(compiled_run.run_plan.compute.device, g_plan::Device::Gpu);
+    assert!(!compiled_run.run_plan.compute.mixed_genotype_delivery);
     assert_eq!(
         compiled_run.run_plan.compute.multi_phenotype_sample_mode,
         g_plan::MultiPhenotypeSampleMode::CompleteCase
@@ -162,6 +163,35 @@ fn defaults_toml_and_cli_layers_follow_precedence() {
         ["cli-a", "cli-b"]
     );
     assert!(compiled_run.effective_config_toml.contains("option-schema-version = 0"));
+}
+
+#[test]
+fn mixed_genotype_delivery_round_trips_as_a_toml_boolean() {
+    let fixture = CliFixture::new("mixed-genotype-delivery");
+    let output = fixture.directory.path().join("output");
+    for enabled in [true, false] {
+        let option = format!("mixed_genotype_delivery = {enabled}");
+        let path = fixture.write_config(
+            "config.toml",
+            &["trait-a"],
+            &output,
+            &format!("[compute]\ndevice = \"gpu\"\n{option}\n"),
+        );
+        let run = one_compiled_run(&["regenie".to_string(), "--config".to_string(), path_text(&path).to_string()]);
+        assert_eq!(run.run_plan.compute.mixed_genotype_delivery, enabled);
+        assert!(run.effective_config_toml.contains(&option));
+
+        let effective = fixture.directory.write("effective.toml", &run.effective_config_toml);
+        let replay =
+            one_compiled_run(&["regenie".to_string(), "--config".to_string(), path_text(&effective).to_string()]);
+        assert_eq!(replay.run_plan, run.run_plan);
+    }
+
+    let invalid =
+        fixture.write_config("invalid.toml", &["trait-a"], &output, "[compute]\nmixed_genotype_delivery = \"true\"\n");
+    let (exit_code, _, stderr) = exit_dispatch(&["regenie", "--config", path_text(&invalid)]);
+    assert_eq!(exit_code, 1);
+    assert!(stderr.contains("mixed_genotype_delivery"));
 }
 
 #[test]
@@ -259,6 +289,26 @@ fn current_effective_toml_round_trips_with_schema_version_zero() {
         initial_run.effective_config_toml.replace("option-schema-version = 0", "option-schema-version = 6");
     let stale_config_path = fixture.directory.write("stale-effective.toml", &stale_metadata);
     let (exit_code, _, stderr) = exit_dispatch(&["regenie", "--config", path_text(&stale_config_path)]);
+    assert_eq!(exit_code, 1);
+    assert!(stderr.contains("can only be used with --bt"));
+}
+
+#[test]
+fn quantitative_effective_config_from_before_mixed_delivery_still_replays() {
+    let fixture = CliFixture::new("legacy-effective-round-trip");
+    let initial = one_compiled_run(&fixture.valid_cli_arguments(&["trait-a"], "output"));
+    let current_hash =
+        &crate::defaults::load_default_config_data().expect("valid packaged defaults").default_config_hash;
+    let legacy = initial
+        .effective_config_toml
+        .replace("mixed_genotype_delivery = false\n", "")
+        .replace(current_hash, "1767ce71ef841be96ae9eb0187d5fae1dff22817b2c9409b34d62aafec0c7759");
+    let path = fixture.directory.write("legacy.toml", &legacy);
+    let replay = one_compiled_run(&["regenie".to_string(), "--config".to_string(), path_text(&path).to_string()]);
+    assert_eq!(replay.run_plan, initial.run_plan);
+
+    let edited = fixture.directory.write("edited.toml", &legacy.replace("firth_se = false", "firth_se = true"));
+    let (exit_code, _, stderr) = exit_dispatch(&["regenie", "--config", path_text(&edited)]);
     assert_eq!(exit_code, 1);
     assert!(stderr.contains("can only be used with --bt"));
 }

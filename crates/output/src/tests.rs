@@ -139,6 +139,7 @@ fn run_plan(
             cpu_thread_count: None,
             jax_cache_directory: None,
             multi_phenotype_sample_mode: g_plan::MultiPhenotypeSampleMode::CompleteCase,
+            mixed_genotype_delivery: false,
             kernels: kernel_plan(),
         },
         correction: g_plan::CorrectionPlan {

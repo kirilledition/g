@@ -80,9 +80,10 @@ class LinearJaxBackend(transport.BackendTransport):
     def compute_batch(
         self,
         chromosome_state: regenie2_linear_state.Regenie2MultiLinearChromosomeState,
-        batch: contracts.DeviceGenotypeBatch,
+        batch: transport.TransferredGenotypes,
     ) -> contracts.DeviceAssociationBatch:
         """Submit one transferred batch to the matching linear kernel."""
+        batch = self.resolve_genotypes(batch)
         if batch.imputed_dosage_square_sum is None:
             raise ValueError("Linear association requires imputed dosage square sums.")
         if batch.packed8:
@@ -188,9 +189,10 @@ class BinaryScoreJaxBackend(BinaryJaxBackendBase):
     def compute_batch(
         self,
         chromosome_state: regenie2_binary_state.Regenie2MultiBinaryScoreChromosomeState,
-        batch: contracts.DeviceGenotypeBatch,
+        batch: transport.TransferredGenotypes,
     ) -> contracts.DeviceAssociationBatch:
         """Submit one transferred batch to the matching binary score kernel."""
+        batch = self.resolve_genotypes(batch)
         if batch.packed8:
             association = self._binary_score.compute_multi_binary_score_test_packed8_donating_inputs(
                 chromosome_state=chromosome_state,
@@ -310,9 +312,10 @@ class BinaryFirthJaxBackend(BinaryJaxBackendBase):
     def compute_batch(
         self,
         chromosome_state: regenie2_binary_state.Regenie2MultiBinaryFirthChromosomeState,
-        batch: contracts.DeviceGenotypeBatch,
+        batch: transport.TransferredGenotypes,
     ) -> contracts.DeviceAssociationBatch:
         """Submit one transferred batch to the matching score and Firth kernels."""
+        batch = self.resolve_genotypes(batch)
         if batch.sparse_candidate_mask is None:
             raise ValueError("Binary Firth association requires a sparse candidate mask.")
         if batch.packed8:

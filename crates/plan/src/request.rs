@@ -36,6 +36,8 @@ pub struct ComputePlan {
     pub cpu_thread_count: Option<u32>,
     pub jax_cache_directory: Option<String>,
     pub multi_phenotype_sample_mode: MultiPhenotypeSampleMode,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mixed_genotype_delivery: bool,
     pub kernels: KernelPlan,
 }
 

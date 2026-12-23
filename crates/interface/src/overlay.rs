@@ -109,6 +109,7 @@ impl PartialComputeConfig {
         overlay_option!(self, override_config, device);
         overlay_option!(self, override_config, cpu_threads);
         overlay_option!(self, override_config, multi_phenotype_sample_mode);
+        overlay_option!(self, override_config, mixed_genotype_delivery);
         overlay_option!(self, override_config, firth_batch_size);
         overlay_option!(self, override_config, firth_candidate_capacity);
         overlay_option!(self, override_config, binary_null_maximum_iterations);

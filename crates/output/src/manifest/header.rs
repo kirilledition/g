@@ -79,12 +79,8 @@ pub(crate) fn build_current_run_manifest_header_value_with_cache(
         }
         g_plan::AssociationMode::Regenie2Linear => Value::Null,
     };
-    let association_backend_kind = match input.resolved_gpu_genotype_format {
-        g_plan::GpuGenotypeFormat::Dosage => "jax_dosage",
-        g_plan::GpuGenotypeFormat::Packed8 => "jax_packed8",
-    };
     let association_backend = json!({
-        "kind": association_backend_kind,
+        "kind": input.resolved_gpu_genotype_format.association_backend_kind(),
         "genotype_format": input.resolved_gpu_genotype_format.as_str(),
     });
     let approximate_firth_pseudo_inner_policy = (run_plan.association_mode == g_plan::AssociationMode::Regenie2Binary

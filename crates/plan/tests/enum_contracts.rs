@@ -62,6 +62,7 @@ fn compute_enums_keep_their_string_contracts() {
 
     assert_string_enum_variant(GpuGenotypeFormat::Dosage, GpuGenotypeFormat::Dosage.as_str(), "dosage");
     assert_string_enum_variant(GpuGenotypeFormat::Packed8, GpuGenotypeFormat::Packed8.as_str(), "packed8");
+    assert_string_enum_variant(GpuGenotypeFormat::Mixed, GpuGenotypeFormat::Mixed.as_str(), "mixed");
     assert_invalid_string_enum_value::<GpuGenotypeFormat>();
 
     assert_string_enum_variant(

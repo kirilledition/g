@@ -93,6 +93,7 @@ pub(crate) fn run_plan(root_path: &Path, association_mode: g_plan::AssociationMo
             cpu_thread_count: None,
             jax_cache_directory: None,
             multi_phenotype_sample_mode: MultiPhenotypeSampleMode::PerPhenotype,
+            mixed_genotype_delivery: false,
             kernels: KernelPlan {
                 linear: LinearKernelPlan {
                     minimum_variance: PositiveF32::try_from(1.0e-8).expect("minimum variance should be valid"),

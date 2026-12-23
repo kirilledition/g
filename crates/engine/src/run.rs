@@ -49,6 +49,10 @@ pub(crate) enum RunPreparationError {
     JaxIntegerOverflow { field_name: &'static str },
     #[error("The resumed output requires packed8 delivery, but the current BGEN requires dosage delivery.")]
     ResumedPacked8Incompatible,
+    #[error(
+        "Resuming mixed genotype delivery requires compute.mixed_genotype_delivery on GPU and a matching mixed BGEN chunk plan."
+    )]
+    ResumedMixedIncompatible,
 }
 
 /// Binding-owned hooks used at the native run boundary.
@@ -152,7 +156,8 @@ impl RunEngine {
             .into_iter()
             .map(|chunk_spec| chunk_spec.variant_start_index..chunk_spec.variant_stop_index)
             .collect::<Vec<Range<usize>>>();
-        let resolved_gpu_genotype_format = resolve_gpu_genotype_format(&run_plan, &output_manager, &genotype_input)?;
+        let resolved_gpu_genotype_format =
+            resolve_gpu_genotype_format(&run_plan, &output_manager, &genotype_input.reader, &planned_chunk_ranges)?;
         let phenotype_names = run_plan
             .phenotype_runs
             .iter()
@@ -385,22 +390,36 @@ pub(crate) fn validate_jax_integer_domain(run_plan: &RunPlan) -> Result<(), RunP
 fn resolve_gpu_genotype_format(
     run_plan: &RunPlan,
     output_manager: &OutputManager,
-    genotype_input: &PreparedGenotypeInput,
+    reader: &g_genotype::BgenReaderCore,
+    planned_chunk_ranges: &[Range<usize>],
 ) -> Result<GpuGenotypeFormat, RunPreparationError> {
-    if let Some(manifest_format) = resumed_manifest_gpu_genotype_format(run_plan, output_manager)? {
-        if manifest_format == GpuGenotypeFormat::Packed8
-            && genotype_input.reader.packed8_compatibility_with_cache()? == Packed8Compatibility::RequiresDosage
-        {
-            return Err(RunPreparationError::ResumedPacked8Incompatible);
-        }
-        return Ok(manifest_format);
-    }
-    if run_plan.compute.device != g_plan::Device::Gpu {
+    let resumed = resumed_manifest_gpu_genotype_format(run_plan, output_manager)?;
+    // A dosage resume must keep its original arithmetic, even when mixed
+    // delivery has since been enabled and some pending chunks qualify.
+    if resumed == Some(GpuGenotypeFormat::Dosage) {
         return Ok(GpuGenotypeFormat::Dosage);
     }
-    match genotype_input.reader.packed8_compatibility_with_cache()? {
-        Packed8Compatibility::Compatible => Ok(GpuGenotypeFormat::Packed8),
-        Packed8Compatibility::RequiresDosage => Ok(GpuGenotypeFormat::Dosage),
+    let format = if run_plan.compute.device != g_plan::Device::Gpu {
+        GpuGenotypeFormat::Dosage
+    } else if reader.packed8_compatibility_with_cache()? == Packed8Compatibility::Compatible {
+        GpuGenotypeFormat::Packed8
+    } else if run_plan.compute.mixed_genotype_delivery
+        && planned_chunk_ranges.iter().any(|range| reader.supports_compressed_packed8(range.clone()))
+    {
+        // The whole-file scan already found at least one dosage variant.
+        // Resolve against the full plan, even if only one kind remains on resume.
+        GpuGenotypeFormat::Mixed
+    } else {
+        GpuGenotypeFormat::Dosage
+    };
+    match resumed {
+        Some(GpuGenotypeFormat::Packed8) if format != GpuGenotypeFormat::Packed8 => {
+            Err(RunPreparationError::ResumedPacked8Incompatible)
+        }
+        Some(GpuGenotypeFormat::Mixed) if format != GpuGenotypeFormat::Mixed => {
+            Err(RunPreparationError::ResumedMixedIncompatible)
+        }
+        _ => Ok(format),
     }
 }
 

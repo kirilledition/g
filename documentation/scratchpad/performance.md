@@ -10,6 +10,83 @@
 - Exact stage timings/trace mode diagnostic; can perturb perf.
 - GPU via SLURM on `landau`; broad CPU via configured CPU SLURM.
 
+## Compact Firth pseudo-logistic loop on V100
+
+The 64-position CUDA prototype was compared with JAX 0.11.0 on Landau.
+Keeping separate FP32 predictor rounding, the XLA reciprocal instruction
+and the adjacent-pair reduction order preserved all seven state fields
+across 34,304 test positions, including repeated edge cases (jobs 107559
+and 107564). A version with a fused predictor and a correctly rounded
+reciprocal changed 60 convergence flags in 1,024 lanes and was discarded.
+
+For 512 candidates, job 107575 measured paired median speed ratios of
+4.60× with hard calls and 4.47× with fractional dosages. The measurement
+included waiting for each batch. For the full chromosome 22 run in
+107559, the prototype saved a paired median 7.66 ms over 16 hot pairs,
+with identical Parquet output. The interval of −3.32 to +17.04 ms includes
+zero. Candidate counts and overlap with other work determine the application
+effect. The kernel timings alone cannot predict a whole-run speedup.
+
+Production source and embedded PTX were regenerated twice in job 107653
+using NVRTC 12.2.140. See `crates/compute-cuda/native/README-kernel-provenance.md`
+for the frozen artifact hashes and the GPU regression test.
+
+The integrated CUDA target also passed exact comparisons on two batches of
+512 candidates in job 107699. These include divergent stopping budgets and
+rollback cases. In 100 alternating pairs per batch, the median time from
+dispatch to readiness fell from 889 to 151 microseconds for both hard calls
+and fractional dosages. This is an isolated solver measurement.
+
+## Repeat scans and compressed delivery on V100
+
+Jobs 107695 and 107698 compared the same release with and without an
+explicit 9 GiB decoded-array budget. They used 1KG zlib BGEN from tmpfs,
+2,504 samples, 16,384 variants per batch, eight CPU cores, four writers,
+JAX x64, and disabled GPU preallocation. Two warmup scans per mode and
+process preceded alternating pairs. Values are medians of whole scans
+including Parquet output. Savings are medians of the paired percentages.
+
+| Input | Analysis | Hot pairs | Ordinary (ms) | Resident (ms) | Saved |
+|---|---|---:|---:|---:|---:|
+| chr10 | Binary score | 10 | 546.65 | 413.77 | 24.1% |
+| chr10 | Approximate Firth | 10 | 841.70 | 486.77 | 42.1% |
+| chr10 | Quantitative | 10 | 527.07 | 403.66 | 21.7% |
+| chr22 | Binary score | 14 | 186.94 | 149.21 | 19.0% |
+| chr22 | Approximate Firth | 14 | 275.07 | 168.88 | 39.3% |
+| chr22 | Quantitative | 14 | 185.09 | 144.95 | 21.0% |
+
+All 72 pairs had identical Parquet digests. The cached process reached
+8,728 MiB on chr10 and 4,526 MiB on chr22 in 200 ms device-memory samples.
+The first pass still pays for inflation. A separate process cannot reuse
+the decoded arrays.
+
+Job 107694 used a private chr22 fixture with a single missing genotype in
+the first block. With mixed delivery enabled, eight pairs per mode showed
+median scan times of 262, 362, and 265 ms respectively. Whole-file dosage
+took 1,279, 1,180, and 1,242 ms. All 418,943 rows and correction decisions
+agreed, including 17,938 Firth corrections. The largest absolute difference
+in LOG10P was 0.00001151. Gains depend on how many entire blocks qualify.
+
+The previous asynchronous path intermittently returned invalid decompression
+statuses under Firth. Retaining host and device inputs alone did not prevent
+failures. Job 107687 completed 125 hot chr10 Firth scans after moving the
+input readiness check to the consumer. The check is a correctness measure.
+The underlying cause in the transfer or decompression path is still open.
+
+On a second V100, job 107703 repeated 64 hot scans per mode without
+diagnostic callbacks. All 192 Parquet digests matched the previous release.
+Jobs 107691 and 107697 stopped during Firth in the older build. In job
+107702, 24 complete pairs per mode on chr10 compared ordinary delivery with
+the previous release. The binary score took a paired median 22.23 ms longer
+(4.31%). The quantitative difference was inconclusive. Combining the two
+input uploads in one JAX call did not recover that cost in job 107705.
+
+Job 107706 on a Xeon Silver 4210 compared the existing scalar conversion
+of packed8 totals into AF and INFO with the AVX2 implementation. Median
+time over 26 chr22 blocks fell from 4.969 to 1.860 ms, with identical
+values and validity masks in all 66 pairs. This measures the conversion
+stage only.
+
 ## 2026-07-14 Binary GPU Crate Wave
 
 Target: one binary trait with approximate Firth, full 1KG chromosome 22,

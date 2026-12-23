@@ -1,0 +1,308 @@
+"""CPU-safe checks of the resident packed8 cache using real JAX buffers."""
+
+from __future__ import annotations
+
+import contextvars
+import dataclasses
+
+import jax
+import numpy as np
+import pytest
+
+from g.backend import contracts, packed8_cache, transport
+from g.compute.common import compressed_genotype
+
+BATCH_BYTES = 4 * (2 * 5 + 29)
+
+
+class DecodeRequest:
+    """Generate distinguishable JAX batches without requiring CUDA or nvCOMP."""
+
+    def __init__(self) -> None:
+        self.slab = np.arange(16, dtype=np.uint8)
+        # Schedule in physical order, with one deduplicated member and a compute tail.
+        self.metadata = np.asarray([[8, 4, 11, 1], [0, 3, 12, 0], [0, 0, 11, 1]], dtype=np.uint32)
+        self.selection = contracts.DeviceCompressedTransferSelection(
+            selected_sample_indices=jax.device_put(np.empty(0, dtype=np.uint32)),
+            source_sample_count=8,
+            selected_sample_count=5,
+            selection_start=1,
+        )
+        self.compute_variant_count = 4
+        self.status = 0
+        self.dosage_sum = 255
+        self.dosage_square_sum = 255**2
+        self.calls: list[tuple[bool, bool]] = []
+
+    def decode(
+        self, *, retain_imputed_dosage_square_sum: bool, collect_sparse_candidate_mask: bool
+    ) -> compressed_genotype.DecodedPacked8DeflateBatch:
+        self.calls.append((retain_imputed_dosage_square_sum, collect_sparse_candidate_mask))
+        count = self.compute_variant_count
+        selected = self.selection.selected_sample_count
+        return compressed_genotype.DecodedPacked8DeflateBatch(
+            packed_probability_pairs_by_variant=jax.device_put(
+                np.full((count, selected, 2), len(self.calls), np.uint8)
+            ),
+            genotype_mean=jax.device_put(np.ones(count, np.float32)),
+            imputed_dosage_square_sum=(
+                jax.device_put(np.ones(count, np.float32)) if retain_imputed_dosage_square_sum else None
+            ),
+            sparse_candidate_mask=jax.device_put(np.ones(count, np.bool_)) if collect_sparse_candidate_mask else None,
+            raw_packed8_statistics=compressed_genotype.Packed8RawStatistics(
+                dosage_sums=jax.device_put(np.full(count, self.dosage_sum, np.uint64)),
+                dosage_square_sums=jax.device_put(np.full(count, self.dosage_square_sum, np.uint64)),
+                statuses=jax.device_put(np.full(count, self.status, np.uint32)),
+                selected_sample_count=selected,
+            ),
+        )
+
+    def run(self, *, square: bool = False, sparse: bool = False) -> compressed_genotype.DecodedPacked8DeflateBatch:
+        return jax.block_until_ready(
+            packed8_cache.decode_with_cache(
+                compressed_slab=self.slab,
+                compressed_metadata=self.metadata,
+                transfer_selection=self.selection,
+                compute_variant_count=self.compute_variant_count,
+                retain_imputed_dosage_square_sum=square,
+                collect_sparse_candidate_mask=sparse,
+                decode=self.decode,
+            )
+        )
+
+
+@pytest.fixture
+def batch(monkeypatch: pytest.MonkeyPatch) -> DecodeRequest:
+    def allow_cpu(indices: jax.Array) -> jax.Device:
+        return next(iter(indices.devices()))
+
+    monkeypatch.setattr(packed8_cache, "single_gpu_device", allow_cpu)
+    return DecodeRequest()
+
+
+@pytest.mark.parametrize("budget", [0, -1, True, 1.25])
+def test_reject_invalid_budget(budget: int) -> None:
+    with pytest.raises(ValueError, match="positive integer"), packed8_cache.resident_packed8(maximum_bytes=budget):
+        pytest.fail("invalid budget was accepted")
+
+
+def test_disabled_and_cpu_preserve_original_decode() -> None:
+    assert not packed8_cache.cache_active()
+    request = DecodeRequest()
+    request.run(square=True)
+    request.run(sparse=True)
+    assert request.calls == [(True, False), (False, True)]
+    if request.selection.selected_sample_indices.platform() == "cpu":
+        with packed8_cache.resident_packed8(maximum_bytes=BATCH_BYTES) as cache:
+            request.run()
+            assert cache.resident_bytes == 0
+            assert request.calls[-1] == (False, False)
+
+
+def test_reuse_across_traits_without_sharing_donated_vectors(batch: DecodeRequest) -> None:
+    with packed8_cache.resident_packed8(maximum_bytes=BATCH_BYTES) as cache:
+        assert packed8_cache.cache_active()
+        first = batch.run()
+        assert first.imputed_dosage_square_sum is first.sparse_candidate_mask is None
+        first.genotype_mean.delete()
+        quantitative = batch.run(square=True)
+        assert quantitative.imputed_dosage_square_sum is not None
+        assert quantitative.sparse_candidate_mask is None
+        quantitative.imputed_dosage_square_sum.delete()
+        quantitative.genotype_mean.delete()
+        firth = batch.run(sparse=True)
+        assert firth.imputed_dosage_square_sum is None
+        assert firth.sparse_candidate_mask is not None
+        assert firth.packed_probability_pairs_by_variant is first.packed_probability_pairs_by_variant
+        assert firth.raw_packed8_statistics is first.raw_packed8_statistics
+        assert cache.hits == 2
+        assert cache.misses == 1
+        assert cache.resident_bytes == BATCH_BYTES
+        assert batch.calls == [(True, True)]
+    assert not packed8_cache.cache_active()
+    assert cache.resident_bytes == 0
+    assert cache.hits == 2
+    batch.run()
+    assert len(batch.calls) == 2
+
+
+def test_schedule_uses_largest_physical_end_and_exact_input_bytes(batch: DecodeRequest) -> None:
+    with packed8_cache.resident_packed8(maximum_bytes=10 * BATCH_BYTES) as cache:
+        batch.run()
+        batch.slab[12:] = 88
+        batch.run()
+        assert cache.hits == 1
+        # Equal metadata and checksums cannot establish equal compressed members.
+        batch.slab[11] ^= np.uint8(1)
+        batch.run()
+        assert cache.hits == 1
+        batch.run()
+        assert cache.hits == 2
+        batch.metadata[0, 2] += 1
+        batch.run()
+        batch.metadata[2, 3] = 0
+        batch.run()
+        batch.metadata = np.asarray([[0, 3, 11], [4, 3, 12], [8, 4, 13]], dtype=np.uint32)
+        batch.run()
+        assert cache.hits == 2
+        assert cache.misses == 5
+
+
+def test_geometry_device_and_selection_are_part_of_identity(
+    batch: DecodeRequest,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with packed8_cache.resident_packed8(maximum_bytes=10 * BATCH_BYTES) as cache:
+        batch.run()
+        batch.selection = dataclasses.replace(batch.selection, selection_start=0)
+        batch.run()
+        batch.selection = dataclasses.replace(batch.selection, selected_sample_count=4)
+        batch.run()
+        batch.selection = dataclasses.replace(batch.selection, source_sample_count=9)
+        batch.run()
+        batch.compute_variant_count = 5
+        batch.run()
+        batch.slab = batch.slab[:14]
+        batch.run()
+        monkeypatch.setattr(packed8_cache, "single_gpu_device", lambda _: object())
+        batch.run()
+        assert cache.hits == 0
+        assert cache.misses == 7
+
+
+def test_indexed_selection_and_invalid_geometry_bypass(batch: DecodeRequest) -> None:
+    with packed8_cache.resident_packed8(maximum_bytes=BATCH_BYTES) as cache:
+        original = batch.selection
+        batch.selection = dataclasses.replace(
+            original, selection_start=-1, selected_sample_indices=jax.device_put(np.arange(5, dtype=np.uint32))
+        )
+        batch.run()
+        batch.selection = dataclasses.replace(original, selection_start=5)
+        batch.run()
+        batch.selection = original
+        batch.metadata[0, 0] = np.iinfo(np.uint32).max
+        batch.run()
+        batch.metadata[0, 0] = 8
+        batch.slab = batch.slab[::-1]
+        batch.run()
+        assert batch.calls == [(False, False)] * 4
+        assert cache.resident_bytes == 0
+
+
+def test_bounded_admission_preserves_first_batch_across_scans(batch: DecodeRequest) -> None:
+    with packed8_cache.resident_packed8(maximum_bytes=BATCH_BYTES - 1) as cache:
+        batch.run()
+        assert cache.resident_bytes == 0
+    with packed8_cache.resident_packed8(maximum_bytes=BATCH_BYTES) as cache:
+        for _ in range(3):
+            batch.metadata[0, 2] = 11
+            batch.run()
+            batch.metadata[0, 2] = 99
+            batch.run()
+            assert cache.resident_bytes == BATCH_BYTES
+        assert cache.hits == 2
+        assert cache.misses == 4
+        assert batch.calls == [(False, False), (True, True), (False, False), (False, False), (False, False)]
+
+
+@pytest.mark.parametrize(
+    ("field", "invalid"),
+    [("status", 1), ("dosage_sum", 510 * 5 + 1), ("dosage_square_sum", 510**2 * 5 + 1)],
+)
+def test_invalid_statistics_never_published(batch: DecodeRequest, field: str, invalid: int) -> None:
+    with packed8_cache.resident_packed8(maximum_bytes=BATCH_BYTES) as cache:
+        previous = getattr(batch, field)
+        setattr(batch, field, invalid)
+        batch.run()
+        setattr(batch, field, previous)
+        batch.run()
+        assert cache.hits == 0
+        batch.run()
+        assert cache.hits == 1
+        assert cache.resident_bytes == BATCH_BYTES
+
+
+def test_deleted_shared_array_revokes_reuse(batch: DecodeRequest) -> None:
+    with packed8_cache.resident_packed8(maximum_bytes=BATCH_BYTES) as cache:
+        batch.run()
+        batch.run().packed_probability_pairs_by_variant.delete()
+        batch.run()
+        assert cache.hits == 1
+        assert cache.misses == 2
+
+
+def test_pending_validation_never_waits_and_ready_entries_validate_once(
+    batch: DecodeRequest,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with packed8_cache.resident_packed8(maximum_bytes=BATCH_BYTES) as cache:
+        with monkeypatch.context() as pending:
+            pending.setattr(packed8_cache, "array_is_ready", lambda _: False)
+            pending.setattr(packed8_cache, "valid_statistics", lambda _: pytest.fail("premature validation"))
+            batch.run()
+            batch.run()
+            assert cache.hits == 0
+        batch.run()
+        monkeypatch.setattr(packed8_cache, "valid_statistics", lambda _: pytest.fail("duplicate validation"))
+        batch.run()
+        assert cache.hits == 2
+        assert cache.misses == 2
+
+
+def test_scopes_reset_on_exceptions_and_copied_contexts_release_entries(batch: DecodeRequest) -> None:
+    with packed8_cache.resident_packed8(maximum_bytes=BATCH_BYTES) as outer:
+        batch.run()
+        with (
+            pytest.raises(RuntimeError, match="abort"),
+            packed8_cache.resident_packed8(maximum_bytes=BATCH_BYTES) as inner,
+        ):
+            batch.run()
+            old_context = contextvars.copy_context()
+            raise RuntimeError("abort")
+        assert inner.resident_bytes == 0
+        old_context.run(batch.run)
+        batch.run()
+        assert inner.resident_bytes == 0
+        assert outer.hits == 1
+        assert len(batch.calls) == 3
+
+
+def test_backend_hit_skips_upload_and_decode(batch: DecodeRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    backend = transport.BackendTransport()
+    backend.retain_compressed_imputed_dosage_square_sum = False
+    backend.collect_compressed_sparse_candidate_mask = False
+    group = contracts.DeviceGroupState(association_state=object(), compressed_transfer_selection=batch.selection)
+
+    def decode_uploaded(
+        uploaded: transport.CompressedUpload,
+        *,
+        retain_imputed_dosage_square_sum: bool,
+        collect_sparse_candidate_mask: bool,
+    ) -> compressed_genotype.DecodedPacked8DeflateBatch:
+        np.testing.assert_array_equal(jax.device_get(uploaded.slab), batch.slab)
+        np.testing.assert_array_equal(jax.device_get(uploaded.metadata), batch.metadata)
+        return batch.decode(
+            retain_imputed_dosage_square_sum=retain_imputed_dosage_square_sum,
+            collect_sparse_candidate_mask=collect_sparse_candidate_mask,
+        )
+
+    def transfer() -> transport.TransferredGenotypes:
+        return backend.transfer_compressed_batch(group, batch.slab, batch.metadata, batch.compute_variant_count)
+
+    def unexpected_upload(*arguments: object, **options: object) -> None:
+        pytest.fail("cache hit attempted a device_put")
+
+    monkeypatch.setattr(transport.CompressedUpload, "decode", decode_uploaded)
+    assert isinstance(transfer(), transport.CompressedUpload)
+    assert not batch.calls
+    with packed8_cache.resident_packed8(maximum_bytes=BATCH_BYTES) as cache:
+        first = backend.resolve_genotypes(transfer())
+        jax.block_until_ready(first.raw_packed8_statistics)
+        backend.collect_compressed_sparse_candidate_mask = True
+        monkeypatch.setattr(jax, "device_put", unexpected_upload)
+        second = backend.resolve_genotypes(transfer())
+        assert first.genotype_values is second.genotype_values
+        assert first.sparse_candidate_mask is None
+        assert second.sparse_candidate_mask is not None
+        assert batch.calls == [(True, True)]
+        assert cache.hits == 1

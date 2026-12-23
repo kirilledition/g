@@ -102,6 +102,7 @@ impl Drop for SharedMaterializationGuard<'_> {
 struct SharedBackend {
     failure: SharedFailure,
     supported: bool,
+    allow_dosage: bool,
     events: Mutex<Vec<String>>,
     prepared_group_count: AtomicUsize,
     materialized_count: AtomicUsize,
@@ -115,6 +116,7 @@ impl SharedBackend {
         Self {
             failure,
             supported: true,
+            allow_dosage: false,
             events: Mutex::new(Vec::new()),
             prepared_group_count: AtomicUsize::new(0),
             materialized_count: AtomicUsize::new(0),
@@ -236,12 +238,19 @@ impl AssociationBackend for SharedBackend {
 
     fn prepare_group(&self, input: GroupPreparationInput) -> Result<SharedGroup, Self::Error> {
         let identifier = self.prepared_group_count.fetch_add(1, Ordering::SeqCst);
-        let crate::backend::GenotypeTransferPreparation::CompressedPacked8(transfer) = input.genotype_transfer else {
-            return Err(TestBackendError("expected compressed group transfer"));
-        };
-        assert_eq!(transfer.file_sample_count, 4);
-        assert_eq!(transfer.selected_sample_count, 3, "each fixture group excludes a different source sample");
-        assert_eq!(transfer.selected_sample_count, input.phenotypes.sample_count);
+        match input.genotype_transfer {
+            crate::backend::GenotypeTransferPreparation::CompressedPacked8(transfer) => {
+                assert_eq!(transfer.file_sample_count, 4);
+                assert_eq!(transfer.selected_sample_count, 3, "each fixture group excludes a different source sample");
+                assert_eq!(transfer.selected_sample_count, input.phenotypes.sample_count);
+            }
+            crate::backend::GenotypeTransferPreparation::Host if self.allow_dosage => {
+                self.record(format!("host_only:{identifier}"));
+            }
+            crate::backend::GenotypeTransferPreparation::Host => {
+                return Err(TestBackendError("expected compressed group transfer"));
+            }
+        }
         self.record(format!("group:{identifier}"));
         Ok(SharedGroup {
             identifier,
@@ -283,9 +292,24 @@ impl AssociationBackend for SharedBackend {
     }
 
     fn transfer_batch(&self, group: &SharedGroup, input: GenotypeBatch) -> Result<SharedInput, Self::Error> {
-        assert!(matches!(input.payload, GenotypeBatchPayload::CompressedPacked8(_)));
         assert_eq!(input.sample_count, group.sample_count);
-        self.record(format!("transfer:{}:{}", group.identifier, input.variant_start_index));
+        match input.payload {
+            GenotypeBatchPayload::CompressedPacked8(_) => {
+                self.record(format!("transfer:{}:{}", group.identifier, input.variant_start_index));
+            }
+            GenotypeBatchPayload::Decoded { genotypes: OwnedGenotypeBuffer::Dosage(values), statistics }
+                if self.allow_dosage =>
+            {
+                assert_eq!(values.len(), input.compute_variant_count * input.sample_count);
+                assert_eq!(statistics.output.observation_count.len(), input.logical_variant_count);
+                assert_eq!(statistics.compute.imputed_dosage_square_sum.unwrap().len(), input.compute_variant_count);
+                self.record(format!(
+                    "dosage:{}:{}:{:?}",
+                    group.identifier, input.variant_start_index, statistics.output.observation_count
+                ));
+            }
+            GenotypeBatchPayload::Decoded { .. } => return Err(TestBackendError("unexpected host batch")),
+        }
         Ok(SharedInput {
             group_identifier: group.identifier,
             variant_start_index: input.variant_start_index,
@@ -395,6 +419,10 @@ impl crate::run::RunHooks for SharedHooks {
 }
 
 fn compressed_fixture(chromosomes: &[&str]) -> RunPreparationFixture {
+    compressed_fixture_with_missing(chromosomes, &[])
+}
+
+fn compressed_fixture_with_missing(chromosomes: &[&str], missing_variants: &[usize]) -> RunPreparationFixture {
     let fixture = RunPreparationFixture::new();
     let mut bytes = Vec::new();
     for header_value in [20_u32, 20, u32::try_from(chromosomes.len()).expect("small fixture"), 4] {
@@ -415,11 +443,18 @@ fn compressed_fixture(chromosomes: &[&str]) -> RunPreparationFixture {
             bytes.extend_from_slice(&1_u32.to_le_bytes());
             bytes.push(allele);
         }
-        bytes.extend_from_slice(&27_u32.to_le_bytes());
+        let compressed: &[u8] = if missing_variants.contains(&variant_index) {
+            // Only the first file sample is missing. The second phenotype excludes it.
+            &[
+                120, 156, 99, 97, 96, 96, 96, 98, 96, 98, 106, 98, 98, 98, 98, 224, 96, 96, 248, 15, 70, 0, 17, 115, 2,
+                153,
+            ]
+        } else {
+            &[120, 156, 99, 97, 96, 96, 96, 98, 96, 2, 3, 6, 14, 6, 134, 255, 96, 4, 0, 10, 115, 2, 25]
+        };
+        bytes.extend_from_slice(&u32::try_from(compressed.len() + 4).unwrap().to_le_bytes());
         bytes.extend_from_slice(&22_u32.to_le_bytes());
-        bytes.extend_from_slice(&[
-            120_u8, 156, 99, 97, 96, 96, 96, 98, 96, 2, 3, 6, 14, 6, 134, 255, 96, 4, 0, 10, 115, 2, 25,
-        ]);
+        bytes.extend_from_slice(compressed);
     }
     std::fs::write(fixture.directory.join("input.bgen"), bytes).expect("compressed source fixture is written");
     let mut predictions =
@@ -692,6 +727,10 @@ fn shared_delivery_detects_source_replacement_before_success() {
 }
 
 fn seed_committed_chunks(plan: g_plan::RunPlan, committed_chunks: &[&[usize]]) {
+    seed_format(plan, committed_chunks, g_plan::GpuGenotypeFormat::Packed8);
+}
+
+fn seed_format(plan: g_plan::RunPlan, committed_chunks: &[&[usize]], format: g_plan::GpuGenotypeFormat) {
     let plan = Arc::new(plan);
     let reader = g_genotype::BgenReaderCore::open(std::path::Path::new(&plan.input.bgen_path))
         .expect("compressed source opens for resume seeding");
@@ -727,7 +766,7 @@ fn seed_committed_chunks(plan: g_plan::RunPlan, committed_chunks: &[&[usize]]) {
         .into();
     let output_plan = RuntimeOutputPlan {
         variant_count: reader.variant_count(),
-        resolved_gpu_genotype_format: g_plan::GpuGenotypeFormat::Packed8,
+        resolved_gpu_genotype_format: format,
         bgen_source_identity: Arc::new(reader.source_identity().clone()),
     };
     let initializations = groups
@@ -949,4 +988,101 @@ fn tiled_resume_selects_remaining_traits_and_preserves_committed_parts() {
             .collect::<BTreeSet<_>>();
         assert_eq!(identifiers, BTreeSet::from([0, 1, 2]));
     }
+}
+
+#[test]
+fn mixed_delivery_selects_whole_chunks_with_per_group_statistics_and_a_padded_tail() {
+    let fixture = compressed_fixture_with_missing(&["1"; 5], &[0, 4]);
+    let mut plan = shared_run_plan(&fixture);
+    plan.compute.mixed_genotype_delivery = true;
+    plan.chunk_size = 2;
+    let backend = Arc::new(SharedBackend { allow_dosage: true, ..SharedBackend::new(SharedFailure::None) });
+    execute_shared(plan, &backend, None).expect("mixed groups complete");
+    let events = backend.events();
+    assert_eq!(event_count(&events, "source:"), 0, "{events:?}");
+    assert_eq!(event_count(&events, "host_only:"), 0, "{events:?}");
+    for (identifier, phenotype, observed) in [(0, "trait-a", 2), (1, "trait-b", 3)] {
+        let first = event_position(&events, &format!("dosage:{identifier}:0:[{observed}, 3]"));
+        let middle = event_position(&events, &format!("transfer:{identifier}:2"));
+        let tail = event_position(&events, &format!("dosage:{identifier}:4:[{observed}]"));
+        assert!(first < middle && middle < tail);
+        let manifest = fixture.manifest(phenotype);
+        assert_eq!(manifest["status"], "completed");
+        assert_eq!(manifest["execution_plan"]["association_backend"]["kind"], "jax_mixed");
+        assert_eq!(manifest["execution_plan"]["association_backend"]["genotype_format"], "mixed");
+        assert_eq!(manifest["committed_chunks"].as_array().unwrap().len(), 3);
+    }
+}
+
+#[test]
+fn mixed_resume_preserves_the_full_plan_when_only_one_payload_kind_is_pending_per_group() {
+    let fixture = compressed_fixture_with_missing(&["1"; 2], &[0]);
+    let mut plan = shared_run_plan(&fixture);
+    plan.compute.mixed_genotype_delivery = true;
+    seed_format(plan, &[&[0], &[1]], g_plan::GpuGenotypeFormat::Mixed);
+    let mut plan = shared_run_plan(&fixture);
+    plan.output.resume = true;
+    let backend = Arc::new(SharedBackend { allow_dosage: true, ..SharedBackend::new(SharedFailure::None) });
+    let error = execute_shared(plan, &backend, None).expect_err("resume must explicitly allow mixed delivery");
+    assert!(matches!(error, crate::EngineRunError::Failure { message } if message.contains("mixed_genotype_delivery")));
+    assert!(backend.events().is_empty());
+    let mut plan = shared_run_plan(&fixture);
+    plan.output.resume = true;
+    plan.compute.mixed_genotype_delivery = true;
+    execute_shared(plan, &backend, None).expect("resumed mixed groups complete");
+    let events = backend.events();
+    assert_eq!(event_count(&events, "host_only:"), 1, "{events:?}");
+    assert!(events.contains(&"transfer:0:1".to_string()), "{events:?}");
+    assert!(events.contains(&"dosage:1:0:[3]".to_string()), "{events:?}");
+    assert_eq!(event_count(&events, "compute:"), 2, "{events:?}");
+}
+
+#[test]
+fn mixed_delivery_preserves_dosage_by_default_on_resume_and_without_an_eligible_chunk() {
+    for (enabled, resume, chunk_size) in [(false, false, 1), (true, true, 1), (true, false, 2)] {
+        let fixture = compressed_fixture_with_missing(&["1"; 2], &[0]);
+        let mut plan = shared_run_plan(&fixture);
+        if resume {
+            seed_format(shared_run_plan(&fixture), &[&[0], &[0]], g_plan::GpuGenotypeFormat::Dosage);
+        }
+        plan.output.resume = resume;
+        plan.chunk_size = chunk_size;
+        plan.compute.mixed_genotype_delivery = enabled;
+        let backend = Arc::new(SharedBackend { allow_dosage: true, ..SharedBackend::new(SharedFailure::None) });
+        execute_shared(plan, &backend, None).expect("dosage-only groups complete");
+        let events = backend.events();
+        assert_eq!(event_count(&events, "host_only:"), 2, "{events:?}");
+        assert_eq!(event_count(&events, "transfer:"), 0, "{events:?}");
+        assert_eq!(fixture.manifest("trait-a")["execution_plan"]["association_backend"]["genotype_format"], "dosage");
+    }
+}
+
+#[test]
+fn mixed_opt_in_preserves_cpu_dosage_and_allows_both_gpu_binary_modes() {
+    for device in [g_plan::Device::Cpu, g_plan::Device::Gpu] {
+        for correction in [g_plan::BinaryFallbackMethod::ScoreOnly, g_plan::BinaryFallbackMethod::FirthApproximate] {
+            let fixture = compressed_fixture_with_missing(&["22"; 3], &[1]);
+            let mut plan = fixture.run_plan();
+            plan.compute.device = device;
+            plan.compute.mixed_genotype_delivery = true;
+            plan.correction.method = correction;
+            let prepared = crate::run::RunEngine::open(plan, String::new()).unwrap().prepare().unwrap();
+            let expected = match device {
+                g_plan::Device::Cpu => g_plan::GpuGenotypeFormat::Dosage,
+                g_plan::Device::Gpu => g_plan::GpuGenotypeFormat::Mixed,
+            };
+            assert_eq!(prepared.resolved_gpu_genotype_format(), expected);
+        }
+    }
+}
+
+#[test]
+fn mixed_opt_in_cannot_downgrade_a_packed8_manifest() {
+    let fixture = compressed_fixture_with_missing(&["1"; 2], &[0]);
+    seed_committed_chunks(shared_run_plan(&fixture), &[&[0], &[0]]);
+    let mut plan = shared_run_plan(&fixture);
+    plan.compute.mixed_genotype_delivery = true;
+    plan.output.resume = true;
+    let prepared = crate::run::RunEngine::open(plan, String::new()).unwrap().prepare();
+    assert!(matches!(prepared, Err(RunPreparationError::ResumedPacked8Incompatible)));
 }

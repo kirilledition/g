@@ -34,9 +34,18 @@ session-local, decode-tile policy is private and fixed, and no process-global
 decode state is exposed. Source metadata is captured from the opened file and
 rechecked after indexing, before each session, and after delivery. The exact
 opened-file identity is also exposed to the engine for strict output-manifest
-compatibility; callers do not restat it from the configured path. The cache
-stores typed compatible and dosage-required outcomes so an incompatible source
-is not rescanned on every run.
+compatibility. Callers obtain the identity directly from the reader.
+
+A complete compatibility scan validates every file sample and records one
+dosage-required bit per source variant. The versioned persistent cache binds
+the bitmap checksum to the opened-file fingerprint. Old whole-source markers,
+invalid lengths, set padding bits and checksum failures trigger a full scan.
+Sources with whole-second change timestamps can publish a new validation
+entry only after the index observation window described below.
+`supports_compressed_packed8` checks a nonempty zlib range against this
+validated bitmap. Both layout planning and packing reject any range that
+includes a dosage-required variant. The host packed8 path still requires
+compatibility across the entire source.
 
 Repeated opens also reuse the last successfully parsed immutable index within
 the process when its estimated allocation is at most 256 MiB. This separate single-entry

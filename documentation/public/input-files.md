@@ -47,20 +47,25 @@ Unsupported options, which are absent from the CLI and rejected as unknown:
 
 Eligible GPU runs select the packed8 fast path automatically, including
 multi-phenotype groups and groups with different aligned sample selections.
-Before using it, the engine validates that every BGEN variant is compatible
-with the no-missing diploid 8-bit representation. The scan also rejects invalid
+The engine checks every BGEN variant for compatibility with the no-missing,
+unphased diploid 8-bit representation. The scan also rejects invalid
 probability lengths, normalization sums, padding, reserved flags, and nonzero
-probabilities for missing samples before choosing a delivery format. Both typed
-outcomes—packed8 compatible and dosage required—are cached by a file-identity,
-timestamp, size, and dimension fingerprint under the user cache directory. The exact opened file is checked
+probabilities for missing samples before choosing a delivery format. The user cache
+stores one bit per variant to identify records requiring dosage, keyed by
+file identity, timestamp, size, and dimensions. An incompatible cache version
+or a checksum mismatch triggers a new scan. The exact opened file is checked
 after indexing, before and after compatibility validation, and around genotype
-delivery, so a source changed during a run fails. Cache-directory lookup or persistence
+delivery. A change in the recorded file identity stops the run. Keep inputs
+[unchanged across scans and resumes](resume-and-manifest.md). Cache-directory lookup or persistence
 failures trigger an uncached scan and do not disable packed8. Otherwise-supported
 biallelic diploid Layout-2 variants with missing values, phased probabilities,
-or a bit depth other than 8 fall back to dosage delivery. Multiallelic,
-non-diploid or otherwise unsupported input fails instead
-of falling back. Compatibility validation and packed8 selection are internal
-policies rather than configuration keys.
+or a bit depth other than 8 require dosage delivery. Multiallelic,
+non-diploid or otherwise unsupported input fails validation.
+
+By default, one variant requiring dosage selects dosage delivery for the
+whole file. For zlib input, [mixed genotype delivery](configuration.md#mixed-genotype-delivery)
+lets fully compatible blocks retain packed8 delivery. All validation rules
+still apply to the entire file.
 
 For unphased eight-bit dosage reads, a probability pair whose bytes sum
 to more than 255 invalidates the row even when the affected sample is

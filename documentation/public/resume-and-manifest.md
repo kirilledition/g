@@ -31,7 +31,7 @@ optional TOML file, and explicit CLI overrides.
 - multi-phenotype sample mode, phenotype compute-group identifier, sample-set
   fingerprint, covariate-design fingerprint, aligned phenotype-design
   fingerprint, and prediction-alignment fingerprint;
-- selected association backend such as `jax_dosage` or `jax_packed8`, with the
+- selected association backend (`jax_dosage`, `jax_packed8` or `jax_mixed`) and
   resolved genotype delivery format;
 - binary correction plan and binary kernel settings when applicable;
 - quantitative variance thresholds when applicable;
@@ -69,8 +69,10 @@ control files also include a SHA-256 content hash: sample, phenotype, covariate,
 prediction-list, and LOCO prediction files referenced by the selected
 phenotype or compute group. BGEN identity comes from the exact file opened by
 the native reader and includes device, inode, size, modification time, and
-change time. This rejects replacement or in-place mutation without hashing the
-large genotype file during normal startup.
+change time. Keep the BGEN file unchanged between runs. The engine does
+not hash the entire genotype file. On filesystems with coarse timestamps,
+a same-size in-place edit can escape detection if the recorded timestamps
+stay the same. Start a new run with a new input file after any such edit.
 
 ## Starting A New Run
 
@@ -98,6 +100,12 @@ resume = true
 Resume is always strict: after manifest compatibility passes, `g` reconciles
 committed chunk identifiers with the chunk files on disk before continuing.
 There is no public resume-validation mode.
+
+For a `jax_mixed` run, keep [mixed genotype delivery](configuration.md#mixed-genotype-delivery)
+enabled on GPU. The reader checks compatibility using the full original chunk
+plan, including committed chunks. This also applies when the only remaining
+chunks require host decoding. Earlier `jax_dosage` and `jax_packed8` runs
+retain their original format on resume.
 
 If every chunk is already committed for every selected phenotype, the validated
 resume completes without importing or configuring JAX, discovering devices, or

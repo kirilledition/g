@@ -53,6 +53,7 @@ fn build_test_run_plan() -> RunPlan {
             cpu_thread_count: Some(8),
             jax_cache_directory: Some("cache/jax".to_string()),
             multi_phenotype_sample_mode: MultiPhenotypeSampleMode::CompleteCase,
+            mixed_genotype_delivery: false,
             kernels: KernelPlan {
                 linear: LinearKernelPlan {
                     minimum_variance: positive_f32(1.0e-8),
@@ -191,6 +192,7 @@ fn assert_decoded_run_plan_values(decoded_plan: &RunPlan) {
     assert_eq!(decoded_plan.input.covariate_path.as_deref(), Some("covariates.tsv"));
     assert_eq!(decoded_plan.input.covariate_names, ["age", "sex"]);
     assert_eq!(decoded_plan.compute.device, Device::Gpu);
+    assert!(!decoded_plan.compute.mixed_genotype_delivery);
     assert_eq!(decoded_plan.compute.cpu_thread_count, Some(8));
     assert_eq!(decoded_plan.compute.jax_cache_directory.as_deref(), Some("cache/jax"));
     assert_eq!(decoded_plan.compute.multi_phenotype_sample_mode, MultiPhenotypeSampleMode::CompleteCase);
@@ -245,6 +247,16 @@ fn run_plan_round_trip_preserves_the_complete_public_contract() {
     let decoded_plan =
         serde_json::from_value::<RunPlan>(serialized_plan).expect("serialized run plan should deserialize");
     assert_decoded_run_plan_values(&decoded_plan);
+}
+
+#[test]
+fn mixed_genotype_delivery_only_extends_the_serialized_plan_when_enabled() {
+    let mut plan = build_test_run_plan();
+    plan.compute.mixed_genotype_delivery = true;
+    let serialized = serde_json::to_value(&plan).expect("run plan serialization should succeed");
+    assert_eq!(serialized["compute"]["mixed_genotype_delivery"], true);
+    let decoded = serde_json::from_value::<RunPlan>(serialized).expect("enabled delivery plan should deserialize");
+    assert_eq!(decoded, plan);
 }
 
 #[test]

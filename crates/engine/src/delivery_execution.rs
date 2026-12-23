@@ -197,7 +197,16 @@ where
                 ));
             }
             let sample_count = request.group.sample_indices.len();
-            let genotypes = match &genotype_delivery {
+            let chunk_delivery = if request.settings.gpu_genotype_format == g_plan::GpuGenotypeFormat::Mixed
+                && !genotype_input
+                    .reader
+                    .supports_compressed_packed8(chunk_spec.variant_start_index..chunk_spec.variant_stop_index)
+            {
+                &PlannedGenotypeDelivery::Host
+            } else {
+                &genotype_delivery
+            };
+            let genotypes = match chunk_delivery {
                 PlannedGenotypeDelivery::Host => read_session.decode_variant_major_batch(
                     chunk_spec.variant_start_index,
                     chunk_spec.variant_stop_index,
@@ -248,13 +257,36 @@ fn plan_genotype_delivery<Backend, InterruptionError>(
 where
     Backend: AssociationBackend + 'static,
 {
-    if chunk_specs.is_empty()
-        || settings.gpu_genotype_format != g_plan::GpuGenotypeFormat::Packed8
-        || backend.genotype_delivery_capability() != GenotypeDeliveryCapability::RawDeflatePacked8
-    {
+    if chunk_specs.is_empty() || settings.gpu_genotype_format == g_plan::GpuGenotypeFormat::Dosage {
         return Ok(PlannedGenotypeDelivery::Host);
     }
-    Ok(match genotype_input.compressed_layout_for_chunks(chunk_specs)? {
+    let compatible_chunks;
+    let compressed_chunks = if settings.gpu_genotype_format == g_plan::GpuGenotypeFormat::Mixed {
+        compatible_chunks = chunk_specs
+            .iter()
+            .filter(|chunk| {
+                genotype_input.reader.supports_compressed_packed8(chunk.variant_start_index..chunk.variant_stop_index)
+            })
+            .map(|chunk| g_genotype::ChunkSpec {
+                variant_start_index: chunk.variant_start_index,
+                variant_stop_index: chunk.variant_stop_index,
+            })
+            .collect::<Vec<_>>();
+        if compatible_chunks.is_empty() {
+            return Ok(PlannedGenotypeDelivery::Host);
+        }
+        if backend.genotype_delivery_capability() != GenotypeDeliveryCapability::RawDeflatePacked8 {
+            return Err(DeliveryError::InvalidInput(
+                "Mixed genotype delivery requires a backend with raw-DEFLATE packed8 support.".to_string(),
+            ));
+        }
+        compatible_chunks.as_slice()
+    } else if backend.genotype_delivery_capability() == GenotypeDeliveryCapability::RawDeflatePacked8 {
+        chunk_specs
+    } else {
+        return Ok(PlannedGenotypeDelivery::Host);
+    };
+    Ok(match genotype_input.compressed_layout_for_chunks(compressed_chunks)? {
         Some(layout) => PlannedGenotypeDelivery::CompressedPacked8(layout),
         None => PlannedGenotypeDelivery::Host,
     })

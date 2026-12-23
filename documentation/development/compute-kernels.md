@@ -121,10 +121,18 @@ unqualified native ABI boundary.
 GPU approximate Firth uses a private CUDA component reduction when the Linux
 CUDA driver reports API 12.2 or newer and the selected device has compute
 capability 7.0 or newer. The checked-in compute-70 PTX is loaded lazily into
-the XLA execution context. It preserves the established `float64` reductions,
-probability clipping, validity rules, and solver control flow; only component
-evaluation is fused. CPU runs and unsupported GPU environments retain the pure
-JAX implementation automatically.
+the XLA execution context. Component evaluation preserves the established
+`float64` reductions, probability clipping and validity rules.
+
+For lanes with exactly 64 sample positions, the same module executes the
+inner pseudo-logistic loop on one warp per candidate. Each thread processes
+two adjacent samples. Separate FP32 multiply and add instructions, the
+reciprocal instruction and the FP64 reduction order match the JAX 0.11.0
+GPU implementation tested on V100. The warp checks the iteration budget,
+rejects increasing or invalid steps and tests convergence on the device.
+The outer pseudo-Firth loop and Newton fallback stay in JAX. All other
+sample widths use the JAX inner loop. CPU runs and unsupported GPU
+environments retain the pure JAX implementation automatically.
 Failure after a successful capability proof, such as a driver rejecting the
 validated PTX during execution, is a runtime error rather than an in-flight
 solver switch; falling back after an executable starts would mix implementations.
@@ -140,6 +148,7 @@ Relevant tests include:
 - `tests/test_regenie2_binary.py`;
 - `tests/test_regenie2_binary_firth_null.py`;
 - `tests/test_regenie2_binary_scalar_firth.py`;
+- `tests/test_regenie2_binary_cuda_pseudo.py`;
 - `tests/test_regenie2_parity.py`;
 - `tests/parity/`.
 
