@@ -80,7 +80,7 @@ class CompressedUpload:
 
     @property
     def compact(self) -> bool:
-        """Whether a score-only consumer must restore logical order after scoring."""
+        """Whether linear scoring must restore logical order after scoring physical slots."""
         return self.compute_variant_count < self.metadata.shape[0]
 
     def wait_until_ready(self) -> None:
@@ -116,6 +116,8 @@ type TransferredGenotypes = contracts.DeviceGenotypeBatch | CompressedUpload
 class BackendTransport:
     """Shared device transport lifecycle for concrete association backends."""
 
+    # Changing the score width can change binary variance decisions near zero.
+    supports_compact_packed8 = False
     retain_compressed_imputed_dosage_square_sum: bool
     collect_compressed_sparse_candidate_mask: bool
 
@@ -168,7 +170,7 @@ class BackendTransport:
             # narrowing so even nonstandard schedules cannot lose a reference.
             width = compressed_genotype.PACKED8_COMPACT_ROWS
             if (
-                not self.collect_compressed_sparse_candidate_mask
+                self.supports_compact_packed8
                 and compute_variant_count == compressed_genotype.PACKED8_LOGICAL_ROWS
                 and compressed_metadata.shape == (compute_variant_count, 4)
                 and compressed_metadata[width, 1] == 0

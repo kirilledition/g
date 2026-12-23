@@ -49,8 +49,8 @@ from the supplied means before decoding the probability pairs.
 
 ### Repeated packed8 rows
 
-Quantitative and binary score-only scans can score repeated compressed
-members once. For a scheduled block of 16,384 variants the producer checks
+Quantitative scans can score repeated compressed members once.
+For a scheduled block of 16,384 variants the producer checks
 that slot 13,312 is unused and that every logical reference fits in slots
 0 through 13,311. This requires at least 3,072 repeated members (18.75%).
 The check uses host metadata before upload. The Rust scheduler compares
@@ -59,14 +59,20 @@ the compressed bytes before sharing a slot.
 A single JAX program decodes and scores a fixed width of 13,312, then
 gathers the results and exact integer sums in variant order. CUDA checks
 each logical checksum separately. The score uses the existing precision
-and numerical thresholds. Changing the matrix dimensions can change
-floating-point rounding in the binary score. The extra executable may
+and numerical thresholds. The extra executable may
 increase compilation time on the first scan. The threshold was evaluated
 on 1KG data with 2,504 samples on a 16 GiB V100. Its benefit can vary
 with GPU, sample count and the distribution of repeats.
 
-Partial blocks, less repetitive schedules, shared genotype sources,
-resident cache use and approximate Firth keep the ordinary layout.
+Partial blocks, less repetitive schedules, shared genotype sources
+and resident cache use keep the ordinary layout.
+
+Binary score and approximate Firth always keep the logical width.
+Keep the separate decode and score compilation boundaries for binary
+score as well. On a stress panel of nearly constant dosages, narrowing
+the score changed the failure status of 245 of 16,384 rows. Combining
+decode and score at full width changed 56. Both changes violate the
+requirement to preserve decisions even if the significance calls agree.
 
 ## Quantitative Contract
 

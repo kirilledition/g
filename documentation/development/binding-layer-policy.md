@@ -136,7 +136,8 @@ and both integer moments in physical order, along with temporary status and
 checksum arrays. A second kernel validates all 16,384 logical indices and
 checksums. The output status vector is always in logical order, so two
 references to the same slot can report different checksum results.
-The score program gathers the association fields and both moments back
+Only the linear backend requests compact output. Its score program
+gathers the association fields and both moments back
 into logical order before returning the device result. Compact output
 requires an explicit width of 13,312 and a status length of 16,384.
 All previously supported buffer dimensions preserve their layout.

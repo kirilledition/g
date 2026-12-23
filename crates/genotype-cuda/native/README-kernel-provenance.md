@@ -76,7 +76,7 @@ rejects out-of-range slots with `STATUS_DESCRIPTOR` before indexing,
 and compares its own expected checksum only if the row passed the
 descriptor, decompression and length checks. The score program restores
 logical order for each association field and both integer moments.
-The status vector already has that order. Firth and shared-source
+The status vector already has that order. Binary score, Firth and shared-source
 decoding retain the ordinary layout.
 
 Each invocation owns one workspace for descriptors, inflated rows, statuses
