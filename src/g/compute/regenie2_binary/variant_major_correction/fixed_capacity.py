@@ -64,8 +64,8 @@ def compute_static_capacity_corrections_multi_firth_variant_major(
     result: regenie2_binary_result.Regenie2MultiBinaryScoreChunkResult,
     firth_se: bool,
     kernel_config: regenie2_binary_config.BinaryChunkConfig,
-    sparse_candidate_mask: jax.Array | None,
-    native_genotype_mean: jax.Array | None,
+    sparse_candidate_mask: jax.Array,
+    native_genotype_mean: jax.Array,
 ) -> regenie2_binary_result.CorrectedMultiBinaryScoreChunkResult:
     """Apply one hard-capacity correction without host candidate-count synchronization."""
     candidate_mask = result.correction_code == types.BinaryCorrectionCode.FIRTH_SUCCESS.value
@@ -82,9 +82,6 @@ def compute_static_capacity_corrections_multi_firth_variant_major(
         candidate_capacity=candidate_capacity,
         firth_batch_size=firth_batch_size,
     )
-    if sparse_candidate_mask is None:
-        # Direct compute callers may request dense-only correction.
-        sparse_candidate_mask = jnp.zeros((genotype_values_by_variant.shape[0],), dtype=jnp.bool_)
     candidate_inputs = regenie2_binary_firth_batch_prepare.prepare_scalar_firth_candidate_batch(
         chromosome_state=chromosome_state,
         selected_rows=selected_rows,

@@ -79,43 +79,21 @@ def decode_packed8_probability_pairs_to_regenie_score_genotypes(
     return score_dosage_numerator / float(EIGHT_BIT_PROBABILITY_DENOMINATOR)
 
 
-def compute_diploid_genotype_mean(
-    genotype_matrix_by_variant: jax.Array,
-    native_genotype_mean: jax.Array | None,
-) -> jax.Array:
-    """Compute per-variant genotype means from native statistics when available.
-
-    Args:
-        genotype_matrix_by_variant: Variant-major dosage matrix.
-        native_genotype_mean: Optional native per-variant genotype mean.
-
-    Returns:
-        Per-variant genotype means in the genotype matrix dtype.
-
-    """
-    if native_genotype_mean is None:
-        return jnp.mean(genotype_matrix_by_variant, axis=1)
-    return jnp.asarray(native_genotype_mean, dtype=genotype_matrix_by_variant.dtype)
-
-
 def build_regenie_flipped_genotypes(
     genotype_matrix_by_variant: jax.Array,
-    native_genotype_mean: jax.Array | None,
+    native_genotype_mean: jax.Array,
 ) -> RegenieGenotypeFlipResult:
     """Code variant-major genotypes the way REGENIE does before testing.
 
     Args:
         genotype_matrix_by_variant: Variant-major dosage matrix.
-        native_genotype_mean: Optional native per-variant genotype mean.
+        native_genotype_mean: Native per-variant genotype mean.
 
     Returns:
         Flipped genotype matrix and per-variant flip mask.
 
     """
-    genotype_mean = compute_diploid_genotype_mean(
-        genotype_matrix_by_variant,
-        native_genotype_mean,
-    )
+    genotype_mean = jnp.asarray(native_genotype_mean, dtype=genotype_matrix_by_variant.dtype)
     flip_mask = genotype_mean > 1.0
     flipped_genotype_matrix_by_variant = jnp.where(
         flip_mask[:, None],

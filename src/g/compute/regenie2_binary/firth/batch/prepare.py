@@ -46,13 +46,6 @@ def residualize_and_scale_multi_genotypes_for_approximate_firth(
     return weighted_residual_matrix_by_variant / square_root_weight
 
 
-def take_candidate_stat_vector(stat_vector: jax.Array | None, candidate_indices: jax.Array) -> jax.Array | None:
-    """Gather an optional per-variant native statistic for candidate lanes."""
-    if stat_vector is None:
-        return None
-    return jnp.take(jnp.asarray(stat_vector), candidate_indices, axis=0)
-
-
 def select_multi_firth_candidate_rows(
     *,
     genotype_values_by_variant: jax.Array,
@@ -98,10 +91,10 @@ def prepare_scalar_firth_candidate_batch(
     sparse_candidate_mask: jax.Array,
     order_candidates: bool,
     kernel_config: regenie2_binary_config.BinaryChunkConfig,
-    native_genotype_mean: jax.Array | None,
+    native_genotype_mean: jax.Array,
 ) -> regenie2_binary_candidate_planning.ScalarFirthCandidateBatchInputs:
     """Prepare only the arrays consumed by scalar approximate Firth."""
-    candidate_genotype_mean = take_candidate_stat_vector(native_genotype_mean, selected_rows.flat_variant_indices)
+    candidate_genotype_mean = jnp.take(native_genotype_mean, selected_rows.flat_variant_indices, axis=0)
     genotype_flip_result = compute_genotype.build_regenie_flipped_genotypes(
         selected_rows.genotype_matrix_by_variant,
         native_genotype_mean=candidate_genotype_mean,

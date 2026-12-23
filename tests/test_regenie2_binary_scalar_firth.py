@@ -57,17 +57,13 @@ def build_scalar_firth_fixture() -> ScalarFirthFixture:
     )
 
 
-def build_binary_kernel_config() -> regenie2_binary_config.BinaryKernelConfig:
+def build_binary_chunk_config() -> regenie2_binary_config.BinaryChunkConfig:
     """Build a small but production-shaped scalar solver policy."""
-    return regenie2_binary_config.BinaryKernelConfig(
+    return regenie2_binary_config.BinaryChunkConfig(
         numerical=regenie2_binary_config.BinaryNumericalConfig(
             minimum_probability=1.0e-7,
             minimum_variance=1.0e-10,
             relative_variance_tolerance=1.0e-7,
-        ),
-        null_logistic=regenie2_binary_config.BinaryNullLogisticConfig(
-            maximum_iterations=100,
-            coefficient_tolerance=1.0e-6,
         ),
         firth_candidate=regenie2_binary_config.FirthCandidateConfig(
             batch_size=4,
@@ -82,15 +78,6 @@ def build_binary_kernel_config() -> regenie2_binary_config.BinaryKernelConfig:
             line_search_maximum_attempts=20,
             sparse_carrier_dosage_threshold=0.5,
             use_cuda_components=False,
-        ),
-        null_firth=regenie2_binary_config.NullFirthConfig(
-            maximum_iterations=30,
-            gradient_tolerance=1.0e-8,
-            maximum_step_size=5.0,
-            fallback_iteration_multiplier=2,
-            fallback_step_divisor=2.0,
-            line_search_maximum_attempts=20,
-            step_halving_scale=0.5,
         ),
     )
 
@@ -201,7 +188,7 @@ def test_scalar_firth_rejects_zero_genotype_information() -> None:
 def test_scalar_solver_parameter_budget_is_split_between_pseudo_and_newton() -> None:
     """Keep the total configured budget bounded across both solver phases."""
     observed = regenie2_binary_firth_scalar_approx.build_scalar_approximate_firth_solver_parameters(
-        build_binary_kernel_config()
+        build_binary_chunk_config()
     )
 
     assert int(np.asarray(observed.pseudo_maximum_iterations)) == 15
@@ -215,7 +202,7 @@ def test_scalar_solver_parameter_budget_is_split_between_pseudo_and_newton() -> 
 def test_discarded_firth_updates_receive_no_inner_budget(monkeypatch: pytest.MonkeyPatch, *, newton: bool) -> None:
     """Preserve the fit but exclude stopped lanes from nested vmapped loops."""
     solver = regenie2_binary_firth_scalar_approx
-    parameters = solver.build_scalar_approximate_firth_solver_parameters(build_binary_kernel_config())
+    parameters = solver.build_scalar_approximate_firth_solver_parameters(build_binary_chunk_config())
     initial = solver.initialize_single_variant_regenie_approximate_firth(
         phenotype_vector=jnp.asarray([1.0, 1.0, 1.0, 0.0]),
         genotype_vector=jnp.ones((4,), dtype=jnp.float64),
@@ -338,7 +325,7 @@ def test_sparse_initialization_accounts_for_inactive_null_deviance() -> None:
         jnp.ones_like(phenotype, dtype=jnp.bool_),
     )
     solver_parameters = regenie2_binary_firth_scalar_approx.build_scalar_approximate_firth_solver_parameters(
-        build_binary_kernel_config()
+        build_binary_chunk_config()
     )
 
     observed = regenie2_binary_firth_scalar_approx.initialize_single_variant_regenie_approximate_firth(
@@ -381,7 +368,7 @@ def test_scalar_newton_solver_converges_on_regular_dense_lane() -> None:
         jnp.ones_like(phenotype, dtype=jnp.bool_),
     )
     solver_parameters = regenie2_binary_firth_scalar_approx.build_scalar_approximate_firth_solver_parameters(
-        build_binary_kernel_config()
+        build_binary_chunk_config()
     )
     initial_state = regenie2_binary_firth_scalar_approx.initialize_single_variant_regenie_approximate_firth(
         phenotype_vector=phenotype,
@@ -421,7 +408,7 @@ def test_mixed_scalar_batch_preserves_independent_solver_results(
     """Retain pseudo and Newton results beside padded and failed-null lanes."""
     if use_cuda_components and os.environ.get("GWAS_ENGINE_TEST_NATIVE_CUDA_FIRTH") != "1":
         pytest.skip("Native CUDA cases require an initialized Firth FFI target in this process.")
-    kernel_config = build_binary_kernel_config()
+    kernel_config = build_binary_chunk_config()
     kernel_config = dataclasses.replace(
         kernel_config,
         approximate_firth=dataclasses.replace(
@@ -536,7 +523,7 @@ def test_compact_pseudo_dispatch_respects_static_capability_and_width(
 ) -> None:
     """Trace the actual outer solver without executing a GPU custom call on the CPU test host."""
     solver = regenie2_binary_firth_scalar_approx
-    parameters = solver.build_scalar_approximate_firth_solver_parameters(build_binary_kernel_config())
+    parameters = solver.build_scalar_approximate_firth_solver_parameters(build_binary_chunk_config())
     initial = solver.initialize_compact_carrier_regenie_approximate_firth(
         phenotype_vector=jnp.arange(sample_count) % 2,
         genotype_vector=jnp.ones(sample_count),

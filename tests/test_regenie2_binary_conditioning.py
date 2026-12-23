@@ -82,7 +82,7 @@ def test_large_binary_design_matches_independent_float64_reference(
         firth_candidate_p_threshold=None,
         minimum_variance=kernel_config.numerical.minimum_variance,
         relative_variance_tolerance=kernel_config.numerical.relative_variance_tolerance,
-        native_genotype_mean=None,
+        native_genotype_mean=jnp.asarray(np.mean(genotype_matrix, axis=1), dtype=jnp.float32),
     )
 
     assert bool(trait_state.null_logistic_converged)

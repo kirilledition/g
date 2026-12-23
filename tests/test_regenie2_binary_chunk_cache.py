@@ -43,7 +43,7 @@ def test_null_fit_policy_does_not_recompile_chunk_correction(monkeypatch: pytest
     observed_chunk_policies: list[regenie2_binary_config.BinaryChunkConfig] = []
 
     def record_traced_policy(
-        traced_config: regenie2_binary_config.BinaryKernelConfig | regenie2_binary_config.BinaryChunkConfig,
+        traced_config: regenie2_binary_config.BinaryChunkConfig,
     ) -> regenie2_binary_firth_types.ScalarApproximateFirthSolverParameters:
         assert isinstance(traced_config, regenie2_binary_config.BinaryChunkConfig)
         observed_chunk_policies.append(traced_config)

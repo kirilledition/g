@@ -158,14 +158,15 @@ def assert_host_association_statistics(
     assert association.log10_p_value.dtype == np.dtype(np.float32)
 
 
-def test_resolve_contiguous_compressed_selection_accepts_exact_tail() -> None:
-    observed = transport.resolve_host_compressed_transfer_selection(
+def test_prepare_contiguous_compressed_selection_accepts_exact_tail() -> None:
+    observed = transport.prepare_compressed_transfer_selection(
         source_sample_count=12,
         selected_sample_count=5,
         selection_start=7,
         selected_sample_indices=None,
     )
 
+    assert observed is not None
     assert observed.selection_start == 7
     assert observed.selected_sample_indices.dtype == np.dtype(np.uint32)
     assert observed.selected_sample_indices.shape == (0,)
@@ -175,31 +176,17 @@ def test_resolve_contiguous_compressed_selection_accepts_exact_tail() -> None:
     ("selection_start", "selected_sample_count"),
     [(-1, 1), (8, 5), (13, 1)],
 )
-def test_resolve_contiguous_compressed_selection_rejects_invalid_range(
+def test_prepare_contiguous_compressed_selection_rejects_invalid_range(
     selection_start: int,
     selected_sample_count: int,
 ) -> None:
     with pytest.raises(ValueError, match="exceeds the source sample count"):
-        transport.resolve_host_compressed_transfer_selection(
+        transport.prepare_compressed_transfer_selection(
             source_sample_count=12,
             selected_sample_count=selected_sample_count,
             selection_start=selection_start,
             selected_sample_indices=None,
         )
-
-
-def test_resolve_indexed_compressed_selection_preserves_nonmonotonic_indices() -> None:
-    selected_sample_indices = np.asarray([7, 1, 7, 3], dtype=np.uint32)
-
-    observed = transport.resolve_host_compressed_transfer_selection(
-        source_sample_count=12,
-        selected_sample_count=4,
-        selection_start=None,
-        selected_sample_indices=selected_sample_indices,
-    )
-
-    assert observed.selection_start == -1
-    assert observed.selected_sample_indices is selected_sample_indices
 
 
 @pytest.mark.parametrize(
@@ -209,11 +196,11 @@ def test_resolve_indexed_compressed_selection_preserves_nonmonotonic_indices() -
         np.asarray([1, 2], dtype=np.int32),
     ],
 )
-def test_resolve_indexed_compressed_selection_rejects_shape_or_dtype(
+def test_prepare_indexed_compressed_selection_rejects_shape_or_dtype(
     selected_sample_indices: npt.NDArray[np.integer],
 ) -> None:
     with pytest.raises(ValueError, match="one-dimensional uint32"):
-        transport.resolve_host_compressed_transfer_selection(
+        transport.prepare_compressed_transfer_selection(
             source_sample_count=12,
             selected_sample_count=selected_sample_indices.size,
             selection_start=None,
@@ -221,9 +208,9 @@ def test_resolve_indexed_compressed_selection_rejects_shape_or_dtype(
         )
 
 
-def test_resolve_indexed_compressed_selection_rejects_count_mismatch() -> None:
+def test_prepare_indexed_compressed_selection_rejects_count_mismatch() -> None:
     with pytest.raises(ValueError, match="one index per selected sample"):
-        transport.resolve_host_compressed_transfer_selection(
+        transport.prepare_compressed_transfer_selection(
             source_sample_count=12,
             selected_sample_count=3,
             selection_start=None,
@@ -238,12 +225,12 @@ def test_resolve_indexed_compressed_selection_rejects_count_mismatch() -> None:
         (0, np.asarray([0], dtype=np.uint32)),
     ],
 )
-def test_resolve_compressed_selection_requires_exactly_one_mode(
+def test_prepare_compressed_selection_requires_exactly_one_mode(
     selection_start: int | None,
     selected_sample_indices: npt.NDArray[np.uint32] | None,
 ) -> None:
     with pytest.raises(ValueError, match="either contiguous or indexed"):
-        transport.resolve_host_compressed_transfer_selection(
+        transport.prepare_compressed_transfer_selection(
             source_sample_count=12,
             selected_sample_count=1,
             selection_start=selection_start,
@@ -290,19 +277,19 @@ def test_prepare_compressed_transfer_requires_complete_positive_geometry() -> No
             )
 
 
-def test_prepare_compressed_transfer_uploads_indexed_selection() -> None:
-    selected_sample_indices = np.asarray([5, 1, 3], dtype=np.uint32)
+def test_prepare_compressed_transfer_preserves_index_order_and_duplicates() -> None:
+    selected_sample_indices = np.asarray([7, 1, 7, 3], dtype=np.uint32)
 
     observed = transport.prepare_compressed_transfer_selection(
         source_sample_count=8,
-        selected_sample_count=3,
+        selected_sample_count=4,
         selection_start=None,
         selected_sample_indices=selected_sample_indices,
     )
 
     assert observed is not None
     assert observed.source_sample_count == 8
-    assert observed.selected_sample_count == 3
+    assert observed.selected_sample_count == 4
     assert observed.selection_start == -1
     assert observed.selected_sample_indices.dtype == jnp.uint32
     np.testing.assert_array_equal(np.asarray(observed.selected_sample_indices), selected_sample_indices)
@@ -1221,14 +1208,9 @@ def run_firth_backend_fixture(
         )
     else:
         genotype_values = np.asarray(fixture.genotype_matrix_by_variant, dtype=np.float32)
-    genotype_mean = (
-        np.asarray(np.mean(fixture.genotype_matrix_by_variant, axis=1), dtype=np.float32)
-        if fixture.native_genotype_mean is None
-        else np.asarray(fixture.native_genotype_mean, dtype=np.float32)
-    )
     batch = backend.transfer_batch(
         genotype_values=genotype_values,
-        genotype_mean=genotype_mean,
+        genotype_mean=np.asarray(fixture.native_genotype_mean, dtype=np.float32),
         imputed_dosage_square_sum=None,
         sparse_candidate_mask=fixture.sparse_candidate_mask,
     )

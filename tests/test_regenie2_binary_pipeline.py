@@ -13,6 +13,7 @@ import numpy.typing as npt
 import pytest
 
 import tests.numerical
+import tests.test_regenie2_binary
 from g import types
 from g.backend import contracts, materialization
 from g.compute.common import genotype as compute_genotype
@@ -50,7 +51,7 @@ class FirthPipelineFixture:
     loco_offset_matrix: npt.NDArray[np.float64]
     genotype_matrix_by_variant: npt.NDArray[np.float64]
     sparse_candidate_mask: npt.NDArray[np.bool_]
-    native_genotype_mean: npt.NDArray[np.float64] | None
+    native_genotype_mean: npt.NDArray[np.float64]
 
 
 @dataclass(frozen=True)
@@ -129,6 +130,13 @@ class FirthReferenceResult:
 
 def build_firth_pipeline_fixture() -> FirthPipelineFixture:
     """Build well-conditioned inputs with a carrier-only second variant."""
+    genotype_matrix_by_variant = np.asarray(
+        [
+            [0.2, 1.4, 0.3, 1.6, 0.4, 1.5, 1.3, 0.7],
+            [0.0, 1.0, 0.0, 1.5, 0.0, 0.8, 0.0, 1.2],
+        ],
+        dtype=np.float64,
+    )
     return FirthPipelineFixture(
         covariate_matrix=np.asarray(
             [
@@ -151,15 +159,9 @@ def build_firth_pipeline_fixture() -> FirthPipelineFixture:
             [[0.04, -0.03, 0.01, 0.0, -0.02, 0.03, -0.01, 0.02]],
             dtype=np.float64,
         ),
-        genotype_matrix_by_variant=np.asarray(
-            [
-                [0.2, 1.4, 0.3, 1.6, 0.4, 1.5, 1.3, 0.7],
-                [0.0, 1.0, 0.0, 1.5, 0.0, 0.8, 0.0, 1.2],
-            ],
-            dtype=np.float64,
-        ),
+        genotype_matrix_by_variant=genotype_matrix_by_variant,
         sparse_candidate_mask=np.asarray([False, True], dtype=np.bool_),
-        native_genotype_mean=None,
+        native_genotype_mean=np.mean(genotype_matrix_by_variant, axis=1),
     )
 
 
@@ -189,6 +191,14 @@ def build_packed_firth_pipeline_fixture() -> FirthPipelineFixture:
 def build_reordered_multi_trait_fixture() -> FirthPipelineFixture:
     """Build two traits whose candidate lanes require production bucketing."""
     fixture = build_firth_pipeline_fixture()
+    genotype_matrix_by_variant = np.asarray(
+        [
+            fixture.genotype_matrix_by_variant[0],
+            fixture.genotype_matrix_by_variant[1],
+            [1.8, 1.6, 0.9, 1.7, 1.1, 0.4, 1.5, 0.8],
+        ],
+        dtype=np.float64,
+    )
     return dataclasses.replace(
         fixture,
         phenotype_matrix=np.asarray(
@@ -205,16 +215,9 @@ def build_reordered_multi_trait_fixture() -> FirthPipelineFixture:
             ],
             dtype=np.float64,
         ),
-        genotype_matrix_by_variant=np.asarray(
-            [
-                fixture.genotype_matrix_by_variant[0],
-                fixture.genotype_matrix_by_variant[1],
-                [1.8, 1.6, 0.9, 1.7, 1.1, 0.4, 1.5, 0.8],
-            ],
-            dtype=np.float64,
-        ),
+        genotype_matrix_by_variant=genotype_matrix_by_variant,
         sparse_candidate_mask=np.asarray([False, True, False], dtype=np.bool_),
-        native_genotype_mean=None,
+        native_genotype_mean=np.mean(genotype_matrix_by_variant, axis=1),
     )
 
 
@@ -241,7 +244,7 @@ def build_sparse_capacity_fixture(carrier_count: int) -> FirthPipelineFixture:
         loco_offset_matrix=(0.02 * np.sin(sample_indices))[None, :],
         genotype_matrix_by_variant=genotype_vector[None, :],
         sparse_candidate_mask=np.asarray([True], dtype=np.bool_),
-        native_genotype_mean=None,
+        native_genotype_mean=np.mean(genotype_vector[None, :], axis=1),
     )
 
 
@@ -353,11 +356,7 @@ def run_production_firth_pipeline(
         correction_plan=types.BinaryCorrectionPlan(p_threshold=p_threshold, firth_se=firth_se),
         kernel_config=kernel_config,
         sparse_candidate_mask=jnp.asarray(prepared.fixture.sparse_candidate_mask),
-        native_genotype_mean=(
-            None
-            if prepared.fixture.native_genotype_mean is None
-            else jnp.asarray(prepared.fixture.native_genotype_mean)
-        ),
+        native_genotype_mean=jnp.asarray(prepared.fixture.native_genotype_mean, dtype=jnp.float32),
     )
 
 
@@ -672,12 +671,7 @@ def compute_firth_reference(
 ) -> FirthReferenceResult:
     """Solve one candidate from independently prepared NumPy state."""
     raw_genotype = prepared.fixture.genotype_matrix_by_variant[variant_index]
-    genotype_mean = (
-        float(np.mean(raw_genotype))
-        if prepared.fixture.native_genotype_mean is None
-        else float(prepared.fixture.native_genotype_mean[variant_index])
-    )
-    genotype_flipped = genotype_mean > 1.0
+    genotype_flipped = prepared.fixture.native_genotype_mean[variant_index] > 1.0
     coded_genotype = 2.0 - raw_genotype if genotype_flipped else raw_genotype
     independent_trait_state = prepared.independent_trait_states[trait_index]
     square_root_weight = independent_trait_state.square_root_weight
@@ -811,18 +805,18 @@ def test_production_approximate_firth_matches_independent_dense_and_sparse_oracl
     )
 
 
-def test_direct_firth_api_without_sparse_mask_uses_dense_corrections(
+def test_all_false_sparse_mask_uses_dense_corrections(
     successful_firth_pipeline: SuccessfulFirthPipeline,
 ) -> None:
-    """Keep dense-only correction available to callers of the public compute API."""
+    """Use dense correction even for a sparse variant when its mask bit is clear."""
     prepared = successful_firth_pipeline.prepared
     observed = regenie2_binary_api.compute_regenie2_multi_binary_chunk_from_chromosome_state_variant_major(
         chromosome_state=prepared.chromosome_state,
         genotype_matrix_by_variant=jnp.asarray(prepared.fixture.genotype_matrix_by_variant),
         correction_plan=types.BinaryCorrectionPlan(p_threshold=1.0, firth_se=False),
         kernel_config=prepared.kernel_config,
-        sparse_candidate_mask=None,
-        native_genotype_mean=None,
+        sparse_candidate_mask=jnp.zeros_like(prepared.fixture.sparse_candidate_mask),
+        native_genotype_mean=jnp.asarray(prepared.fixture.native_genotype_mean, dtype=jnp.float32),
     )
     references = [
         compute_firth_reference(prepared=prepared, trait_index=0, variant_index=index, sparse_correction=False)
@@ -839,8 +833,6 @@ def test_packed8_pipeline_uses_native_mean_and_restores_flipped_alleles() -> Non
     prepared = prepare_firth_pipeline(fixture=fixture, kernel_config=kernel_config)
     packed_probability_pairs = encode_integer_dosages_as_packed8(fixture.genotype_matrix_by_variant)
     native_genotype_mean = fixture.native_genotype_mean
-    if native_genotype_mean is None:
-        raise AssertionError("Packed Firth fixture requires native genotype means.")
     dosage_result = run_production_firth_pipeline(
         prepared=prepared,
         firth_se=False,
@@ -854,7 +846,7 @@ def test_packed8_pipeline_uses_native_mean_and_restores_flipped_alleles() -> Non
         correction_plan=types.BinaryCorrectionPlan(p_threshold=1.0, firth_se=False),
         kernel_config=kernel_config,
         sparse_candidate_mask=jnp.asarray(fixture.sparse_candidate_mask),
-        native_genotype_mean=jnp.asarray(native_genotype_mean),
+        native_genotype_mean=jnp.asarray(native_genotype_mean, dtype=jnp.float32),
     )
     references = [
         [
@@ -862,12 +854,11 @@ def test_packed8_pipeline_uses_native_mean_and_restores_flipped_alleles() -> Non
             compute_firth_reference(prepared=prepared, trait_index=0, variant_index=1, sparse_correction=True),
         ]
     ]
-    no_native_mean_prepared = dataclasses.replace(
-        prepared,
-        fixture=dataclasses.replace(fixture, native_genotype_mean=None),
+    dosage_mean_fixture = dataclasses.replace(
+        fixture, native_genotype_mean=np.mean(fixture.genotype_matrix_by_variant, axis=1)
     )
-    no_native_mean_reference = compute_firth_reference(
-        prepared=no_native_mean_prepared,
+    dosage_mean_reference = compute_firth_reference(
+        prepared=dataclasses.replace(prepared, fixture=dosage_mean_fixture),
         trait_index=0,
         variant_index=1,
         sparse_correction=True,
@@ -876,7 +867,7 @@ def test_packed8_pipeline_uses_native_mean_and_restores_flipped_alleles() -> Non
     assert float(np.mean(fixture.genotype_matrix_by_variant[0])) > 1.0
     assert float(np.mean(fixture.genotype_matrix_by_variant[1])) == 1.0
     assert float(native_genotype_mean[1]) > 1.0
-    assert abs(references[0][1].beta - no_native_mean_reference.beta) > 1.0e-2
+    assert abs(references[0][1].beta - dosage_mean_reference.beta) > 1.0e-2
     for observed in [dosage_result, packed_result]:
         assert int(np.asarray(observed.firth_candidate_count)) == 2
         assert observed.firth_candidate_capacity == 2
@@ -934,6 +925,7 @@ def test_zero_candidate_pipeline_retains_score_results(*, include_untestable_var
                 axis=0,
             ),
             sparse_candidate_mask=np.concatenate((fixture.sparse_candidate_mask, np.asarray([False]))),
+            native_genotype_mean=np.append(fixture.native_genotype_mean, 0.0),
         )
     prepared = prepare_firth_pipeline(
         fixture=fixture,
@@ -953,7 +945,7 @@ def test_zero_candidate_pipeline_retains_score_results(*, include_untestable_var
         firth_candidate_p_threshold=None,
         minimum_variance=prepared.kernel_config.numerical.minimum_variance,
         relative_variance_tolerance=prepared.kernel_config.numerical.relative_variance_tolerance,
-        native_genotype_mean=None,
+        native_genotype_mean=jnp.asarray(prepared.fixture.native_genotype_mean, dtype=jnp.float32),
     )
 
     assert int(np.asarray(observed.firth_candidate_count)) == 0
@@ -1074,8 +1066,8 @@ def test_null_firth_failure_propagates_through_production_pipeline(
     assert bool(np.all(np.isnan(np.asarray(observed.association.log10_p_value))))
 
 
-@pytest.mark.parametrize("use_native_mean", [False, True])
-def test_packed_fractional_corrections_match_materialized_dosages(*, use_native_mean: bool) -> None:
+@pytest.mark.parametrize("override_mean", [False, True])
+def test_packed_fractional_corrections_match_materialized_dosages(*, override_mean: bool) -> None:
     """Preserve decoded float32 rounding through flipping and residualization."""
     prepared = build_prepared_firth_pipeline()
     packed_probability_pairs = jnp.asarray(
@@ -1088,9 +1080,10 @@ def test_packed_fractional_corrections_match_materialized_dosages(*, use_native_
     )
     native_mean = (
         jnp.asarray([1.25, 0.75, np.nextafter(np.float32(1.0), np.float32(2.0))], dtype=jnp.float32)
-        if use_native_mean
-        else None
+        if override_mean
+        else tests.test_regenie2_binary.compute_packed8_genotype_mean(packed_probability_pairs)
     )
+    assert bool(native_mean[2] > 1.0) == override_mean
     kernel_config = dataclasses.replace(
         prepared.kernel_config,
         firth_candidate=regenie2_binary_config.FirthCandidateConfig(candidate_capacity=4, batch_size=2),
@@ -1101,16 +1094,15 @@ def test_packed_fractional_corrections_match_materialized_dosages(*, use_native_
     def build_materialized_reference(
         chromosome_state: regenie2_binary_state.Regenie2MultiBinaryScoreChromosomeState,
         packed_genotypes: jax.Array,
-        genotype_mean: jax.Array | None,
+        genotype_mean: jax.Array,
     ) -> MaterializedPackedScoreReference:
         dosages = compute_genotype.decode_packed8_probability_pairs_to_variant_major_dosage(packed_genotypes)
-        means = compute_genotype.compute_diploid_genotype_mean(dosages, genotype_mean)
         return MaterializedPackedScoreReference(
             genotype_matrix_by_variant=dosages,
-            score_result=regenie2_binary_score.compute_multi_binary_score_test_packed8_with_flip_mask(
+            score_result=regenie2_binary_score.compute_multi_binary_score_test_packed8_core(
                 chromosome_state=chromosome_state,
                 packed_probability_pairs_by_variant=packed_genotypes,
-                genotype_flip_mask=means > 1.0,
+                native_genotype_mean=genotype_mean,
                 firth_candidate_p_threshold=1.0,
                 minimum_variance=kernel_config.numerical.minimum_variance,
                 relative_variance_tolerance=kernel_config.numerical.relative_variance_tolerance,

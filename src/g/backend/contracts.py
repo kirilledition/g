@@ -42,20 +42,6 @@ class DeviceCompressedTransferSelection:
 
 
 @dataclass(frozen=True, slots=True)
-class HostCompressedTransferSelection:
-    """Validated host operands for one compressed-transfer selection.
-
-    Attributes:
-        selected_sample_indices: Indexed source samples, or an empty contiguous operand.
-        selection_start: Contiguous source offset, or ``-1`` for indexed selection.
-
-    """
-
-    selected_sample_indices: npt.NDArray[np.uint32]
-    selection_start: int
-
-
-@dataclass(frozen=True, slots=True)
 class DeviceGroupState[AssociationState]:
     """Association state with an optional persistent compressed transfer.
 

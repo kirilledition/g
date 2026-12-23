@@ -234,7 +234,7 @@ def compute_multi_binary_score_test_chunk_variant_major(
     firth_candidate_p_threshold: float | None,
     minimum_variance: float,
     relative_variance_tolerance: float,
-    native_genotype_mean: jax.Array | None,
+    native_genotype_mean: jax.Array,
 ) -> regenie2_binary_result.Regenie2MultiBinaryScoreChunkResult:
     """Compute batched binary score tests for trait-major states and variant-major genotypes.
 
@@ -244,49 +244,20 @@ def compute_multi_binary_score_test_chunk_variant_major(
         firth_candidate_p_threshold: Firth candidate threshold, or ``None`` for score-only execution.
         minimum_variance: Absolute variance floor.
         relative_variance_tolerance: Relative variance floor multiplier.
-        native_genotype_mean: Optional native per-variant genotype mean.
+        native_genotype_mean: Native per-variant genotype mean.
 
     Returns:
         Trait-major score-test result for the chunk.
 
     """
     raw_genotype_matrix_by_variant = jnp.asarray(genotype_matrix_by_variant, dtype=jnp.float32)
-    genotype_mean = genotype.compute_diploid_genotype_mean(
-        raw_genotype_matrix_by_variant,
-        native_genotype_mean,
-    )
-    genotype_flip_mask = genotype_mean > 1.0
+    genotype_flip_mask = jnp.asarray(native_genotype_mean, dtype=jnp.float32) > 1.0
     return build_multi_binary_score_result(
         chromosome_state,
         reduce_tiled_score_genotypes(
             chromosome_state,
             raw_genotype_matrix_by_variant,
             genotype_flip_mask,
-        ),
-        genotype_flip_mask,
-        firth_candidate_p_threshold,
-        minimum_variance,
-        relative_variance_tolerance,
-    )
-
-
-def compute_multi_binary_score_test_packed8_with_flip_mask(
-    chromosome_state: regenie2_binary_state.Regenie2MultiBinaryScoreChromosomeState,
-    packed_probability_pairs_by_variant: jax.Array,
-    genotype_flip_mask: jax.Array,
-    firth_candidate_p_threshold: float | None,
-    minimum_variance: float,
-    relative_variance_tolerance: float,
-) -> regenie2_binary_result.Regenie2MultiBinaryScoreChunkResult:
-    """Compute packed8 scores from an established REGENIE allele orientation."""
-    return build_multi_binary_score_result(
-        chromosome_state,
-        reduce_materialized_score_genotypes(
-            chromosome_state,
-            genotype.decode_packed8_probability_pairs_to_regenie_score_genotypes(
-                packed_probability_pairs_by_variant,
-                genotype_flip_mask,
-            ),
         ),
         genotype_flip_mask,
         firth_candidate_p_threshold,
@@ -313,23 +284,23 @@ def compute_multi_binary_score_test_packed8_core(
     firth_candidate_p_threshold: float | None,
     minimum_variance: float,
     relative_variance_tolerance: float,
-    native_genotype_mean: jax.Array | None,
+    native_genotype_mean: jax.Array,
 ) -> regenie2_binary_result.Regenie2MultiBinaryScoreChunkResult:
     """Decode packed8 genotypes and compute binary score statistics."""
-    raw_genotype_matrix_by_variant = genotype.decode_packed8_probability_pairs_to_variant_major_dosage(
-        packed_probability_pairs_by_variant
-    )
-    genotype_mean = genotype.compute_diploid_genotype_mean(
-        raw_genotype_matrix_by_variant,
-        native_genotype_mean,
-    )
-    return compute_multi_binary_score_test_packed8_with_flip_mask(
-        chromosome_state=chromosome_state,
-        packed_probability_pairs_by_variant=packed_probability_pairs_by_variant,
-        genotype_flip_mask=genotype_mean > 1.0,
-        firth_candidate_p_threshold=firth_candidate_p_threshold,
-        minimum_variance=minimum_variance,
-        relative_variance_tolerance=relative_variance_tolerance,
+    genotype_flip_mask = jnp.asarray(native_genotype_mean, dtype=jnp.float32) > 1.0
+    return build_multi_binary_score_result(
+        chromosome_state,
+        reduce_materialized_score_genotypes(
+            chromosome_state,
+            genotype.decode_packed8_probability_pairs_to_regenie_score_genotypes(
+                packed_probability_pairs_by_variant,
+                genotype_flip_mask,
+            ),
+        ),
+        genotype_flip_mask,
+        firth_candidate_p_threshold,
+        minimum_variance,
+        relative_variance_tolerance,
     )
 
 

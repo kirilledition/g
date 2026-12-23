@@ -21,8 +21,8 @@ def compute_regenie2_multi_binary_chunk_from_chromosome_state_variant_major(
     genotype_matrix_by_variant: jax.Array,
     correction_plan: g_types.BinaryCorrectionPlan,
     kernel_config: regenie2_binary_config.BinaryKernelConfig,
-    sparse_candidate_mask: jax.Array | None,
-    native_genotype_mean: jax.Array | None,
+    sparse_candidate_mask: jax.Array,
+    native_genotype_mean: jax.Array,
 ) -> regenie2_binary_result.CorrectedMultiBinaryScoreChunkResult:
     """Compute score statistics and approximate-Firth corrections from dosages."""
     score_test_result = regenie2_binary_score.compute_multi_binary_score_test_variant_major(
@@ -50,8 +50,8 @@ def compute_regenie2_multi_binary_chunk_from_chromosome_state_packed8(
     packed_probability_pairs_by_variant: jax.Array,
     correction_plan: g_types.BinaryCorrectionPlan,
     kernel_config: regenie2_binary_config.BinaryKernelConfig,
-    sparse_candidate_mask: jax.Array | None,
-    native_genotype_mean: jax.Array | None,
+    sparse_candidate_mask: jax.Array,
+    native_genotype_mean: jax.Array,
 ) -> regenie2_binary_result.CorrectedMultiBinaryScoreChunkResult:
     """Compute score statistics and approximate-Firth corrections from packed8 data."""
     score_result = regenie2_binary_score.compute_multi_binary_score_test_packed8(

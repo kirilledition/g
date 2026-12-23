@@ -168,6 +168,23 @@ def build_linear_chromosome_state(
     )
 
 
+def score_linear_dosages(
+    chromosome_state: regenie2_linear_state.Regenie2MultiLinearChromosomeState,
+    genotype_matrix_by_variant: npt.NDArray[np.float64],
+) -> regenie2_linear_score.Regenie2MultiLinearChunkResult:
+    """Supply the same float32 dosage moments as the native reader for complete rows."""
+    return regenie2_linear_score.compute_regenie2_linear_chunk_trait_major_variant_major_core(
+        chromosome_state=chromosome_state,
+        genotype_matrix_by_variant=jnp.asarray(genotype_matrix_by_variant, dtype=jnp.float32),
+        native_genotype_mean=jnp.asarray(np.mean(genotype_matrix_by_variant, axis=1), dtype=jnp.float32),
+        genotype_imputed_dosage_square_sum=jnp.asarray(
+            np.sum(genotype_matrix_by_variant**2, axis=1), dtype=jnp.float32
+        ),
+        linear_minimum_variance=1.0e-8,
+        linear_relative_variance_tolerance=1.0e-7,
+    )
+
+
 def assert_linear_statistics_match_reference(
     observed: regenie2_linear_score.Regenie2MultiLinearChunkResult,
     reference: LinearReferenceResult,
@@ -225,7 +242,9 @@ def test_regenie_allele_flip_is_strictly_above_mean_one() -> None:
         dtype=jnp.float32,
     )
 
-    result = genotype.build_regenie_flipped_genotypes(genotype_matrix, native_genotype_mean=None)
+    result = genotype.build_regenie_flipped_genotypes(
+        genotype_matrix, native_genotype_mean=jnp.asarray([1.0, 1.0, 1.5], dtype=jnp.float32)
+    )
 
     np.testing.assert_array_equal(np.asarray(result.flip_mask), np.asarray([False, False, True]))
     tests.numerical.assert_absolute_difference_less_than(
@@ -322,14 +341,7 @@ def test_linear_covariate_affine_changes_preserve_statistics(
     # retain their information exactly at that boundary.
     np.testing.assert_array_equal(transformed_covariates.astype(np.float32).astype(np.float64), transformed_covariates)
     chromosome_state = build_linear_chromosome_state(transformed_fixture)
-    observed = regenie2_linear_score.compute_regenie2_linear_chunk_trait_major_variant_major_core(
-        chromosome_state=chromosome_state,
-        genotype_matrix_by_variant=jnp.asarray(fixture.genotype_matrix_by_variant, dtype=jnp.float32),
-        native_genotype_mean=None,
-        genotype_imputed_dosage_square_sum=None,
-        linear_minimum_variance=1.0e-8,
-        linear_relative_variance_tolerance=1.0e-7,
-    )
+    observed = score_linear_dosages(chromosome_state, fixture.genotype_matrix_by_variant)
 
     assert_linear_statistics_match_reference(observed, compute_linear_reference(fixture))
     assert_linear_statistics_match_reference(observed, compute_linear_reference(transformed_fixture))
@@ -361,14 +373,7 @@ def test_linear_loco_covariate_components_preserve_statistics() -> None:
         genotype_matrix_by_variant=baseline_fixture.genotype_matrix_by_variant,
     )
     chromosome_state = build_linear_chromosome_state(transformed_fixture)
-    observed = regenie2_linear_score.compute_regenie2_linear_chunk_trait_major_variant_major_core(
-        chromosome_state=chromosome_state,
-        genotype_matrix_by_variant=jnp.asarray(fixture.genotype_matrix_by_variant, dtype=jnp.float32),
-        native_genotype_mean=None,
-        genotype_imputed_dosage_square_sum=None,
-        linear_minimum_variance=1.0e-8,
-        linear_relative_variance_tolerance=1.0e-7,
-    )
+    observed = score_linear_dosages(chromosome_state, fixture.genotype_matrix_by_variant)
     baseline_state = build_linear_chromosome_state(baseline_fixture)
 
     assert_linear_statistics_match_reference(observed, compute_linear_reference(baseline_fixture))
@@ -403,14 +408,8 @@ def test_linear_phenotype_covariate_components_preserve_statistics() -> None:
         loco_prediction_matrix=baseline_fixture.loco_prediction_matrix,
         genotype_matrix_by_variant=baseline_fixture.genotype_matrix_by_variant,
     )
-    observed = regenie2_linear_score.compute_regenie2_linear_chunk_trait_major_variant_major_core(
-        chromosome_state=build_linear_chromosome_state(transformed_fixture),
-        genotype_matrix_by_variant=jnp.asarray(fixture.genotype_matrix_by_variant, dtype=jnp.float32),
-        native_genotype_mean=None,
-        genotype_imputed_dosage_square_sum=None,
-        linear_minimum_variance=1.0e-8,
-        linear_relative_variance_tolerance=1.0e-7,
-    )
+    chromosome_state = build_linear_chromosome_state(transformed_fixture)
+    observed = score_linear_dosages(chromosome_state, transformed_fixture.genotype_matrix_by_variant)
 
     assert_linear_statistics_match_reference(observed, compute_linear_reference(baseline_fixture))
     assert_linear_statistics_match_reference(observed, compute_linear_reference(transformed_fixture))
@@ -441,14 +440,7 @@ def test_linear_nearly_collinear_full_rank_design_preserves_statistics() -> None
         genotype_matrix_by_variant=genotype_matrix_by_variant,
     )
     chromosome_state = build_linear_chromosome_state(transformed_fixture)
-    observed = regenie2_linear_score.compute_regenie2_linear_chunk_trait_major_variant_major_core(
-        chromosome_state=chromosome_state,
-        genotype_matrix_by_variant=jnp.asarray(genotype_matrix_by_variant, dtype=jnp.float32),
-        native_genotype_mean=None,
-        genotype_imputed_dosage_square_sum=None,
-        linear_minimum_variance=1.0e-8,
-        linear_relative_variance_tolerance=1.0e-7,
-    )
+    observed = score_linear_dosages(chromosome_state, genotype_matrix_by_variant)
 
     assert_linear_statistics_match_reference(observed, compute_linear_reference(reference_fixture))
     assert float(np.asarray(chromosome_state.degrees_of_freedom)) == 5.0
@@ -513,14 +505,7 @@ def test_linear_phenotype_in_covariate_span_has_invalid_statistics(covariate_coe
         genotype_matrix_by_variant=fixture.genotype_matrix_by_variant,
     )
     chromosome_state = build_linear_chromosome_state(zero_variance_fixture)
-    observed = regenie2_linear_score.compute_regenie2_linear_chunk_trait_major_variant_major_core(
-        chromosome_state=chromosome_state,
-        genotype_matrix_by_variant=jnp.asarray(fixture.genotype_matrix_by_variant, dtype=jnp.float32),
-        native_genotype_mean=None,
-        genotype_imputed_dosage_square_sum=None,
-        linear_minimum_variance=1.0e-8,
-        linear_relative_variance_tolerance=1.0e-7,
-    )
+    observed = score_linear_dosages(chromosome_state, fixture.genotype_matrix_by_variant)
 
     np.testing.assert_array_equal(np.asarray(chromosome_state.adjusted_residual_sum_squares), np.zeros(1))
     np.testing.assert_array_equal(np.asarray(observed.beta), np.zeros((1, fixture.genotype_matrix_by_variant.shape[0])))
@@ -539,14 +524,7 @@ def test_linear_loco_explaining_residual_has_invalid_statistics() -> None:
         genotype_matrix_by_variant=fixture.genotype_matrix_by_variant,
     )
     chromosome_state = build_linear_chromosome_state(zero_variance_fixture)
-    observed = regenie2_linear_score.compute_regenie2_linear_chunk_trait_major_variant_major_core(
-        chromosome_state=chromosome_state,
-        genotype_matrix_by_variant=jnp.asarray(fixture.genotype_matrix_by_variant, dtype=jnp.float32),
-        native_genotype_mean=None,
-        genotype_imputed_dosage_square_sum=None,
-        linear_minimum_variance=1.0e-8,
-        linear_relative_variance_tolerance=1.0e-7,
-    )
+    observed = score_linear_dosages(chromosome_state, fixture.genotype_matrix_by_variant)
 
     np.testing.assert_array_equal(np.asarray(chromosome_state.adjusted_residual_sum_squares), np.zeros(1))
     assert bool(np.all(np.isnan(np.asarray(observed.chi_squared))))
@@ -573,14 +551,7 @@ def test_linear_small_residual_scale_retains_valid_statistics(
         genotype_matrix_by_variant=fixture.genotype_matrix_by_variant,
     )
     chromosome_state = build_linear_chromosome_state(small_variance_fixture)
-    observed = regenie2_linear_score.compute_regenie2_linear_chunk_trait_major_variant_major_core(
-        chromosome_state=chromosome_state,
-        genotype_matrix_by_variant=jnp.asarray(fixture.genotype_matrix_by_variant, dtype=jnp.float32),
-        native_genotype_mean=None,
-        genotype_imputed_dosage_square_sum=None,
-        linear_minimum_variance=1.0e-8,
-        linear_relative_variance_tolerance=1.0e-7,
-    )
+    observed = score_linear_dosages(chromosome_state, fixture.genotype_matrix_by_variant)
 
     assert bool(np.all(np.asarray(chromosome_state.adjusted_residual_sum_squares) > 0.0))
     assert_linear_statistics_match_reference(observed, compute_linear_reference(small_variance_fixture))
@@ -592,35 +563,9 @@ def test_linear_chunk_matches_independent_numpy_reference() -> None:
     chromosome_state = build_linear_chromosome_state(fixture)
     reference = compute_linear_reference(fixture)
 
-    observed = regenie2_linear_score.compute_regenie2_linear_chunk_trait_major_variant_major_core(
-        chromosome_state=chromosome_state,
-        genotype_matrix_by_variant=jnp.asarray(fixture.genotype_matrix_by_variant),
-        native_genotype_mean=None,
-        genotype_imputed_dosage_square_sum=None,
-        linear_minimum_variance=1.0e-8,
-        linear_relative_variance_tolerance=1.0e-7,
-    )
+    observed = score_linear_dosages(chromosome_state, fixture.genotype_matrix_by_variant)
 
-    tests.numerical.assert_absolute_difference_less_than(
-        observed.beta,
-        reference.beta,
-        LINEAR_BETA_ABSOLUTE_TOLERANCE,
-    )
-    tests.numerical.assert_absolute_difference_less_than(
-        observed.standard_error,
-        reference.standard_error,
-        LINEAR_STANDARD_ERROR_ABSOLUTE_TOLERANCE,
-    )
-    tests.numerical.assert_absolute_difference_less_than(
-        observed.chi_squared,
-        reference.chi_squared,
-        LINEAR_CHI_SQUARED_ABSOLUTE_TOLERANCE,
-    )
-    tests.numerical.assert_absolute_difference_less_than(
-        observed.log10_p_value,
-        reference.log10_p_value,
-        LINEAR_LOG10_P_VALUE_ABSOLUTE_TOLERANCE,
-    )
+    assert_linear_statistics_match_reference(observed, reference)
     assert observed.correction_code is None
 
 
@@ -630,7 +575,9 @@ def test_linear_native_statistics_path_uses_unshifted_supplied_moments() -> None
     chromosome_state = build_linear_chromosome_state(fixture)
     direct_genotype_means = np.mean(fixture.genotype_matrix_by_variant, axis=1)
     direct_genotype_square_sums = np.sum(fixture.genotype_matrix_by_variant**2, axis=1)
-    native_genotype_means = direct_genotype_means + np.asarray([0.03, -0.02, 0.04], dtype=np.float64)
+    # The first supplied mean crosses one, so recomputing the mean would select
+    # the wrong square sum. The final row still uses its supplied square sum.
+    native_genotype_means = direct_genotype_means + np.asarray([0.25, -0.02, 0.04], dtype=np.float64)
     native_genotype_square_sums = direct_genotype_square_sums + np.asarray(
         [0.75, 1.25, 0.50],
         dtype=np.float64,
@@ -641,14 +588,7 @@ def test_linear_native_statistics_path_uses_unshifted_supplied_moments() -> None
         imputed_dosage_square_sum=native_genotype_square_sums,
     )
 
-    direct = regenie2_linear_score.compute_regenie2_linear_chunk_trait_major_variant_major_core(
-        chromosome_state=chromosome_state,
-        genotype_matrix_by_variant=jnp.asarray(fixture.genotype_matrix_by_variant),
-        native_genotype_mean=None,
-        genotype_imputed_dosage_square_sum=None,
-        linear_minimum_variance=1.0e-8,
-        linear_relative_variance_tolerance=1.0e-7,
-    )
+    direct = score_linear_dosages(chromosome_state, fixture.genotype_matrix_by_variant)
     summarized = regenie2_linear_score.compute_regenie2_linear_chunk_trait_major_variant_major_core(
         chromosome_state=chromosome_state,
         genotype_matrix_by_variant=jnp.asarray(fixture.genotype_matrix_by_variant),
@@ -659,30 +599,11 @@ def test_linear_native_statistics_path_uses_unshifted_supplied_moments() -> None
     )
 
     assert float(np.max(np.abs(np.asarray(summarized.beta) - np.asarray(direct.beta)))) > 1.0e-3
-    tests.numerical.assert_absolute_difference_less_than(
-        summarized.beta,
-        reference.beta,
-        LINEAR_BETA_ABSOLUTE_TOLERANCE,
-    )
-    tests.numerical.assert_absolute_difference_less_than(
-        summarized.standard_error,
-        reference.standard_error,
-        LINEAR_STANDARD_ERROR_ABSOLUTE_TOLERANCE,
-    )
-    tests.numerical.assert_absolute_difference_less_than(
-        summarized.chi_squared,
-        reference.chi_squared,
-        LINEAR_CHI_SQUARED_ABSOLUTE_TOLERANCE,
-    )
-    tests.numerical.assert_absolute_difference_less_than(
-        summarized.log10_p_value,
-        reference.log10_p_value,
-        LINEAR_LOG10_P_VALUE_ABSOLUTE_TOLERANCE,
-    )
+    assert_linear_statistics_match_reference(summarized, reference)
 
 
 def test_linear_large_cohort_rare_alleles_match_float64_reference() -> None:
-    """Preserve rare-allele variance through dense, native, and packed8 paths."""
+    """Preserve rare-allele variance through dense and packed8 paths with rounded native moments."""
     sample_count = 500_000
     carrier_count = 5
     phenotype_matrix = np.tile(np.asarray([-1.0, 1.0]), sample_count // 2)[None, :]
@@ -716,54 +637,42 @@ def test_linear_large_cohort_rare_alleles_match_float64_reference() -> None:
     packed_probabilities[:, :carrier_count, 0] = 0
     packed_probabilities[:, :carrier_count, 1] = 255
 
-    for use_native_statistics in (False, True):
-        decoded_result = regenie2_linear_score.compute_regenie2_linear_chunk_trait_major_variant_major_donating_inputs(
-            chromosome_state=chromosome_state,
-            genotype_matrix_by_variant=jnp.asarray(genotype_matrix_by_variant, dtype=jnp.float32),
-            native_genotype_mean=jnp.asarray(native_genotype_means) if use_native_statistics else None,
-            genotype_imputed_dosage_square_sum=(
-                jnp.asarray(native_genotype_square_sums) if use_native_statistics else None
-            ),
-            linear_minimum_variance=1.0e-8,
-            linear_relative_variance_tolerance=1.0e-7,
+    decoded_result = regenie2_linear_score.compute_regenie2_linear_chunk_trait_major_variant_major_donating_inputs(
+        chromosome_state=chromosome_state,
+        genotype_matrix_by_variant=jnp.asarray(genotype_matrix_by_variant, dtype=jnp.float32),
+        native_genotype_mean=jnp.asarray(native_genotype_means),
+        genotype_imputed_dosage_square_sum=jnp.asarray(native_genotype_square_sums),
+        linear_minimum_variance=1.0e-8,
+        linear_relative_variance_tolerance=1.0e-7,
+    )
+    packed_result = regenie2_linear_score.compute_multi_linear_chunk_packed8_donating_inputs(
+        chromosome_state=chromosome_state,
+        packed_probability_pairs_by_variant=jnp.asarray(packed_probabilities),
+        native_genotype_mean=jnp.asarray(native_genotype_means),
+        genotype_imputed_dosage_square_sum=jnp.asarray(native_genotype_square_sums),
+        linear_minimum_variance=1.0e-8,
+        linear_relative_variance_tolerance=1.0e-7,
+    )
+    for observed in (decoded_result, packed_result):
+        tests.numerical.assert_absolute_difference_less_than(observed.beta, reference.beta, 2.0e-5)
+        tests.numerical.assert_absolute_difference_less_than(
+            observed.standard_error,
+            reference.standard_error,
+            2.0e-6,
         )
-        packed_result = regenie2_linear_score.compute_multi_linear_chunk_packed8_donating_inputs(
-            chromosome_state=chromosome_state,
-            packed_probability_pairs_by_variant=jnp.asarray(packed_probabilities),
-            native_genotype_mean=jnp.asarray(native_genotype_means) if use_native_statistics else None,
-            genotype_imputed_dosage_square_sum=(
-                jnp.asarray(native_genotype_square_sums) if use_native_statistics else None
-            ),
-            linear_minimum_variance=1.0e-8,
-            linear_relative_variance_tolerance=1.0e-7,
+        tests.numerical.assert_absolute_difference_less_than(observed.chi_squared, reference.chi_squared, 4.0e-4)
+        tests.numerical.assert_absolute_difference_less_than(
+            observed.log10_p_value,
+            reference.log10_p_value,
+            1.0e-4,
         )
-        for observed in (decoded_result, packed_result):
-            tests.numerical.assert_absolute_difference_less_than(observed.beta, reference.beta, 2.0e-5)
-            tests.numerical.assert_absolute_difference_less_than(
-                observed.standard_error,
-                reference.standard_error,
-                2.0e-6,
-            )
-            tests.numerical.assert_absolute_difference_less_than(observed.chi_squared, reference.chi_squared, 4.0e-4)
-            tests.numerical.assert_absolute_difference_less_than(
-                observed.log10_p_value,
-                reference.log10_p_value,
-                1.0e-4,
-            )
 
 
 def test_linear_monomorphic_variant_produces_invalid_statistics() -> None:
     """Reject a variant with no residual variance after covariate projection."""
     fixture = build_linear_fixture()
     chromosome_state = build_linear_chromosome_state(fixture)
-    observed = regenie2_linear_score.compute_regenie2_linear_chunk_trait_major_variant_major_core(
-        chromosome_state=chromosome_state,
-        genotype_matrix_by_variant=jnp.ones((1, fixture.covariate_matrix.shape[0]), dtype=jnp.float32),
-        native_genotype_mean=None,
-        genotype_imputed_dosage_square_sum=None,
-        linear_minimum_variance=1.0e-8,
-        linear_relative_variance_tolerance=1.0e-7,
-    )
+    observed = score_linear_dosages(chromosome_state, np.ones((1, fixture.covariate_matrix.shape[0]), dtype=np.float64))
 
     assert bool(np.all(np.isnan(np.asarray(observed.beta))))
     assert bool(np.all(np.isnan(np.asarray(observed.standard_error))))
@@ -787,48 +696,31 @@ def test_linear_packed8_path_matches_explicit_decode() -> None:
         covariate_matrix=fixture.covariate_matrix,
         phenotype_matrix=fixture.phenotype_matrix,
         loco_prediction_matrix=fixture.loco_prediction_matrix,
-        genotype_matrix_by_variant=np.asarray(decoded_genotypes, dtype=np.float64),
+        genotype_matrix_by_variant=np.asarray(
+            [[0.0, 2.0, 0.0, 2.0, 0.0, 2.0, 0.0, 2.0], [0.0, 1.0, 2.0, 0.0, 2.0, 1.0, 0.0, 2.0]],
+            dtype=np.float64,
+        ),
     )
     reference = compute_linear_reference(decoded_fixture)
+    genotype_means = np.mean(decoded_fixture.genotype_matrix_by_variant, axis=1)
+    square_sums = np.sum(decoded_fixture.genotype_matrix_by_variant**2, axis=1)
 
     packed_result = regenie2_linear_score.compute_multi_linear_chunk_packed8_donating_inputs(
         chromosome_state=chromosome_state,
         packed_probability_pairs_by_variant=packed_probabilities,
-        native_genotype_mean=None,
-        genotype_imputed_dosage_square_sum=None,
+        native_genotype_mean=jnp.asarray(genotype_means, dtype=jnp.float32),
+        genotype_imputed_dosage_square_sum=jnp.asarray(square_sums, dtype=jnp.float32),
         linear_minimum_variance=1.0e-8,
         linear_relative_variance_tolerance=1.0e-6,
     )
     decoded_result = regenie2_linear_score.compute_regenie2_linear_chunk_trait_major_variant_major_core(
         chromosome_state=chromosome_state,
         genotype_matrix_by_variant=decoded_genotypes,
-        native_genotype_mean=None,
-        genotype_imputed_dosage_square_sum=None,
+        native_genotype_mean=jnp.asarray(genotype_means, dtype=jnp.float32),
+        genotype_imputed_dosage_square_sum=jnp.asarray(square_sums, dtype=jnp.float32),
         linear_minimum_variance=1.0e-8,
         linear_relative_variance_tolerance=1.0e-6,
     )
 
-    result_fields = (
-        (packed_result.beta, decoded_result.beta, reference.beta, LINEAR_BETA_ABSOLUTE_TOLERANCE),
-        (
-            packed_result.standard_error,
-            decoded_result.standard_error,
-            reference.standard_error,
-            LINEAR_STANDARD_ERROR_ABSOLUTE_TOLERANCE,
-        ),
-        (
-            packed_result.chi_squared,
-            decoded_result.chi_squared,
-            reference.chi_squared,
-            LINEAR_CHI_SQUARED_ABSOLUTE_TOLERANCE,
-        ),
-        (
-            packed_result.log10_p_value,
-            decoded_result.log10_p_value,
-            reference.log10_p_value,
-            LINEAR_LOG10_P_VALUE_ABSOLUTE_TOLERANCE,
-        ),
-    )
-    for packed_values, decoded_values, reference_values, tolerance in result_fields:
-        tests.numerical.assert_absolute_difference_less_than(packed_values, reference_values, tolerance)
-        tests.numerical.assert_absolute_difference_less_than(decoded_values, reference_values, tolerance)
+    assert_linear_statistics_match_reference(packed_result, reference)
+    assert_linear_statistics_match_reference(decoded_result, reference)

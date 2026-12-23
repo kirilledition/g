@@ -45,7 +45,8 @@ def test_binary_uniform_dense_dosages_are_untestable(firth_candidate_p_threshold
     rare_variants[0, -1] = 1.0
     rare_variants[1] = 2.0 - rare_variants[0]
     raw_genotypes = jnp.asarray(np.concatenate([constant_variants, rare_variants], axis=0))
-    genotype_flip_mask = jnp.mean(raw_genotypes, axis=1) > 1.0
+    native_genotype_mean = jnp.mean(raw_genotypes, axis=1)
+    genotype_flip_mask = native_genotype_mean > 1.0
     materialized_genotypes = jnp.where(genotype_flip_mask[:, None], 2.0 - raw_genotypes, raw_genotypes)
     tiled_result = regenie2_binary_score.compute_multi_binary_score_test_variant_major(
         chromosome_state=chromosome_state,
@@ -53,7 +54,7 @@ def test_binary_uniform_dense_dosages_are_untestable(firth_candidate_p_threshold
         firth_candidate_p_threshold=firth_candidate_p_threshold,
         minimum_variance=kernel_config.numerical.minimum_variance,
         relative_variance_tolerance=kernel_config.numerical.relative_variance_tolerance,
-        native_genotype_mean=None,
+        native_genotype_mean=native_genotype_mean,
     )
     materialized_result = regenie2_binary_score.build_multi_binary_score_result(
         chromosome_state=chromosome_state,
@@ -109,7 +110,7 @@ def test_binary_uniform_packed8_dosages_are_untestable(firth_candidate_p_thresho
         firth_candidate_p_threshold=firth_candidate_p_threshold,
         minimum_variance=kernel_config.numerical.minimum_variance,
         relative_variance_tolerance=kernel_config.numerical.relative_variance_tolerance,
-        native_genotype_mean=None,
+        native_genotype_mean=tests.test_regenie2_binary.compute_packed8_genotype_mean(packed_probabilities),
     )
 
     assert_constant_dosages_are_untestable(observed, constant_variant_count)

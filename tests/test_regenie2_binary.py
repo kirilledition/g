@@ -73,6 +73,13 @@ class BinaryReferenceResult:
     log10_p_value: npt.NDArray[np.float64]
 
 
+def compute_packed8_genotype_mean(packed_probabilities: npt.NDArray[np.uint8] | jax.Array) -> jax.Array:
+    """Derive native means from exact packed8 numerators before rounding to float32."""
+    probabilities = np.asarray(packed_probabilities, dtype=np.float64)
+    numerators = 510.0 - 2.0 * probabilities[:, :, 0] - probabilities[:, :, 1]
+    return jnp.asarray(np.mean(numerators, axis=1) / 255.0, dtype=jnp.float32)
+
+
 def build_binary_score_config() -> regenie2_binary_config.BinaryScoreConfig:
     """Build one stable numerical policy shared by binary tests."""
     return regenie2_binary_config.BinaryScoreConfig(
@@ -325,7 +332,7 @@ def test_binary_score_matches_independent_weighted_numpy_reference() -> None:
         firth_candidate_p_threshold=None,
         minimum_variance=kernel_config.numerical.minimum_variance,
         relative_variance_tolerance=kernel_config.numerical.relative_variance_tolerance,
-        native_genotype_mean=None,
+        native_genotype_mean=jnp.asarray(np.mean(fixture.genotype_matrix_by_variant, axis=1), dtype=jnp.float32),
     )
 
     tests.numerical.assert_absolute_difference_less_than(
@@ -393,7 +400,7 @@ def test_ultra_rare_flipped_score_uses_stable_minor_allele_reductions() -> None:
         firth_candidate_p_threshold=0.05,
         minimum_variance=1.0e-10,
         relative_variance_tolerance=1.0e-7,
-        native_genotype_mean=None,
+        native_genotype_mean=jnp.asarray(np.mean(raw_genotype_matrix_by_variant, axis=1), dtype=jnp.float32),
     )
 
     score_genotype_matrix_by_variant = 2.0 - raw_genotype_matrix_by_variant.astype(np.float64)
@@ -608,7 +615,7 @@ def test_binary_monomorphic_variant_is_score_failure() -> None:
         firth_candidate_p_threshold=None,
         minimum_variance=kernel_config.numerical.minimum_variance,
         relative_variance_tolerance=kernel_config.numerical.relative_variance_tolerance,
-        native_genotype_mean=None,
+        native_genotype_mean=jnp.ones((1,), dtype=jnp.float32),
     )
 
     assert bool(np.all(np.isnan(np.asarray(observed.beta))))
@@ -801,13 +808,14 @@ def test_binary_packed8_path_matches_explicit_decode() -> None:
         - np.asarray(packed_probabilities[:, :, 1], dtype=np.float32)
     ) / 255.0
 
+    native_genotype_mean = compute_packed8_genotype_mean(packed_probabilities)
     packed_result = regenie2_binary_score.compute_multi_binary_score_test_packed8_core(
         chromosome_state=chromosome_state,
         packed_probability_pairs_by_variant=packed_probabilities,
         firth_candidate_p_threshold=None,
         minimum_variance=kernel_config.numerical.minimum_variance,
         relative_variance_tolerance=kernel_config.numerical.relative_variance_tolerance,
-        native_genotype_mean=None,
+        native_genotype_mean=native_genotype_mean,
     )
     decoded_result = regenie2_binary_score.compute_multi_binary_score_test_chunk_variant_major(
         chromosome_state=chromosome_state,
@@ -815,7 +823,7 @@ def test_binary_packed8_path_matches_explicit_decode() -> None:
         firth_candidate_p_threshold=None,
         minimum_variance=kernel_config.numerical.minimum_variance,
         relative_variance_tolerance=kernel_config.numerical.relative_variance_tolerance,
-        native_genotype_mean=None,
+        native_genotype_mean=native_genotype_mean,
     )
 
     tests.numerical.assert_absolute_difference_less_than(

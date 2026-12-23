@@ -36,6 +36,17 @@ Kernels should not:
 - write output files;
 - introduce hidden constants that affect public statistics or compiled shapes.
 
+Association kernels receive one mean per variant from genotype delivery.
+The quantitative path also requires the sum of squared imputed dosages.
+For shifted alleles it recomputes the squares after subtraction to avoid
+cancellation. Approximate Firth requires an explicit sparse-candidate mask.
+An all-false mask requests dense correction. The solver only receives
+`BinaryChunkConfig`, keeping chromosome-only null settings out of the JIT key.
+
+Direct kernel tests supply these same inputs and check results against
+independent references. The packed8 binary score determines allele orientation
+from the supplied means before decoding the probability pairs.
+
 ## Quantitative Contract
 
 Quantitative kernels implement REGENIE Step 2 linear association:

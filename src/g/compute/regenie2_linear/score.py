@@ -29,8 +29,8 @@ type Regenie2MultiLinearChunkResult = association_result.AssociationResult[jax.A
 def compute_multi_linear_chunk_packed8_donating_inputs(
     chromosome_state: regenie2_linear_state.Regenie2MultiLinearChromosomeState,
     packed_probability_pairs_by_variant: jax.Array,
-    native_genotype_mean: jax.Array | None,
-    genotype_imputed_dosage_square_sum: jax.Array | None,
+    native_genotype_mean: jax.Array,
+    genotype_imputed_dosage_square_sum: jax.Array,
     linear_minimum_variance: float,
     linear_relative_variance_tolerance: float,
 ) -> Regenie2MultiLinearChunkResult:
@@ -52,34 +52,30 @@ def compute_regenie2_linear_chunk_trait_major_variant_major_core(
     *,
     chromosome_state: regenie2_linear_state.Regenie2MultiLinearChromosomeState,
     genotype_matrix_by_variant: jax.Array,
-    native_genotype_mean: jax.Array | None,
-    genotype_imputed_dosage_square_sum: jax.Array | None,
+    native_genotype_mean: jax.Array,
+    genotype_imputed_dosage_square_sum: jax.Array,
     linear_minimum_variance: float,
     linear_relative_variance_tolerance: float,
 ) -> Regenie2MultiLinearChunkResult:
     """Compute linear score-test statistics for trait-major residuals and variant-major genotypes."""
     genotype_matrix_by_variant_compute = jnp.asarray(genotype_matrix_by_variant, dtype=jnp.float32)
-    genotype_mean = genotype.compute_diploid_genotype_mean(
-        genotype_matrix_by_variant_compute,
-        native_genotype_mean,
-    )
+    genotype_mean = jnp.asarray(native_genotype_mean, dtype=jnp.float32)
     genotype_offset = jnp.where(genotype_mean > 1.0, genotype.ALLELE_COUNT_MULTIPLIER, 0.0)
     normalized_genotype_matrix_by_variant = genotype_matrix_by_variant_compute - genotype_offset[:, None]
     # Reconstructing shifted squares from float32 native moments subtracts
     # quantities proportional to the cohort size and can erase rare alleles.
     # Reduce the shifted dosages directly; raw native squares remain safe to
     # reuse when no allele shift is needed.
-    genotype_sum_squares_compute = jnp.einsum(
+    shifted_sum_squares = jnp.einsum(
         "ij,ij->i",
         normalized_genotype_matrix_by_variant,
         normalized_genotype_matrix_by_variant,
     )
-    if native_genotype_mean is not None and genotype_imputed_dosage_square_sum is not None:
-        genotype_sum_squares_compute = jnp.where(
-            genotype_offset == 0.0,
-            jnp.asarray(genotype_imputed_dosage_square_sum, dtype=jnp.float32),
-            genotype_sum_squares_compute,
-        )
+    genotype_sum_squares_compute = jnp.where(
+        genotype_offset == 0.0,
+        jnp.asarray(genotype_imputed_dosage_square_sum, dtype=jnp.float32),
+        shifted_sum_squares,
+    )
     covariate_count = chromosome_state.adjusted_residual_projection_coordinate_matrix.shape[1]
     stacked_projection_product = chromosome_state.score_left_hand_matrix @ normalized_genotype_matrix_by_variant.T
     covariate_projection_coordinates = stacked_projection_product[:covariate_count, :]
