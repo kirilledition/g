@@ -71,6 +71,7 @@ class CompressedUpload:
         metadata: Per-row offsets, sizes, checksums and optional physical slots.
         selection: Persistent group selection for this batch.
         compute_variant_count: Number of rows including computation padding.
+        reservation: Optional cache entry for the compute worker to fill.
         ready: Whether the device runtime has confirmed all three operands.
 
     """
@@ -79,10 +80,12 @@ class CompressedUpload:
     metadata: jax.Array
     selection: contracts.DeviceCompressedTransferSelection
     compute_variant_count: int
+    reservation: packed8_cache.CacheEntry | None = dataclasses.field(init=False, compare=False)
     ready: bool = dataclasses.field(init=False, compare=False)
 
     def __post_init__(self) -> None:
-        """Require a fresh readiness check for every new or replaced set of operands."""
+        """Invalidate both readiness and the original cache key on operand replacement."""
+        object.__setattr__(self, "reservation", None)
         object.__setattr__(self, "ready", False)
 
     @property
@@ -132,6 +135,10 @@ class BackendTransport:
     retain_compressed_imputed_dosage_square_sum: bool
     collect_compressed_sparse_candidate_mask: bool
 
+    def __init__(self) -> None:
+        """Release incomplete reservations left by an earlier interrupted analysis."""
+        packed8_cache.discard_unfinished_transfers()
+
     def transfer_batch(
         self,
         genotype_values: npt.NDArray[np.float32] | npt.NDArray[np.uint8],
@@ -168,6 +175,13 @@ class BackendTransport:
         selection = group_state.compressed_transfer_selection
         if selection is None:
             return None
+        if self.collect_compressed_sparse_candidate_mask and (cache := packed8_cache.firth_source_cache()) is not None:
+            key = cache.source_key(
+                selection, index_generation, variant_start, logical_variant_count, compute_variant_count, slab_size
+            )
+            if key is not None and (source := cache.lookup_source(key)) is not None:
+                return self.select_shared_source(group_state, source)
+            return None
         decoded = packed8_cache.reuse_verified_batch(
             index_generation=index_generation,
             variant_start=variant_start,
@@ -194,21 +208,37 @@ class BackendTransport:
         if selection is None:
             raise ValueError("Compressed transfer requires a prepared compressed group selection.")
 
-        def upload() -> CompressedUpload:
-            return CompressedUpload(
+        def upload(reservation: packed8_cache.CacheEntry | None) -> CompressedUpload:
+            pending = CompressedUpload(
                 slab=jax.device_put(compressed_slab, may_alias=False),
                 metadata=jax.device_put(compressed_metadata, may_alias=False),
                 selection=selection,
                 compute_variant_count=compute_variant_count,
             )
+            if reservation is not None:
+                object.__setattr__(pending, "reservation", reservation)
+            return pending
+
+        if self.collect_compressed_sparse_candidate_mask and (cache := packed8_cache.firth_source_cache()) is not None:
+            if packed8_cache.valid_compressed_input(compressed_slab, compressed_metadata):
+                key = cache.source_key(
+                    selection,
+                    index_generation,
+                    variant_start,
+                    compressed_metadata.shape[0],
+                    compute_variant_count,
+                    compressed_slab.size,
+                )
+                if key is not None and cache.can_retain_source(key):
+                    source = self.prepare_shared_source(
+                        compressed_slab, compressed_metadata, compute_variant_count, selection.source_sample_count
+                    )
+                    cache.retain_source(key, source)
+                    return self.select_shared_source(group_state, source)
+            return upload(None)
 
         if packed8_cache.cache_active():
-            # Cache fills compute both reusable moments and the mask. Bypassed
-            # blocks retain the ordinary upload/consumer synchronization.
-            def decode() -> compressed_genotype.DecodedPacked8DeflateBatch:
-                return upload().decode(retain_imputed_dosage_square_sum=True, collect_sparse_candidate_mask=True)
-
-            decoded = packed8_cache.decode_with_cache(
+            decoded = packed8_cache.prepare_cached_batch(
                 index_generation=index_generation,
                 variant_start=variant_start,
                 compressed_slab=compressed_slab,
@@ -217,8 +247,9 @@ class BackendTransport:
                 compute_variant_count=compute_variant_count,
                 retain_imputed_dosage_square_sum=self.retain_compressed_imputed_dosage_square_sum,
                 collect_sparse_candidate_mask=self.collect_compressed_sparse_candidate_mask,
-                decode=decode,
             )
+            if isinstance(decoded, packed8_cache.CacheEntry):
+                return upload(decoded)
             if decoded is not None:
                 return device_genotype_batch_from_decoded(decoded)
 
@@ -234,11 +265,20 @@ class BackendTransport:
             and compressed_metadata[:, 3].max() < width
         ):
             compute_variant_count = width
-        return upload()
+        return upload(None)
 
     def resolve_genotypes(self, batch: TransferredGenotypes) -> contracts.DeviceGenotypeBatch:
         """Finish a pending compressed upload before running the association kernel."""
         if isinstance(batch, CompressedUpload):
+            if batch.reservation is not None:
+                decoded = batch.decode(retain_imputed_dosage_square_sum=True, collect_sparse_candidate_mask=True)
+                batch.reservation.fill(decoded)
+                selected = packed8_cache.select_operands(
+                    decoded,
+                    retain_imputed_dosage_square_sum=self.retain_compressed_imputed_dosage_square_sum,
+                    collect_sparse_candidate_mask=self.collect_compressed_sparse_candidate_mask,
+                )
+                return device_genotype_batch_from_decoded(selected)
             decoded = batch.decode(
                 retain_imputed_dosage_square_sum=self.retain_compressed_imputed_dosage_square_sum,
                 collect_sparse_candidate_mask=self.collect_compressed_sparse_candidate_mask,

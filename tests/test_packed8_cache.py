@@ -59,8 +59,10 @@ class DecodeRequest:
             ),
         )
 
-    def run(self, *, square: bool = False, sparse: bool = False) -> compressed_genotype.DecodedPacked8DeflateBatch:
-        decoded = packed8_cache.decode_with_cache(
+    def prepare(
+        self, *, square: bool = False, sparse: bool = False
+    ) -> compressed_genotype.DecodedPacked8DeflateBatch | packed8_cache.CacheEntry | None:
+        return packed8_cache.prepare_cached_batch(
             index_generation=self.generation,
             variant_start=self.start,
             compressed_slab=self.slab,
@@ -69,8 +71,16 @@ class DecodeRequest:
             compute_variant_count=self.compute_variant_count,
             retain_imputed_dosage_square_sum=square,
             collect_sparse_candidate_mask=sparse,
-            decode=lambda: self.decode(retain_imputed_dosage_square_sum=True, collect_sparse_candidate_mask=True),
         )
+
+    def run(self, *, square: bool = False, sparse: bool = False) -> compressed_genotype.DecodedPacked8DeflateBatch:
+        decoded = self.prepare(square=square, sparse=sparse)
+        if isinstance(decoded, packed8_cache.CacheEntry):
+            full = self.decode(retain_imputed_dosage_square_sum=True, collect_sparse_candidate_mask=True)
+            decoded.fill(full)
+            decoded = packed8_cache.select_operands(
+                full, retain_imputed_dosage_square_sum=square, collect_sparse_candidate_mask=sparse
+            )
         if decoded is None:
             decoded = self.decode(retain_imputed_dosage_square_sum=square, collect_sparse_candidate_mask=sparse)
         return jax.block_until_ready(decoded)
@@ -303,7 +313,16 @@ def test_backend_hit_skips_upload_and_decode(batch: DecodeRequest, monkeypatch: 
     assert isinstance(transfer(), transport.CompressedUpload)
     assert not batch.calls
     with packed8_cache.resident_packed8(maximum_bytes=BATCH_BYTES) as cache:
-        first = backend.resolve_genotypes(transfer())
+        pending = transfer()
+        assert isinstance(pending, transport.CompressedUpload)
+        assert pending.reservation is not None
+        changed = dataclasses.replace(pending.selection, selection_start=0)
+        assert dataclasses.replace(pending, selection=changed).reservation is None
+        assert dataclasses.replace(pending, slab=pending.slab.copy()).reservation is None
+        assert cache.resident_bytes == BATCH_BYTES
+        assert not batch.calls
+        # The consumer runs outside the producer's context variables.
+        first = contextvars.Context().run(backend.resolve_genotypes, pending)
         jax.block_until_ready(first.raw_packed8_statistics)
         backend.collect_compressed_sparse_candidate_mask = True
         monkeypatch.setattr(jax, "device_put", unexpected_upload)
@@ -443,4 +462,72 @@ def test_capacity_miss_leaves_upload_pending(batch: DecodeRequest) -> None:
     with packed8_cache.resident_packed8(maximum_bytes=BATCH_BYTES - 1) as cache:
         result = backend.transfer_compressed_batch(group, batch.slab, batch.metadata, batch.compute_variant_count, 2, 0)
         assert isinstance(result, transport.CompressedUpload)
+        assert result.reservation is None
         assert cache.resident_bytes == 0 and cache.misses == 1
+
+
+@pytest.mark.parametrize("next_generation", [1, 2])
+def test_late_decode_cannot_replace_a_new_reservation(batch: DecodeRequest, next_generation: int) -> None:
+    batch.generation = 1
+    with packed8_cache.resident_packed8(maximum_bytes=BATCH_BYTES) as cache:
+        pending = batch.prepare()
+        assert isinstance(pending, packed8_cache.CacheEntry)
+        assert cache.resident_bytes == BATCH_BYTES
+        batch.start = 3
+        assert batch.prepare() is None
+        batch.start = 0
+        batch.generation = next_generation
+        retry = batch.run()
+        pending.fill(batch.decode(retain_imputed_dosage_square_sum=True, collect_sparse_candidate_mask=True))
+        hit = batch.run()
+        assert hit.packed_probability_pairs_by_variant is retry.packed_probability_pairs_by_variant
+        assert cache.resident_bytes == BATCH_BYTES
+        assert cache.hits == 1 and cache.misses == 3
+
+
+def test_incomplete_or_late_fill_does_not_publish(batch: DecodeRequest) -> None:
+    with packed8_cache.resident_packed8(maximum_bytes=BATCH_BYTES) as cache:
+        pending = batch.prepare()
+        assert isinstance(pending, packed8_cache.CacheEntry)
+        pending.fill(batch.decode(retain_imputed_dosage_square_sum=True, collect_sparse_candidate_mask=False))
+        replacement = batch.prepare()
+        assert isinstance(replacement, packed8_cache.CacheEntry)
+        assert cache.hits == 0 and cache.misses == 2
+    replacement.fill(batch.decode(retain_imputed_dosage_square_sum=True, collect_sparse_candidate_mask=True))
+    assert cache.resident_bytes == 0
+
+
+def test_new_backend_refunds_cancelled_transfer_for_another_range(batch: DecodeRequest) -> None:
+    batch.generation = 1
+    with packed8_cache.resident_packed8(maximum_bytes=BATCH_BYTES) as cache:
+        assert isinstance(batch.prepare(), packed8_cache.CacheEntry)
+        assert cache.resident_bytes == BATCH_BYTES
+        transport.BackendTransport()
+        assert cache.resident_bytes == 0
+        batch.start = 5
+        batch.run()
+        transport.BackendTransport()
+        batch.run()
+        assert cache.resident_bytes == BATCH_BYTES and cache.hits == 1
+
+
+def test_unready_verified_entry_preserves_both_budget_charges(
+    batch: DecodeRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with packed8_cache.resident_packed8(maximum_bytes=2 * BATCH_BYTES) as cache:
+        first = batch.run()
+        batch.generation = 1
+        with monkeypatch.context() as pending:
+            pending.setattr(packed8_cache, "array_is_ready", lambda _: False)
+            verified = batch.run()
+            pending.setattr(
+                packed8_cache, "array_is_ready", lambda array: array is not verified.raw_packed8_statistics.statuses
+            )
+            batch.run()
+            assert cache.resident_bytes == 2 * BATCH_BYTES
+        assert batch.run().raw_packed8_statistics is verified.raw_packed8_statistics
+        batch.generation = None
+        assert batch.run().raw_packed8_statistics is first.raw_packed8_statistics
+        batch.slab[1] += 1
+        batch.run()
+        assert cache.resident_bytes == BATCH_BYTES

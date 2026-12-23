@@ -114,8 +114,12 @@ sample masks, LOCO matrices, or device state. On index publication, the
 reader assigns a process-local generation. An explicitly scoped
 [device cache](../public/performance-guide.md#reuse-decoded-batches-across-python-calls)
 can reuse validated contiguous selections by generation and block geometry.
-It never bypasses source checks, the bounded delivery queue or output
-materialization.
+The producer reserves payload bytes and enqueues an upload. The compute
+worker completes the reservation while preparing the association operands.
+For sequential Firth groups with different sample masks the caller can
+instead retain full source pairs and row statuses within the same budget.
+Each group selects its own samples and computes fresh summaries. Both modes
+preserve source checks, the bounded delivery queue and output materialization.
 
 Genotype, engine, and output import one canonical set of data-plane column
 contracts from `g-genotype-contracts`. Genotype retains dictionary-coded

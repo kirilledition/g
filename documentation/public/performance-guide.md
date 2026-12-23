@@ -230,10 +230,9 @@ alone. Mixed delivery, unsupported backends and tiles with a fully
 completed group or disjoint pending plans use ordinary delivery. These limits cover specific array payloads. Leave room
 for temporary buffers, solver workspaces and allocator reservations.
 
-A shared source lives for one block. The optional cache below applies to
-the ordinary compressed transfer path. A run with multiple sample masks
-can therefore benefit from reuse within that run even when the cache
-counters remain at zero.
+These groups share one block at a time and release it after use. This
+reuse requires no cache. For sequential Firth groups you can separately
+[retain source blocks](#reuse-source-blocks-across-firth-sample-masks).
 
 ### Reuse decoded batches across Python calls
 
@@ -258,13 +257,17 @@ Use this internal Python helper within a single execution context. A
 separate CLI process starts with an empty cache. Ordinary runs leave the
 cache disabled. The first pass pays the upload, decode and retention costs.
 Leave it disabled for a single analysis. With an already warm file index
-and enough space for all blocks, four analyses took 23–33% less total
-time on the two measured chromosomes, including the first fill. With
-only two analyses, the gain was uncertain on chromosome 10.
+and enough space for all blocks, the [initial cache study](../development/gpu-architecture-review-2026-12-23.md#including-the-first-fill)
+found that four analyses took 23–33% less total time than ordinary calls
+on the two measured chromosomes, including the first fill. A
+[follow-up comparing cache versions](../development/gpu-architecture-review-2026-12-23.md#first-fill-and-repeated-scans)
+measured the benefit of overlapping the first fill with computation.
 Every analysis still computes the association and writes its own output.
-Only contiguous sample selections through the ordinary compressed GPU
-batch route are eligible. Indexed selections and the shared source route
-bypass reuse. Use an unchanged BGEN throughout each scan.
+By default the cache retains contiguous sample selections through the
+ordinary compressed GPU path. The producer reserves space before it
+submits the upload and the compute worker fills each entry during
+decoding. Indexed selections and the shared source route bypass this
+policy. Use an unchanged BGEN throughout each scan.
 
 The `hits` counter includes two cases.
 
@@ -293,6 +296,44 @@ references, including on an exception. This cache is independent of the
 persistent JAX compilation cache. See the
 [GPU measurements](../development/gpu-architecture-review-2026-12-23.md#implementation-results)
 for the warm workloads, validation and costs of the first pass.
+
+### Reuse source blocks across Firth sample masks
+
+When a single approximate-Firth analysis includes traits with **different
+sample masks**, the default engine processes the groups sequentially.
+With a warm, verified BGEN index you can keep full probability pairs on
+the GPU between groups. This avoids reading and inflating the same block
+for each mask. Each group still computes its own statistics and correction
+decisions in its original order.
+
+```python
+from g import cli
+from g.backend import packed8_cache
+
+with packed8_cache.resident_packed8(maximum_bytes=3 * 1024**3) as cache:
+    cache.share_firth_sources = True
+    exit_code = cli.run(["regenie", "--config", "multiple-firth-traits.toml"])
+    if exit_code:
+        raise SystemExit(exit_code)
+    print(cache.source_fills, cache.source_hits)
+```
+
+Set the flag before starting the analysis. Use the default policy for
+repeated analyses of the same contiguous sample selection. The flag
+affects only approximate Firth. Both policies share the scope's byte
+budget. `source_fills` counts full blocks retained and `source_hits`
+counts later group selections served from those blocks. These counts are
+separate from `hits`, `prepared_hits` and `misses`.
+
+One source block needs `padded_variants × (2 × source_samples + 4)`
+bytes. The per-block limit is 128 MiB. With 2,504 samples and 26 blocks
+of 16,384 variants, retaining every source takes about 1.99 GiB plus
+the working memory for analysis. Unverified inputs and blocks outside
+the budget use ordinary delivery. In a fresh Python process the example
+can report two zero counters until the reader publishes the BGEN index.
+A warm JAX compilation cache alone does not make an index eligible.
+See the [warm GPU measurements](../development/gpu-architecture-review-2026-12-23.md#sequential-firth-source-reuse)
+for the tested workload and limitations.
 
 ## Runtime Knobs
 

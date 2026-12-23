@@ -99,6 +99,7 @@ class LinearJaxBackend(transport.BackendTransport):
         """Initialize the linear numerical policy."""
         from g.compute.regenie2_linear import score as regenie2_linear_score
 
+        super().__init__()
         self.minimum_variance = minimum_variance
         self.relative_variance_tolerance = relative_variance_tolerance
         self._linear_score = regenie2_linear_score
@@ -208,6 +209,7 @@ class BinaryJaxBackendBase(transport.BackendTransport):
         from g.compute.regenie2_binary import score as regenie2_binary_score
         from g.compute.regenie2_binary import state as regenie2_binary_state
 
+        super().__init__()
         self._binary_score = regenie2_binary_score
         self._binary_state = regenie2_binary_state
         self.score_config = regenie2_binary_config.BinaryScoreConfig(

@@ -13,7 +13,9 @@ The original review describes the pre-change engine. See
 [implementation results](#implementation-results) for the subsequent
 production changes, independent experiments and controls. The
 [upload study](#overlapping-upload-checks-with-firth-computation) evaluates
-the remaining Firth transfer stalls after those changes.
+the remaining Firth transfer stalls after those changes. The
+[resident cache follow-up](#deferred-decoding-for-the-resident-cache)
+covers faster first fills and sequential source reuse across sample masks.
 
 ## Decision
 
@@ -857,3 +859,173 @@ rows. The numeric bits, null positions, ordered variants, correction
 methods, statuses and semantic manifest fields matched. Job 108621
 verified the first hot release result against all nine later results
 for each of the eight masks. All 72 comparisons passed.
+
+## Deferred decoding for the resident cache
+
+The control in these experiments is `1b1b71aa`. All runs use one
+16 GiB V100, 1KG zlib BGEN, 2,504 samples and 16,384 rows per block.
+The data, output directories and private JAX compilation caches are on
+tmpfs. Timings include native execution and Parquet output. The warm
+input index is already verified. Cache creation, first fill and teardown
+are included in each complete sequence.
+
+The original producer waited for each compressed upload and submitted
+the decode before the compute queue could accept the batch. The new
+producer reserves bytes and passes the upload to the compute worker.
+The consumer checks readiness and submits decoding when it needs the
+operands. Every batch still uses the full logical width inside the cache.
+Only the first pass saves substantial time. Index admission, first-use
+status and integer bounds checks, and vector copies for donation remain.
+
+### First fill and repeated scans
+
+For each pair both workers start a fresh 9 GiB scope and rotate the
+starting mode among approximate Firth, binary score and quantitative.
+Each arm discards two complete warmup sequences. The harness rejects
+backend compilation or a changed compilation cache during measurement.
+All 93 or 26 blocks must miss on the first pass and hit before packing
+on every subsequent pass. Each Parquet hash must match both independent
+reference runs from job 108542. The comparison here is **between two
+cache implementations**. For ordinary scans outside a scope, see the
+[earlier study](#including-the-first-fill).
+
+On chr22 the two warm workers alternate order after each pair. On
+chr10 both decoded copies would leave too little working space on
+the card. Four separate processes run in control, candidate, candidate,
+control order, with six timed sequences per process. The paired savings
+are medians of the individual fractional reductions. Intervals are
+descriptive 95% sign intervals for paired milliseconds saved. Several
+measurements share the same process.
+
+The first trial used the deferred upload prototype. Jobs 108677 and
+108669 measured four-call sequences. Only the four-call row includes
+teardown. The first-call results mix three different starting modes.
+
+| Chromosome | Calls | Control ms | Deferred ms | Paired saving | Interval ms | Wins |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 10 | 1 | 653.13 | 478.98 | 28.00% | 30.88 to 210.29 | 12/12 |
+| 10 | 2 | 859.29 | 686.39 | 21.44% | 29.16 to 205.91 | 11/12 |
+| 10 | 4 | 1,290.78 | 1,129.17 | 12.69% | 33.16 to 217.25 | 11/12 |
+| 22 | 1 | 206.26 | 172.12 | 15.96% | 15.05 to 38.84 | 17/18 |
+| 22 | 2 | 314.78 | 286.34 | 10.30% | 16.98 to 37.03 | 17/18 |
+| 22 | 4 | 526.61 | 499.73 | 5.00% | 5.84 to 42.00 | 15/18 |
+
+The median paired time saved on the initial chr10 pass was 26.14 ms
+when Firth ran first, 182.90 ms for binary score and 208.76 ms for
+quantitative. Each estimate uses only four observations. The corresponding
+medians for chr22, with six observations each, were 13.74, 35.25 and
+38.11 ms.
+
+Jobs 108687 and 108685 repeated the comparison with the integrated
+version and eight calls per sequence. The baseline and candidate both
+timed the unchanged first-reuse checks. The eight-call row includes
+teardown, while the shorter prefixes include scope entry and the calls
+shown. The later calls use resident data in both versions.
+
+| Chromosome | Calls | Baseline ms | Integrated ms | Paired saving | Interval ms | Wins |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 10 | 1 | 642.63 | 471.09 | 25.82% | 43.22 to 198.92 | 12/12 |
+| 10 | 2 | 854.68 | 681.56 | 18.96% | 15.01 to 191.83 | 11/12 |
+| 10 | 4 | 1,260.41 | 1,123.82 | 10.44% | 8.38 to 184.06 | 10/12 |
+| 10 | 8 | 2,105.34 | 1,971.09 | 5.35% | 19.01 to 148.03 | 10/12 |
+| 22 | 1 | 214.46 | 174.18 | 19.63% | 12.12 to 50.37 | 12/12 |
+| 22 | 2 | 323.60 | 278.35 | 13.14% | 7.34 to 53.47 | 12/12 |
+| 22 | 4 | 537.71 | 492.10 | 6.92% | 17.05 to 56.08 | 11/12 |
+| 22 | 8 | 961.08 | 921.91 | 3.31% | 1.68 to 68.92 | 10/12 |
+
+With the integrated version the first pass on chr10 saved a paired
+median of 25.24 ms for Firth, 177.41 ms for binary score and 188.84 ms
+for quantitative. On chr22 the corresponding values were 9.60, 46.98
+and 44.07 ms. Each mode started four paired sequences per chromosome.
+First-reuse validation took 52.78 ms on chr10 and 16.27 ms on chr22,
+compared with 48.80 and 16.97 ms in the control. This time can overlap
+other stages and is included in the second pass. The integrated workers
+reported peak live JAX allocations of 7.52 and 2.32 GiB respectively.
+
+The [individual warm timings](gpu-cache-2026-12-24.csv) include both
+cache trials, the four-process source test and the rejected ordinary
+Firth experiments. Within each job, match rows by chromosome, round
+and position. `native_ms` includes complete output. For `cache4` and
+`cache8` add `open_ms` and `close_ms` once per sequence. The `cache8`
+validation measurement is part of native time. The `source` timings
+already include opening and closing the scope. Compare the two source
+process medians per version to account for the process order.
+
+### Sequential Firth source reuse
+
+The ordinary cache uses a selection-specific key. Different sample masks
+therefore leave the same source to be inflated repeatedly. With
+[`share_firth_sources`](../public/performance-guide.md#reuse-source-blocks-across-firth-sample-masks),
+the producer can keep pairs and status bits for all samples in a verified
+range. The group selector recomputes each group's integer statistics,
+moments and sparse decisions. Correction runs sequentially in the
+existing order. The earlier concurrent correction experiment had changed
+decisions near a candidate batch boundary.
+
+Job 108678 first exercised seven indexed groups, leaving one contiguous
+group on the ordinary path. That test retained 26 sources and served 156
+hits. Job 108679 found exact matches in all 80 trait comparisons.
+The integrated version also uses the source for the contiguous group.
+
+Job 108683 used **eight different masks**, 2,379 samples per mask and
+418,943 variants per group on chr22. Each process primed the native index,
+discarded one full warmup, then wrote ten fresh outputs per trait. Each
+candidate run opened and closed its own 3 GiB scope. All candidate runs retained
+26 blocks and served 182 selections without packing or decoding again.
+The 26 blocks occupy 2,135,031,808 bytes. Peak live JAX allocations in
+the two candidate processes were 2.90 GiB and 2.80 GiB including warmup.
+Those figures exclude allocator reservations and other CUDA memory.
+
+| Process order | Baseline median ms | Candidate median ms | Reduction |
+| --- | ---: | ---: | ---: |
+| Baseline then candidate | 1,372.44 | 734.86 | 46.46% |
+| Candidate then baseline | 1,355.07 | 739.09 | 45.46% |
+| Median of process medians | 1,363.75 | 736.98 | 45.96% |
+
+Job 108684 compared every hot index with the first baseline process
+across both candidate processes and the final baseline. All 240 trait
+comparisons matched, including numeric bits, nulls, variant order,
+correction methods, statuses, schemas and semantic manifest fields.
+Job 108693 used the first candidate process to compare each phenotype
+with its first hot result across the nine subsequent calls. All 72
+repeatability checks passed.
+
+This comparison applies to multiple sample masks on the same source
+ranges with enough budget for all blocks. A single Firth group has no
+later group to reuse the source. The option is disabled by default.
+
+### Correctness checks for the cache changes
+
+GPU job 108690 passed the REGENIE v4.1 comparisons for quantitative,
+binary score and approximate Firth across all 418,943 chr22 variants.
+The largest absolute Firth CHISQ difference was 0.0000860 under the
+existing 0.003 limit. The same job checked a one-block cache across all
+three modes, a changed sample selection, file replacement, corrupted
+Adler checksums and recovery after a failed call. On the synthetic
+near-constant panel, binary and quantitative outputs matched the
+full-width reference in both execution orders.
+
+The integrated code passed `just check` in job 108692. The CPU run
+of `just test` in job 108691 passed 661 tests, skipped 34 and emitted
+seven JAX buffer donation warnings.
+
+### Alternatives measured on ordinary Firth scans
+
+These experiments left the resident scope disabled. Each arm completed
+two warmups before alternating full native calls. Every timed output
+matched its reference. Negative savings indicate a slowdown.
+
+| Job | Experiment | Chromosome | Pairs | Baseline ms | Candidate ms | Paired saving | Interval ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 108663 | Submit decode from the upload worker | 10 | 16 | 578.41 | 601.21 | -4.03% | -31.02 to -9.02 |
+| 108676 | Delay the next upload until decode submission | 10 | 24 | 573.46 | 599.67 | -4.61% | -33.42 to -20.65 |
+| 108676 | Delay the next upload until decode submission | 22 | 24 | 199.23 | 205.33 | -3.68% | -17.61 to 2.74 |
+| 108664 | Precompute FP64 null likelihood contributions | 10 | 24 | 589.58 | 584.05 | 0.53% | -11.60 to 11.40 |
+| 108664 | Precompute FP64 null likelihood contributions | 22 | 24 | 205.29 | 212.18 | -3.45% | -12.82 to -4.74 |
+| 108682 | Skip inactive Firth slots during initialization | 10 | 24 | 582.39 | 586.84 | -0.26% | -14.23 to 11.10 |
+| 108682 | Skip inactive Firth slots during initialization | 22 | 24 | 199.85 | 199.89 | 1.17% | -2.19 to 7.17 |
+
+In the separate chr10 profile the accumulated time for the dense
+initialization fusion fell from 12.92 to 11.38 ms with precomputed
+contributions. The end-to-end data did not establish a gain across
+chromosomes. All four alternatives remain outside the production path.

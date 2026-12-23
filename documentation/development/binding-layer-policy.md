@@ -243,9 +243,26 @@ identifier authorizes the fast path.
 
 Prepared inputs use the same bounded compute queue, chromosome barriers,
 materialization and output checks as newly transferred blocks. Only the
-producer accesses the execution context's cache. Final source checks still
-run when every block hits. The engine continues to own native input/output
-lifetimes.
+producer accesses the execution context's maps and byte budget. On a miss
+it reserves space and passes a single entry with the uploaded operands.
+The compute worker waits for the upload, submits the full decode and
+publishes its payload through that entry. The worker then selects the
+private association operands. A replacement upload cannot inherit the
+reservation. A missing payload is never a hit. A retry or construction
+of the next backend reclaims unfinished reservations. Final source checks
+still run when every block hits. The engine continues to own native
+input/output lifetimes.
+
+For a scope with `share_firth_sources` enabled, the Firth producer can
+retain the identity decode in that same budget. Only a published native
+generation, device and matching source block geometry authorize reuse.
+The key excludes the group selection because no selected data are stored.
+The producer checks full-source statuses before first reuse and derives
+each group's pairs, moments, statuses and sparse flags independently. It
+keeps the original sequential group schedule, including resumed subsets.
+An unverified index, a source over 128 MiB or insufficient capacity leaves
+the ordinary upload path in place. A generation change retires all retained
+source blocks.
 
 Shared-source preparation retains validated packed pairs and statuses only. Each consumer
 derives its own numerical statistics without donating the source buffers.

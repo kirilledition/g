@@ -39,11 +39,56 @@ class _BatchKey:
 
 
 @dataclass(frozen=True, slots=True)
-class _ResidentBatch:
-    prefix: bytes | None
-    decoded: compressed_genotype.DecodedPacked8DeflateBatch
-    size: int
+class SourceKey:
+    """Verified block identity before any phenotype-specific sample selection."""
+
+    identity: _VerifiedRange
+    device: jax.Device
+    source_sample_count: int
+    compute_variant_count: int
+    logical_variant_count: int
+    slab_size: int
+
+    @property
+    def size(self) -> int:
+        """Return two probability bytes per sample and one uint32 status per row."""
+        return self.compute_variant_count * (2 * self.source_sample_count + 4)
+
+
+@dataclass(slots=True)
+class _SourceEntry:
+    source: contracts.DeviceSharedSourceBatch
     validated: bool
+
+
+@dataclass(slots=True)
+class CacheEntry:
+    """Reserve bytes on the producer before the compute worker submits decoding.
+
+    Only the producer touches the cache maps and budget. The consumer publishes
+    one complete batch through this object, even outside the producer context.
+    A late fill of a revoked reservation cannot replace a newer entry.
+    """
+
+    prefix: bytes | None
+    size: int
+    device: jax.Device
+    selected_sample_count: int
+    decoded: compressed_genotype.DecodedPacked8DeflateBatch | None
+    validated: bool
+
+    def fill(self, decoded: compressed_genotype.DecodedPacked8DeflateBatch) -> None:
+        """Retain only complete device batches matching the reserved payload."""
+        arrays = jax.tree.leaves(decoded)
+        if (
+            self.decoded is None
+            and sum(array.nbytes for array in arrays) == self.size
+            and decoded.imputed_dosage_square_sum is not None
+            and decoded.sparse_candidate_mask is not None
+            and decoded.raw_packed8_statistics.selected_sample_count == self.selected_sample_count
+            and all(array.device == self.device for array in arrays)
+        ):
+            self.decoded = decoded
 
 
 class Packed8Cache:
@@ -56,14 +101,22 @@ class Packed8Cache:
         hits: Number of validated reuses.
         misses: Number of eligible batches requiring decoding.
         prepared_hits: Subset of hits served before Rust packs a block.
+        share_firth_sources: Set before a sequential multi-mask Firth analysis
+            to retain full source blocks instead of per-selection batches.
+        source_fills: Full source blocks retained for sequential Firth groups.
+        source_hits: Reuses of verified source blocks before packing.
 
     """
 
     def __init__(self, maximum_bytes: int) -> None:
         """Reserve a budget for the decoded arrays, without preallocating memory."""
         self._remaining_bytes = maximum_bytes
-        self._prepared: dict[_BatchKey, _ResidentBatch] = {}
-        self._unverified: dict[_BatchKey, _ResidentBatch] = {}
+        self._prepared: dict[_BatchKey, CacheEntry] = {}
+        self._unverified: dict[_BatchKey, CacheEntry] = {}
+        self._sources: dict[SourceKey, _SourceEntry] = {}
+        self.share_firth_sources = False
+        self.source_fills = 0
+        self.source_hits = 0
         self._generation: int | None = None
         self.prepared_hits = 0
         self.hits = 0
@@ -72,14 +125,16 @@ class Packed8Cache:
 
     @property
     def resident_bytes(self) -> int:
-        """Return decoded array payload bytes, including entries pending validation."""
-        return sum(batch.size for entries in (self._prepared, self._unverified) for batch in entries.values())
+        """Return bytes charged for decoded payloads, including pending reservations."""
+        selected = sum(batch.size for entries in (self._prepared, self._unverified) for batch in entries.values())
+        return selected + sum(key.size for key in self._sources)
 
     def close(self) -> None:
         """Release all references and disable stale copies of the context."""
         self._closed = True
         self._prepared.clear()
         self._unverified.clear()
+        self._sources.clear()
         self._remaining_bytes = 0
 
     def select_generation(self, generation: int | None) -> None:
@@ -87,8 +142,100 @@ class Packed8Cache:
         if self._generation == generation:
             return
         self._remaining_bytes += sum(batch.size for batch in self._prepared.values())
+        self._remaining_bytes += sum(key.size for key in self._sources)
         self._prepared.clear()
+        self._sources.clear()
         self._generation = generation
+
+    def source_key(
+        self,
+        selection: contracts.DeviceCompressedTransferSelection,
+        generation: int | None,
+        variant_start: int,
+        logical_variant_count: int,
+        compute_variant_count: int,
+        slab_size: int,
+    ) -> SourceKey | None:
+        """Require a verified native range and a valid selection on the source GPU."""
+        self.select_generation(generation)
+        indices = selection.selected_sample_indices
+        start = selection.selection_start
+        count = selection.selected_sample_count
+        if (
+            generation is None
+            or generation <= 0
+            or variant_start < 0
+            or not 0 < logical_variant_count <= compute_variant_count
+            or slab_size <= 0
+            or not 0 < count <= selection.source_sample_count
+            or not -1 <= start <= selection.source_sample_count - count
+            or indices.shape != ((count,) if start == -1 else (0,))
+            or indices.dtype != np.uint32
+            or indices.is_deleted()
+            or not jax.config.x64_enabled
+        ):
+            return None
+        device = single_gpu_device(indices)
+        if device is None:
+            return None
+        return SourceKey(
+            _VerifiedRange(generation, variant_start),
+            device,
+            selection.source_sample_count,
+            compute_variant_count,
+            logical_variant_count,
+            slab_size,
+        )
+
+    def can_retain_source(self, key: SourceKey) -> bool:
+        """Apply the existing shared-source limit and the common byte budget."""
+        return (
+            not self._closed
+            and key.identity.generation == self._generation
+            and key not in self._sources
+            and key.size <= min(128 * 1024**2, self._remaining_bytes)
+        )
+
+    def retain_source(self, key: SourceKey, source: contracts.DeviceSharedSourceBatch) -> None:
+        """Retain only source pairs and status bits, never a group's statistics."""
+        pairs = source.packed_probability_pairs_by_variant
+        statuses = source.statuses
+        if (
+            self.can_retain_source(key)
+            and source.logical_variant_count == key.logical_variant_count
+            and pairs.shape == (key.compute_variant_count, key.source_sample_count, 2)
+            and pairs.dtype == np.uint8
+            and statuses.shape == (key.compute_variant_count,)
+            and statuses.dtype == np.uint32
+            and pairs.device == statuses.device == key.device
+        ):
+            self._sources[key] = _SourceEntry(source, validated=False)
+            self._remaining_bytes -= key.size
+            self.source_fills += 1
+
+    def lookup_source(self, key: SourceKey) -> contracts.DeviceSharedSourceBatch | None:
+        """Validate the full source once before reselecting an independent sample group."""
+        entry = self._sources.get(key)
+        if entry is None:
+            return None
+        source = entry.source
+        try:
+            if not source.packed_probability_pairs_by_variant.is_deleted() and not source.statuses.is_deleted():
+                if not entry.validated:
+                    if not array_is_ready(source.statuses):
+                        return None
+                    if np.any(jax.device_get(source.statuses)):
+                        raise ValueError("An invalid packed8 source cannot be reused.")
+                    entry.validated = True
+                self.source_hits += 1
+                return source
+        except Exception:
+            del self._sources[key]
+            self._remaining_bytes += key.size
+            raise
+        del self._sources[key]
+        self._remaining_bytes += key.size
+        return None
 
     def lookup(
         self,
@@ -107,16 +254,19 @@ class Packed8Cache:
             matches = isinstance(key.identity, _VerifiedRange)
         else:
             matches = slab is not None and batch.prefix.startswith(memoryview(slab)[: len(batch.prefix)])
+        # A cancelled transfer may never publish its payload. Reclaim its
+        # reservation on the next lookup without waiting for the worker.
+        decoded = batch.decoded
         try:
-            if matches and not any(array.is_deleted() for array in jax.tree.leaves(batch.decoded)):
+            if matches and decoded is not None and not any(array.is_deleted() for array in jax.tree.leaves(decoded)):
                 if batch.validated:
-                    return batch.decoded
-                statistics = batch.decoded.raw_packed8_statistics
+                    return decoded
+                statistics = decoded.raw_packed8_statistics
                 if not all(array_is_ready(array) for array in jax.tree.leaves(statistics)):
                     return None
                 if valid_statistics(statistics):
-                    entries[key] = dataclasses.replace(batch, validated=True)
-                    return batch.decoded
+                    batch.validated = True
+                    return decoded
         except Exception:
             # A failed device query must not leave the entry eligible again.
             del entries[key]
@@ -127,17 +277,16 @@ class Packed8Cache:
         self._remaining_bytes += batch.size
         return None
 
-    def decode_or_reuse(
+    def reserve_or_reuse(
         self,
         key: _BatchKey,
         slab: npt.NDArray[np.uint8],
         metadata: npt.NDArray[np.uint32],
-        decode: collections.abc.Callable[[], compressed_genotype.DecodedPacked8DeflateBatch],
-    ) -> compressed_genotype.DecodedPacked8DeflateBatch | None:
-        """Get a reusable full batch or defer to the ordinary policy-specific decode."""
+    ) -> compressed_genotype.DecodedPacked8DeflateBatch | CacheEntry | None:
+        """Return a hit, reserve a pending entry, or fall back to ordinary delivery."""
         decoded = self.lookup(key, slab)
         verified = isinstance(key.identity, _VerifiedRange)
-        if decoded is None and verified and self._unverified:
+        if decoded is None and verified and key not in self._prepared and self._unverified:
             # A first scan may precede publication of the immutable native
             # index. Promote its byte-checked entry without charging it twice.
             previous = dataclasses.replace(key, identity=metadata.tobytes())
@@ -169,28 +318,35 @@ class Packed8Cache:
         stop = int(np.max(ends))
         if not 0 < stop <= key.slab_size:
             return None
-        decoded = decode()
-        arrays = jax.tree.leaves(decoded)
-        size = sum(array.nbytes for array in arrays)
-        if (
-            size == expected_bytes
-            and size <= self._remaining_bytes
-            and decoded.imputed_dosage_square_sum is not None
-            and decoded.sparse_candidate_mask is not None
-            and decoded.raw_packed8_statistics.selected_sample_count == key.selected_sample_count
-            and all(array.device == key.device for array in arrays)
-        ):
-            entries[key] = _ResidentBatch(
-                prefix=None if verified else slab[:stop].tobytes(),
-                decoded=decoded,
-                size=size,
-                validated=False,
-            )
-            self._remaining_bytes -= size
-        return decoded
+        reservation = CacheEntry(
+            prefix=None if verified else slab[:stop].tobytes(),
+            size=expected_bytes,
+            device=key.device,
+            selected_sample_count=key.selected_sample_count,
+            decoded=None,
+            validated=False,
+        )
+        self._remaining_bytes -= expected_bytes
+        entries[key] = reservation
+        return reservation
 
 
 _active: contextvars.ContextVar[Packed8Cache | None] = contextvars.ContextVar("resident_packed8", default=None)
+
+
+def firth_source_cache() -> Packed8Cache | None:
+    """Return a live producer cache explicitly configured for multi-mask Firth."""
+    cache = _active.get()
+    return cache if cache is not None and not cache._closed and cache.share_firth_sources else None
+
+
+def discard_unfinished_transfers() -> None:
+    """Refund reservations after cancellation, once a new sequential scan starts."""
+    cache = _active.get()
+    if cache is not None and not cache._closed:
+        for entries in (cache._prepared, cache._unverified):
+            for key in [key for key, entry in entries.items() if entry.decoded is None]:
+                cache._remaining_bytes += entries.pop(key).size
 
 
 def cache_active() -> bool:
@@ -327,7 +483,20 @@ def reuse_verified_batch(
     )
 
 
-def decode_with_cache(
+def valid_compressed_input(slab: npt.NDArray[np.uint8], metadata: npt.NDArray[np.uint32]) -> bool:
+    """Require contiguous compressed bytes and a supported physical row schedule."""
+    return (
+        slab.ndim == 1
+        and slab.dtype == np.uint8
+        and slab.flags.c_contiguous
+        and metadata.ndim == 2
+        and metadata.shape[1] in (3, 4)
+        and metadata.dtype == np.uint32
+        and metadata.flags.c_contiguous
+    )
+
+
+def prepare_cached_batch(
     *,
     index_generation: int | None,
     variant_start: int,
@@ -337,22 +506,11 @@ def decode_with_cache(
     compute_variant_count: int,
     retain_imputed_dosage_square_sum: bool,
     collect_sparse_candidate_mask: bool,
-    decode: collections.abc.Callable[[], compressed_genotype.DecodedPacked8DeflateBatch],
-) -> compressed_genotype.DecodedPacked8DeflateBatch | None:
-    """Return a reusable batch or leave ordinary uploads to the transport."""
+) -> compressed_genotype.DecodedPacked8DeflateBatch | CacheEntry | None:
+    """Check for reuse or reserve an entry before scheduling an upload."""
     cache = _active.get()
     decoded = None
-    if (
-        cache is not None
-        and not cache._closed
-        and compressed_slab.ndim == 1
-        and compressed_slab.dtype == np.uint8
-        and compressed_slab.flags.c_contiguous
-        and compressed_metadata.ndim == 2
-        and compressed_metadata.shape[1] in (3, 4)
-        and compressed_metadata.dtype == np.uint32
-        and compressed_metadata.flags.c_contiguous
-    ):
+    if cache is not None and not cache._closed and valid_compressed_input(compressed_slab, compressed_metadata):
         cache.select_generation(index_generation)
         identity = (
             compressed_metadata.tobytes()
@@ -363,9 +521,9 @@ def decode_with_cache(
             transfer_selection, compute_variant_count, compressed_metadata.shape[0], compressed_slab.size, identity
         )
         if key is not None:
-            decoded = cache.decode_or_reuse(key, compressed_slab, compressed_metadata, decode)
-    if decoded is None:
-        return None
+            decoded = cache.reserve_or_reuse(key, compressed_slab, compressed_metadata)
+    if decoded is None or isinstance(decoded, CacheEntry):
+        return decoded
 
     return select_operands(
         decoded,
