@@ -19,6 +19,8 @@ class DecodeRequest:
     """Generate distinguishable JAX batches without requiring CUDA or nvCOMP."""
 
     def __init__(self) -> None:
+        self.generation: int | None = None
+        self.start = 0
         self.slab = np.arange(16, dtype=np.uint8)
         # Schedule in physical order, with one deduplicated member and a compute tail.
         self.metadata = np.asarray([[8, 4, 11, 1], [0, 3, 12, 0], [0, 0, 11, 1]], dtype=np.uint32)
@@ -58,17 +60,20 @@ class DecodeRequest:
         )
 
     def run(self, *, square: bool = False, sparse: bool = False) -> compressed_genotype.DecodedPacked8DeflateBatch:
-        return jax.block_until_ready(
-            packed8_cache.decode_with_cache(
-                compressed_slab=self.slab,
-                compressed_metadata=self.metadata,
-                transfer_selection=self.selection,
-                compute_variant_count=self.compute_variant_count,
-                retain_imputed_dosage_square_sum=square,
-                collect_sparse_candidate_mask=sparse,
-                decode=self.decode,
-            )
+        decoded = packed8_cache.decode_with_cache(
+            index_generation=self.generation,
+            variant_start=self.start,
+            compressed_slab=self.slab,
+            compressed_metadata=self.metadata,
+            transfer_selection=self.selection,
+            compute_variant_count=self.compute_variant_count,
+            retain_imputed_dosage_square_sum=square,
+            collect_sparse_candidate_mask=sparse,
+            decode=lambda: self.decode(retain_imputed_dosage_square_sum=True, collect_sparse_candidate_mask=True),
         )
+        if decoded is None:
+            decoded = self.decode(retain_imputed_dosage_square_sum=square, collect_sparse_candidate_mask=sparse)
+        return jax.block_until_ready(decoded)
 
 
 @pytest.fixture
@@ -287,7 +292,9 @@ def test_backend_hit_skips_upload_and_decode(batch: DecodeRequest, monkeypatch: 
         )
 
     def transfer() -> transport.TransferredGenotypes:
-        return backend.transfer_compressed_batch(group, batch.slab, batch.metadata, batch.compute_variant_count)
+        return backend.transfer_compressed_batch(
+            group, batch.slab, batch.metadata, batch.compute_variant_count, None, 0
+        )
 
     def unexpected_upload(*arguments: object, **options: object) -> None:
         pytest.fail("cache hit attempted a device_put")
@@ -306,3 +313,134 @@ def test_backend_hit_skips_upload_and_decode(batch: DecodeRequest, monkeypatch: 
         assert second.sparse_candidate_mask is not None
         assert batch.calls == [(True, True)]
         assert cache.hits == 1
+
+
+def test_verified_range_promotes_exact_bytes_and_reuses_across_modes(batch: DecodeRequest) -> None:
+    """The index can mature after a first scan used up the entire budget."""
+    backend = transport.BackendTransport()
+    backend.retain_compressed_imputed_dosage_square_sum = True
+    backend.collect_compressed_sparse_candidate_mask = False
+    group = contracts.DeviceGroupState(association_state=object(), compressed_transfer_selection=batch.selection)
+    with packed8_cache.resident_packed8(maximum_bytes=BATCH_BYTES) as cache:
+        first = batch.run()
+        assert backend.reuse_compressed_batch(group, 17, 0, 3, 4, 16) is None
+        batch.generation = 17
+        expected = batch.run(square=True)
+        assert expected.packed_probability_pairs_by_variant is first.packed_probability_pairs_by_variant
+        assert expected.imputed_dosage_square_sum is not None
+        expected.imputed_dosage_square_sum.delete()
+        expected.genotype_mean.delete()
+        quantitative = backend.reuse_compressed_batch(group, 17, 0, 3, 4, 16)
+        assert quantitative is not None and quantitative.imputed_dosage_square_sum is not None
+        assert quantitative.sparse_candidate_mask is None
+        quantitative.genotype_mean.delete()
+        backend.retain_compressed_imputed_dosage_square_sum = False
+        backend.collect_compressed_sparse_candidate_mask = True
+        firth = backend.reuse_compressed_batch(group, 17, 0, 3, 4, 16)
+        assert firth is not None and firth.sparse_candidate_mask is not None
+        assert firth.imputed_dosage_square_sum is None
+        assert firth.genotype_values is first.packed_probability_pairs_by_variant
+        assert cache.hits == 3 and cache.prepared_hits == 2 and cache.misses == 1
+        assert cache.resident_bytes == BATCH_BYTES
+    assert backend.reuse_compressed_batch(group, 17, 0, 3, 4, 16) is None
+    assert cache.resident_bytes == 0
+
+
+def test_verified_range_rejects_changed_input_or_geometry(batch: DecodeRequest) -> None:
+    """Reusing a range requires every selection, range, layout and source field."""
+    backend = transport.BackendTransport()
+    backend.retain_compressed_imputed_dosage_square_sum = False
+    backend.collect_compressed_sparse_candidate_mask = False
+    group = contracts.DeviceGroupState(association_state=object(), compressed_transfer_selection=batch.selection)
+    shifted = dataclasses.replace(
+        group, compressed_transfer_selection=dataclasses.replace(batch.selection, selection_start=0)
+    )
+    with packed8_cache.resident_packed8(maximum_bytes=BATCH_BYTES) as cache:
+        batch.run()
+        batch.slab[9] ^= np.uint8(1)
+        batch.generation = 5
+        current = batch.run()
+        assert cache.hits == 0 and cache.misses == 2
+        assert backend.reuse_compressed_batch(group, 5, 1, 3, 4, 16) is None
+        assert backend.reuse_compressed_batch(group, 5, 0, 2, 4, 16) is None
+        assert backend.reuse_compressed_batch(group, 5, 0, 3, 5, 16) is None
+        assert backend.reuse_compressed_batch(group, 5, 0, 3, 4, 32) is None
+        assert backend.reuse_compressed_batch(shifted, 5, 0, 3, 4, 16) is None
+        assert backend.reuse_compressed_batch(group, 5, 0, 3, 4, 16) is not None
+        assert backend.reuse_compressed_batch(group, 6, 0, 3, 4, 16) is None
+        assert cache.resident_bytes == 0
+        batch.generation = 6
+        replacement = batch.run()
+        assert replacement.packed_probability_pairs_by_variant is not current.packed_probability_pairs_by_variant
+        assert cache.resident_bytes == BATCH_BYTES
+        batch.generation = None
+        batch.run()
+        assert cache.misses == 4 and cache.prepared_hits == 1
+        assert backend.reuse_compressed_batch(group, 6, 0, 3, 4, 16) is None
+
+
+def test_verified_range_requires_valid_and_live_arrays(batch: DecodeRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pending validation, error statuses and donated arrays cannot serve early lookups."""
+    backend = transport.BackendTransport()
+    backend.retain_compressed_imputed_dosage_square_sum = False
+    backend.collect_compressed_sparse_candidate_mask = False
+    group = contracts.DeviceGroupState(association_state=object(), compressed_transfer_selection=batch.selection)
+    batch.generation = 3
+    with packed8_cache.resident_packed8(maximum_bytes=BATCH_BYTES) as cache:
+        batch.status = 1
+        batch.run()
+        assert backend.reuse_compressed_batch(group, 3, 0, 3, 4, 16) is None
+        assert cache.resident_bytes == 0
+        batch.status = 0
+        batch.run()
+        with monkeypatch.context() as pending:
+            pending.setattr(packed8_cache, "array_is_ready", lambda _: False)
+            assert backend.reuse_compressed_batch(group, 3, 0, 3, 4, 16) is None
+        hit = backend.reuse_compressed_batch(group, 3, 0, 3, 4, 16)
+        assert hit is not None
+        hit.genotype_values.delete()
+        assert backend.reuse_compressed_batch(group, 3, 0, 3, 4, 16) is None
+        assert cache.resident_bytes == 0
+        assert cache.prepared_hits == 1
+
+
+def test_unrelated_byte_entries_cannot_starve_verified_source(batch: DecodeRequest) -> None:
+    """Replacement during probation must leave room for the new file's first block."""
+    with packed8_cache.resident_packed8(maximum_bytes=BATCH_BYTES) as cache:
+        previous = batch.run()
+        batch.metadata[0, 2] += 1
+        batch.generation = 12
+        accepted = batch.run()
+        assert accepted.packed_probability_pairs_by_variant is not previous.packed_probability_pairs_by_variant
+        assert batch.run().packed_probability_pairs_by_variant is accepted.packed_probability_pairs_by_variant
+        assert cache.resident_bytes == BATCH_BYTES
+        assert cache.misses == 2 and cache.hits == 1
+
+
+def test_validation_exception_releases_budget(batch: DecodeRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A failed device read cannot consume space or supply a subsequent scan."""
+
+    def fail_validation(statistics: contracts.DevicePacked8RawStatistics) -> bool:
+        raise RuntimeError("transfer failed")
+
+    with packed8_cache.resident_packed8(maximum_bytes=BATCH_BYTES) as cache:
+        batch.generation = 41
+        first = batch.run()
+        with monkeypatch.context() as pending:
+            pending.setattr(packed8_cache, "valid_statistics", fail_validation)
+            with pytest.raises(RuntimeError, match="transfer failed"):
+                batch.run()
+        assert cache.resident_bytes == 0
+        assert batch.run().packed_probability_pairs_by_variant is not first.packed_probability_pairs_by_variant
+
+
+def test_capacity_miss_leaves_upload_pending(batch: DecodeRequest) -> None:
+    """An eligible range above the byte budget retains the ordinary asynchronous path."""
+    group = contracts.DeviceGroupState(association_state=object(), compressed_transfer_selection=batch.selection)
+    backend = transport.BackendTransport()
+    backend.retain_compressed_imputed_dosage_square_sum = False
+    backend.collect_compressed_sparse_candidate_mask = False
+    with packed8_cache.resident_packed8(maximum_bytes=BATCH_BYTES - 1) as cache:
+        result = backend.transfer_compressed_batch(group, batch.slab, batch.metadata, batch.compute_variant_count, 2, 0)
+        assert isinstance(result, transport.CompressedUpload)
+        assert cache.resident_bytes == 0 and cache.misses == 1

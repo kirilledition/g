@@ -17,6 +17,7 @@ pub(crate) struct PyJaxBackend {
     backend: Py<PyAny>,
     genotype_delivery_capability: native_engine::GenotypeDeliveryCapability,
     kind: BackendKind,
+    resident_packed8: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -65,18 +66,21 @@ pub(crate) fn create_jax_backend(
         g_plan::Device::Gpu => native_engine::GenotypeDeliveryCapability::RawDeflatePacked8,
     };
     let backend_module = PyModule::import(py, "g.jax_backend")?;
+    // The producer stays in the initiating execution context for the whole run.
+    let resident_packed8 = device == g_plan::Device::Gpu
+        && PyModule::import(py, "g.backend.packed8_cache")?.call_method0("cache_active")?.is_truthy()?;
     match plan {
         g_runner::JaxAssociationBackendPlan::Linear(kernel) => {
             let keyword_arguments = PyDict::new(py);
             keyword_arguments.set_item("minimum_variance", kernel.minimum_variance.get())?;
             keyword_arguments.set_item("relative_variance_tolerance", kernel.relative_variance_tolerance.get())?;
             let backend = backend_module.getattr("LinearJaxBackend")?.call((), Some(&keyword_arguments))?.unbind();
-            Ok(PyJaxBackend { backend, genotype_delivery_capability, kind: BackendKind::Linear })
+            Ok(PyJaxBackend { backend, genotype_delivery_capability, resident_packed8, kind: BackendKind::Linear })
         }
         g_runner::JaxAssociationBackendPlan::BinaryScore(kernels) => {
             let keyword_arguments = binary_score_backend_keyword_arguments(py, kernels)?;
             let backend = backend_module.getattr("BinaryScoreJaxBackend")?.call((), Some(&keyword_arguments))?.unbind();
-            Ok(PyJaxBackend { backend, genotype_delivery_capability, kind: BackendKind::BinaryScore })
+            Ok(PyJaxBackend { backend, genotype_delivery_capability, resident_packed8, kind: BackendKind::BinaryScore })
         }
         g_runner::JaxAssociationBackendPlan::BinaryFirth { correction, kernels } => {
             let use_cuda_firth_components =
@@ -84,7 +88,7 @@ pub(crate) fn create_jax_backend(
             let keyword_arguments =
                 binary_firth_backend_keyword_arguments(py, kernels, *correction, use_cuda_firth_components)?;
             let backend = backend_module.getattr("BinaryFirthJaxBackend")?.call((), Some(&keyword_arguments))?.unbind();
-            Ok(PyJaxBackend { backend, genotype_delivery_capability, kind: BackendKind::BinaryFirth })
+            Ok(PyJaxBackend { backend, genotype_delivery_capability, resident_packed8, kind: BackendKind::BinaryFirth })
         }
     }
 }
@@ -269,6 +273,37 @@ impl native_engine::AssociationBackend for PyJaxBackend {
         Python::attach(|_| drop(chromosome));
     }
 
+    fn reuse_compressed_batch(
+        &self,
+        group: &Self::GroupState,
+        index_generation: u64,
+        variants: std::ops::Range<usize>,
+        compute_variant_count: usize,
+        slab_byte_count: usize,
+    ) -> Result<Option<Self::TransferredInput>, Self::Error> {
+        if !self.resident_packed8 {
+            return Ok(None);
+        }
+        Python::attach(|py| {
+            let input = self
+                .backend
+                .bind(py)
+                .call_method1(
+                    "reuse_compressed_batch",
+                    (
+                        group.bind(py),
+                        index_generation,
+                        variants.start,
+                        variants.len(),
+                        compute_variant_count,
+                        slab_byte_count,
+                    ),
+                )
+                .map_err(PyJaxBackendError::Python)?;
+            Ok((!input.is_none()).then(|| TransferredGenotypeInput::CompressedPacked8(input.unbind())))
+        })
+    }
+
     fn transfer_batch(
         &self,
         group: &Self::GroupState,
@@ -385,7 +420,7 @@ fn transfer_genotype_batch(
     input: native_genotype::GenotypeBatch,
 ) -> Result<TransferredGenotypeInput, PyJaxBackendError> {
     let native_genotype::GenotypeBatch {
-        variant_start_index: _,
+        variant_start_index,
         logical_variant_count,
         compute_variant_count,
         sample_count,
@@ -417,9 +452,13 @@ fn transfer_genotype_batch(
                 .map_err(PyJaxBackendError::Python)
         }
         native_genotype::GenotypeBatchPayload::CompressedPacked8(batch) => {
+            let generation = batch.verified_index_generation();
             let arrays = array_conversion::compressed_batch_arrays(py, batch, logical_variant_count)?;
             backend
-                .call_method1("transfer_compressed_batch", (group, arrays.slab, arrays.metadata, compute_variant_count))
+                .call_method1(
+                    "transfer_compressed_batch",
+                    (group, arrays.slab, arrays.metadata, compute_variant_count, generation, variant_start_index),
+                )
                 .map(Bound::unbind)
                 .map(TransferredGenotypeInput::CompressedPacked8)
                 .map_err(PyJaxBackendError::Python)

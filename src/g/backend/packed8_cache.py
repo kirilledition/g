@@ -20,13 +20,10 @@ if typing.TYPE_CHECKING:
     from g.compute.common import compressed_genotype
 
 
-class _Decoder(typing.Protocol):
-    def __call__(
-        self,
-        *,
-        retain_imputed_dosage_square_sum: bool,
-        collect_sparse_candidate_mask: bool,
-    ) -> compressed_genotype.DecodedPacked8DeflateBatch: ...
+@dataclass(frozen=True, slots=True)
+class _VerifiedRange:
+    generation: int
+    variant_start: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,13 +34,13 @@ class _BatchKey:
     selection_start: int
     compute_variant_count: int
     slab_size: int
-    metadata_columns: int
-    metadata: bytes
+    logical_variant_count: int
+    identity: bytes | _VerifiedRange
 
 
 @dataclass(frozen=True, slots=True)
 class _ResidentBatch:
-    prefix: bytes
+    prefix: bytes | None
     decoded: compressed_genotype.DecodedPacked8DeflateBatch
     size: int
     validated: bool
@@ -58,13 +55,17 @@ class Packed8Cache:
     Attributes:
         hits: Number of validated reuses.
         misses: Number of eligible batches requiring decoding.
+        prepared_hits: Subset of hits served before Rust packs a block.
 
     """
 
     def __init__(self, maximum_bytes: int) -> None:
         """Reserve a budget for the decoded arrays, without preallocating memory."""
         self._remaining_bytes = maximum_bytes
-        self._batches: dict[_BatchKey, _ResidentBatch] = {}
+        self._prepared: dict[_BatchKey, _ResidentBatch] = {}
+        self._unverified: dict[_BatchKey, _ResidentBatch] = {}
+        self._generation: int | None = None
+        self.prepared_hits = 0
         self.hits = 0
         self.misses = 0
         self._closed = False
@@ -72,39 +73,57 @@ class Packed8Cache:
     @property
     def resident_bytes(self) -> int:
         """Return decoded array payload bytes, including entries pending validation."""
-        return sum(batch.size for batch in self._batches.values())
+        return sum(batch.size for entries in (self._prepared, self._unverified) for batch in entries.values())
 
     def close(self) -> None:
         """Release all references and disable stale copies of the context."""
         self._closed = True
-        self._batches.clear()
+        self._prepared.clear()
+        self._unverified.clear()
         self._remaining_bytes = 0
+
+    def select_generation(self, generation: int | None) -> None:
+        """Retire native identities when the reader changes or returns to probation."""
+        if self._generation == generation:
+            return
+        self._remaining_bytes += sum(batch.size for batch in self._prepared.values())
+        self._prepared.clear()
+        self._generation = generation
 
     def lookup(
         self,
         key: _BatchKey,
-        slab: npt.NDArray[np.uint8],
+        slab: npt.NDArray[np.uint8] | None,
     ) -> compressed_genotype.DecodedPacked8DeflateBatch | None:
-        """Check exact payload equality and admit only successfully decoded data."""
-        batch = self._batches.get(key)
+        """Check source identity or exact bytes and admit only successfully decoded data."""
+        entries = self._prepared if isinstance(key.identity, _VerifiedRange) else self._unverified
+        batch = entries.get(key)
         if batch is None:
             return None
 
         # The metadata includes checksums but cannot prove payload equality.
         # bytes.startswith compares a contiguous buffer without copying it.
-        if batch.prefix.startswith(memoryview(slab)[: len(batch.prefix)]) and not any(
-            array.is_deleted() for array in jax.tree.leaves(batch.decoded)
-        ):
-            if batch.validated:
-                return batch.decoded
-            statistics = batch.decoded.raw_packed8_statistics
-            if not all(array_is_ready(array) for array in jax.tree.leaves(statistics)):
-                return None
-            if valid_statistics(statistics):
-                self._batches[key] = dataclasses.replace(batch, validated=True)
-                return batch.decoded
+        if batch.prefix is None:
+            matches = isinstance(key.identity, _VerifiedRange)
+        else:
+            matches = slab is not None and batch.prefix.startswith(memoryview(slab)[: len(batch.prefix)])
+        try:
+            if matches and not any(array.is_deleted() for array in jax.tree.leaves(batch.decoded)):
+                if batch.validated:
+                    return batch.decoded
+                statistics = batch.decoded.raw_packed8_statistics
+                if not all(array_is_ready(array) for array in jax.tree.leaves(statistics)):
+                    return None
+                if valid_statistics(statistics):
+                    entries[key] = dataclasses.replace(batch, validated=True)
+                    return batch.decoded
+        except Exception:
+            # A failed device query must not leave the entry eligible again.
+            del entries[key]
+            self._remaining_bytes += batch.size
+            raise
 
-        del self._batches[key]
+        del entries[key]
         self._remaining_bytes += batch.size
         return None
 
@@ -113,10 +132,18 @@ class Packed8Cache:
         key: _BatchKey,
         slab: npt.NDArray[np.uint8],
         metadata: npt.NDArray[np.uint32],
-        decode: _Decoder,
+        decode: collections.abc.Callable[[], compressed_genotype.DecodedPacked8DeflateBatch],
     ) -> compressed_genotype.DecodedPacked8DeflateBatch | None:
         """Get a reusable full batch or defer to the ordinary policy-specific decode."""
         decoded = self.lookup(key, slab)
+        verified = isinstance(key.identity, _VerifiedRange)
+        if decoded is None and verified and self._unverified:
+            # A first scan may precede publication of the immutable native
+            # index. Promote its byte-checked entry without charging it twice.
+            previous = dataclasses.replace(key, identity=metadata.tobytes())
+            decoded = self.lookup(previous, slab)
+            if decoded is not None:
+                self._prepared[key] = dataclasses.replace(self._unverified.pop(previous), prefix=None)
         if decoded is not None:
             self.hits += 1
             return decoded
@@ -125,7 +152,15 @@ class Packed8Cache:
         # Two probabilities per sample, two float32 moments, a boolean mask,
         # two uint64 totals and one uint32 status per padded variant.
         expected_bytes = key.compute_variant_count * (2 * key.selected_sample_count + 8 + 1 + 16 + 4)
-        if key in self._batches or expected_bytes > self._remaining_bytes:
+        entries = self._prepared if verified else self._unverified
+        if key in entries:
+            return None
+        # A different file can fill the entire budget during probation.
+        # Prefer its verified successor over unmatched byte-keyed entries.
+        if verified and self._unverified and expected_bytes > self._remaining_bytes:
+            self._remaining_bytes += sum(batch.size for batch in self._unverified.values())
+            self._unverified.clear()
+        if expected_bytes > self._remaining_bytes:
             return None
 
         # Schedule rows are in physical order and may end with unused slots.
@@ -134,7 +169,7 @@ class Packed8Cache:
         stop = int(np.max(ends))
         if not 0 < stop <= key.slab_size:
             return None
-        decoded = decode(retain_imputed_dosage_square_sum=True, collect_sparse_candidate_mask=True)
+        decoded = decode()
         arrays = jax.tree.leaves(decoded)
         size = sum(array.nbytes for array in arrays)
         if (
@@ -145,8 +180,8 @@ class Packed8Cache:
             and decoded.raw_packed8_statistics.selected_sample_count == key.selected_sample_count
             and all(array.device == key.device for array in arrays)
         ):
-            self._batches[key] = _ResidentBatch(
-                prefix=slab[:stop].tobytes(),
+            entries[key] = _ResidentBatch(
+                prefix=None if verified else slab[:stop].tobytes(),
                 decoded=decoded,
                 size=size,
                 validated=False,
@@ -171,7 +206,8 @@ def resident_packed8(*, maximum_bytes: int) -> collections.abc.Iterator[Packed8C
     Args:
         maximum_bytes: Positive byte limit for retained GPU array payloads.
             Keep separate headroom for JAX working memory, the output pipeline
-            and allocator overhead. Exact compressed prefixes remain on the host.
+            and allocator overhead. Before native index admission, exact compressed
+            prefixes remain on the host.
 
     Yields:
         Cache counters. Exiting the context releases its references, including
@@ -220,10 +256,11 @@ def valid_statistics(statistics: contracts.DevicePacked8RawStatistics) -> bool:
 
 
 def batch_key(
-    slab: npt.NDArray[np.uint8],
-    metadata: npt.NDArray[np.uint32],
     selection: contracts.DeviceCompressedTransferSelection,
     compute_variant_count: int,
+    logical_variant_count: int,
+    slab_size: int,
+    identity: bytes | _VerifiedRange,
 ) -> _BatchKey | None:
     """Qualify contiguous single-device inputs and preserve every decoder parameter."""
     indices = selection.selected_sample_indices
@@ -233,14 +270,8 @@ def batch_key(
         or indices.shape != (0,)
         or indices.dtype != np.uint32
         or indices.is_deleted()
-        or slab.ndim != 1
-        or slab.dtype != np.uint8
-        or not slab.flags.c_contiguous
-        or metadata.ndim != 2
-        or metadata.shape[1] not in (3, 4)
-        or not 0 < metadata.shape[0] <= compute_variant_count
-        or metadata.dtype != np.uint32
-        or not metadata.flags.c_contiguous
+        or not 0 < logical_variant_count <= compute_variant_count
+        or slab_size <= 0
         or not jax.config.x64_enabled
     ):
         return None
@@ -253,35 +284,103 @@ def batch_key(
         selected_sample_count=selection.selected_sample_count,
         selection_start=selection.selection_start,
         compute_variant_count=compute_variant_count,
-        slab_size=slab.size,
-        metadata_columns=metadata.shape[1],
-        metadata=metadata.tobytes(),
+        slab_size=slab_size,
+        logical_variant_count=logical_variant_count,
+        identity=identity,
+    )
+
+
+def reuse_verified_batch(
+    *,
+    index_generation: int,
+    variant_start: int,
+    logical_variant_count: int,
+    compute_variant_count: int,
+    slab_size: int,
+    transfer_selection: contracts.DeviceCompressedTransferSelection,
+    retain_imputed_dosage_square_sum: bool,
+    collect_sparse_candidate_mask: bool,
+) -> compressed_genotype.DecodedPacked8DeflateBatch | None:
+    """Look up a previously decoded block before reading the compressed source."""
+    cache = _active.get()
+    if cache is None or cache._closed:
+        return None
+    cache.select_generation(index_generation)
+    key = batch_key(
+        transfer_selection,
+        compute_variant_count,
+        logical_variant_count,
+        slab_size,
+        _VerifiedRange(index_generation, variant_start),
+    )
+    if key is None:
+        return None
+    decoded = cache.lookup(key, None)
+    if decoded is None:
+        return None
+    cache.hits += 1
+    cache.prepared_hits += 1
+    return select_operands(
+        decoded,
+        retain_imputed_dosage_square_sum=retain_imputed_dosage_square_sum,
+        collect_sparse_candidate_mask=collect_sparse_candidate_mask,
     )
 
 
 def decode_with_cache(
     *,
+    index_generation: int | None,
+    variant_start: int,
     compressed_slab: npt.NDArray[np.uint8],
     compressed_metadata: npt.NDArray[np.uint32],
     transfer_selection: contracts.DeviceCompressedTransferSelection,
     compute_variant_count: int,
     retain_imputed_dosage_square_sum: bool,
     collect_sparse_candidate_mask: bool,
-    decode: _Decoder,
-) -> compressed_genotype.DecodedPacked8DeflateBatch:
-    """Reuse a validated batch or invoke the transport's upload and decode callback."""
+    decode: collections.abc.Callable[[], compressed_genotype.DecodedPacked8DeflateBatch],
+) -> compressed_genotype.DecodedPacked8DeflateBatch | None:
+    """Return a reusable batch or leave ordinary uploads to the transport."""
     cache = _active.get()
     decoded = None
-    if cache is not None and not cache._closed:
-        key = batch_key(compressed_slab, compressed_metadata, transfer_selection, compute_variant_count)
+    if (
+        cache is not None
+        and not cache._closed
+        and compressed_slab.ndim == 1
+        and compressed_slab.dtype == np.uint8
+        and compressed_slab.flags.c_contiguous
+        and compressed_metadata.ndim == 2
+        and compressed_metadata.shape[1] in (3, 4)
+        and compressed_metadata.dtype == np.uint32
+        and compressed_metadata.flags.c_contiguous
+    ):
+        cache.select_generation(index_generation)
+        identity = (
+            compressed_metadata.tobytes()
+            if index_generation is None
+            else _VerifiedRange(index_generation, variant_start)
+        )
+        key = batch_key(
+            transfer_selection, compute_variant_count, compressed_metadata.shape[0], compressed_slab.size, identity
+        )
         if key is not None:
             decoded = cache.decode_or_reuse(key, compressed_slab, compressed_metadata, decode)
     if decoded is None:
-        return decode(
-            retain_imputed_dosage_square_sum=retain_imputed_dosage_square_sum,
-            collect_sparse_candidate_mask=collect_sparse_candidate_mask,
-        )
+        return None
 
+    return select_operands(
+        decoded,
+        retain_imputed_dosage_square_sum=retain_imputed_dosage_square_sum,
+        collect_sparse_candidate_mask=collect_sparse_candidate_mask,
+    )
+
+
+def select_operands(
+    decoded: compressed_genotype.DecodedPacked8DeflateBatch,
+    *,
+    retain_imputed_dosage_square_sum: bool,
+    collect_sparse_candidate_mask: bool,
+) -> compressed_genotype.DecodedPacked8DeflateBatch:
+    """Make private copies of donated moments and select the requested mask."""
     # Linear and binary kernels donate the moments. The large probability
     # buffer, raw integer summaries and sparse mask are read-only operands.
     square_sum = decoded.imputed_dosage_square_sum

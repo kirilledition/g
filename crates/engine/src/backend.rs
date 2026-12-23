@@ -152,6 +152,25 @@ pub trait AssociationBackend: Send + Sync {
         drop(chromosome);
     }
 
+    /// Look up a decoded block before preparing the compressed host buffers.
+    ///
+    /// Only a verified source generation and the exact range, layout, device
+    /// and group selection may reuse an input. A miss uses ordinary transfer.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when checking a resident input fails.
+    fn reuse_compressed_batch(
+        &self,
+        _group: &Self::GroupState,
+        _index_generation: u64,
+        _variants: std::ops::Range<usize>,
+        _compute_variant_count: usize,
+        _slab_byte_count: usize,
+    ) -> Result<Option<Self::TransferredInput>, Self::Error> {
+        Ok(None)
+    }
+
     /// Asynchronously transfer one validated genotype batch to the device.
     /// The delivery thread may call this concurrently with `compute_batch` and
     /// `materialize_batch` calls on the pipeline workers.

@@ -53,7 +53,7 @@ def test_compact_only_for_full_linear_batches(physical_count: int) -> None:
         tests.test_jax_backend.build_binary_score_backend(),
         tests.test_jax_backend.build_firth_backend(),
     ):
-        upload = backend.transfer_compressed_batch(group, SLAB, metadata, LOGICAL_ROWS)
+        upload = backend.transfer_compressed_batch(group, SLAB, metadata, LOGICAL_ROWS, None, 0)
         assert isinstance(upload, transport.CompressedUpload)
         eligible = physical_count <= COMPACT_ROWS and isinstance(backend, jax_backend.LinearJaxBackend)
         assert upload.compute_variant_count == (COMPACT_ROWS if eligible else LOGICAL_ROWS)
@@ -74,34 +74,32 @@ def test_other_schedules_keep_logical_width() -> None:
     outlier = metadata.copy()
     outlier[123, 3] = np.iinfo(np.uint32).max
     for schedule in (metadata[:, :3], metadata[:-1], populated, outlier):
-        upload = backend.transfer_compressed_batch(group, SLAB, schedule, LOGICAL_ROWS)
+        upload = backend.transfer_compressed_batch(group, SLAB, schedule, LOGICAL_ROWS, None, 0)
         assert isinstance(upload, transport.CompressedUpload)
         assert upload.compute_variant_count == LOGICAL_ROWS
-    padded = backend.transfer_compressed_batch(group, SLAB, metadata, 2 * LOGICAL_ROWS)
+    padded = backend.transfer_compressed_batch(group, SLAB, metadata, 2 * LOGICAL_ROWS, None, 0)
     assert isinstance(padded, transport.CompressedUpload)
     assert padded.compute_variant_count == 2 * LOGICAL_ROWS
 
 
-def test_cache_uses_logical_width_even_without_room() -> None:
-    """An enabled cache must always invoke the ordinary decoder on cache bypass."""
+def test_cache_bypass_preserves_deferred_compact_upload() -> None:
+    """Unsupported indexed samples must bypass cache without waiting on the producer."""
     backend = tests.test_jax_backend.build_linear_backend()
     metadata = scheduled_metadata(COMPACT_ROWS)
     group = compressed_group()
     with (
         packed8_cache.resident_packed8(maximum_bytes=1),
-        unittest.mock.patch.object(
-            compressed_genotype, "decode_packed8_deflate_batch", side_effect=RuntimeError("decoder reached")
-        ) as decode,
-        pytest.raises(RuntimeError, match="decoder reached"),
+        unittest.mock.patch.object(compressed_genotype, "decode_packed8_deflate_batch") as decode,
     ):
-        backend.transfer_compressed_batch(group, SLAB, metadata, LOGICAL_ROWS)
-    assert decode.call_args.kwargs["compute_variant_count"] == LOGICAL_ROWS
+        upload = backend.transfer_compressed_batch(group, SLAB, metadata, LOGICAL_ROWS, None, 0)
+    decode.assert_not_called()
+    assert isinstance(upload, transport.CompressedUpload) and upload.compact
 
 
 def test_compact_decoder_shapes() -> None:
     """Keep a status for every logical checksum including repeated references."""
     upload = tests.test_jax_backend.build_linear_backend().transfer_compressed_batch(
-        compressed_group(), SLAB, scheduled_metadata(COMPACT_ROWS), LOGICAL_ROWS
+        compressed_group(), SLAB, scheduled_metadata(COMPACT_ROWS), LOGICAL_ROWS, None, 0
     )
     assert isinstance(upload, transport.CompressedUpload)
     selection = upload.selection
@@ -169,7 +167,7 @@ def test_compact_linear_score_preserves_order_and_logical_statuses() -> None:
         jax.disable_jit(),
         unittest.mock.patch.object(compressed_genotype, "decode_packed8_deflate_batch", return_value=physical),
     ):
-        upload = backend.transfer_compressed_batch(compressed_group(), SLAB, metadata, LOGICAL_ROWS)
+        upload = backend.transfer_compressed_batch(compressed_group(), SLAB, metadata, LOGICAL_ROWS, None, 0)
         assert isinstance(upload, transport.CompressedUpload) and upload.compact
         observed = backend.compute_batch(state, upload)
         reference = backend.compute_batch(state, expanded)

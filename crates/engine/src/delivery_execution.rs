@@ -7,7 +7,8 @@ use g_input::PredictionError;
 use g_output::{NativeVariantMetadataHandle, OutputError};
 
 use crate::association_scheduler::{
-    AssociationBatchPipeline, CompletedAssociationBatch, ScheduledAssociationBatch, SchedulerError,
+    AssociationBatchContext, AssociationBatchPipeline, CompletedAssociationBatch, ScheduledAssociationBatch,
+    SchedulerError,
 };
 use crate::backend::{
     AssociationBackend, GenotypeDeliveryCapability, GenotypeTransferPreparation, GroupPreparationInput,
@@ -196,46 +197,33 @@ where
                     "planned a chunk already committed by every output writer".to_string(),
                 ));
             }
-            let sample_count = request.group.sample_indices.len();
-            let chunk_delivery = if request.settings.gpu_genotype_format == g_plan::GpuGenotypeFormat::Mixed
-                && !genotype_input
-                    .reader
-                    .supports_compressed_packed8(chunk_spec.variant_start_index..chunk_spec.variant_stop_index)
-            {
-                &PlannedGenotypeDelivery::Host
-            } else {
-                &genotype_delivery
-            };
-            let genotypes = match chunk_delivery {
-                PlannedGenotypeDelivery::Host => read_session.decode_variant_major_batch(
-                    chunk_spec.variant_start_index,
-                    chunk_spec.variant_stop_index,
-                    compute_variant_count,
-                    request.settings.gpu_genotype_format == g_plan::GpuGenotypeFormat::Packed8,
-                    request.settings.statistics_policy,
-                )?,
-                PlannedGenotypeDelivery::CompressedPacked8(layout) => {
-                    let logical_variant_count = chunk_spec.variant_stop_index - chunk_spec.variant_start_index;
-                    GenotypeBatch {
-                        variant_start_index: chunk_spec.variant_start_index,
-                        logical_variant_count,
+            let variants = chunk_spec.variant_start_index..chunk_spec.variant_stop_index;
+            let chunk_delivery = genotype_delivery.for_range(genotype_input, &request.settings, variants.clone());
+            let metadata = NativeVariantMetadataHandle::try_new(&metadata)?;
+            if let PlannedGenotypeDelivery::CompressedPacked8(layout) = chunk_delivery
+                && let Some(generation) = genotype_input.reader.verified_index_generation()
+                && let Some(input) = backend
+                    .reuse_compressed_batch(
+                        &group_state,
+                        generation,
+                        variants.clone(),
                         compute_variant_count,
-                        sample_count,
-                        payload: GenotypeBatchPayload::CompressedPacked8(read_session.pack_compressed_packed8_batch(
-                            layout,
-                            chunk_spec.variant_start_index,
-                            chunk_spec.variant_stop_index,
-                        )?),
-                    }
+                        layout.slab_byte_count(),
+                    )
+                    .map_err(|source| DeliveryError::Backend { stage: "reuse_compressed_batch", source })?
+            {
+                // A resident input still follows normal ordering, output and backpressure.
+                while let Some(completed) = pipeline.wait_for_capacity_or_result()? {
+                    write_completed_batch(completed, &request.settings)?;
                 }
-            };
-            debug_assert_eq!(genotypes.sample_count, sample_count);
-            let scheduled_batch = ScheduledAssociationBatch {
-                genotypes,
-                metadata: NativeVariantMetadataHandle::try_new(&metadata)?,
-                active_trait_selection,
-            };
-            submit_batch(&mut pipeline, scheduled_batch, &request.settings)?;
+                let context =
+                    AssociationBatchContext { variant_start_index: variants.start, metadata, active_trait_selection };
+                pipeline.enqueue_pretransferred(context, input, compute_variant_count)?;
+            } else {
+                let genotypes = chunk_delivery.read_batch(read_session, variants, compute_variant_count, request)?;
+                let scheduled_batch = ScheduledAssociationBatch { genotypes, metadata, active_trait_selection };
+                submit_batch(&mut pipeline, scheduled_batch, &request.settings)?;
+            }
             processed_chunk_count += 1;
             drain_available_batches(&mut pipeline, &request.settings)?;
         }
@@ -246,6 +234,55 @@ where
     })();
     backend.release_group(group_state);
     delivery_result
+}
+
+impl PlannedGenotypeDelivery {
+    fn for_range(
+        &self,
+        genotype_input: &PreparedGenotypeInput,
+        settings: &AssociationDeliverySettings,
+        variants: std::ops::Range<usize>,
+    ) -> &Self {
+        if settings.gpu_genotype_format == g_plan::GpuGenotypeFormat::Mixed
+            && !genotype_input.reader.supports_compressed_packed8(variants)
+        {
+            &Self::Host
+        } else {
+            self
+        }
+    }
+
+    fn read_batch(
+        &self,
+        read_session: &g_genotype::BgenReadSession<'_>,
+        variants: std::ops::Range<usize>,
+        compute_variant_count: usize,
+        request: &AssociationDeliveryRequest,
+    ) -> Result<GenotypeBatch, BgenError> {
+        let sample_count = request.group.sample_indices.len();
+        let batch = match self {
+            Self::Host => read_session.decode_variant_major_batch(
+                variants.start,
+                variants.end,
+                compute_variant_count,
+                request.settings.gpu_genotype_format == g_plan::GpuGenotypeFormat::Packed8,
+                request.settings.statistics_policy,
+            )?,
+            Self::CompressedPacked8(layout) => GenotypeBatch {
+                variant_start_index: variants.start,
+                logical_variant_count: variants.len(),
+                compute_variant_count,
+                sample_count,
+                payload: GenotypeBatchPayload::CompressedPacked8(read_session.pack_compressed_packed8_batch(
+                    layout,
+                    variants.start,
+                    variants.end,
+                )?),
+            },
+        };
+        debug_assert_eq!(batch.sample_count, sample_count);
+        Ok(batch)
+    }
 }
 
 fn plan_genotype_delivery<Backend, InterruptionError>(

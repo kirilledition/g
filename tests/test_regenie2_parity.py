@@ -8,6 +8,7 @@ import importlib.metadata
 import json
 import os
 import subprocess
+import time
 import typing
 from dataclasses import dataclass
 from pathlib import Path
@@ -15,6 +16,7 @@ from pathlib import Path
 import pytest
 
 import g._core
+import g.backend.packed8_cache
 import tests.parity.harness
 
 if typing.TYPE_CHECKING:
@@ -650,3 +652,46 @@ def test_binary_approximate_firth_full_chr22_matches_upstream_regenie(
         BINARY_APPROXIMATE_FIRTH_WORKFLOW,
         binary_approximate_firth_parity_results,
     )
+
+
+@pytest.mark.skipif(
+    os.environ.get("GWAS_ENGINE_TEST_NATIVE_CUDA_PACKED8") != "1"
+    or configured_workflow_device(QUANTITATIVE_WORKFLOW) != "gpu",
+    reason="Requires a CUDA packed8 parity run.",
+)
+def test_resident_packed8_preserves_all_three_workflows(
+    tmp_path: Path,
+    parity_jax_cache_directory: Path,
+    binary_score_only_parity_results: RegenieParityResults,
+    quantitative_parity_results: RegenieParityResults,
+    binary_approximate_firth_parity_results: RegenieParityResults,
+) -> None:
+    """Mix prepared and streamed blocks in one scan and compare every ordered row."""
+    workflows = (
+        (BINARY_SCORE_ONLY_WORKFLOW, binary_score_only_parity_results),
+        (QUANTITATIVE_WORKFLOW, quantitative_parity_results),
+        (BINARY_APPROXIMATE_FIRTH_WORKFLOW, binary_approximate_firth_parity_results),
+    )
+    # One full block fits. The rest must stream normally, including the tail.
+    with g.backend.packed8_cache.resident_packed8(maximum_bytes=128 * 1024**2) as cache:
+        for index, (workflow, ordinary) in enumerate(workflows):
+            output_root = tmp_path / workflow.identifier
+            config_path = write_native_cli_config(
+                workflow,
+                output_root=output_root,
+                jax_cache_directory=parity_jax_cache_directory,
+            )
+            previous_prepared = cache.prepared_hits
+            result = g._core.cli.run(["regenie", "--config", str(config_path)])
+            assert result.exit_code == 0, result.stderr_chunks
+            observed = tests.parity.harness.read_direct_parquet_dataset(output_root)
+            assert observed.schema == ordinary.observed_results.schema
+            assert observed.equals(ordinary.observed_results)
+            assert cache.hits == index
+            if index == 0:
+                # Allow the native index probation period to elapse even on a
+                # fast host. The second scan can then promote byte-checked data.
+                time.sleep(2.1)
+            if index == 2:
+                assert cache.prepared_hits == previous_prepared + 1
+    assert cache.resident_bytes == 0

@@ -417,18 +417,28 @@ where
         input: Backend::TransferredInput,
         compute_variant_count: usize,
     ) -> SchedulerResult<(), Backend::Error> {
-        self.ensure_running()?;
-        if !self.state.chromosome_prepared || self.state.chromosome_release_pending {
-            return Err(SchedulerError::ChromosomeNotPrepared);
-        }
         if !self.is_drained() {
             return Err(SchedulerError::InvalidBatch {
                 message: "shared-source submission requires a drained pipeline".to_string(),
             });
         }
+        self.enqueue_pretransferred(context, input, compute_variant_count)
+    }
+
+    /// Submit a prepared input after the sole producer has observed queue capacity.
+    pub(crate) fn enqueue_pretransferred(
+        &mut self,
+        context: AssociationBatchContext,
+        input: Backend::TransferredInput,
+        compute_variant_count: usize,
+    ) -> SchedulerResult<(), Backend::Error> {
+        self.ensure_running()?;
+        if !self.state.chromosome_prepared || self.state.chromosome_release_pending {
+            return Err(SchedulerError::ChromosomeNotPrepared);
+        }
         if context.metadata.row_count() > compute_variant_count {
             return Err(SchedulerError::InvalidBatch {
-                message: "shared-source metadata exceeds the compute variant count".to_string(),
+                message: "prepared metadata exceeds the compute variant count".to_string(),
             });
         }
         let next_submitted_batch_count =

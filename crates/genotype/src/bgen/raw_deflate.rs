@@ -57,6 +57,7 @@ pub struct CompressedPacked8Transfer {
 
 /// Pooled raw-DEFLATE members and GPU upload metadata for one packed8 BGEN batch.
 pub struct CompressedPacked8Batch {
+    verified_index_generation: Option<u64>,
     storage: CompressedPacked8Storage,
     pool: Arc<CompressedPacked8BufferPool>,
 }
@@ -66,7 +67,21 @@ pub struct CompressedPacked8BatchLayout {
     slab_byte_count: usize,
 }
 
+impl CompressedPacked8BatchLayout {
+    /// Return the fixed, aligned slab size shared by all batches in this plan.
+    #[must_use]
+    pub fn slab_byte_count(&self) -> usize {
+        self.slab_byte_count
+    }
+}
+
 impl CompressedPacked8Batch {
+    /// Return the source generation that produced these immutable bytes.
+    #[must_use]
+    pub fn verified_index_generation(&self) -> Option<u64> {
+        self.verified_index_generation
+    }
+
     /// Return the four-byte-aligned raw-DEFLATE slab.
     #[must_use]
     pub fn raw_deflate_slab(&self) -> &[u8] {
@@ -259,7 +274,11 @@ impl BgenReadSession<'_> {
         }
 
         let mut schedule = std::mem::take(&mut storage.schedule);
-        let mut batch = CompressedPacked8Batch { storage, pool: Arc::clone(&compressed_state.pool) };
+        let mut batch = CompressedPacked8Batch {
+            verified_index_generation: self.reader.verified_index_generation(),
+            storage,
+            pool: Arc::clone(&compressed_state.pool),
+        };
         schedule.build(batch.member_metadata(), batch.raw_deflate_slab())?;
         batch.storage.schedule = schedule;
         Ok(batch)
@@ -655,7 +674,7 @@ mod tests {
             .plan_compressed_packed8_batch_layout(&chunk_specs)
             .expect("compressed packed8 layout should plan")
             .expect("zlib input should produce a compressed packed8 layout");
-        assert_eq!(layout.slab_byte_count, 40);
+        assert_eq!(layout.slab_byte_count(), 40);
         let session = reader.read_session(&[0, 1, 2]).expect("identity read session should build");
 
         let full_batch =

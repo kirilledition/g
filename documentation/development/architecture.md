@@ -31,8 +31,9 @@ g.jax_backend -> JAX kernels
 ```
 
 The backend operations are `prepare_group`, `prepare_chromosome`,
-`transfer_batch`, `transfer_compressed_batch`, `prepare_shared_source`,
-`select_shared_source`, `compute_batch`, and `materialize_batch`. Delivery
+`transfer_batch`, `reuse_compressed_batch`, `transfer_compressed_batch`,
+`prepare_shared_source`, `select_shared_source`, `compute_batch`, and
+`materialize_batch`. Delivery
 capability selects host-decoded, compressed, or shared-source transfer. These
 operations retain opaque JAX state while Rust owns scheduling and lifetimes.
 Materialization performs one batched device-to-host transfer and returns typed
@@ -103,7 +104,12 @@ a subsequent fresh parse to handle coarse filesystem timestamps. Every reader
 still owns a fresh validated mapping.
 Engine separately keeps one compressed-layout plan per prepared input, keyed
 by exact ordered pending chunk ranges. Neither cache retains decoded genotypes,
-sample masks, LOCO matrices, or device state.
+sample masks, LOCO matrices, or device state. On index publication, the
+reader assigns a process-local generation. An explicitly scoped
+[device cache](../public/performance-guide.md#reuse-decoded-batches-across-python-calls)
+can reuse validated contiguous selections by generation and block geometry.
+It never bypasses source checks, the bounded delivery queue or output
+materialization.
 
 Genotype, engine, and output import one canonical set of data-plane column
 contracts from `g-genotype-contracts`. Genotype retains dictionary-coded

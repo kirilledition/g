@@ -29,6 +29,7 @@ pub struct BgenReaderCore {
     pub(super) compression_type: CompressionType,
     packed8_validation: OnceLock<Packed8Validation>,
     can_persist_validation: bool,
+    verified_index_generation: Option<u64>,
     pub(super) variant_records: Arc<[VariantRecord]>,
     variant_metadata: Arc<VariantMetadataStore>,
     chromosome_boundary_indices: Arc<[usize]>,
@@ -120,7 +121,7 @@ impl BgenReaderCore {
         let can_persist_validation = source.identity.change_time_nanoseconds % 1_000_000_000 != 0
             || cached_variant_index.index.is_some()
             || cached_variant_index.admission_observed_at.is_some();
-        let parsed_variant_index = match cached_variant_index.index {
+        let mut parsed_variant_index = match cached_variant_index.index {
             Some(cached_index) => cached_index,
             None => {
                 index::parse_variant_index(&mmap, first_variant_offset, variant_count, sample_count, compression_type)?
@@ -134,7 +135,7 @@ impl BgenReaderCore {
         if let Some(admission_observed_at) = cached_variant_index.admission_observed_at {
             index_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(
                 &source,
-                &parsed_variant_index,
+                &mut parsed_variant_index,
                 admission_observed_at,
             );
         }
@@ -147,6 +148,7 @@ impl BgenReaderCore {
             compression_type,
             packed8_validation: OnceLock::new(),
             can_persist_validation,
+            verified_index_generation: parsed_variant_index.generation,
             variant_records: parsed_variant_index.variant_records,
             variant_metadata: parsed_variant_index.variant_metadata,
             chromosome_boundary_indices: parsed_variant_index.chromosome_boundary_indices,
@@ -164,6 +166,16 @@ impl BgenReaderCore {
     /// Return the identity captured from the exact BGEN file opened by this reader.
     pub fn source_identity(&self) -> &g_genotype_contracts::BgenSourceIdentity {
         &self.source.identity
+    }
+
+    /// Return the process-local generation of this reader's published index.
+    ///
+    /// Uncached parses, including those during source probation, have no generation.
+    /// Existing readers retain their generation after eviction. Reopening and
+    /// publishing an evicted index always assigns a new generation.
+    #[must_use]
+    pub fn verified_index_generation(&self) -> Option<u64> {
+        self.verified_index_generation
     }
 
     /// Plan uncommitted chunks without crossing chromosome boundaries.
@@ -487,6 +499,7 @@ mod tests {
         write_single_variant_bgen(&path);
         let cache = Mutex::new(index_cache::IndexCache::new(TEST_INDEX_STORAGE_BYTES));
         let initial = BgenReaderCore::open_with_index_cache(&path, &cache).expect("initial fixture should open");
+        assert_eq!(initial.verified_index_generation(), None);
         let initial_records = Arc::downgrade(&initial.variant_records);
         let initial_metadata = Arc::downgrade(&initial.variant_metadata);
         drop(initial);
@@ -496,13 +509,18 @@ mod tests {
         let pending = BgenReaderCore::open_with_index_cache(&path, &cache).expect("pending fixture should reopen");
         let pending_again =
             BgenReaderCore::open_with_index_cache(&path, &cache).expect("pending fixture should reparse");
+        assert_eq!(pending.verified_index_generation(), None);
+        assert_eq!(pending_again.verified_index_generation(), None);
         assert!(!Arc::ptr_eq(&pending.variant_records, &pending_again.variant_records));
         assert!(!Arc::ptr_eq(&pending.variant_metadata, &pending_again.variant_metadata));
         cache.lock().expect("local cache should not be poisoned").age_observation_for_test(Duration::from_secs(2));
         let promoted = BgenReaderCore::open_with_index_cache(&path, &cache).expect("stable fixture should be promoted");
         assert!(!Arc::ptr_eq(&pending_again.variant_records, &promoted.variant_records));
         assert!(!Arc::ptr_eq(&pending_again.variant_metadata, &promoted.variant_metadata));
+        let generation = promoted.verified_index_generation().expect("publication should issue a generation");
         let reused = BgenReaderCore::open_with_index_cache(&path, &cache).expect("promoted fixture should be reused");
+        assert_eq!(reused.verified_index_generation(), Some(generation));
+        assert_eq!(pending_again.verified_index_generation(), None);
         assert!(Arc::ptr_eq(&promoted.variant_records, &reused.variant_records));
         assert!(Arc::ptr_eq(&promoted.variant_metadata, &reused.variant_metadata));
         assert_reader_decodes_fixture(&reused);
@@ -618,6 +636,24 @@ mod tests {
     }
 
     #[test]
+    fn index_cache_republishes_changed_metadata_under_a_new_generation() {
+        let path = temporary_bgen_path("index-cache-generation-edit");
+        write_single_variant_bgen(&path);
+        let cache = Mutex::new(index_cache::IndexCache::new(TEST_INDEX_STORAGE_BYTES));
+        let original = open_with_mature_index(&path, &cache);
+        let generation = original.verified_index_generation().expect("original should be published");
+        replace_fixture_identifier(&path, *b"xy");
+        // Force a distinct timestamp even on filesystems with coarse resolution.
+        restore_modification_time(&path, SystemTime::UNIX_EPOCH + Duration::from_secs(1));
+        let edited = BgenReaderCore::open_with_index_cache(&path, &cache).expect("edited fixture should open");
+        assert_eq!(edited.verified_index_generation(), None);
+        let promoted = open_with_mature_index(&path, &cache);
+        assert!(promoted.verified_index_generation().expect("edited index should be published") > generation);
+        assert_eq!(promoted.variant_metadata.variant_identifier(0), "xy");
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
     fn index_cache_invalidates_atomic_replacement_with_same_size_and_modification_time() {
         let path = temporary_bgen_path("index-cache-replace");
         let replacement_path = temporary_bgen_path("index-cache-replacement");
@@ -634,6 +670,10 @@ mod tests {
         fs::rename(&replacement_path, &path).expect("replacement should atomically replace the configured source");
         let replaced = BgenReaderCore::open_with_index_cache(&path, &cache).expect("replacement should open");
 
+        let original_generation = original.verified_index_generation().expect("original should have been published");
+        assert_eq!(replaced.verified_index_generation(), None);
+        let promoted = open_with_mature_index(&path, &cache);
+        assert!(promoted.verified_index_generation().expect("replacement should be published") > original_generation);
         assert_eq!(original.source_identity().file_size, replaced.source_identity().file_size);
         assert_eq!(
             original.source_identity().modification_time_nanoseconds,
@@ -719,6 +759,9 @@ mod tests {
 
         assert!(!Arc::ptr_eq(&first.variant_records, &second.variant_records));
         assert!(!Arc::ptr_eq(&first.variant_metadata, &second.variant_metadata));
+        assert_eq!(first.verified_index_generation(), None);
+        assert_eq!(second.verified_index_generation(), None);
+        assert_eq!(third.verified_index_generation(), None);
         assert!(!Arc::ptr_eq(&second.variant_records, &third.variant_records));
         assert!(!Arc::ptr_eq(&second.variant_metadata, &third.variant_metadata));
         assert_eq!(first.source_identity(), second.source_identity());
@@ -744,6 +787,12 @@ mod tests {
         assert_eq!(second.variant_metadata.variant_identifier(0), "xy");
         let reopened =
             BgenReaderCore::open_with_index_cache(&first_path, &cache).expect("evicted fixture should reopen");
+        let first_generation = first.verified_index_generation().expect("evicted reader retains its generation");
+        let second_generation = second.verified_index_generation().expect("second index should be published");
+        assert!(second_generation > first_generation);
+        assert_eq!(reopened.verified_index_generation(), None);
+        let republished = open_with_mature_index(&first_path, &cache);
+        assert!(republished.verified_index_generation().expect("index should be republished") > second_generation);
         assert!(!Arc::ptr_eq(&first.variant_records, &reopened.variant_records));
         assert!(!Arc::ptr_eq(&first.variant_metadata, &reopened.variant_metadata));
         assert_reader_decodes_fixture(&reopened);
@@ -773,7 +822,9 @@ mod tests {
             workers.into_iter().map(|worker| worker.join().expect("reader thread should complete")).collect::<Vec<_>>()
         });
 
+        let generation = warmed.verified_index_generation().expect("warmed index should be published");
         for reader in readers {
+            assert_eq!(reader.verified_index_generation(), Some(generation));
             assert!(Arc::ptr_eq(&warmed.variant_records, &reader.variant_records));
             assert!(Arc::ptr_eq(&warmed.variant_metadata, &reader.variant_metadata));
             assert!(Arc::ptr_eq(&warmed.chromosome_boundary_indices, &reader.chromosome_boundary_indices));

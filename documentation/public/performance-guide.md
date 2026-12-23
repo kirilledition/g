@@ -251,26 +251,48 @@ with packed8_cache.resident_packed8(maximum_bytes=4 * 1024**3) as cache:
         exit_code = cli.run(["regenie", "--config", configuration])
         if exit_code:
             raise SystemExit(exit_code)
-    print(cache.hits, cache.misses, cache.resident_bytes)
+    print(cache.hits, cache.prepared_hits, cache.misses, cache.resident_bytes)
 ```
 
 Use this internal Python helper within a single execution context. A
 separate CLI process starts with an empty cache. Ordinary runs leave the
 cache disabled. The first pass pays the upload, decode and retention costs.
-Later hits skip the upload and inflation, and recompute the association and
-its outputs. Only contiguous sample selections through the ordinary
-compressed GPU batch route are eligible. Indexed selections and the shared
-source route bypass reuse. Changing the selection, device, batch geometry,
-compressed bytes or metadata prevents reuse of a different batch.
+Leave it disabled for a single analysis. With an already warm file index
+and enough space for all blocks, four analyses took 23–33% less total
+time on the two measured chromosomes, including the first fill. With
+only two analyses, the gain was uncertain on chromosome 10.
+Every analysis still computes the association and writes its own output.
+Only contiguous sample selections through the ordinary compressed GPU
+batch route are eligible. Indexed selections and the shared source route
+bypass reuse. Use an unchanged BGEN throughout each scan.
+
+The `hits` counter includes two cases.
+
+- Before the reader has a reusable index, a hit requires exact equality of
+  the metadata and used compressed bytes. It skips the upload and inflation.
+- After the reader publishes a verified index, `prepared_hits` counts the
+  subset of hits that also skip packing, scheduling and comparing each
+  compressed block. An existing entry can move to this path on its first
+  exact comparison against that index.
+
+The reader observes the open file for at least two seconds before
+publishing a freshly parsed index on a subsequent open. The reader never
+sleeps to achieve this. Short sequences of calls, frequent file changes
+and indexes above the reader's size limit can stay on the byte comparison
+path. A changed file or evicted index cannot use an earlier generation's
+prepared blocks. Reuse also requires the same device, contiguous selection,
+variant range and block geometry. A new process starts over.
 
 The budget covers retained array payloads. Leave room for the association
 working set, temporary copies, allocator reservations and CUDA workspaces.
 A batch needs approximately `variants × (2 × selected_samples + 29)` bytes
-including padding. Host memory also holds a copy of the corresponding
-compressed bytes and metadata for exact comparison. When the budget fills,
-later batches run normally. Leaving the context releases all retained
+including padding. Before promotion, host memory also holds a copy of the
+used compressed bytes and metadata. Promotion releases these copies.
+When the budget fills, later batches run normally. Leaving the context releases all retained
 references, including on an exception. This cache is independent of the
-persistent JAX compilation cache.
+persistent JAX compilation cache. See the
+[GPU measurements](../development/gpu-architecture-review-2026-12-23.md#implementation-results)
+for the warm workloads, validation and costs of the first pass.
 
 ## Runtime Knobs
 

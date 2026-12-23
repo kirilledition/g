@@ -14,6 +14,7 @@ const MAXIMUM_SUPPORTED_PROBABILITY_BLOCK_BYTES_PER_SAMPLE: usize = 9;
 
 #[derive(Clone, Debug)]
 pub(super) struct ParsedVariantIndex {
+    pub(super) generation: Option<u64>,
     pub(super) variant_records: Arc<[VariantRecord]>,
     pub(super) variant_metadata: Arc<VariantMetadataStore>,
     pub(super) chromosome_boundary_indices: Arc<[usize]>,
@@ -246,6 +247,7 @@ pub(super) fn parse_variant_index(
     .into_iter()
     .fold(0, usize::saturating_add);
     Ok(ParsedVariantIndex {
+        generation: None,
         variant_records: variant_records.into(),
         variant_metadata: Arc::new(
             VariantMetadataStore::from_parts(

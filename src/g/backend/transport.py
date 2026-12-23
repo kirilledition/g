@@ -144,12 +144,39 @@ class BackendTransport:
             raw_packed8_statistics=None,
         )
 
+    def reuse_compressed_batch[AssociationState](
+        self,
+        group_state: contracts.DeviceGroupState[AssociationState],
+        index_generation: int,
+        variant_start: int,
+        logical_variant_count: int,
+        compute_variant_count: int,
+        slab_size: int,
+    ) -> contracts.DeviceGenotypeBatch | None:
+        """Resolve a verified native range while its compressed bytes are still on disk."""
+        selection = group_state.compressed_transfer_selection
+        if selection is None:
+            return None
+        decoded = packed8_cache.reuse_verified_batch(
+            index_generation=index_generation,
+            variant_start=variant_start,
+            logical_variant_count=logical_variant_count,
+            compute_variant_count=compute_variant_count,
+            slab_size=slab_size,
+            transfer_selection=selection,
+            retain_imputed_dosage_square_sum=self.retain_compressed_imputed_dosage_square_sum,
+            collect_sparse_candidate_mask=self.collect_compressed_sparse_candidate_mask,
+        )
+        return None if decoded is None else device_genotype_batch_from_decoded(decoded)
+
     def transfer_compressed_batch[AssociationState](
         self,
         group_state: contracts.DeviceGroupState[AssociationState],
         compressed_slab: npt.NDArray[np.uint8],
         compressed_metadata: npt.NDArray[np.uint32],
         compute_variant_count: int,
+        index_generation: int | None,
+        variant_start: int,
     ) -> TransferredGenotypes:
         """Start both uploads on the producer and leave the wait to the consumer."""
         selection = group_state.compressed_transfer_selection
@@ -164,42 +191,39 @@ class BackendTransport:
                 compute_variant_count=compute_variant_count,
             )
 
-        if not packed8_cache.cache_active():
-            # Rust puts unique descriptors first and leaves unused lengths zero.
-            # Reject full schedules in O(1). Check every logical slot before
-            # narrowing so even nonstandard schedules cannot lose a reference.
-            width = compressed_genotype.PACKED8_COMPACT_ROWS
-            if (
-                self.supports_compact_packed8
-                and compute_variant_count == compressed_genotype.PACKED8_LOGICAL_ROWS
-                and compressed_metadata.shape == (compute_variant_count, 4)
-                and compressed_metadata[width, 1] == 0
-                and compressed_metadata[:, 3].max() < width
-            ):
-                compute_variant_count = width
-            return upload()
+        if packed8_cache.cache_active():
+            # Cache fills compute both reusable moments and the mask. Bypassed
+            # blocks retain the ordinary upload/consumer synchronization.
+            def decode() -> compressed_genotype.DecodedPacked8DeflateBatch:
+                return upload().decode(retain_imputed_dosage_square_sum=True, collect_sparse_candidate_mask=True)
 
-        # Cache access stays in the initiating context. Hits skip both uploads.
-        def decode(
-            *,
-            retain_imputed_dosage_square_sum: bool,
-            collect_sparse_candidate_mask: bool,
-        ) -> compressed_genotype.DecodedPacked8DeflateBatch:
-            return upload().decode(
-                retain_imputed_dosage_square_sum=retain_imputed_dosage_square_sum,
-                collect_sparse_candidate_mask=collect_sparse_candidate_mask,
+            decoded = packed8_cache.decode_with_cache(
+                index_generation=index_generation,
+                variant_start=variant_start,
+                compressed_slab=compressed_slab,
+                compressed_metadata=compressed_metadata,
+                transfer_selection=selection,
+                compute_variant_count=compute_variant_count,
+                retain_imputed_dosage_square_sum=self.retain_compressed_imputed_dosage_square_sum,
+                collect_sparse_candidate_mask=self.collect_compressed_sparse_candidate_mask,
+                decode=decode,
             )
+            if decoded is not None:
+                return device_genotype_batch_from_decoded(decoded)
 
-        decoded = packed8_cache.decode_with_cache(
-            compressed_slab=compressed_slab,
-            compressed_metadata=compressed_metadata,
-            transfer_selection=selection,
-            compute_variant_count=compute_variant_count,
-            retain_imputed_dosage_square_sum=self.retain_compressed_imputed_dosage_square_sum,
-            collect_sparse_candidate_mask=self.collect_compressed_sparse_candidate_mask,
-            decode=decode,
-        )
-        return device_genotype_batch_from_decoded(decoded)
+        # Rust puts unique descriptors first and leaves unused lengths zero.
+        # Reject full schedules in O(1). Check every logical slot before
+        # narrowing so even nonstandard schedules cannot lose a reference.
+        width = compressed_genotype.PACKED8_COMPACT_ROWS
+        if (
+            self.supports_compact_packed8
+            and compute_variant_count == compressed_genotype.PACKED8_LOGICAL_ROWS
+            and compressed_metadata.shape == (compute_variant_count, 4)
+            and compressed_metadata[width, 1] == 0
+            and compressed_metadata[:, 3].max() < width
+        ):
+            compute_variant_count = width
+        return upload()
 
     def resolve_genotypes(self, batch: TransferredGenotypes) -> contracts.DeviceGenotypeBatch:
         """Finish a pending compressed upload before running the association kernel."""

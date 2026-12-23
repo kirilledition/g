@@ -1,6 +1,7 @@
 //! Bounded process-local reuse of an immutable index from a verified source.
 
 use std::fs::File;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -14,6 +15,15 @@ const MAXIMUM_INDEX_STORAGE_BYTES: usize = 256 * 1024 * 1024;
 // restored mtime can alias an earlier snapshot inside that second. Observe a
 // pinned identity for longer than this window, then admit only a fresh parse.
 const SOURCE_PROBATION: Duration = Duration::from_secs(2);
+
+// The cache mutex publishes the index. Only uniqueness requires an atomic
+// counter across cache instances, including after eviction or replacement.
+static NEXT_INDEX_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+fn allocate_generation(counter: &AtomicU64) -> Option<u64> {
+    // On exhaustion, bypass publication permanently instead of reusing a key.
+    counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |next| next.checked_add(1)).ok()
+}
 
 enum CachedIndexState {
     Observing { observed_at: Instant },
@@ -73,7 +83,7 @@ impl IndexCache {
     pub(super) fn insert(
         &mut self,
         source: &ValidationCacheSource,
-        index: &ParsedVariantIndex,
+        index: &mut ParsedVariantIndex,
         admission_observed_at: Instant,
     ) {
         if index.retained_storage_bytes > self.maximum_storage_bytes {
@@ -89,7 +99,9 @@ impl IndexCache {
         }
         if let CachedIndexState::Observing { observed_at } = entry.state
             && observed_at == admission_observed_at
+            && let Some(generation) = allocate_generation(&NEXT_INDEX_GENERATION)
         {
+            index.generation = Some(generation);
             entry.state = CachedIndexState::Ready { index: index.clone() };
         }
     }
@@ -115,4 +127,17 @@ fn same_source_identity(left: &BgenSourceIdentity, right: &BgenSourceIdentity) -
         && left.change_time_nanoseconds == right.change_time_nanoseconds
         && left.modification_time_nanoseconds == right.modification_time_nanoseconds
         && left.file_size == right.file_size
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exhausted_generation_counter_never_reuses_a_key() {
+        let counter = AtomicU64::new(u64::MAX - 1);
+        assert_eq!(allocate_generation(&counter), Some(u64::MAX - 1));
+        assert_eq!(allocate_generation(&counter), None);
+        assert_eq!(allocate_generation(&counter), None);
+    }
 }

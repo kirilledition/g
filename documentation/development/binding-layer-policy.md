@@ -217,9 +217,27 @@ logical output selection plus the combined host transfer in `materialization`.
 Complete batches pass directly to `jax.device_get`. For a padded tail or a
 resumed subset, one compiled selection trims the arrays and preserves the
 requested phenotype order. Both paths check the full Firth candidate count
-after the transfer. The optional `packed8_cache` scope retains its own
-decoded arrays and independent copies of the used host bytes. The engine
-continues to schedule work and own native input/output lifetimes.
+after the transfer.
+
+The optional `packed8_cache` scope retains decoded device arrays. Before
+index publication it also retains exact copies of the metadata and used
+compressed bytes. Only the native reader issues a process-local generation
+when it publishes a fresh verified index. Eviction, source changes and
+uncached parses cannot reuse an old generation. The engine asks the backend
+for a resident input before packing the range. A hit requires that generation,
+logical range, padded width, slab size, device and full contiguous sample
+geometry. A miss uses normal packing. A matching byte entry can be promoted
+after exact comparison, releasing the host copies. Array readiness, status
+bits, integer bounds and donation rules still apply. An unverified caller
+must pass `None` for the generation. Neither a path nor a user-provided file
+identifier authorizes the fast path.
+
+Prepared inputs use the same bounded compute queue, chromosome barriers,
+materialization and output checks as newly transferred blocks. Only the
+producer accesses the execution context's cache. Final source checks still
+run when every block hits. The engine continues to own native input/output
+lifetimes.
+
 Shared-source preparation retains validated packed pairs and statuses only. Each consumer
 derives its own numerical statistics without donating the source buffers.
 

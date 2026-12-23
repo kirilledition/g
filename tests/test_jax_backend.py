@@ -352,6 +352,8 @@ def test_transfer_compressed_batch_requires_prepared_selection() -> None:
             compressed_slab=np.asarray([1], dtype=np.uint8),
             compressed_metadata=np.asarray([[0, 1, 1]], dtype=np.uint32),
             compute_variant_count=1,
+            index_generation=None,
+            variant_start=0,
         )
 
 
@@ -380,6 +382,8 @@ def test_compressed_transfer_waits_at_consumption_before_invoking_decoder(monkey
         compressed_slab=tests.test_compressed_genotype.build_compressed_slab(),
         compressed_metadata=tests.test_compressed_genotype.build_compressed_metadata(),
         compute_variant_count=4,
+        index_generation=None,
+        variant_start=0,
     )
     assert isinstance(upload, transport.CompressedUpload)
     with pytest.raises(RuntimeError, match="incomplete compressed upload"):
@@ -411,6 +415,8 @@ def test_transfer_compressed_batch_maps_indexed_selection(monkeypatch: pytest.Mo
             compressed_slab=tests.test_compressed_genotype.build_compressed_slab(),
             compressed_metadata=tests.test_compressed_genotype.build_compressed_metadata(),
             compute_variant_count=4,
+            index_generation=None,
+            variant_start=0,
         )
         assert isinstance(uploaded, transport.CompressedUpload)
         observed = backend.resolve_genotypes(uploaded)
@@ -459,6 +465,8 @@ def test_transfer_compressed_batch_maps_contiguous_selection(monkeypatch: pytest
             compressed_slab=tests.test_compressed_genotype.build_compressed_slab(),
             compressed_metadata=tests.test_compressed_genotype.build_compressed_metadata(),
             compute_variant_count=4,
+            index_generation=None,
+            variant_start=0,
         )
         assert isinstance(uploaded, transport.CompressedUpload)
         observed = backend.resolve_genotypes(uploaded)

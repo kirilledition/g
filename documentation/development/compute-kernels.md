@@ -65,7 +65,9 @@ on 1KG data with 2,504 samples on a 16 GiB V100. Its benefit can vary
 with GPU, sample count and the distribution of repeats.
 
 Partial blocks, less repetitive schedules, shared genotype sources
-and resident cache use keep the ordinary layout.
+and blocks retained for reuse keep the ordinary layout. If the resident
+cache cannot admit a block, the ordinary quantitative path can still
+use the compact layout when the schedule qualifies.
 
 Binary score and approximate Firth always keep the logical width.
 Keep the separate decode and score compilation boundaries for binary
