@@ -58,7 +58,7 @@ __device__ __forceinline__ unsigned int load_u32_little_endian(const unsigned ch
          ((unsigned int)bytes[3] << 24);
 }
 
-enum class Summary { SourceOnly, Moments, MomentsAndSparseCounts };
+enum class Summary { SourceOnly, Moments, MomentsAndSparseCounts, PhysicalMoments };
 
 template <Summary Outputs>
 __device__ __forceinline__ void finalize_packed8_row(const unsigned char* decompressed_slab,
@@ -80,7 +80,9 @@ __device__ __forceinline__ void finalize_packed8_row(const unsigned char* decomp
                                                      unsigned long long* raw_dosage_square_sums,
                                                      unsigned int* zero_counts,
                                                      unsigned int* homozygous_alternate_counts,
-                                                     unsigned int* statuses) {
+                                                     unsigned int* statuses,
+                                                     unsigned int* observed_checksums = nullptr) {
+  constexpr bool physical_order = Outputs == Summary::PhysicalMoments;
   constexpr bool collect_moments = Outputs != Summary::SourceOnly;
   constexpr bool collect_sparse_counts = Outputs == Summary::MomentsAndSparseCounts;
   constexpr unsigned int adler_modulus = 65521;
@@ -118,12 +120,13 @@ __device__ __forceinline__ void finalize_packed8_row(const unsigned char* decomp
     return;
   }
 
-  // Each block owns one logical output. The optional fourth column only
-  // selects an inflated row to read, so duplicate indices cannot race.
+  // Each block owns a distinct output. Physical-order consumers reuse each
+  // decoded slot and validate every logical reference in the next kernel.
   __shared__ unsigned int physical_variant_index;
   __shared__ unsigned int row_gate_status;
   if (thread_index == 0) {
-    physical_variant_index = metadata_width == 4 ? compressed_metadata[variant_index * metadata_width + 3] : blockIdx.x;
+    physical_variant_index =
+        !physical_order && metadata_width == 4 ? compressed_metadata[variant_index * metadata_width + 3] : blockIdx.x;
     if (physical_variant_index >= logical_variant_count) {
       row_gate_status = STATUS_DESCRIPTOR;
     } else {
@@ -208,7 +211,7 @@ __device__ __forceinline__ void finalize_packed8_row(const unsigned char* decomp
 
   // Two iterations overlap independent loads on V100 in the moments-only path.
   // Unrolling the path with sparse counts slows down the Firth kernel.
-  constexpr int source_loop_unroll_factor = Outputs == Summary::Moments ? 2 : 1;
+  constexpr int source_loop_unroll_factor = (Outputs == Summary::Moments || physical_order) ? 2 : 1;
 #pragma unroll source_loop_unroll_factor
   for (unsigned int source_index = thread_index; source_index < (unsigned int)source_sample_count;
        source_index += kernel_block_size) {
@@ -366,7 +369,9 @@ __device__ __forceinline__ void finalize_packed8_row(const unsigned char* decomp
   const unsigned long long first_adler_sum = (1 + local_adler_sum) % adler_modulus;
   const unsigned long long second_adler_sum = (row_bytes + local_adler_weighted_sum) % adler_modulus;
   const unsigned int observed_adler32 = ((unsigned int)second_adler_sum << 16) | (unsigned int)first_adler_sum;
-  if (observed_adler32 != compressed_metadata[variant_index * metadata_width + 2]) {
+  if constexpr (physical_order) {
+    observed_checksums[variant_index] = observed_adler32;
+  } else if (observed_adler32 != compressed_metadata[variant_index * metadata_width + 2]) {
     local_status |= STATUS_ADLER32;
   }
   if constexpr (collect_moments) {
@@ -462,6 +467,74 @@ extern "C" __global__ void finalize_packed8_moments(const unsigned char* decompr
                                          zero_counts,
                                          homozygous_alternate_counts,
                                          statuses);
+}
+
+extern "C" __global__ void finalize_physical_moments(const unsigned char* decompressed_slab,
+                                                     const unsigned long long* actual_sizes,
+                                                     const int* nvcomp_statuses,
+                                                     const unsigned int* compressed_metadata,
+                                                     unsigned int metadata_width,
+                                                     const unsigned int* descriptor_statuses,
+                                                     const unsigned int* selected_sample_indices,
+                                                     long long selection_start,
+                                                     unsigned long long logical_variant_count,
+                                                     unsigned long long compute_variant_count,
+                                                     unsigned long long source_sample_count,
+                                                     unsigned long long selected_sample_count,
+                                                     unsigned long long row_bytes,
+                                                     unsigned long long output_stride,
+                                                     unsigned char* probabilities,
+                                                     unsigned long long* raw_dosage_sums,
+                                                     unsigned long long* raw_dosage_square_sums,
+                                                     unsigned int* observed_checksums,
+                                                     unsigned int* homozygous_alternate_counts,
+                                                     unsigned int* statuses) {
+  finalize_packed8_row<Summary::PhysicalMoments>(decompressed_slab,
+                                                 actual_sizes,
+                                                 nvcomp_statuses,
+                                                 compressed_metadata,
+                                                 metadata_width,
+                                                 descriptor_statuses,
+                                                 selected_sample_indices,
+                                                 selection_start,
+                                                 logical_variant_count,
+                                                 compute_variant_count,
+                                                 source_sample_count,
+                                                 selected_sample_count,
+                                                 row_bytes,
+                                                 output_stride,
+                                                 probabilities,
+                                                 raw_dosage_sums,
+                                                 raw_dosage_square_sums,
+                                                 nullptr,
+                                                 homozygous_alternate_counts,
+                                                 statuses,
+                                                 observed_checksums);
+}
+
+extern "C" __global__ void validate_logical_rows(const unsigned int* compressed_metadata,
+                                                 unsigned int logical_count,
+                                                 unsigned int physical_count,
+                                                 const unsigned int* observed_checksums,
+                                                 const unsigned int* physical_statuses,
+                                                 unsigned int* logical_statuses) {
+  const unsigned int logical_index = blockIdx.x * blockDim.x + threadIdx.x;
+  if (logical_index >= logical_count) {
+    return;
+  }
+  const unsigned int physical_index = compressed_metadata[logical_index * 4 + 3];
+  if (physical_index >= physical_count) {
+    logical_statuses[logical_index] = STATUS_DESCRIPTOR;
+    return;
+  }
+  unsigned int status = physical_statuses[physical_index];
+  // Failed descriptors, inflate errors and short rows never supplied bytes
+  // to the first kernel. Their checksum storage is uninitialized.
+  if ((status & (STATUS_DESCRIPTOR | STATUS_NVCOMP | STATUS_LENGTH)) == 0 &&
+      observed_checksums[physical_index] != compressed_metadata[logical_index * 4 + 2]) {
+    status |= STATUS_ADLER32;
+  }
+  logical_statuses[logical_index] = status;
 }
 
 extern "C" __global__ void finalize_packed8_source(const unsigned char* decompressed_slab,

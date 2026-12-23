@@ -15,6 +15,8 @@ from g.compute.common import genotype
 PACKED8_DEFLATE_FFI_TARGET = "g.bgen.packed8_deflate.v2"
 PACKED8_MOMENTS_DEFLATE_FFI_TARGET = "g.bgen.packed8_moments_deflate.v1"
 PACKED8_SOURCE_DEFLATE_FFI_TARGET = "g.bgen.packed8_source_deflate.v1"
+PACKED8_LOGICAL_ROWS = 16_384
+PACKED8_COMPACT_ROWS = 13_312
 RARE_SPARSE_FIRTH_MINOR_ALLELE_COUNT = 50
 PACKED8_EARLY_FAILURE_STATUS_MASK = 1 | 2 | 2048
 PACKED8_SAMPLE_INDEX_STATUS = 1024
@@ -28,7 +30,7 @@ class Packed8RawStatistics[SumArray, StatusArray]:
     Attributes:
         dosage_sums: Dosage sums in 1/255 units.
         dosage_square_sums: Dosage square sums in 1/65025 units.
-        statuses: Per-variant native decode status bits.
+        statuses: Native decode bits in logical order, including distinct checksums for repeated slots.
         selected_sample_count: Observation count shared by every decoded row.
 
     """
@@ -151,9 +153,22 @@ def decode_packed8_deflate_batch(
         collect_sparse_candidate_mask: Whether association needs sparse-candidate decisions.
 
     Returns:
-        Decoded packed8 operands and summaries for association and materialization.
+        The compact form has one pair row and two sums per physical slot.
+        Statuses remain in logical order. Ordinary and padded batches keep
+        every output in logical order.
+
+    Raises:
+        ValueError: A smaller compute width is requested outside the compact CUDA contract.
 
     """
+    logical_rows = compressed_metadata.shape[0]
+    if compute_variant_count < logical_rows and (
+        collect_sparse_candidate_mask
+        or compressed_metadata.shape != (PACKED8_LOGICAL_ROWS, 4)
+        or compute_variant_count != PACKED8_COMPACT_ROWS
+    ):
+        raise ValueError("Unexpected compact packed8 geometry.")
+    status_rows = max(compute_variant_count, logical_rows)
     # The target and output arity are static, so score-only and linear scans
     # never provision the two Firth count buffers inside the opaque CUDA call.
     target = PACKED8_DEFLATE_FFI_TARGET if collect_sparse_candidate_mask else PACKED8_MOMENTS_DEFLATE_FFI_TARGET
@@ -166,7 +181,7 @@ def decode_packed8_deflate_batch(
             jax.ShapeDtypeStruct((compute_variant_count,), np.uint64),
             jax.ShapeDtypeStruct((compute_variant_count,), np.uint64),
             *sparse_count_shapes,
-            jax.ShapeDtypeStruct((compute_variant_count,), np.uint32),
+            jax.ShapeDtypeStruct((status_rows,), np.uint32),
         ),
     )(
         compressed_slab,

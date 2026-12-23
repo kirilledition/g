@@ -478,6 +478,40 @@ def test_scheduled_packed8_preserves_rows_across_inflate_split() -> None:
     expected_statuses[aliases] |= np.uint32(512)
     assert_scheduled_packed8_outputs(bytes(slab), metadata, physical_pairs[physical_indices], expected_statuses)
 
+    # Reach the compact limit exactly, retaining the cross-split aliases and
+    # distinct checksums. One corrupt reference points just past that limit.
+    width = compressed_genotype.PACKED8_COMPACT_ROWS
+    physical_indices[width:-4] %= width
+    metadata[width:, :2] = 0
+    metadata[:, 3] = physical_indices
+    metadata[:, 2] = physical_checksums[physical_indices]
+    metadata[aliases, 2] ^= np.uint32(1)
+    expected_statuses = physical_statuses[physical_indices]
+    expected_statuses[aliases] |= np.uint32(512)
+    metadata[width, 3] = width
+    expected_statuses[width] = 2048
+    device_slab, device_metadata = jax.block_until_ready(
+        (jnp.asarray(np.frombuffer(bytes(slab), dtype=np.uint8)), jnp.asarray(metadata))
+    )
+    compact = compressed_genotype.decode_packed8_deflate_batch(
+        device_slab,
+        device_metadata,
+        jnp.empty(0, dtype=jnp.uint32),
+        source_sample_count=sample_count,
+        selected_sample_count=sample_count,
+        selection_start=0,
+        compute_variant_count=width,
+        retain_imputed_dosage_square_sum=True,
+        collect_sparse_candidate_mask=False,
+    )
+    pairs = physical_pairs[:width]
+    dosage = 510 - 2 * pairs[:, :, 0].astype(np.uint64) - pairs[:, :, 1].astype(np.uint64)
+    statistics = compact.raw_packed8_statistics
+    np.testing.assert_array_equal(np.asarray(statistics.statuses), expected_statuses, strict=True)
+    np.testing.assert_array_equal(np.asarray(compact.packed_probability_pairs_by_variant), pairs, strict=True)
+    np.testing.assert_array_equal(np.asarray(statistics.dosage_sums), dosage.sum(axis=1), strict=True)
+    np.testing.assert_array_equal(np.asarray(statistics.dosage_square_sums), (dosage * dosage).sum(axis=1), strict=True)
+
 
 def assert_scheduled_packed8_outputs(
     slab: bytes,

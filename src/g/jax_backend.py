@@ -2,19 +2,100 @@
 
 from __future__ import annotations
 
+import functools
 import typing
 
 import jax
 
 from g import types
 from g.backend import contracts, transport
+from g.compute.common import compressed_genotype
+from g.compute.regenie2_linear import state as regenie2_linear_state
 
 if typing.TYPE_CHECKING:
     import numpy as np
     import numpy.typing as npt
 
     from g.compute.regenie2_binary import state as regenie2_binary_state
-    from g.compute.regenie2_linear import state as regenie2_linear_state
+
+
+@functools.partial(
+    jax.jit,
+    static_argnames=(
+        "source_sample_count",
+        "selected_sample_count",
+        "selection_start",
+        "minimum_variance",
+        "relative_variance_tolerance",
+    ),
+)
+def compute_compact_packed8(
+    chromosome_state: regenie2_linear_state.Regenie2MultiLinearChromosomeState
+    | regenie2_binary_state.Regenie2MultiBinaryScoreChromosomeState,
+    slab: jax.Array,
+    metadata: jax.Array,
+    selected_sample_indices: jax.Array,
+    *,
+    source_sample_count: int,
+    selected_sample_count: int,
+    selection_start: int,
+    minimum_variance: float,
+    relative_variance_tolerance: float,
+) -> contracts.DeviceAssociationBatch:
+    """Decode physical slots, score them and restore logical order in one device program."""
+    decoded = compressed_genotype.decode_packed8_deflate_batch(
+        compressed_slab=slab,
+        compressed_metadata=metadata,
+        selected_sample_indices=selected_sample_indices,
+        source_sample_count=source_sample_count,
+        selected_sample_count=selected_sample_count,
+        selection_start=selection_start,
+        compute_variant_count=compressed_genotype.PACKED8_COMPACT_ROWS,
+        retain_imputed_dosage_square_sum=isinstance(
+            chromosome_state, regenie2_linear_state.Regenie2MultiLinearChromosomeState
+        ),
+        collect_sparse_candidate_mask=False,
+    )
+    if isinstance(chromosome_state, regenie2_linear_state.Regenie2MultiLinearChromosomeState):
+        from g.compute.regenie2_linear import score as regenie2_linear_score
+
+        if decoded.imputed_dosage_square_sum is None:
+            raise ValueError("Linear association requires imputed dosage square sums.")
+        association = regenie2_linear_score.compute_multi_linear_chunk_packed8_donating_inputs(
+            chromosome_state=chromosome_state,
+            packed_probability_pairs_by_variant=decoded.packed_probability_pairs_by_variant,
+            native_genotype_mean=decoded.genotype_mean,
+            genotype_imputed_dosage_square_sum=decoded.imputed_dosage_square_sum,
+            linear_minimum_variance=minimum_variance,
+            linear_relative_variance_tolerance=relative_variance_tolerance,
+        )
+    else:
+        from g.compute.regenie2_binary import score as regenie2_binary_score
+
+        association = regenie2_binary_score.compute_multi_binary_score_test_packed8_donating_inputs(
+            chromosome_state=chromosome_state,
+            packed_probability_pairs_by_variant=decoded.packed_probability_pairs_by_variant,
+            native_genotype_mean=decoded.genotype_mean,
+            firth_candidate_p_threshold=None,
+            minimum_variance=minimum_variance,
+            relative_variance_tolerance=relative_variance_tolerance,
+        )
+
+    # Each logical variant has an independent Adler checksum, even when it
+    # shares its slot with other rows. Only the scores and sums need gathering.
+    slots = metadata[:, 3]
+    statistics = decoded.raw_packed8_statistics
+    return contracts.AssociationBatch(
+        association=jax.tree.map(lambda field: field[:, slots], association),
+        raw_packed8_statistics=compressed_genotype.Packed8RawStatistics(
+            dosage_sums=statistics.dosage_sums[slots],
+            dosage_square_sums=statistics.dosage_square_sums[slots],
+            statuses=statistics.statuses,
+            selected_sample_count=selected_sample_count,
+        ),
+        firth_candidate_count=None,
+        firth_candidate_capacity=None,
+    )
 
 
 class LinearJaxBackend(transport.BackendTransport):
@@ -31,12 +112,10 @@ class LinearJaxBackend(transport.BackendTransport):
     ) -> None:
         """Initialize the linear numerical policy."""
         from g.compute.regenie2_linear import score as regenie2_linear_score
-        from g.compute.regenie2_linear import state as regenie2_linear_state
 
         self.minimum_variance = minimum_variance
         self.relative_variance_tolerance = relative_variance_tolerance
         self._linear_score = regenie2_linear_score
-        self._linear_state = regenie2_linear_state
 
     def prepare_group(
         self,
@@ -48,7 +127,7 @@ class LinearJaxBackend(transport.BackendTransport):
         selected_sample_indices: npt.NDArray[np.uint32] | None,
     ) -> contracts.DeviceGroupState[regenie2_linear_state.Regenie2MultiLinearState]:
         """Prepare reusable device state for one aligned phenotype group."""
-        association_state = self._linear_state.build_multi_linear_state(
+        association_state = regenie2_linear_state.build_multi_linear_state(
             covariate_matrix=jax.device_put(covariate_matrix),
             phenotype_matrix=jax.device_put(phenotype_matrix),
         )
@@ -70,7 +149,7 @@ class LinearJaxBackend(transport.BackendTransport):
         prediction_matrix: npt.NDArray[np.float32],
     ) -> regenie2_linear_state.Regenie2MultiLinearChromosomeState:
         """Prepare reusable device state for one chromosome."""
-        chromosome_state = self._linear_state.build_multi_linear_chromosome_state(
+        chromosome_state = regenie2_linear_state.build_multi_linear_chromosome_state(
             state=group_state.association_state,
             loco_prediction_matrix=jax.device_put(prediction_matrix),
         )
@@ -83,6 +162,20 @@ class LinearJaxBackend(transport.BackendTransport):
         batch: transport.TransferredGenotypes,
     ) -> contracts.DeviceAssociationBatch:
         """Submit one transferred batch to the matching linear kernel."""
+        if isinstance(batch, transport.CompressedUpload) and batch.compact:
+            batch.wait_until_ready()
+            selection = batch.selection
+            return compute_compact_packed8(
+                chromosome_state,
+                batch.slab,
+                batch.metadata,
+                selection.selected_sample_indices,
+                source_sample_count=selection.source_sample_count,
+                selected_sample_count=selection.selected_sample_count,
+                selection_start=selection.selection_start,
+                minimum_variance=self.minimum_variance,
+                relative_variance_tolerance=self.relative_variance_tolerance,
+            )
         batch = self.resolve_genotypes(batch)
         if batch.imputed_dosage_square_sum is None:
             raise ValueError("Linear association requires imputed dosage square sums.")
@@ -192,6 +285,20 @@ class BinaryScoreJaxBackend(BinaryJaxBackendBase):
         batch: transport.TransferredGenotypes,
     ) -> contracts.DeviceAssociationBatch:
         """Submit one transferred batch to the matching binary score kernel."""
+        if isinstance(batch, transport.CompressedUpload) and batch.compact:
+            batch.wait_until_ready()
+            selection = batch.selection
+            return compute_compact_packed8(
+                chromosome_state,
+                batch.slab,
+                batch.metadata,
+                selection.selected_sample_indices,
+                source_sample_count=selection.source_sample_count,
+                selected_sample_count=selection.selected_sample_count,
+                selection_start=selection.selection_start,
+                minimum_variance=self.score_config.numerical.minimum_variance,
+                relative_variance_tolerance=self.score_config.numerical.relative_variance_tolerance,
+            )
         batch = self.resolve_genotypes(batch)
         if batch.packed8:
             association = self._binary_score.compute_multi_binary_score_test_packed8_donating_inputs(

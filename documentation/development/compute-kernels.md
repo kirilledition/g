@@ -47,6 +47,27 @@ Direct kernel tests supply these same inputs and check results against
 independent references. The packed8 binary score determines allele orientation
 from the supplied means before decoding the probability pairs.
 
+### Repeated packed8 rows
+
+Quantitative and binary score-only scans can score repeated compressed
+members once. For a scheduled block of 16,384 variants the producer checks
+that slot 13,312 is unused and that every logical reference fits in slots
+0 through 13,311. This requires at least 3,072 repeated members (18.75%).
+The check uses host metadata before upload. The Rust scheduler compares
+the compressed bytes before sharing a slot.
+
+A single JAX program decodes and scores a fixed width of 13,312, then
+gathers the results and exact integer sums in variant order. CUDA checks
+each logical checksum separately. The score uses the existing precision
+and numerical thresholds. Changing the matrix dimensions can change
+floating-point rounding in the binary score. The extra executable may
+increase compilation time on the first scan. The threshold was evaluated
+on 1KG data with 2,504 samples on a 16 GiB V100. Its benefit can vary
+with GPU, sample count and the distribution of repeats.
+
+Partial blocks, less repetitive schedules, shared genotype sources,
+resident cache use and approximate Firth keep the ordinary layout.
+
 ## Quantitative Contract
 
 Quantitative kernels implement REGENIE Step 2 linear association:

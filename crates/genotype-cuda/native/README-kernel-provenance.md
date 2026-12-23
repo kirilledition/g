@@ -3,8 +3,8 @@
 `packed8_kernel.cu` is the maintained source for the embedded
 `packed8_kernel.compute_70.ptx` artifact. The frozen files have these hashes:
 
-- source: `sha256:4683e18253d126360fd327cca7acddbc4b1545b01864b35003e7015b4d11e2be`
-- PTX: `sha256:e5f3c5ae8512956838827bfd3bce6c194e3f1817bcae479d867e471343b255f1`
+- source: `sha256:196d2adced7267d89fe21feea0174b83d1ef280b15016a680612431c19e254e2`
+- PTX: `sha256:29d15fbe0fc4d8247937912232ee6e92625e4db0e44afb14a974467c391921a4`
 
 The crate build verifies both hashes before embedding the PTX. A source or PTX
 change therefore requires an explicit provenance-hash update after regeneration
@@ -25,12 +25,20 @@ inserts zero counts and homozygous-alternate counts before the statuses.
 Both paths derive floating-point means in Python from the same integer totals.
 The separate target names keep cached executables tied to their result layouts.
 
-Slurm job 107913 generated the same PTX twice with NVRTC 12.2.140 and
-`--gpu-architecture=compute_70 --std=c++17`. CUDA 12.9 `ptxas -arch=sm_70 -v`
-reports 32 registers and 296 bytes of shared memory for the four-output kernel,
-32 registers and 360 bytes for the six-output kernel, and 32 registers and 168
-bytes for the source-only kernel. No kernel spills registers or uses a stack
-frame.
+Slurm job 108117 generated identical PTX twice with NVRTC 12.2.140 and
+`--gpu-architecture=compute_70 --std=c++17`. CUDA 12.9
+`ptxas -arch=sm_70 -v` reported the following per-thread register counts
+and per-block static shared memory sizes. No kernel uses a stack frame
+or spills registers.
+
+| Kernel | Registers | Shared memory, bytes |
+| --- | ---: | ---: |
+| `build_nvcomp_descriptors` | 24 | 0 |
+| `finalize_packed8_source` | 32 | 168 |
+| `finalize_packed8` | 32 | 360 |
+| `finalize_packed8_moments` | 32 | 296 |
+| `finalize_physical_moments` | 40 | 296 |
+| `validate_logical_rows` | 12 | 0 |
 
 Aligned identity outputs use one little-endian 16-bit store for a pair of
 probabilities. Misaligned buffers and indexed output keep byte stores.
@@ -43,16 +51,37 @@ columns, offset, compressed length, and Adler-32 share the logical row order.
 With four columns, offset and compressed length follow the physical nvCOMP
 batch order. Adler-32 and the zero-based index of the corresponding physical
 row follow the original logical order. Each physical row has its own output
-slot in the inflated slab. Each finalizer block owns one logical result row.
-Padding returns before reading metadata. A physical index outside the batch
-produces `STATUS_DESCRIPTOR` and neutral outputs before any mapped read.
-Valid indices select the descriptor status, nvCOMP status, inflated size, and
-inflated bytes. Even repeated indices only share reads. The existing row
-validation barrier also publishes the physical index within the block.
+slot in the inflated slab. In the ordinary layout each finalizer block
+owns one logical result row. Padding returns before reading metadata.
+A physical index outside the batch produces `STATUS_DESCRIPTOR` and
+neutral outputs before any mapped read. Valid indices select the descriptor
+status, nvCOMP status, inflated size and inflated bytes. Even repeated
+indices only share reads. The row validation barrier publishes the
+physical index within the block.
+
+The four-output moments handler also accepts one compact layout. Its
+input has 16,384 scheduled rows and four metadata columns. The caller
+requests 13,312 rows of probability pairs and integer moments and 16,384
+status values. This combination of dimensions distinguishes the compact
+layout without changing the FFI arguments, attributes or result types.
+For all other layouts the compute width must cover every logical row.
+
+Both layouts submit the same 4,096 and 12,288 physical slots to nvCOMP
+for a full scheduled batch. With compact output,
+`finalize_physical_moments` processes the first 13,312 slots directly.
+It writes one status and one observed Adler-32 per slot in 104 KiB of
+temporary storage. Early failures set the status and skip the checksum.
+On the same stream `validate_logical_rows` reads each logical reference,
+rejects out-of-range slots with `STATUS_DESCRIPTOR` before indexing,
+and compares its own expected checksum only if the row passed the
+descriptor, decompression and length checks. The score program restores
+logical order for each association field and both integer moments.
+The status vector already has that order. Firth and shared-source
+decoding retain the ordinary layout.
 
 Each invocation owns one workspace for descriptors, inflated rows, statuses
 and nvCOMP temporary storage. Devices with CUDA memory pools enqueue
-`cuMemAllocAsync`, the three processing stages and `cuMemFreeAsync` on the
+`cuMemAllocAsync`, the processing kernels and `cuMemFreeAsync` on the
 same XLA stream. Devices without pool support use `cuMemAlloc` and
 `cuMemFree`. The owner retains the original allocation across alignment and
 releases it on exceptional exits. No pointer is retained for future calls.
@@ -65,7 +94,7 @@ Only output addresses use the stride. The nvCOMP buffer capacities, temporary
 storage query, exact length checks, and Adler-32 weights use the logical length.
 The finalizer never reads the padding.
 
-Only the four-output specialization unrolls the sample loop twice. The
+Both moments-only specializations unroll the sample loop twice. The
 sparse-count and source-only specializations disable automatic unrolling.
 In V100 tests, unrolling twice improved the moments-only kernel but slowed
 the sparse-count kernel.
@@ -96,7 +125,7 @@ of 256 samples. Row addresses, weighted products, dosage moments and Adler
 accumulators remain 64-bit. Identity selection accumulates statistics while
 emitting pairs. Other selections retain their indexed gather pass.
 
-Slurm jobs 107899 and 107900 compared the three finalizers with the preceding
+Slurm jobs 107899 and 107900 compared the three original finalizers with the preceding
 PTX on a V100. Each run checked 537 combinations of sample counts, selection,
 physical order, alignment, validation failures and padded tails. Cases with
 invalid ploidy included matching and deliberately mismatched checksums.
@@ -116,6 +145,8 @@ API does not guarantee memory safety for corrupt streams.
 Loaded modules are cached by CUDA context for the process lifetime. This relies
 on JAX's process-long CUDA contexts; destroying a context and reusing its handle
 within the same process is outside the supported lifecycle.
+
+## Earlier validation campaigns
 
 The compressed decoder was execution-validated on a V100 with the R535 driver
 against nvCOMP 5.3 in SLURM job 45171 and the official
@@ -152,9 +183,10 @@ matched probability bytes and statuses for every row gate, header/ploidy/pair
 failure, Adler failure, and neutral tail. A resident diagnostic passed null
 statistic pointers and injected nvCOMP failure statuses without accesses.
 
-CUDA 12.9 `ptxas` reports 40 registers and 360 bytes of shared memory for the
-association finalizer, and 43 registers and 168 bytes for the source finalizer;
-both have no stack frame or spills. The warmed full-FFI stage measured 6.385 ms
+In that earlier campaign CUDA 12.9 `ptxas` reported 40 registers and 360 bytes
+of shared memory for the association finalizer and 43 registers and 168 bytes
+for the source finalizer. Neither kernel used a stack frame or spilled registers.
+The warmed full-FFI stage measured 6.385 ms
 for both association ABIs and 6.308 ms for source-only decoding in this campaign.
 These stage measurements do not establish a whole-application speedup.
 

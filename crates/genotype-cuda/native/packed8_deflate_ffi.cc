@@ -66,6 +66,10 @@ constexpr char kDescriptorKernelName[] = "build_nvcomp_descriptors";
 constexpr char kFinalizeKernelName[] = "finalize_packed8";
 constexpr char kFinalizeMomentsKernelName[] = "finalize_packed8_moments";
 constexpr char kFinalizeSourceKernelName[] = "finalize_packed8_source";
+constexpr char kFinalizePhysicalKernelName[] = "finalize_physical_moments";
+constexpr char kValidateLogicalKernelName[] = "validate_logical_rows";
+constexpr std::size_t kScheduledBatchSize = 16'384;
+constexpr std::size_t kPhysicalMomentRows = 13'312;
 constexpr std::int32_t kMinimumCudaDriverVersion = 12020;
 constexpr std::int32_t kMinimumComputeCapabilityMajor = 7;
 constexpr unsigned int kKernelBlockSize = 256;
@@ -296,6 +300,11 @@ struct SparseCountBuffers {
   ResultBufferR1<DataType::U32> homozygous_alternate_counts;
 };
 
+struct PhysicalValidationBuffers {
+  std::uint32_t* statuses;
+  std::uint32_t* observed_checksums;
+};
+
 using CudaDevicePointer = unsigned long long;
 using CudaMemAlloc = CudaResult (*)(CudaDevicePointer*, std::size_t);
 using CudaMemFree = CudaResult (*)(CudaDevicePointer);
@@ -400,6 +409,8 @@ class Packed8Kernels {
     descriptor_function_ = driver_.get_function(module_, kDescriptorKernelName);
     finalize_function_ = driver_.get_function(module_, kFinalizeKernelName);
     finalize_moments_function_ = driver_.get_function(module_, kFinalizeMomentsKernelName);
+    finalize_physical_function_ = driver_.get_function(module_, kFinalizePhysicalKernelName);
+    validate_logical_function_ = driver_.get_function(module_, kValidateLogicalKernelName);
     finalize_source_function_ = driver_.get_function(module_, kFinalizeSourceKernelName);
   }
 
@@ -476,6 +487,7 @@ class Packed8Kernels {
                        std::optional<MomentBuffers> moments,
                        std::optional<SparseCountBuffers> sparse_counts,
                        std::uint32_t* statuses,
+                       std::optional<PhysicalValidationBuffers> physical_validation,
                        CudaStream stream) const {
     if (compute_variant_count > std::numeric_limits<unsigned int>::max()) {
       fail_runtime("packed8 finalize kernel grid exceeds uint32");
@@ -486,13 +498,22 @@ class Packed8Kernels {
     std::uint64_t selected_sample_count_argument = selected_sample_count;
     std::uint64_t output_stride_argument = output_stride;
     std::uint64_t row_bytes_argument = row_bytes;
-    // The three kernels share one driver ABI. Absent outputs are compiled
-    // out of their row finalizer and never need device scratch storage.
+    // The physical kernel uses the otherwise absent zero-count slot for
+    // observed checksums. It reports one status per physical row.
     auto* raw_dosage_sums = moments ? moments->dosage_sums->typed_data() : nullptr;
     auto* raw_dosage_square_sums = moments ? moments->dosage_square_sums->typed_data() : nullptr;
-    auto* zero_counts = sparse_counts ? sparse_counts->zero_counts->typed_data() : nullptr;
+    auto* counts_or_checksums = sparse_counts ? sparse_counts->zero_counts->typed_data() : nullptr;
+    auto* row_statuses = statuses;
     auto* homozygous_alternate_counts =
         sparse_counts ? sparse_counts->homozygous_alternate_counts->typed_data() : nullptr;
+    CudaFunction finalizer = finalize_source_function_;
+    if (physical_validation) {
+      finalizer = finalize_physical_function_;
+      counts_or_checksums = physical_validation->observed_checksums;
+      row_statuses = physical_validation->statuses;
+    } else if (moments) {
+      finalizer = sparse_counts ? finalize_function_ : finalize_moments_function_;
+    }
     void* arguments[] = {
         &decompressed_slab,
         &actual_sizes,
@@ -511,20 +532,33 @@ class Packed8Kernels {
         &probabilities,
         &raw_dosage_sums,
         &raw_dosage_square_sums,
-        &zero_counts,
+        &counts_or_checksums,
         &homozygous_alternate_counts,
-        &statuses,
+        &row_statuses,
     };
-    CudaFunction finalizer = finalize_source_function_;
-    if (moments) {
-      finalizer = sparse_counts ? finalize_function_ : finalize_moments_function_;
-    }
     driver_.launch_kernel(finalizer,
                           static_cast<unsigned int>(compute_variant_count),
                           kKernelBlockSize,
                           stream,
                           arguments,
                           "launch packed8 finalize kernel");
+    // Repeated logical rows share a physical result but retain their own Adler-32.
+    if (physical_validation) {
+      auto logical_count = static_cast<std::uint32_t>(logical_variant_count);
+      auto physical_count = static_cast<std::uint32_t>(compute_variant_count);
+      void* validation_arguments[] = {&compressed_metadata,
+                                      &logical_count,
+                                      &physical_count,
+                                      &physical_validation->observed_checksums,
+                                      &physical_validation->statuses,
+                                      &statuses};
+      driver_.launch_kernel(validate_logical_function_,
+                            (logical_count + kKernelBlockSize - 1) / kKernelBlockSize,
+                            kKernelBlockSize,
+                            stream,
+                            validation_arguments,
+                            "check logical packed8 row statuses");
+    }
   }
 
  private:
@@ -535,6 +569,8 @@ class Packed8Kernels {
   CudaFunction finalize_function_ = nullptr;
   CudaFunction finalize_moments_function_ = nullptr;
   CudaFunction finalize_source_function_ = nullptr;
+  CudaFunction finalize_physical_function_ = nullptr;
+  CudaFunction validate_logical_function_ = nullptr;
 };
 
 class Packed8KernelCache {
@@ -715,7 +751,12 @@ Error decode_packed8_members(BufferR1<DataType::U8> compressed_slab,
     }
     const std::size_t compute_variant_count = static_cast<std::size_t>(probability_dimensions[0]);
     const std::size_t selected_sample_count = static_cast<std::size_t>(probability_dimensions[1]);
-    if (compute_variant_count < logical_variant_count) {
+    const bool split_batch = metadata_width == 4 && logical_variant_count == kScheduledBatchSize;
+    // The moments target accepts one compact geometry. Only pairs and moments
+    // use physical slots. The validation result still covers every logical row.
+    const bool physical_order =
+        split_batch && moments && !sparse_counts && compute_variant_count == kPhysicalMomentRows;
+    if (compute_variant_count < logical_variant_count && !physical_order) {
       return Error::InvalidArgument("compute variant count must cover all logical variants");
     }
 
@@ -736,8 +777,8 @@ Error decode_packed8_members(BufferR1<DataType::U8> compressed_slab,
       return Error::InvalidArgument("selection_start must be -1 for indexed selection or nonnegative");
     }
 
-    if (!is_result_vector(statuses, compute_variant_count)) {
-      return Error::InvalidArgument("packed8 status output must match the compute variant count");
+    if (!is_result_vector(statuses, physical_order ? logical_variant_count : compute_variant_count)) {
+      return Error::InvalidArgument("packed8 status output must cover all logical rows and any compute padding");
     }
     if (moments && (!is_result_vector(moments->dosage_sums, compute_variant_count) ||
                     !is_result_vector(moments->dosage_square_sums, compute_variant_count))) {
@@ -772,7 +813,6 @@ Error decode_packed8_members(BufferR1<DataType::U8> compressed_slab,
     // Scheduled descriptors are sorted by decreasing compressed size.
     // On full 16K batches, isolate the long members in the first quarter
     // from the short streams and empty slots. Keep other shapes in one launch.
-    const bool split_batch = metadata_width == 4 && logical_variant_count == 16'384;
     const std::size_t first_count = split_batch ? logical_variant_count / 4 : logical_variant_count;
     const std::array batch_counts = {first_count, logical_variant_count - first_count};
     std::size_t temporary_bytes = 0;
@@ -793,9 +833,11 @@ Error decode_packed8_members(BufferR1<DataType::U8> compressed_slab,
     const std::size_t actual_sizes_offset = workspace_layout.append_array<std::size_t>(logical_variant_count);
     const std::size_t nvcomp_statuses_offset = workspace_layout.append_array<NvcompStatus>(logical_variant_count);
     const std::size_t descriptor_statuses_offset = workspace_layout.append_array<std::uint32_t>(logical_variant_count);
+    const std::size_t validation_offset =
+        physical_order ? workspace_layout.append_array<std::uint32_t>(2 * kPhysicalMomentRows) : 0;
     const std::size_t temporary_offset = workspace_layout.append_bytes(temporary_bytes, alignments.temporary);
 
-    // Keep the allocation alive through all three GPU launches. Returning
+    // Keep the allocation alive through the last validation kernel. Returning
     // from the host handler alone does not signal completion of the stream.
     const std::size_t padding = workspace_layout.alignment() - 1;
     if (workspace_layout.byte_count() > std::numeric_limits<std::size_t>::max() - padding) {
@@ -838,7 +880,7 @@ Error decode_packed8_members(BufferR1<DataType::U8> compressed_slab,
                                logical_variant_count,
                                stream);
 
-    // The same XLA stream orders workspace reuse and the single finalizer.
+    // The same XLA stream orders workspace reuse, finalization and validation.
     // Advance by physical slot, leaving logical row indices unchanged.
     std::size_t first_slot = 0;
     for (const std::size_t count : batch_counts) {
@@ -858,6 +900,11 @@ Error decode_packed8_members(BufferR1<DataType::U8> compressed_slab,
       first_slot += count;
     }
 
+    std::optional<PhysicalValidationBuffers> physical_validation;
+    if (physical_order) {
+      auto* validation = reinterpret_cast<std::uint32_t*>(workspace + validation_offset);
+      physical_validation = PhysicalValidationBuffers{validation, validation + kPhysicalMomentRows};
+    }
     kernels.launch_finalize(decompressed_slab,
                             actual_sizes,
                             nvcomp_statuses,
@@ -876,6 +923,7 @@ Error decode_packed8_members(BufferR1<DataType::U8> compressed_slab,
                             moments,
                             sparse_counts,
                             statuses->typed_data(),
+                            physical_validation,
                             stream);
     workspace_allocation.release();
     return Error::Success();

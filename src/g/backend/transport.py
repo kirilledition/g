@@ -78,6 +78,15 @@ class CompressedUpload:
     selection: contracts.DeviceCompressedTransferSelection
     compute_variant_count: int
 
+    @property
+    def compact(self) -> bool:
+        """Whether a score-only consumer must restore logical order after scoring."""
+        return self.compute_variant_count < self.metadata.shape[0]
+
+    def wait_until_ready(self) -> None:
+        """Wait on the uploaded descriptors before nvCOMP may dereference them."""
+        jax.block_until_ready((self.slab, self.metadata, self.selection.selected_sample_indices))
+
     def decode(
         self,
         *,
@@ -85,9 +94,9 @@ class CompressedUpload:
         collect_sparse_candidate_mask: bool,
     ) -> compressed_genotype.DecodedPacked8DeflateBatch:
         """Wait for this batch's uploads before nvCOMP can dereference the descriptors."""
-        # Queueing device_put alone was insufficient under concurrent Firth
-        # dispatch. Wait on just these inputs, never on the whole device.
-        jax.block_until_ready((self.slab, self.metadata, self.selection.selected_sample_indices))
+        if self.compact:
+            raise ValueError("Compact packed8 uploads must restore logical order before materialization.")
+        self.wait_until_ready()
         return compressed_genotype.decode_packed8_deflate_batch(
             compressed_slab=self.slab,
             compressed_metadata=self.metadata,
@@ -154,6 +163,18 @@ class BackendTransport:
             )
 
         if not packed8_cache.cache_active():
+            # Rust puts unique descriptors first and leaves unused lengths zero.
+            # Reject full schedules in O(1). Check every logical slot before
+            # narrowing so even nonstandard schedules cannot lose a reference.
+            width = compressed_genotype.PACKED8_COMPACT_ROWS
+            if (
+                not self.collect_compressed_sparse_candidate_mask
+                and compute_variant_count == compressed_genotype.PACKED8_LOGICAL_ROWS
+                and compressed_metadata.shape == (compute_variant_count, 4)
+                and compressed_metadata[width, 1] == 0
+                and compressed_metadata[:, 3].max() < width
+            ):
+                compute_variant_count = width
             return upload()
 
         # Cache access stays in the initiating context. Hits skip both uploads.

@@ -123,11 +123,23 @@ fallback. Output slots are aligned to 128 bytes and reserve at least 32 bytes
 after each row. Capacity, expected inflated length and checksum cover only
 the original BGEN row. For 2,504 samples this changes the slot stride from
 7,522 to 7,680 bytes, adding about 2.47 MiB per 16,384-row scratch buffer.
-Each logical CUDA block checks the slot index before reading the
-descriptor status, nvCOMP status and inflated length. It verifies the logical
-checksum and writes its own outputs. Invalid mappings get descriptor status
-2048 and neutral data. This preserves output order without a device sort,
-a gather of the full genotype matrix or a host round trip.
+In the ordinary layout each logical CUDA block checks the slot index before
+reading the descriptor status, nvCOMP status and inflated length. It verifies
+the logical checksum and writes its own outputs. Invalid mappings get
+descriptor status 2048 and neutral data. This preserves output order without
+a device sort, a gather of the full genotype matrix or a host round trip.
+
+The moments-only target also accepts compact output for a full four-column
+schedule when all references fit in the first 13,312 physical slots. Both
+nvCOMP ranges are unchanged. The compact finalizer writes probability pairs
+and both integer moments in physical order, along with temporary status and
+checksum arrays. A second kernel validates all 16,384 logical indices and
+checksums. The output status vector is always in logical order, so two
+references to the same slot can report different checksum results.
+The score program gathers the association fields and both moments back
+into logical order before returning the device result. Compact output
+requires an explicit width of 13,312 and a status length of 16,384.
+All previously supported buffer dimensions preserve their layout.
 
 For the supported diploid layout, finalization accounts for the expected
 ploidy bytes in one step per row. Each thread still validates every assigned
