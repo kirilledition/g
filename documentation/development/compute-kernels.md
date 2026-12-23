@@ -145,8 +145,24 @@ on V100. A step strictly within the limit reuses the original FP64 quotient.
 Clipped steps, ties and NaNs keep the original division order. Each outer
 iteration reduces two 32-sample halves separately, preserving the FP64
 component tree. The warp handles rollback, iteration limits and the
-slow-convergence check on iteration 15. JAX retains initialization, terminal
-statistics and the Newton fallback. Other widths retain the JAX loops.
+slow-convergence check on iteration 15.
+
+Dense rows with 129 through 16,384 samples run both pseudo-Firth loops
+within one 256-thread CUDA block per candidate. The inner computation
+packs four, two or one consecutive samples according to row alignment.
+It assigns one logical warp per 512 positions, using up to 32 warps to
+reproduce the JAX 0.11.0 V100 reduction tree. The outer computation uses
+the original FP64 block reduction. Other widths outside these two cases
+keep the JAX pseudo-Firth loops.
+
+JAX retains initialization, terminal statistics and selection of candidates
+for Newton fallback. One CUDA block runs the Newton iterations and the
+step-halving search for each candidate that needs them. A failed search
+leaves the previous state intact. The compact path divides by its dynamic
+step limit, while the dense path multiplies by the reciprocal of the
+constant limit. For a dense cohort of exactly 64 samples the Newton loop
+stays in JAX to preserve this distinction. The carrier mask and inactive
+lanes keep the same semantics across both implementations.
 
 On this CUDA path, plans of up to two batches keep candidates in selection
 order. This skips the heuristic classification and permutation of padded

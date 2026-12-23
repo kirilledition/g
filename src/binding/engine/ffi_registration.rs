@@ -109,10 +109,7 @@ fn register_firth_components_ffi_target_once(py: Python<'_>) -> PyResult<bool> {
     let jax_ffi = PyModule::import(py, "jax")?.getattr("ffi")?;
     for (target, handler) in [
         (g_compute_cuda::FIRTH_COMPONENTS_FFI_TARGET, g_compute_cuda::firth_components_ffi_handler(&capability)),
-        (
-            g_compute_cuda::FIRTH_COMPACT_PSEUDO_FFI_TARGET,
-            g_compute_cuda::firth_compact_pseudo_ffi_handler(&capability),
-        ),
+        (g_compute_cuda::FIRTH_SOLVER_FFI_TARGET, g_compute_cuda::firth_solver_ffi_handler(&capability)),
     ] {
         // SAFETY: Each linked typed-XLA FFI handler has process lifetime, and the
         // capsule has no destructor or borrowed storage.

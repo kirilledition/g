@@ -159,7 +159,10 @@ __device__ __forceinline__ void finalize_packed8_row(const unsigned char* decomp
   }
 
   const unsigned char* row = decompressed_slab + physical_variant_index * output_stride;
-  const unsigned long long probability_offset = 10 + source_sample_count;
+
+  // The checked limit of 126,789,562 samples keeps every row offset and
+  // byte weight within uint32. The weighted products remain uint64.
+  const unsigned int probability_offset = 10 + (unsigned int)source_sample_count;
   const bool identity_selection =
       !collect_moments || (selection_start == 0 && selected_sample_count == source_sample_count);
   unsigned long long local_sum = 0;
@@ -197,6 +200,9 @@ __device__ __forceinline__ void finalize_packed8_row(const unsigned char* decomp
       local_status |= STATUS_BIT_COUNT;
     }
     local_adler_sum += phase + bit_count;
+    // Diploid bytes at offset 8 + i have weight 3 * sample_count + 2 - i.
+    local_adler_weighted_sum += 5 * source_sample_count * (source_sample_count + 1);
+    local_adler_sum += 2 * source_sample_count;
     local_adler_weighted_sum += (row_bytes - phase_index) * phase + (row_bytes - bit_count_index) * bit_count;
   }
 
@@ -204,11 +210,11 @@ __device__ __forceinline__ void finalize_packed8_row(const unsigned char* decomp
   // Unrolling the path with sparse counts slows down the Firth kernel.
   constexpr int source_loop_unroll_factor = Outputs == Summary::Moments ? 2 : 1;
 #pragma unroll source_loop_unroll_factor
-  for (unsigned long long source_index = thread_index; source_index < source_sample_count;
+  for (unsigned int source_index = thread_index; source_index < (unsigned int)source_sample_count;
        source_index += kernel_block_size) {
-    const unsigned long long ploidy_index = 8 + source_index;
-    const unsigned long long first_probability_index = probability_offset + source_index * 2;
-    const unsigned long long second_probability_index = first_probability_index + 1;
+    const unsigned int ploidy_index = 8 + source_index;
+    const unsigned int first_probability_index = probability_offset + source_index * 2;
+    const unsigned int second_probability_index = first_probability_index + 1;
     const unsigned int ploidy = row[ploidy_index];
     const unsigned int first_probability = row[first_probability_index];
     const unsigned int second_probability = row[second_probability_index];
@@ -218,17 +224,17 @@ __device__ __forceinline__ void finalize_packed8_row(const unsigned char* decomp
     if (first_probability + second_probability > 255) {
       local_status |= STATUS_PAIR_SUM;
     }
-    local_adler_sum += ploidy + first_probability + second_probability;
+    local_adler_sum += first_probability + second_probability;
     // Adjacent probability bytes have weights w and w - 1 in Adler-32.
-    local_adler_weighted_sum += (row_bytes - ploidy_index) * ploidy +
-                                (row_bytes - first_probability_index) * (first_probability + second_probability) -
+    local_adler_weighted_sum += (unsigned long long)((unsigned int)row_bytes - first_probability_index) *
+                                    (first_probability + second_probability) -
                                 second_probability;
 
     if (identity_selection) {
       // Even row addresses permit one little-endian 16-bit store per pair.
       // memcpy keeps the byte buffer free of type-aliasing assumptions.
       const unsigned short pair = (unsigned short)(first_probability | (second_probability << 8));
-      unsigned char* destination = probability_row + 2 * source_index;
+      unsigned char* destination = probability_row + (unsigned long long)(2 * source_index);
       if (((unsigned long long)probability_row & 1) == 0) {
         memcpy(__builtin_assume_aligned(destination, 2), &pair, 2);
       } else {
@@ -244,6 +250,19 @@ __device__ __forceinline__ void finalize_packed8_row(const unsigned char* decomp
           local_homozygous_alternate_count += raw_dosage >= 383;
         }
       }
+    }
+  }
+
+  // Revisit this thread's ploidy bytes only after a failed validation.
+  if ((local_status & STATUS_SAMPLE_PLOIDY) != 0) {
+    for (unsigned int sample_index = thread_index; sample_index < (unsigned int)source_sample_count;
+         sample_index += kernel_block_size) {
+      const unsigned int ploidy_index = 8 + sample_index;
+      const unsigned int ploidy = row[ploidy_index];
+      // Unsigned subtraction may wrap. The final Adler totals fit in 64 bits.
+      const unsigned long long correction = ploidy - 2ULL;
+      local_adler_weighted_sum += (unsigned long long)((unsigned int)row_bytes - ploidy_index) * correction;
+      local_adler_sum += correction;
     }
   }
 

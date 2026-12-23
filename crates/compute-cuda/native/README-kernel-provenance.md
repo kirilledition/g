@@ -4,8 +4,8 @@
 `firth_components_kernel.compute_70.ptx` artifact. The frozen files have these
 hashes:
 
-- source: `sha256:17d715a55ed3b46f717ed9bcb8c745181daf13891b4118817d697ca08a5adcb0`
-- PTX: `sha256:b16af64ec2b3a0fb5c72f07e9fd55e7c1eb09d8e7c90ac4b149bf0372731c7b8`
+- source: `sha256:7a638fa5a62baf4c299265269ee804cca14fc781c18f9ccb2d069d4306bd096d`
+- PTX: `sha256:fc1af67577847918fe5b095c1853b725bd2be12ad5f7cd277a979c6c865c9a46`
 
 The PTX was generated twice reproducibly with the official
 `nvidia-cuda-nvrtc-cu12==12.2.140` wheel using NVRTC options
@@ -20,7 +20,9 @@ newer; unsupported configurations retain the pure-JAX implementation.
 CUDA 12.9.86 `ptxas` reports 38 registers, one barrier and 256 bytes of static
 shared memory for `compute_firth_components` on `sm_70`. The compact
 `solve_compact_pseudo_firth` kernel uses 85 registers and no barriers.
-Neither kernel needs a stack frame or spills registers. Both use one PTX
+The dense pseudo solver uses 72 registers, the Newton solver 77. Each
+uses one barrier resource. No kernel needs a stack frame or spills registers.
+All four kernels share one PTX
 module per process-long XLA CUDA context. A partially
 constructed module is unloaded if symbol lookup fails.
 
@@ -47,8 +49,13 @@ division order.
 
 The outer loop recomputes the FP64 Firth components with separate 32-position
 partial sums and zero padding to match the general block reduction. The warp
-commits beta only when the inner loop succeeds. The versioned XLA target
-`g.firth.compact_pseudo.v2` returns beta, genotype information, penalized
+commits beta only when the inner loop succeeds. Dense pseudo-Firth uses a 256-thread block and up to 32 logical warps
+for the inner reduction, with one warp per 512 positions. Rows must have
+129 through 16,384 samples. Other widths retain the JAX pseudo loop
+unless the 64-sample warp solver applies. Newton uses the component
+block size and the same per-row FP64 reduction as component evaluation.
+
+The versioned XLA target `g.firth.solver.v1` returns beta, genotype information, penalized
 deviance, convergence and failure flags. Recheck all five fields
 with `tests/test_regenie2_binary_cuda_pseudo.py` after changing the compiler,
 JAX version or GPU architecture.

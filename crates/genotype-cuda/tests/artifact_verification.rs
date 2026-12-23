@@ -7,19 +7,19 @@ const INCORRECT_SHA256: &str = "000000000000000000000000000000000000000000000000
 const TRACKED_KERNEL_ARTIFACTS: [(&str, &str); 4] = [
     (
         "crates/genotype-cuda/native/packed8_kernel.cu",
-        "8e5a8951b3cbd19d78783f97124ab47b663df531ea506ef22b7a03a634c3bb2a",
+        "4683e18253d126360fd327cca7acddbc4b1545b01864b35003e7015b4d11e2be",
     ),
     (
         "crates/genotype-cuda/native/packed8_kernel.compute_70.ptx",
-        "0f0bc8dfa9edf185082b3c777a211626bbaf61c5da47231be632ce05e77a4c32",
+        "e5f3c5ae8512956838827bfd3bce6c194e3f1817bcae479d867e471343b255f1",
     ),
     (
         "crates/compute-cuda/native/firth_components_kernel.cu",
-        "17d715a55ed3b46f717ed9bcb8c745181daf13891b4118817d697ca08a5adcb0",
+        "7a638fa5a62baf4c299265269ee804cca14fc781c18f9ccb2d069d4306bd096d",
     ),
     (
         "crates/compute-cuda/native/firth_components_kernel.compute_70.ptx",
-        "b16af64ec2b3a0fb5c72f07e9fd55e7c1eb09d8e7c90ac4b149bf0372731c7b8",
+        "fc1af67577847918fe5b095c1853b725bd2be12ad5f7cd277a979c6c865c9a46",
     ),
 ];
 

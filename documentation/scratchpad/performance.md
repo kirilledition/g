@@ -10,6 +10,53 @@
 - Exact stage timings/trace mode diagnostic; can perturb perf.
 - GPU via SLURM on `landau`; broad CPU via configured CPU SLURM.
 
+## Dense Firth and packed8 validation on V100
+
+The two dense pseudo-Firth loops share a CUDA launch per batch at widths
+129 through 16,384. Newton iterations and step halving also run on the
+device. JAX retains the final validity tests. The pseudo loop falls back to
+JAX at other widths except 64. The 64-position compact Newton path takes a
+dynamic step limit. For dense cohorts of exactly 64 samples the Newton
+loop stays in JAX to preserve the rounding of a constant step limit.
+
+Job 107906 isolated these changes across 12 hot pairs each on chr10.
+Median paired wall time fell by 10.97% for the pseudo solver alone,
+5.00% for Newton alone and 13.60% for both. The component reduction
+matched all five prior outputs bit for bit in 114,688 lanes (107911).
+
+For diploid packed8 rows the CUDA finalizer computes the ploidy contribution
+to Adler-32 once and adjusts it if a byte fails validation. It uses 32-bit
+offsets within a row and 64-bit weighted products. In 48 pairs on a
+2,504-by-16,384 block from chr22 (107900), the finalization kernel took
+12.36% less time for score-only and quantitative analyses and 14.92% less
+for Firth. At 65,536 samples and 366 variants the moments kernel took
+1.23% longer. The measurement excludes nvCOMP and other pipeline stages.
+
+Job 107923 compared the combined release with the preceding release
+from job 107873. The input was 1KG chr10 with 1,515,830 variants and
+2,504 samples. The setup matches job 107877 below. Each version ran two
+warmups per mode before the 24 alternating pairs. The percentages are
+medians of paired wall-time reductions. The last column gives conservative
+95% sign intervals for the median paired saving.
+
+| Analysis | Prior median (ms) | Combined median (ms) | Median paired saving | Faster pairs | Paired interval (ms) |
+|---|---:|---:|---:|---:|---:|
+| Binary score | 470.04 | 461.75 | 1.11% | 16/24 | −3.10 to 12.02 |
+| Approximate Firth | 815.20 | 682.21 | 16.19% | 24/24 | 121.91 to 145.47 |
+| Quantitative | 442.84 | 441.99 | −0.96% | 10/24 | −12.60 to 8.28 |
+
+Only Firth showed a clear end-to-end improvement. Omitting any one pair
+left 16.12% to 16.26% savings for Firth. All 72 pairs produced identical
+Parquet digests. A field-by-field comparison for each mode preserved all
+62,875 Firth corrections and all threshold decisions at 0.05 and 5e-8.
+
+In job 107927 JAX Profiler recorded 8,073 and 3,657 kernels during a hot
+chr22 Firth scan, with matching digests. One-byte device-to-host copies
+fell from 1,091 to 260. The 26 packed8 finalizers went from 11.52 to
+9.74 ms of cumulative device time. The 26 nvCOMP inflates still accounted
+for about 76 ms. These device timings exclude host work and can overlap
+with transfers. They cannot be added to the wall-time savings.
+
 ## Overlapping uploads and compact pseudo-Firth on V100
 
 The production kernel in job 107856 uses a warp per compact candidate for

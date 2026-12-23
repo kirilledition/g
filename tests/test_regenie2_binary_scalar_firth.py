@@ -228,11 +228,15 @@ def test_discarded_firth_updates_receive_no_inner_budget(monkeypatch: pytest.Mon
             line_search_maximum_attempts=inner_limits,
         ),
     )
-    fit_lane = (
-        solver.run_initialized_scalar_newton_raphson_firth_solver
-        if newton
-        else solver.run_initialized_scalar_pseudo_firth_solver
-    )
+    # Budget masking applies to the nested JAX loops. Exercise them directly
+    # so a CUDA-enabled parameter does not dispatch a native solver on CPU.
+    iterate = solver.run_newton_firth_iterations if newton else solver.run_pseudo_firth_iterations
+
+    def fit_lane(
+        lane: regenie2_binary_firth_types.ScalarApproximateFirthInitialState,
+    ) -> regenie2_binary_firth_types.ScalarFirthTerminalResult:
+        return solver.finish_firth_iterations(lane, iterate(lane))
+
     reference = jax.jit(jax.vmap(fit_lane))(batch)
     budgets: list[int] = []
 
@@ -467,7 +471,9 @@ def test_mixed_scalar_batch_preserves_independent_solver_results(
     )
     newton_initial_state = dataclasses.replace(
         newton_initial_state,
-        solver_parameters=dataclasses.replace(parameters, pseudo_maximum_iterations=jnp.asarray(0, dtype=jnp.int32)),
+        solver_parameters=dataclasses.replace(
+            newton_initial_state.solver_parameters, pseudo_maximum_iterations=jnp.asarray(0, dtype=jnp.int32)
+        ),
     )
     failed_null_initial_state = dataclasses.replace(
         newton_initial_state,
@@ -528,9 +534,9 @@ def test_finalization_uses_chi_square_tail_without_changing_status() -> None:
     np.testing.assert_array_equal(np.asarray(observed.valid_mask), np.asarray([True, False]))
 
 
-@pytest.mark.parametrize("sample_count", [63, 64, 65])
+@pytest.mark.parametrize("sample_count", [63, 64, 65, 128, 129, 2504, 16384, 16385])
 @pytest.mark.parametrize("use_cuda_components", [False, True])
-def test_compact_pseudo_dispatch_respects_static_capability_and_width(
+def test_cuda_pseudo_dispatch_respects_static_capability_and_width(
     sample_count: int, *, use_cuda_components: bool
 ) -> None:
     """Trace the actual outer solver without executing a GPU custom call on the CPU test host."""
@@ -550,6 +556,16 @@ def test_compact_pseudo_dispatch_respects_static_capability_and_width(
     )
     lowered = jax.jit(solver.run_initialized_scalar_pseudo_firth_solver).lower(initial).as_text()
     targets = regenie2_binary_firth_cuda_components
-    compact = use_cuda_components and sample_count == targets.COMPACT_PSEUDO_SAMPLE_COUNT
-    assert (targets.FIRTH_COMPONENTS_FFI_TARGET in lowered) == (use_cuda_components and not compact)
-    assert (targets.FIRTH_COMPACT_PSEUDO_FFI_TARGET in lowered) == compact
+    native_solver = use_cuda_components and (sample_count == 64 or 129 <= sample_count <= 16384)
+    assert (targets.FIRTH_COMPONENTS_FFI_TARGET in lowered) == (use_cuda_components and not native_solver)
+    assert (targets.FIRTH_SOLVER_FFI_TARGET in lowered) == native_solver
+
+    if sample_count == 64 and use_cuda_components:
+        # The dense 64-sample cohort has a constant step limit even though
+        # its shape is the same as a padded, dynamically configured carrier row.
+        solve_newton = jax.jit(solver.run_initialized_scalar_newton_raphson_firth_solver)
+        assert targets.FIRTH_SOLVER_FFI_TARGET not in solve_newton.lower(initial).as_text()
+        carriers = dataclasses.replace(
+            initial, solver_parameters=dataclasses.replace(initial.solver_parameters, compact_carriers=True)
+        )
+        assert targets.FIRTH_SOLVER_FFI_TARGET in solve_newton.lower(carriers).as_text()

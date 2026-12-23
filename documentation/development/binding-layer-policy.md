@@ -120,6 +120,14 @@ checksum and writes its own outputs. Invalid mappings get descriptor status
 2048 and neutral data. This preserves output order without a device sort,
 a gather of the full genotype matrix or a host round trip.
 
+For the supported diploid layout, finalization accounts for the expected
+ploidy bytes in one step per row. Each thread still validates every assigned
+byte. If any differs from 2, that thread applies exact corrections before
+checking Adler-32, so a malformed ploidy and an invalid checksum are
+reported independently. The layout limit of 126,789,562 samples permits
+32-bit offsets within a row. Addresses across rows, weighted products
+and checksum accumulators remain 64-bit.
+
 The CUDA driver owns this per-call workspace. On devices with memory pools
 its allocation, descriptor setup, inflation, finalization and release execute
 in order on the same XLA stream. Devices without pool support use the
@@ -153,9 +161,10 @@ Python after the engine has drained every consumer; it does not introduce a
 second scheduler or Python-owned input lifetime policy.
 
 Only GPU binary-Firth backend construction registers the optional component
-and compact pseudo-Firth targets. The private `g.firth.compact_pseudo.v2`
-target accepts the initialized state and both iteration budgets. It returns
-the final state for the shared likelihood test and Newton fallback.
+and Firth solver targets. The private `g.firth.solver.v1`
+target accepts the initialized state, both iteration budgets and a static
+choice of pseudo-Firth or Newton iterations. It returns the final state
+for the shared likelihood test.
 The binding enables the static CUDA
 capability in the typed JAX configuration only when both registrations
 succeed. Selection is automatic.

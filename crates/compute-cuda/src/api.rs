@@ -10,8 +10,8 @@ use std::ptr::NonNull;
 /// Stable approximate-Firth component target registered by the private binding.
 pub const FIRTH_COMPONENTS_FFI_TARGET: &str = "g.firth.components.v1";
 
-/// Versioned CUDA target for 64-sample pseudo-Firth solves.
-pub const FIRTH_COMPACT_PSEUDO_FFI_TARGET: &str = "g.firth.compact_pseudo.v2";
+/// Versioned CUDA target for pseudo-Firth and Newton iterations.
+pub const FIRTH_SOLVER_FFI_TARGET: &str = "g.firth.solver.v1";
 
 #[cfg(target_os = "linux")]
 const INITIALIZATION_SUCCESS: c_int = 0;
@@ -173,11 +173,11 @@ pub fn firth_components_ffi_handler(_capability: &FirthComponentsCapability) -> 
     unsafe { NonNull::new_unchecked(handler) }
 }
 
-/// Returns the process-lifetime compact pseudo-Firth FFI handler address.
+/// Returns the process-lifetime Firth solver FFI handler address.
 #[cfg(target_os = "linux")]
 #[must_use]
-pub fn firth_compact_pseudo_ffi_handler(_capability: &FirthComponentsCapability) -> NonNull<c_void> {
-    let handler = g_firth_compact_pseudo_ffi as *mut c_void;
+pub fn firth_solver_ffi_handler(_capability: &FirthComponentsCapability) -> NonNull<c_void> {
+    let handler = g_firth_solver_ffi as *mut c_void;
     // SAFETY: A linked function symbol always has a non-null address.
     unsafe { NonNull::new_unchecked(handler) }
 }
@@ -190,7 +190,7 @@ unsafe extern "C" {
         detail: *mut *const c_char,
     ) -> c_int;
     fn g_firth_components_ffi(call_frame: *mut c_void) -> *mut c_void;
-    fn g_firth_compact_pseudo_ffi(call_frame: *mut c_void) -> *mut c_void;
+    fn g_firth_solver_ffi(call_frame: *mut c_void) -> *mut c_void;
 }
 
 #[cfg(test)]
@@ -216,7 +216,7 @@ mod tests {
     #[test]
     fn ffi_target_name_is_stable() {
         assert_eq!(std::hint::black_box(FIRTH_COMPONENTS_FFI_TARGET), "g.firth.components.v1");
-        assert_eq!(std::hint::black_box(FIRTH_COMPACT_PSEUDO_FFI_TARGET), "g.firth.compact_pseudo.v2");
+        assert_eq!(std::hint::black_box(FIRTH_SOLVER_FFI_TARGET), "g.firth.solver.v1");
     }
 
     #[cfg(target_os = "linux")]
@@ -373,9 +373,9 @@ mod tests {
         let second_handler = firth_components_ffi_handler(&capability);
 
         assert_eq!(first_handler, second_handler);
-        let compact_handler = firth_compact_pseudo_ffi_handler(&capability);
-        assert_eq!(compact_handler, firth_compact_pseudo_ffi_handler(&capability));
-        assert_ne!(compact_handler, first_handler);
+        let solver_handler = firth_solver_ffi_handler(&capability);
+        assert_eq!(solver_handler, firth_solver_ffi_handler(&capability));
+        assert_ne!(solver_handler, first_handler);
         assert_eq!(capability, FirthComponentsCapability { private: () });
         assert!(format!("{capability:?}").contains("FirthComponentsCapability"));
     }

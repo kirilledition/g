@@ -3,8 +3,8 @@
 `packed8_kernel.cu` is the maintained source for the embedded
 `packed8_kernel.compute_70.ptx` artifact. The frozen files have these hashes:
 
-- source: `sha256:8e5a8951b3cbd19d78783f97124ab47b663df531ea506ef22b7a03a634c3bb2a`
-- PTX: `sha256:0f0bc8dfa9edf185082b3c777a211626bbaf61c5da47231be632ce05e77a4c32`
+- source: `sha256:4683e18253d126360fd327cca7acddbc4b1545b01864b35003e7015b4d11e2be`
+- PTX: `sha256:e5f3c5ae8512956838827bfd3bce6c194e3f1817bcae479d867e471343b255f1`
 
 The crate build verifies both hashes before embedding the PTX. A source or PTX
 change therefore requires an explicit provenance-hash update after regeneration
@@ -25,10 +25,10 @@ inserts zero counts and homozygous-alternate counts before the statuses.
 Both paths derive floating-point means in Python from the same integer totals.
 The separate target names keep cached executables tied to their result layouts.
 
-Slurm job 107839 generated the same PTX twice with NVRTC 12.2.140 and
+Slurm job 107913 generated the same PTX twice with NVRTC 12.2.140 and
 `--gpu-architecture=compute_70 --std=c++17`. CUDA 12.9 `ptxas -arch=sm_70 -v`
-reports 40 registers and 296 bytes of shared memory for the four-output kernel,
-40 registers and 360 bytes for the six-output kernel, and 40 registers and 168
+reports 32 registers and 296 bytes of shared memory for the four-output kernel,
+32 registers and 360 bytes for the six-output kernel, and 32 registers and 168
 bytes for the source-only kernel. No kernel spills registers or uses a stack
 frame.
 
@@ -77,14 +77,31 @@ reductions, and stores while preserving Adler-32, descriptor, length, ploidy,
 header, and probability validation. The host handler enforces identity source
 selection. Group selection computes its own private statistics afterward.
 
-The finalizer partitions every BGEN row byte exactly once among the CUDA
-threads, computes Adler-32 from unreduced integer byte and weighted-byte sums,
-and reduces those sums and the packed8 statistics through warp shuffles. An
-identity sample selection emits probabilities and accumulates statistics during
-that same source pass; other selection modes retain the indexed gather pass.
-The private FFI rejects source sample counts above 126,789,562, the largest
-count for which the unreduced Adler weighted sum is proven to fit in `uint64_t`
-for a `3 * sample_count + 10` byte packed8 row.
+A thread validates every assigned ploidy byte while reading the probability
+pairs. For a diploid row with `n` samples the ploidy bytes begin at offset 8.
+The byte at zero-based index `i` has Adler weight `3n + 2 - i`. Thread zero
+adds the expected ploidy contribution once per row, `2n` for the byte sum and
+`5n(n + 1)` for the weighted sum. A thread that finds a non-diploid byte sets
+`STATUS_SAMPLE_PLOIDY` and rereads its own ploidy bytes to add each difference
+from two with the corresponding weight. Unsigned arithmetic modulo `2^64`
+allows negative corrections. The final row sums fit in 64 bits, so the result
+also preserves `STATUS_ADLER32` independently of the ploidy check.
+
+The private FFI rejects more than 126,789,562 source samples. For row length
+`L = 3n + 10` the maximum weighted total including the Adler seed is
+`L + 255L(L + 1)/2`, which fits in `uint64_t` up to this sample limit.
+The largest row has 380,368,696 bytes. The source loop, intra-row offsets and
+byte weights therefore fit in `uint32_t`, including the loop's final increment
+of 256 samples. Row addresses, weighted products, dosage moments and Adler
+accumulators remain 64-bit. Identity selection accumulates statistics while
+emitting pairs. Other selections retain their indexed gather pass.
+
+Slurm jobs 107899 and 107900 compared the three finalizers with the preceding
+PTX on a V100. Each run checked 537 combinations of sample counts, selection,
+physical order, alignment, validation failures and padded tails. Cases with
+invalid ploidy included matching and deliberately mismatched checksums.
+A real 16,384-row chromosome-22 block also matched the independent probability
+and integer-statistics reference.
 
 The private FFI accepts compressed bytes only from `g-genotype`'s trusted
 packed8 transport. That transport is selected after the exact-source

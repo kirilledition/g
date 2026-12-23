@@ -143,6 +143,11 @@ class CudaModuleOwner {
   CudaModule module_;
 };
 
+unsigned int component_block_size(std::size_t sample_count) {
+  // Threads omitted from small blocks would contribute only zeros.
+  return sample_count <= 64 ? 64u : sample_count <= 128 ? 128u : kMaximumBlockSize;
+}
+
 class FirthComponentsKernel {
  public:
   explicit FirthComponentsKernel(const CudaDriverApi& driver)
@@ -150,19 +155,42 @@ class FirthComponentsKernel {
         module_(driver, driver.load_module(kFirthComponentsKernelPtx, "load Firth component compute_70 PTX")) {
     function_ = driver_.get_function(module_.get(), kKernelName);
     compact_pseudo_function_ = driver_.get_function(module_.get(), "solve_compact_pseudo_firth");
+    dense_pseudo_function_ = driver_.get_function(module_.get(), "solve_dense_pseudo_firth");
+    newton_function_ = driver_.get_function(module_.get(), "solve_newton_firth");
   }
 
   FirthComponentsKernel(const FirthComponentsKernel&) = delete;
   FirthComponentsKernel& operator=(const FirthComponentsKernel&) = delete;
 
-  void launch_compact_pseudo(std::size_t lane_count, CudaStream stream, void** arguments) const {
+  template <std::size_t BufferCount>
+  void launch_solver(std::size_t lane_count,
+                     std::uint64_t sample_count,
+                     bool newton,
+                     CudaStream stream,
+                     std::array<void*, BufferCount>& addresses) const {
+    // The driver takes host addresses of the device pointers in kernel order.
+    std::array<void*, BufferCount + 1> arguments{};
+    for (std::size_t index = 0; index < addresses.size(); ++index) {
+      if (addresses[index] == nullptr) {
+        fail_handler(ErrorCode::kInvalidArgument, "Firth solver received a null device pointer");
+      }
+      arguments[index] = &addresses[index];
+    }
     constexpr unsigned int kWarpSize = 32;
-    driver_.launch_kernel(compact_pseudo_function_,
+    CudaFunction function = compact_pseudo_function_;
+    unsigned int block_size = kWarpSize;
+    // Only the single-warp pseudo solver has a fixed width and omits the final argument.
+    if (newton || sample_count != 64) {
+      arguments.back() = &sample_count;
+      function = newton ? newton_function_ : dense_pseudo_function_;
+      block_size = newton ? component_block_size(sample_count) : kMaximumBlockSize;
+    }
+    driver_.launch_kernel(function,
                           static_cast<unsigned int>(lane_count),
-                          kWarpSize,
+                          block_size,
                           stream,
-                          arguments,
-                          "launch compact pseudo-Firth solver");
+                          arguments.data(),
+                          "launch Firth solver");
   }
 
   void launch(const double* phenotype,
@@ -180,9 +208,6 @@ class FirthComponentsKernel {
               double* score,
               bool* valid,
               CudaStream stream) const {
-    if (lane_count > std::numeric_limits<unsigned int>::max()) {
-      fail_handler(ErrorCode::kInvalidArgument, "Firth component kernel lane count exceeds the CUDA grid domain");
-    }
     std::uint64_t lane_count_argument = lane_count;
     std::uint64_t sample_count_argument = sample_count;
     void* arguments[] = {
@@ -201,11 +226,9 @@ class FirthComponentsKernel {
         &score,
         &valid,
     };
-    // Threads omitted from small blocks would contribute only zeros.
-    const unsigned int block_size = sample_count <= 64 ? 64u : sample_count <= 128 ? 128u : kMaximumBlockSize;
     driver_.launch_kernel(function_,
                           static_cast<unsigned int>(lane_count),
-                          block_size,
+                          component_block_size(sample_count),
                           stream,
                           arguments,
                           "launch Firth component kernel");
@@ -216,6 +239,8 @@ class FirthComponentsKernel {
   CudaModuleOwner module_;
   CudaFunction function_ = nullptr;
   CudaFunction compact_pseudo_function_ = nullptr;
+  CudaFunction dense_pseudo_function_ = nullptr;
+  CudaFunction newton_function_ = nullptr;
 };
 
 class FirthComponentsKernelCache {
@@ -307,14 +332,20 @@ bool has_sample_dimensions(const AnyBuffer& buffer,
 }
 
 template <typename Buffer>
-std::size_t checked_lane_count(const Buffer& output) {
+std::size_t checked_lane_count(const Buffer& output, std::size_t sample_count) {
   std::size_t lane_count = 1;
   for (const std::int64_t dimension : output.dimensions()) {
     if (dimension <= 0 ||
         static_cast<std::uint64_t>(dimension) > std::numeric_limits<std::size_t>::max() / lane_count) {
-      fail_handler(ErrorCode::kInvalidArgument, "Firth component output dimensions are empty or overflow size_t");
+      fail_handler(ErrorCode::kInvalidArgument, "Firth batch dimensions are empty or overflow size_t");
     }
     lane_count *= static_cast<std::size_t>(dimension);
+  }
+  if (lane_count > std::numeric_limits<std::int32_t>::max()) {
+    fail_handler(ErrorCode::kInvalidArgument, "Firth candidate count exceeds the CUDA grid domain");
+  }
+  if (sample_count > std::numeric_limits<std::size_t>::max() / sizeof(double) / lane_count) {
+    fail_handler(ErrorCode::kInvalidArgument, "Firth sample buffer size overflows size_t");
   }
   return lane_count;
 }
@@ -354,7 +385,7 @@ Error compute_firth_components(AnyBuffer phenotype,
           "Firth component operands and results must use matching batch prefixes, "
           "f64 values, and boolean masks");
     }
-    const std::size_t lane_count = checked_lane_count(beta);
+    const std::size_t lane_count = checked_lane_count(beta, sample_count);
     runtime_state().kernel().launch(phenotype.typed_data<double>(),
                                     genotype.typed_data<double>(),
                                     offset.typed_data<double>(),
@@ -380,47 +411,48 @@ Error compute_firth_components(AnyBuffer phenotype,
   }
 }
 
-Error solve_compact_pseudo_firth(FloatBuffer genotype,
-                                 MaskBuffer active,
-                                 FloatBuffer offset,
-                                 FloatBuffer phenotype,
-                                 FloatBuffer initial_score_adjustment,
-                                 FloatBuffer initial_score,
-                                 FloatBuffer initial_information,
-                                 FloatBuffer initial_beta,
-                                 FloatBuffer tolerance,
-                                 IntegerBuffer inner_budget,
-                                 FloatBuffer step_limit,
-                                 IntegerBuffer outer_budget,
-                                 FloatBuffer non_active_deviance,
-                                 FloatBuffer minimum_variance,
-                                 FloatBuffer initial_penalized_deviance,
-                                 MaskBuffer initial_valid,
-                                 Result<FloatBuffer> beta,
-                                 Result<FloatBuffer> information,
-                                 Result<FloatBuffer> penalized_deviance,
-                                 Result<MaskBuffer> converged,
-                                 Result<MaskBuffer> failed,
-                                 CudaStream stream) {
+Error solve_firth(FloatBuffer genotype,
+                  MaskBuffer active,
+                  FloatBuffer offset,
+                  FloatBuffer phenotype,
+                  FloatBuffer initial_score_adjustment,
+                  FloatBuffer initial_score,
+                  FloatBuffer initial_information,
+                  FloatBuffer initial_beta,
+                  FloatBuffer tolerance,
+                  IntegerBuffer inner_budget,
+                  FloatBuffer step_limit,
+                  IntegerBuffer outer_budget,
+                  FloatBuffer non_active_deviance,
+                  FloatBuffer minimum_variance,
+                  FloatBuffer initial_penalized_deviance,
+                  MaskBuffer initial_valid,
+                  Result<FloatBuffer> beta,
+                  Result<FloatBuffer> information,
+                  Result<FloatBuffer> penalized_deviance,
+                  Result<MaskBuffer> converged,
+                  Result<MaskBuffer> failed,
+                  bool newton,
+                  CudaStream stream) {
   try {
     const auto batch = initial_beta.dimensions();
     const auto samples = genotype.dimensions();
-    if (samples.size() != batch.size() + 1 || samples.back() != 64 ||
+    if (samples.size() != batch.size() + 1 || samples.back() <= 0 ||
         !std::equal(batch.begin(), batch.end(), samples.begin()) || !(active.dimensions() == samples) ||
         !(offset.dimensions() == samples) || !(phenotype.dimensions() == samples)) {
-      return Error::InvalidArgument("compact Firth expects exactly 64 samples per candidate and matching prefixes");
+      return Error::InvalidArgument("Firth solver expects positive sample counts and matching batch prefixes");
     }
     const auto lane_data = [batch](const auto& buffer) {
       if (!(buffer.dimensions() == batch)) {
-        fail_handler(ErrorCode::kInvalidArgument, "mismatched compact Firth parameter or output shape");
+        fail_handler(ErrorCode::kInvalidArgument, "mismatched Firth solver parameter or output shape");
       }
       return buffer.untyped_data();
     };
-    const std::size_t lane_count = checked_lane_count(initial_beta);
-    if (lane_count > std::numeric_limits<std::int32_t>::max()) {
-      return Error::InvalidArgument("compact Firth candidate count exceeds the CUDA grid domain");
+    const auto sample_count = static_cast<std::size_t>(samples.back());
+    if (!newton && sample_count != 64 && (sample_count <= 128 || sample_count > 16384)) {
+      return Error::InvalidArgument("Unsupported pseudo-Firth sample count");
     }
-    // The driver takes host addresses of the device pointer arguments in kernel order.
+    const std::size_t lane_count = checked_lane_count(initial_beta, sample_count);
     std::array addresses = {
         genotype.untyped_data(),
         active.untyped_data(),
@@ -444,21 +476,14 @@ Error solve_compact_pseudo_firth(FloatBuffer genotype,
         lane_data(*converged),
         lane_data(*failed),
     };
-    decltype(addresses) arguments{};
-    for (std::size_t index = 0; index < addresses.size(); ++index) {
-      if (addresses[index] == nullptr) {
-        return Error::InvalidArgument("compact Firth received a null device pointer");
-      }
-      arguments[index] = &addresses[index];
-    }
-    runtime_state().kernel().launch_compact_pseudo(lane_count, stream, arguments.data());
+    runtime_state().kernel().launch_solver(lane_count, sample_count, newton, stream, addresses);
     return Error::Success();
   } catch (const HandlerFailure& failure) {
     return Error(failure.code(), failure.what());
   } catch (const std::exception& exception) {
     return Error(ErrorCode::kInternal, exception.what());
   } catch (...) {
-    return Error(ErrorCode::kInternal, "unknown compact Firth exception");
+    return Error(ErrorCode::kInternal, "unknown Firth solver exception");
   }
 }
 
@@ -508,8 +533,8 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(g_firth_components_ffi,
                                   .Ret<AnyBuffer>()
                                   .Ctx<xla::ffi::PlatformStream<CudaStream>>());
 
-XLA_FFI_DEFINE_HANDLER_SYMBOL(g_firth_compact_pseudo_ffi,
-                              solve_compact_pseudo_firth,
+XLA_FFI_DEFINE_HANDLER_SYMBOL(g_firth_solver_ffi,
+                              solve_firth,
                               xla::ffi::Ffi::Bind()
                                   .Arg<FloatBuffer>()
                                   .Arg<MaskBuffer>()
@@ -532,4 +557,5 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(g_firth_compact_pseudo_ffi,
                                   .Ret<FloatBuffer>()
                                   .Ret<MaskBuffer>()
                                   .Ret<MaskBuffer>()
+                                  .Attr<bool>("newton")
                                   .Ctx<xla::ffi::PlatformStream<CudaStream>>());

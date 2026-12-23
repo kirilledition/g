@@ -178,7 +178,7 @@ class ScalarFirthComponents:
 
 @jax.tree_util.register_dataclass
 @dataclass(frozen=True)
-class ScalarPseudoFirthOutcome:
+class ScalarFirthOutcome:
     """Values needed for the likelihood-ratio test and Newton fallback decision."""
 
     beta: jax.Array
@@ -255,7 +255,7 @@ class ScalarLineSearchState:
         "newton_raphson_maximum_iterations",
         "line_search_maximum_attempts",
     ),
-    meta_fields=("use_cuda_components",),
+    meta_fields=("use_cuda_components", "compact_carriers"),
 )
 @dataclass(frozen=True)
 class ScalarApproximateFirthSolverParameters:
@@ -269,6 +269,7 @@ class ScalarApproximateFirthSolverParameters:
     newton_raphson_maximum_iterations: jax.Array
     line_search_maximum_attempts: jax.Array
     use_cuda_components: bool
+    compact_carriers: bool
 
 
 @jax.tree_util.register_dataclass

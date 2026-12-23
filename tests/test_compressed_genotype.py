@@ -362,7 +362,8 @@ def test_source_decode_abstract_evaluation_exposes_no_statistic_buffers() -> Non
     os.environ.get("GWAS_ENGINE_TEST_NATIVE_CUDA_PACKED8") != "1",
     reason="Run after a native packed8 GPU scan registers the CUDA FFI targets in this process.",
 )
-def test_scheduled_packed8_preserves_logical_rows_and_isolates_invalid_mappings() -> None:
+@pytest.mark.parametrize("malformed_ploidy", [False, True])
+def test_scheduled_packed8_preserves_logical_rows_and_isolates_invalid_mappings(*, malformed_ploidy: bool) -> None:
     """Keep checksums independent when multiple logical rows share one physical member."""
     physical_pairs = np.asarray(
         [
@@ -382,6 +383,9 @@ def test_scheduled_packed8_preserves_logical_rows_and_isolates_invalid_mappings(
     checksums = np.empty(variant_count, dtype=np.uint32)
     for physical_index, pairs in enumerate(physical_pairs):
         source = header + pairs.tobytes()
+        if malformed_ploidy and physical_index == 2:
+            # Include both signs of the correction to the diploid checksum.
+            source = source[:8] + bytes([1, 3, 0, 255]) + source[8 + sample_count :]
         member = zlib.compress(source, wbits=-15)
         metadata[physical_index, :2] = [len(slab), len(member)]
         checksums[physical_index] = zlib.adler32(source)
@@ -396,6 +400,8 @@ def test_scheduled_packed8_preserves_logical_rows_and_isolates_invalid_mappings(
     metadata[:-1, 2] = checksums[metadata[:-1, 3]]
     metadata[2, 2] ^= np.uint32(1)
     expected_statuses = np.asarray([0, 0, 512, 0, 2048, 2048, 0, 0], dtype=np.uint32)
+    if malformed_ploidy:
+        expected_statuses[[0, 2, 3]] |= np.uint32(32)
     compute_variant_count = len(expected_statuses)
     expected_pairs = np.empty((compute_variant_count, sample_count, 2), dtype=np.uint8)
     expected_pairs[:4] = physical_pairs[[2, 0, 2, 2]]
