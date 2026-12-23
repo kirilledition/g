@@ -188,18 +188,19 @@ def build_firth_lane_stream_plan(
     active_lane_mask: jax.Array,
     lane_positions: jax.Array,
     active_count: jax.Array,
+    stream_capacity: int,
 ) -> FirthLaneStreamPlan:
     """Pack lanes in ascending order using their rank in the selected stream."""
-    stream_capacity = active_lane_mask.shape[0]
-    if stream_capacity > regenie2_binary_candidate_planning.JAX_INT32_INDEX_MAXIMUM:
+    lane_count = active_lane_mask.shape[0]
+    if lane_count > regenie2_binary_candidate_planning.JAX_INT32_INDEX_MAXIMUM:
         message = "Firth lane stream exceeds the JAX int32 index domain."
         raise ValueError(message)
-    source_indices = jnp.arange(stream_capacity, dtype=jnp.int32)
+    source_indices = jnp.arange(lane_count, dtype=jnp.int32)
     destinations = jnp.where(active_lane_mask, lane_positions, jnp.int32(stream_capacity))
-    lane_indices = jnp.zeros_like(source_indices).at[destinations].set(source_indices, mode="drop")
+    lane_indices = jnp.zeros(stream_capacity, dtype=jnp.int32).at[destinations].set(source_indices, mode="drop")
     return FirthLaneStreamPlan(
         lane_indices=lane_indices,
-        active_mask=source_indices < active_count,
+        active_mask=jnp.arange(stream_capacity, dtype=jnp.int32) < active_count,
         active_count=active_count,
     )
 
@@ -375,18 +376,21 @@ def compute_scalar_firth_multi_variantwise_fixed_batches(
         active_mask & candidate_inputs.sparse_correction_mask & (carrier_count <= SPARSE_FIRTH_CARRIER_CAPACITY)
     )
 
-    def compute_split_path(_: None) -> regenie2_binary_firth_types.FirthVariantResult:
-        # Candidate selection and optional bucketing keep all active lanes
-        # ahead of padding. Each active index is its dense rank plus
-        # the number of compact lanes preceding it, or its compact rank.
+    compact_prefix = jnp.cumsum(compact_sparse_lane_mask, dtype=jnp.int32)
+    compact_count = compact_prefix[-1]
+    dense_count = jnp.sum(active_mask, dtype=jnp.int32) - compact_count
+
+    def compute_split_path(*, paired: bool) -> regenie2_binary_firth_types.FirthVariantResult:
+        # Each active index is its dense rank plus the number of compact
+        # lanes preceding it, or its compact rank. Both ranks start at zero.
+        stream_capacity = firth_batch_size if paired else active_mask.shape[0]
         dense_lane_mask = active_mask & (~compact_sparse_lane_mask)
-        compact_prefix = jnp.cumsum(compact_sparse_lane_mask, dtype=jnp.int32)
-        compact_count = compact_prefix[-1]
-        dense_count = jnp.sum(active_mask, dtype=jnp.int32) - compact_count
         dense_positions = jnp.arange(active_mask.shape[0], dtype=jnp.int32) - compact_prefix
         compact_positions = compact_prefix - jnp.int32(1)
-        dense_stream_plan = build_firth_lane_stream_plan(dense_lane_mask, dense_positions, dense_count)
-        compact_stream_plan = build_firth_lane_stream_plan(compact_sparse_lane_mask, compact_positions, compact_count)
+        dense_stream_plan = build_firth_lane_stream_plan(dense_lane_mask, dense_positions, dense_count, stream_capacity)
+        compact_stream_plan = build_firth_lane_stream_plan(
+            compact_sparse_lane_mask, compact_positions, compact_count, stream_capacity
+        )
 
         def compute_dense_stream(_: None) -> regenie2_binary_firth_types.FirthVariantResult:
             return compute_scalar_firth_multi_variantwise_fixed_batches_without_sparse_compaction(
@@ -428,12 +432,15 @@ def compute_scalar_firth_multi_variantwise_fixed_batches(
                 kernel_config=kernel_config,
             )
 
-        dense_result = jax.lax.cond(
-            dense_stream_plan.active_count > 0,
-            compute_dense_stream,
-            lambda _: empty_result,
-            operand=None,
-        )
+        if paired:
+            dense_result = compute_dense_stream(None)
+        else:
+            dense_result = jax.lax.cond(
+                dense_stream_plan.active_count > 0,
+                compute_dense_stream,
+                lambda _: empty_result,
+                operand=None,
+            )
 
         # The split path is entered only when at least one compact lane is active.
         compact_carrier_sample_mask = jnp.take(
@@ -497,9 +504,29 @@ def compute_scalar_firth_multi_variantwise_fixed_batches(
 
         return jax.tree.map(restore_order, dense_result, compact_result, empty_result)
 
+    def compute_unsplit_path(_: None) -> regenie2_binary_firth_types.FirthVariantResult:
+        return jax.lax.cond(fallback_count > 0, compute_without_sparse_compaction, lambda _: empty_result, None)
+
+    if kernel_config.approximate_firth.use_cuda_components and active_mask.shape[0] == 2 * firth_batch_size:
+        # A common two-batch plan contains one nonempty batch of each kind.
+        # A single dispatch replaces separate tests for a dense stream and
+        # for each second batch. Keep the full-width plan when either spills.
+        paired = (jnp.minimum(compact_count, dense_count) > 0) & (
+            jnp.maximum(compact_count, dense_count) <= firth_batch_size
+        )
+        path = jnp.where(paired, jnp.int32(2), (compact_count > 0).astype(jnp.int32))
+        return jax.lax.switch(
+            path,
+            (
+                compute_unsplit_path,
+                lambda _: compute_split_path(paired=False),
+                lambda _: compute_split_path(paired=True),
+            ),
+            None,
+        )
     return jax.lax.cond(
-        jnp.any(compact_sparse_lane_mask),
-        compute_split_path,
-        lambda _: jax.lax.cond(fallback_count > 0, compute_without_sparse_compaction, lambda _: empty_result, None),
-        operand=None,
+        compact_count > 0,
+        lambda _: compute_split_path(paired=False),
+        compute_unsplit_path,
+        None,
     )

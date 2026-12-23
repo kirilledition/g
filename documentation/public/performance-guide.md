@@ -78,6 +78,10 @@ keep an inner loop running for its neighbors. The CUDA path gives those
 discarded updates zero pseudo-logistic iterations or line-search attempts.
 Active variants retain their configured limits, precision and convergence
 checks. Benefits depend on candidate density and fallback frequency.
+When capacity is twice the batch size and the dense and compact streams
+each fit one nonempty batch, the GPU path dispatches both together.
+Larger streams use the usual spill handling. This optimization is
+independent of the number of phenotype groups.
 
 ## Cold, Warm, And Hot Runs
 

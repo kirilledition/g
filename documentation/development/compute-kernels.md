@@ -119,11 +119,18 @@ association arrays. Inactive lanes get the empty result. The compact limit
 remains 64 carriers. Variants above that limit retain their carrier mask in
 dense storage.
 
-The split branch guarantees a nonempty compact stream. It checks for dense
-candidates before starting the dense solver. The unsplit branch also checks
-for an empty candidate set. For one or two batches this lets the first batch
-start without another host predicate. The second batch runs only if its
-first lane is active. Larger plans use a bounded loop with a per-batch guard.
+With CUDA components and capacity for exactly two batches, one dispatch
+selects the unsplit, general split or paired path. If the dense and compact
+streams each contain between one and a full batch of candidates, the paired
+path builds one fixed-size batch per stream. Both solvers can start without
+further host reads to test stream occupancy. Lane ranks still refer to the
+original plan, including when the last active lane falls in the second half.
+
+The general split checks for dense candidates before starting the dense
+solver. The unsplit branch checks for an empty candidate set. In a two-batch
+stream the second batch runs only if its first lane is active. Larger plans
+use a bounded loop with a per-batch guard. Neither dispatch nor padding
+changes the reported count, the overflow check or the 64-carrier limit.
 
 For compressed input, only the Firth finalizer accumulates the two counts
 used to decide sparse eligibility. The linear and binary score-only kernels

@@ -1002,15 +1002,24 @@ def test_sparse_lane_at_compact_capacity_boundary(expected_carrier_count: int) -
 @pytest.mark.parametrize(
     "carrier_counts",
     [
+        (64, 65, 63, 66, 62, 67),
+        (65, 64, 66, 63, 62),
         (65, 64, 66, 67, 68),
         (64, 65, 63, 62, 61),
         (65, 66, 64, 67, 68, 69, 70, 71),
         (64, 63, 65, 62, 61, 60, 59, 58),
     ],
-    ids=["second-dense-batch", "second-compact-batch", "third-dense-batch", "third-compact-batch"],
+    ids=[
+        "paired-full-streams",
+        "paired-padded-streams",
+        "second-dense-batch",
+        "second-compact-batch",
+        "third-dense-batch",
+        "third-compact-batch",
+    ],
 )
 def test_interleaved_firth_candidates_keep_original_variant_order(carrier_counts: tuple[int, ...]) -> None:
-    """Recover each sparse fit across the 64/65 boundary and a partially filled final batch."""
+    """Check variant order across 64/65 carriers, full and padded batches, and either stream spilling."""
     fixture = build_sparse_capacity_fixture(64)
     genotypes = np.concatenate(
         [build_sparse_capacity_fixture(count).genotype_matrix_by_variant for count in carrier_counts]
