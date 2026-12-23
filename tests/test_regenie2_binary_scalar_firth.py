@@ -400,9 +400,11 @@ def test_scalar_newton_solver_converges_on_regular_dense_lane() -> None:
 
 @pytest.mark.parametrize("maximum_iterations", [30, 60])
 @pytest.mark.parametrize("use_cuda_components", [False, True])
+@pytest.mark.parametrize("compact", [False, True], ids=["dense", "padded-compact"])
 def test_mixed_scalar_batch_preserves_independent_solver_results(
     maximum_iterations: int,
     *,
+    compact: bool,
     use_cuda_components: bool,
 ) -> None:
     """Retain pseudo and Newton results beside padded and failed-null lanes."""
@@ -430,6 +432,16 @@ def test_mixed_scalar_batch_preserves_independent_solver_results(
             regenie2_binary_logistic.compute_regenie_logistic_probability(offset),
             active_sample_mask,
         )
+        if compact:
+            padding = (0, regenie2_binary_firth_cuda_components.COMPACT_PSEUDO_SAMPLE_COUNT - phenotype.size)
+            return regenie2_binary_firth_scalar_approx.initialize_compact_carrier_regenie_approximate_firth(
+                phenotype_vector=jnp.pad(phenotype, padding),
+                genotype_vector=jnp.pad(genotype, padding),
+                offset_vector=jnp.pad(offset, padding),
+                active_carrier_slot_mask=jnp.pad(active_sample_mask, padding),
+                full_null_deviance=full_null_deviance,
+                solver_parameters=parameters,
+            )
         return regenie2_binary_firth_scalar_approx.initialize_single_variant_regenie_approximate_firth(
             phenotype_vector=phenotype,
             genotype_vector=genotype,
@@ -538,5 +550,6 @@ def test_compact_pseudo_dispatch_respects_static_capability_and_width(
     )
     lowered = jax.jit(solver.run_initialized_scalar_pseudo_firth_solver).lower(initial).as_text()
     targets = regenie2_binary_firth_cuda_components
-    assert (targets.FIRTH_COMPONENTS_FFI_TARGET in lowered) == use_cuda_components
-    assert (targets.FIRTH_COMPACT_PSEUDO_FFI_TARGET in lowered) == (use_cuda_components and sample_count == 64)
+    compact = use_cuda_components and sample_count == targets.COMPACT_PSEUDO_SAMPLE_COUNT
+    assert (targets.FIRTH_COMPONENTS_FFI_TARGET in lowered) == (use_cuda_components and not compact)
+    assert (targets.FIRTH_COMPACT_PSEUDO_FFI_TARGET in lowered) == compact

@@ -182,10 +182,10 @@ def fit_scalar_pseudo_logistic_step(
     )
 
 
-def run_initialized_scalar_pseudo_firth_solver(
+def run_pseudo_firth_iterations(
     initial_state: regenie2_binary_firth_types.ScalarApproximateFirthInitialState,
-) -> regenie2_binary_firth_types.ScalarFirthTerminalResult:
-    """Run pseudo-Firth from a shared scalar initialization."""
+) -> regenie2_binary_firth_types.ScalarPseudoFirthOutcome:
+    """Run the general pseudo-Firth loop on arbitrary sample counts."""
     parameters = initial_state.solver_parameters
     maximum_iteration_count = jnp.asarray(parameters.pseudo_maximum_iterations, dtype=jnp.int32)
     inner_maximum_iteration_count = jnp.asarray(parameters.pseudo_inner_maximum_iterations, dtype=jnp.int32)
@@ -225,12 +225,7 @@ def run_initialized_scalar_pseudo_firth_solver(
             inner_budget = inner_maximum_iteration_count
             if parameters.use_cuda_components:
                 inner_budget = jnp.where(should_continue(state) & (~converged), inner_budget, 0)
-            inner_solver = fit_scalar_pseudo_logistic_step
-            if parameters.use_cuda_components and initial_state.genotype_vector.shape == (
-                regenie2_binary_firth_cuda_components.COMPACT_PSEUDO_SAMPLE_COUNT,
-            ):
-                inner_solver = regenie2_binary_firth_cuda_components.fit_compact_pseudo_logistic_step
-            logistic_state = inner_solver(
+            logistic_state = fit_scalar_pseudo_logistic_step(
                 genotype_vector=initial_state.genotype_vector,
                 active_sample_mask=initial_state.active_sample_mask,
                 offset_vector=initial_state.offset_vector,
@@ -278,15 +273,36 @@ def run_initialized_scalar_pseudo_firth_solver(
             failed=~initial_state.components.valid,
         ),
     )
-    final_components = final_state.components
-    maximum_iteration_failure = (~final_state.converged) & (~final_state.failed)
-    chi_squared = initial_state.deviance_null - final_components.penalized_deviance
-    negative_lrt_failure = final_state.converged & (chi_squared < 0.0)
-    failed = final_state.failed | maximum_iteration_failure | negative_lrt_failure | (~final_components.valid)
-    standard_error = jnp.sqrt(jnp.reciprocal(final_components.genotype_information))
-    valid = final_state.converged & (~failed) & jnp.isfinite(standard_error) & (standard_error > 0.0)
-    return regenie2_binary_firth_types.ScalarFirthTerminalResult(
+    return regenie2_binary_firth_types.ScalarPseudoFirthOutcome(
         beta=final_state.beta,
+        genotype_information=final_state.components.genotype_information,
+        penalized_deviance=final_state.components.penalized_deviance,
+        converged=final_state.converged,
+        failed=final_state.failed | (~final_state.components.valid),
+    )
+
+
+def run_initialized_scalar_pseudo_firth_solver(
+    initial_state: regenie2_binary_firth_types.ScalarApproximateFirthInitialState,
+) -> regenie2_binary_firth_types.ScalarFirthTerminalResult:
+    """Run pseudo-Firth from a shared scalar initialization."""
+    if initial_state.solver_parameters.use_cuda_components and initial_state.genotype_vector.shape == (
+        regenie2_binary_firth_cuda_components.COMPACT_PSEUDO_SAMPLE_COUNT,
+    ):
+        outcome = regenie2_binary_firth_cuda_components.solve_compact_pseudo_firth(initial_state)
+    else:
+        outcome = run_pseudo_firth_iterations(initial_state)
+    chi_squared = initial_state.deviance_null - outcome.penalized_deviance
+    standard_error = jnp.sqrt(jnp.reciprocal(outcome.genotype_information))
+    valid = (
+        outcome.converged
+        & (~outcome.failed)
+        & (~(chi_squared < 0.0))
+        & jnp.isfinite(standard_error)
+        & (standard_error > 0.0)
+    )
+    return regenie2_binary_firth_types.ScalarFirthTerminalResult(
+        beta=outcome.beta,
         standard_error=standard_error,
         chi_squared=chi_squared,
         valid_mask=valid,

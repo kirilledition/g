@@ -1,5 +1,5 @@
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -54,11 +54,11 @@ struct TestDeviceResult {
     statistics: ChunkOutputStatistics,
 }
 
-struct ComputeGateRelease {
+struct StageGateRelease {
     sender: Option<Sender<()>>,
 }
 
-impl ComputeGateRelease {
+impl StageGateRelease {
     const fn new(sender: Sender<()>) -> Self {
         Self { sender: Some(sender) }
     }
@@ -66,14 +66,14 @@ impl ComputeGateRelease {
     fn release(&mut self) {
         self.sender
             .as_ref()
-            .expect("compute gate has not already been released")
+            .expect("stage gate has not already been released")
             .send_timeout((), TEST_SYNCHRONIZATION_TIMEOUT)
-            .expect("compute gate accepts its release signal before the timeout");
+            .expect("stage gate accepts its release signal before the timeout");
         self.sender.take();
     }
 }
 
-impl Drop for ComputeGateRelease {
+impl Drop for StageGateRelease {
     fn drop(&mut self) {
         if let Some(sender) = self.sender.take() {
             let _ = sender.try_send(());
@@ -89,7 +89,8 @@ struct TestBackend {
     materialized_trait_indices: Mutex<Vec<Option<Vec<usize>>>>,
     compute_started_sender: Option<Sender<usize>>,
     compute_gate_receiver: Option<Receiver<()>>,
-    block_first_compute: AtomicBool,
+    gated_compute_start: Option<usize>,
+    first_materialization_gate: Option<Receiver<()>>,
 }
 
 impl TestBackend {
@@ -102,15 +103,22 @@ impl TestBackend {
             materialized_trait_indices: Mutex::new(Vec::new()),
             compute_started_sender: None,
             compute_gate_receiver: None,
-            block_first_compute: AtomicBool::new(false),
+            gated_compute_start: None,
+            first_materialization_gate: None,
         }
     }
 
-    fn with_first_compute_gate(compute_started_sender: Sender<usize>, compute_gate_receiver: Receiver<()>) -> Self {
+    fn with_stage_gates(
+        gated_compute_start: usize,
+        compute_started_sender: Sender<usize>,
+        compute_gate_receiver: Receiver<()>,
+        first_materialization_gate: Receiver<()>,
+    ) -> Self {
         Self {
             compute_started_sender: Some(compute_started_sender),
             compute_gate_receiver: Some(compute_gate_receiver),
-            block_first_compute: AtomicBool::new(true),
+            gated_compute_start: Some(gated_compute_start),
+            first_materialization_gate: Some(first_materialization_gate),
             ..Self::new(TestFailureStage::None)
         }
     }
@@ -175,7 +183,7 @@ impl AssociationBackend for TestBackend {
         if self.failure_stage == TestFailureStage::Compute {
             return Err(TestBackendError("compute"));
         }
-        if self.block_first_compute.swap(false, Ordering::SeqCst) {
+        if self.gated_compute_start == Some(variant_start_index) {
             self.compute_started_sender
                 .as_ref()
                 .expect("gated test has a start sender")
@@ -205,6 +213,12 @@ impl AssociationBackend for TestBackend {
             .lock()
             .expect("test materialization lock is available")
             .push(active_trait_indices.map(<[usize]>::to_vec));
+        if result.variant_start_index == 0
+            && let Some(gate) = &self.first_materialization_gate
+        {
+            gate.recv_timeout(TEST_SYNCHRONIZATION_TIMEOUT)
+                .expect("test releases the materialization gate before the timeout");
+        }
         if self.failure_stage == TestFailureStage::Materialize {
             return Err(TestBackendError("materialize"));
         }
@@ -370,11 +384,18 @@ fn scheduler_preserves_batch_order_context_and_chromosome_lifecycle() {
 fn scheduler_applies_bounded_backpressure_before_a_third_transfer() {
     let (compute_started_sender, compute_started_receiver) = crossbeam_channel::bounded(1);
     let (compute_gate_sender, compute_gate_receiver) = crossbeam_channel::bounded(1);
-    let backend = Arc::new(TestBackend::with_first_compute_gate(compute_started_sender, compute_gate_receiver));
+    let (materialization_gate_sender, materialization_gate_receiver) = crossbeam_channel::bounded(1);
+    let backend = Arc::new(TestBackend::with_stage_gates(
+        0,
+        compute_started_sender,
+        compute_gate_receiver,
+        materialization_gate_receiver,
+    ));
     let group = ();
     let mut pipeline = AssociationBatchPipeline::new(Arc::clone(&backend), &group).expect("scheduler starts");
     pipeline.prepare_chromosome(22).expect("chromosome is prepared");
-    let mut compute_gate_release = ComputeGateRelease::new(compute_gate_sender);
+    let mut compute_gate_release = StageGateRelease::new(compute_gate_sender);
+    let mut materialization_gate_release = StageGateRelease::new(materialization_gate_sender);
 
     assert!(
         pipeline
@@ -401,24 +422,125 @@ fn scheduler_applies_bounded_backpressure_before_a_third_transfer() {
     assert_eq!(backend.transfer_count.load(Ordering::SeqCst), 2);
 
     compute_gate_release.release();
-    let mut completed_batches = Vec::new();
-    let mut pending_batch = returned_batch;
-    loop {
-        match pipeline.try_submit(pending_batch).expect("returned batch is retried") {
-            None => break,
-            Some(returned_again) => {
-                completed_batches.push(pipeline.receive().expect("one pending batch completes"));
-                pending_batch = returned_again;
-            }
-        }
-    }
-    completed_batches.extend(drain_pipeline(&mut pipeline));
-    completed_batches.sort_by_key(|batch| batch.context.variant_start_index);
+    assert!(pipeline.wait_for_capacity_or_result().expect("compute takes the second batch").is_none());
+    assert_eq!(backend.transfer_count.load(Ordering::SeqCst), 2);
+    assert!(pipeline.try_submit(returned_batch).expect("third batch can overlap materialization").is_none());
+    assert!(pipeline.try_receive().expect("first materialization is still blocked").is_none());
+
+    materialization_gate_release.release();
+    let completed_batches = drain_pipeline(&mut pipeline);
     assert_eq!(
         completed_batches.iter().map(|batch| batch.context.variant_start_index).collect::<Vec<_>>(),
         vec![0, 2, 4]
     );
     assert_eq!(backend.transfer_count.load(Ordering::SeqCst), 3);
+    finish_pipeline(&mut pipeline);
+}
+
+#[test]
+fn scheduler_handles_completed_output_and_worker_errors_while_the_input_queue_is_full() {
+    for failure_stage in [TestFailureStage::None, TestFailureStage::Materialize] {
+        let (compute_started_sender, compute_started_receiver) = crossbeam_channel::bounded(1);
+        let (compute_gate_sender, compute_gate_receiver) = crossbeam_channel::bounded(1);
+        let (materialization_gate_sender, materialization_gate_receiver) = crossbeam_channel::bounded(1);
+        let mut backend = TestBackend::with_stage_gates(
+            2,
+            compute_started_sender,
+            compute_gate_receiver,
+            materialization_gate_receiver,
+        );
+        backend.failure_stage = failure_stage;
+        let backend = Arc::new(backend);
+        let group = ();
+        let mut pipeline = AssociationBatchPipeline::new(Arc::clone(&backend), &group).expect("scheduler starts");
+        pipeline.prepare_chromosome(22).expect("chromosome is prepared");
+        let mut compute_gate_release = StageGateRelease::new(compute_gate_sender);
+        let mut materialization_gate_release = StageGateRelease::new(materialization_gate_sender);
+
+        let batch = |start| build_scheduled_batch(start, 2, 2, ActiveTraitSelection::All);
+        assert!(pipeline.try_submit(batch(0)).expect("first batch is submitted").is_none());
+        assert!(pipeline.wait_for_capacity_or_result().expect("compute takes the first batch").is_none());
+        assert!(pipeline.try_submit(batch(2)).expect("second batch is submitted").is_none());
+        assert_eq!(
+            compute_started_receiver.recv_timeout(TEST_SYNCHRONIZATION_TIMEOUT).expect("second compute starts"),
+            2
+        );
+        assert!(pipeline.try_submit(batch(4)).expect("third batch fills the queue").is_none());
+        assert!(pipeline.try_submit(batch(6)).expect("backpressure is reported").is_some());
+
+        materialization_gate_release.release();
+        let outcome = pipeline.wait_for_capacity_or_result();
+        assert_eq!(backend.transfer_count.load(Ordering::SeqCst), 3);
+        if failure_stage == TestFailureStage::Materialize {
+            assert!(matches!(
+                outcome,
+                Err(SchedulerError::Backend { stage: "materialization", source: TestBackendError("materialize") })
+            ));
+            assert!(matches!(pipeline.wait_for_capacity_or_result(), Err(SchedulerError::Aborted)));
+            compute_gate_release.release();
+        } else {
+            let completed = outcome.expect("first result succeeds").expect("output drains before the input opens");
+            assert_eq!(completed.context.variant_start_index, 0);
+            compute_gate_release.release();
+            let remaining = drain_pipeline(&mut pipeline);
+            assert_eq!(remaining.iter().map(|batch| batch.context.variant_start_index).collect::<Vec<_>>(), vec![2, 4]);
+            finish_pipeline(&mut pipeline);
+        }
+        drop(pipeline);
+        assert_eq!(backend.chromosome_release_count.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[test]
+fn scheduler_bounds_transfers_and_drains_all_stages_under_sustained_backpressure() {
+    let (sender, receiver) = crossbeam_channel::bounded(1);
+    let mut backend = TestBackend::new(TestFailureStage::None);
+    backend.first_materialization_gate = Some(receiver);
+    let backend = Arc::new(backend);
+    let group = ();
+    let mut pipeline = AssociationBatchPipeline::new(Arc::clone(&backend), &group).expect("scheduler starts");
+    pipeline.prepare_chromosome(22).expect("chromosome is prepared");
+    let mut materialization_gate_release = StageGateRelease::new(sender);
+    let settings = crate::delivery::AssociationDeliverySettings {
+        writer_sessions: Vec::new(),
+        committed_chunk_identifier_sets: Vec::new(),
+        null_logistic_nonconvergence_policy: g_plan::NullLogisticNonconvergencePolicy::Fail,
+        progress: None,
+        gpu_genotype_format: g_plan::GpuGenotypeFormat::Dosage,
+        statistics_policy: g_genotype::ChunkStatisticsPolicy {
+            retain_imputed_dosage_square_sum: false,
+            collect_sparse_candidate_mask: false,
+        },
+    };
+    let batch = |index| build_scheduled_batch(index * 2, 2, 2, ActiveTraitSelection::All);
+    // With materialization blocked, at most five inputs can be live. One in
+    // each worker, two in the device result queue and one in the input queue.
+    for index in 0_usize..5 {
+        crate::delivery_execution::submit_batch::<_, std::convert::Infallible>(&mut pipeline, batch(index), &settings)
+            .expect("transfer can proceed before materialization completes");
+    }
+    assert!(pipeline.try_submit(batch(5)).expect("queue is full").is_some());
+    assert_eq!(backend.transfer_count.load(Ordering::SeqCst), 5);
+    materialization_gate_release.release();
+
+    // Defer draining until the pipeline is full, including both output slots.
+    let mut completed = Vec::new();
+    for index in 5_usize..256 {
+        let mut pending = batch(index);
+        while let Some(returned) = pipeline.try_submit(pending).expect("submission succeeds") {
+            if let Some(result) = pipeline.wait_for_capacity_or_result().expect("pipeline makes progress") {
+                completed.push(result);
+            }
+            pending = returned;
+        }
+        assert!(backend.transfer_count.load(Ordering::SeqCst) - completed.len() <= 7);
+    }
+    completed.extend(drain_pipeline(&mut pipeline));
+    assert_eq!(backend.transfer_count.load(Ordering::SeqCst), 256);
+    assert_eq!(completed.len(), 256);
+    for (index, result) in completed.iter().enumerate() {
+        assert_eq!(result.context.variant_start_index, index * 2);
+    }
     finish_pipeline(&mut pipeline);
 }
 
@@ -553,6 +675,7 @@ fn scheduler_rejects_invalid_lifecycle_transitions() {
         Err(SchedulerError::ChromosomeTransitionPending { submitted: 1, completed: 0 })
     ));
     pipeline.close_submission();
+    assert!(matches!(pipeline.wait_for_capacity_or_result(), Err(SchedulerError::Closed)));
     assert!(matches!(pipeline.join(), Err(SchedulerError::PendingBatches { submitted: 1, completed: 0 })));
     let completed = pipeline.receive().expect("submitted batch can still drain after close");
     assert_eq!(completed.context.variant_start_index, 0);

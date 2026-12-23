@@ -178,6 +178,18 @@ class ScalarFirthComponents:
 
 @jax.tree_util.register_dataclass
 @dataclass(frozen=True)
+class ScalarPseudoFirthOutcome:
+    """Values needed for the likelihood-ratio test and Newton fallback decision."""
+
+    beta: jax.Array
+    genotype_information: jax.Array
+    penalized_deviance: jax.Array
+    converged: jax.Array
+    failed: jax.Array
+
+
+@jax.tree_util.register_dataclass
+@dataclass(frozen=True)
 class ScalarPseudoFirthState:
     """Loop state for REGENIE scalar pseudo-Firth."""
 

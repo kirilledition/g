@@ -454,7 +454,9 @@ where
         match pipeline.try_submit(pending_batch)? {
             None => return Ok(()),
             Some(returned_batch) => {
-                write_completed_batch(pipeline.receive()?, settings)?;
+                if let Some(completed_batch) = pipeline.wait_for_capacity_or_result()? {
+                    write_completed_batch(completed_batch, settings)?;
+                }
                 pending_batch = returned_batch;
             }
         }

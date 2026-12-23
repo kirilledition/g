@@ -4,8 +4,8 @@
 `firth_components_kernel.compute_70.ptx` artifact. The frozen files have these
 hashes:
 
-- source: `sha256:6e787c32e98c56382e73b25b866112dba041e3d6deef4dd22a3da3009e8f0757`
-- PTX: `sha256:f4710fefc88c5075e817e3dd59a672d921953806ee3bdbd493b6d736731a4d68`
+- source: `sha256:17d715a55ed3b46f717ed9bcb8c745181daf13891b4118817d697ca08a5adcb0`
+- PTX: `sha256:b16af64ec2b3a0fb5c72f07e9fd55e7c1eb09d8e7c90ac4b149bf0372731c7b8`
 
 The PTX was generated twice reproducibly with the official
 `nvidia-cuda-nvrtc-cu12==12.2.140` wheel using NVRTC options
@@ -19,12 +19,12 @@ newer; unsupported configurations retain the pure-JAX implementation.
 
 CUDA 12.9.86 `ptxas` reports 38 registers, one barrier and 256 bytes of static
 shared memory for `compute_firth_components` on `sm_70`. The compact
-`fit_compact_pseudo_logistic` kernel uses 52 registers and no barriers.
+`solve_compact_pseudo_firth` kernel uses 85 registers and no barriers.
 Neither kernel needs a stack frame or spills registers. Both use one PTX
 module per process-long XLA CUDA context. A partially
 constructed module is unloaded if symbol lookup fails.
 
-The host launches 64 threads for at most 64 sample positions, 128 for up to
+The general component kernel launches 64 threads for at most 64 sample positions, 128 for up to
 128 positions and 256 otherwise. These are complete warps. The final reduction
 reads only the partials produced by those warps and supplies zero elsewhere.
 Each thread keeps its previous sample assignment for all nonempty inputs.
@@ -35,14 +35,21 @@ accepts any row-major batch prefix and treats the final input dimension as the
 sample dimension. JAX `broadcast_all` batching gives every scalar operand the
 same batch prefix, including lane-specific minimum-variance values.
 
-The compact kernel uses one warp per 64-sample lane. Each thread sums two
+The compact kernel keeps both pseudo-Firth loops on one warp per 64-sample
+lane. In the inner pseudo-logistic loop each thread sums two
 adjacent contributions before the five shuffle reductions. The FP32 predictor
 rounds the product and sum separately. The sigmoid uses `rcp.approx.f32`
 to match the JAX 0.11.0 V100 executable. The accumulator, iteration state,
 step clipping and stopping tests use FP64. If the unscaled step magnitude
 is strictly below the limit, the clipping scale is one and the quotient is
 reused. Equality, unordered comparisons and clipping retain the original
-division order. Recheck all seven state fields
+division order.
+
+The outer loop recomputes the FP64 Firth components with separate 32-position
+partial sums and zero padding to match the general block reduction. The warp
+commits beta only when the inner loop succeeds. The versioned XLA target
+`g.firth.compact_pseudo.v2` returns beta, genotype information, penalized
+deviance, convergence and failure flags. Recheck all five fields
 with `tests/test_regenie2_binary_cuda_pseudo.py` after changing the compiler,
 JAX version or GPU architecture.
 

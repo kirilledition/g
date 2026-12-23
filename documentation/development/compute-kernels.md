@@ -137,18 +137,24 @@ the XLA execution context. Component evaluation preserves the established
 64 or 128 sample positions it launches 64 or 128 threads respectively.
 Larger inputs retain 256 threads. Missing warp partials contribute zeros.
 
-For lanes with exactly 64 sample positions, the same module executes the
-inner pseudo-logistic loop on one warp per candidate. Each thread processes
-two adjacent samples. Separate FP32 multiply and add instructions, the
-reciprocal instruction and the FP64 reduction order match the JAX 0.11.0
-GPU implementation tested on V100. The warp checks the iteration budget,
-rejects increasing or invalid steps and tests convergence on the device.
-A step strictly within the configured limit reuses the original FP64
-quotient. Clipped steps, ties and NaNs keep the original division order.
-Frequent clipping can offset the speed benefit of this check.
-The outer pseudo-Firth loop and Newton fallback stay in JAX. All other
-sample widths use the JAX inner loop. CPU runs and unsupported GPU
-environments retain the pure JAX implementation automatically.
+For lanes with exactly 64 sample positions, one CUDA warp executes both
+pseudo-Firth loops in a single launch per batch. Each inner iteration sums
+adjacent pairs of samples. Separate FP32 multiply and add instructions, the
+reciprocal instruction and FP64 accumulation match the JAX 0.11.0 reduction
+on V100. A step strictly within the limit reuses the original FP64 quotient.
+Clipped steps, ties and NaNs keep the original division order. Each outer
+iteration reduces two 32-sample halves separately, preserving the FP64
+component tree. The warp handles rollback, iteration limits and the
+slow-convergence check on iteration 15. JAX retains initialization, terminal
+statistics and the Newton fallback. Other widths retain the JAX loops.
+
+On this CUDA path, plans of up to two batches keep candidates in selection
+order. This skips the heuristic classification and permutation of padded
+genotypes before splitting dense and compact lanes. Larger plans retain
+grouping to limit the spread of difficult dense cases across batches.
+Both paths scatter results to the same trait and variant positions.
+CPU and unsupported GPU environments retain the JAX implementation and
+original grouping policy.
 Failure after a successful capability proof, such as a driver rejecting the
 validated PTX during execution, is a runtime error rather than an in-flight
 solver switch; falling back after an executable starts would mix implementations.

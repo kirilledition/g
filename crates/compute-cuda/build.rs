@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 #[path = "../../native/cuda-build/artifact_verification.rs"]
 mod artifact_verification;
 
-const KERNEL_SOURCE_SHA256: &str = "6e787c32e98c56382e73b25b866112dba041e3d6deef4dd22a3da3009e8f0757";
-const KERNEL_PTX_SHA256: &str = "f4710fefc88c5075e817e3dd59a672d921953806ee3bdbd493b6d736731a4d68";
+const KERNEL_SOURCE_SHA256: &str = "17d715a55ed3b46f717ed9bcb8c745181daf13891b4118817d697ca08a5adcb0";
+const KERNEL_PTX_SHA256: &str = "b16af64ec2b3a0fb5c72f07e9fd55e7c1eb09d8e7c90ac4b149bf0372731c7b8";
 
 fn main() {
     println!("cargo:rerun-if-changed=../../native/cuda-build/artifact_verification.rs");

@@ -86,7 +86,11 @@ def compute_static_capacity_corrections_multi_firth_variant_major(
         chromosome_state=chromosome_state,
         selected_rows=selected_rows,
         sparse_candidate_mask=sparse_candidate_mask,
-        order_candidates=candidate_capacity > firth_batch_size,
+        # With up to two CUDA batches, keep selection order and avoid
+        # classifying and permuting the entire padded genotype matrix.
+        # Larger plans still group difficult dense solves to limit long tails.
+        order_candidates=candidate_capacity
+        > firth_batch_size * (2 if kernel_config.approximate_firth.use_cuda_components else 1),
         kernel_config=kernel_config,
         native_genotype_mean=native_genotype_mean,
     )

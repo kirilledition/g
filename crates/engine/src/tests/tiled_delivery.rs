@@ -1,6 +1,7 @@
 //! Shared-source delivery regression tests through the real output lifecycle.
 
 use std::fmt::Write;
+use std::sync::atomic::AtomicBool;
 
 use super::*;
 

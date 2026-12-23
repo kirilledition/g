@@ -10,8 +10,8 @@ use std::ptr::NonNull;
 /// Stable approximate-Firth component target registered by the private binding.
 pub const FIRTH_COMPONENTS_FFI_TARGET: &str = "g.firth.components.v1";
 
-/// Stable CUDA target for 64-sample Firth pseudo-logistic updates.
-pub const FIRTH_COMPACT_PSEUDO_FFI_TARGET: &str = "g.firth.compact_pseudo.v1";
+/// Versioned CUDA target for 64-sample pseudo-Firth solves.
+pub const FIRTH_COMPACT_PSEUDO_FFI_TARGET: &str = "g.firth.compact_pseudo.v2";
 
 #[cfg(target_os = "linux")]
 const INITIALIZATION_SUCCESS: c_int = 0;
@@ -173,7 +173,7 @@ pub fn firth_components_ffi_handler(_capability: &FirthComponentsCapability) -> 
     unsafe { NonNull::new_unchecked(handler) }
 }
 
-/// Returns the process-lifetime compact pseudo-logistic FFI handler address.
+/// Returns the process-lifetime compact pseudo-Firth FFI handler address.
 #[cfg(target_os = "linux")]
 #[must_use]
 pub fn firth_compact_pseudo_ffi_handler(_capability: &FirthComponentsCapability) -> NonNull<c_void> {
@@ -216,7 +216,7 @@ mod tests {
     #[test]
     fn ffi_target_name_is_stable() {
         assert_eq!(std::hint::black_box(FIRTH_COMPONENTS_FFI_TARGET), "g.firth.components.v1");
-        assert_eq!(std::hint::black_box(FIRTH_COMPACT_PSEUDO_FFI_TARGET), "g.firth.compact_pseudo.v1");
+        assert_eq!(std::hint::black_box(FIRTH_COMPACT_PSEUDO_FFI_TARGET), "g.firth.compact_pseudo.v2");
     }
 
     #[cfg(target_os = "linux")]

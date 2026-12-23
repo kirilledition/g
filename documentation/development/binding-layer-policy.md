@@ -88,6 +88,12 @@ XLA cache identity.
 
 For ordinary compressed batches the producer submits both device uploads.
 The bounded compute queue carries the device arrays and sample selection.
+When that queue fills, the Rust producer waits for either a free compute
+slot or a completed host result. A free slot allows the next transfer while
+the previous result is still being materialized. Only the producer fills
+this queue, and it checks capacity before transferring each batch.
+Completed batches remain in FIFO order, and chromosome release still waits
+for every outstanding batch.
 The consumer waits for those inputs immediately before invoking the decoder.
 This ordering allows the producer to start the next upload. Shared-source
 preparation and explicit cache population wait for their own inputs at the
@@ -147,7 +153,10 @@ Python after the engine has drained every consumer; it does not introduce a
 second scheduler or Python-owned input lifetime policy.
 
 Only GPU binary-Firth backend construction registers the optional component
-and compact pseudo-logistic targets. The binding enables the static CUDA
+and compact pseudo-Firth targets. The private `g.firth.compact_pseudo.v2`
+target accepts the initialized state and both iteration budgets. It returns
+the final state for the shared likelihood test and Newton fallback.
+The binding enables the static CUDA
 capability in the typed JAX configuration only when both registrations
 succeed. Selection is automatic.
 Capability or registration failure selects the JAX implementation and does

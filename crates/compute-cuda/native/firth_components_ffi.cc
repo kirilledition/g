@@ -149,7 +149,7 @@ class FirthComponentsKernel {
       : driver_(driver),
         module_(driver, driver.load_module(kFirthComponentsKernelPtx, "load Firth component compute_70 PTX")) {
     function_ = driver_.get_function(module_.get(), kKernelName);
-    compact_pseudo_function_ = driver_.get_function(module_.get(), "fit_compact_pseudo_logistic");
+    compact_pseudo_function_ = driver_.get_function(module_.get(), "solve_compact_pseudo_firth");
   }
 
   FirthComponentsKernel(const FirthComponentsKernel&) = delete;
@@ -162,7 +162,7 @@ class FirthComponentsKernel {
                           kWarpSize,
                           stream,
                           arguments,
-                          "launch compact Firth pseudo-response kernel");
+                          "launch compact pseudo-Firth solver");
   }
 
   void launch(const double* phenotype,
@@ -380,25 +380,28 @@ Error compute_firth_components(AnyBuffer phenotype,
   }
 }
 
-Error fit_compact_pseudo(FloatBuffer genotype,
-                         MaskBuffer active,
-                         FloatBuffer offset,
-                         FloatBuffer phenotype,
-                         FloatBuffer adjustment,
-                         FloatBuffer initial_score,
-                         FloatBuffer initial_information,
-                         FloatBuffer initial_beta,
-                         FloatBuffer tolerance,
-                         IntegerBuffer budget,
-                         FloatBuffer step_limit,
-                         Result<FloatBuffer> beta,
-                         Result<FloatBuffer> score,
-                         Result<FloatBuffer> information,
-                         Result<FloatBuffer> previous_step,
-                         Result<IntegerBuffer> iteration,
-                         Result<MaskBuffer> converged,
-                         Result<MaskBuffer> failed,
-                         CudaStream stream) {
+Error solve_compact_pseudo_firth(FloatBuffer genotype,
+                                 MaskBuffer active,
+                                 FloatBuffer offset,
+                                 FloatBuffer phenotype,
+                                 FloatBuffer initial_score_adjustment,
+                                 FloatBuffer initial_score,
+                                 FloatBuffer initial_information,
+                                 FloatBuffer initial_beta,
+                                 FloatBuffer tolerance,
+                                 IntegerBuffer inner_budget,
+                                 FloatBuffer step_limit,
+                                 IntegerBuffer outer_budget,
+                                 FloatBuffer non_active_deviance,
+                                 FloatBuffer minimum_variance,
+                                 FloatBuffer initial_penalized_deviance,
+                                 MaskBuffer initial_valid,
+                                 Result<FloatBuffer> beta,
+                                 Result<FloatBuffer> information,
+                                 Result<FloatBuffer> penalized_deviance,
+                                 Result<MaskBuffer> converged,
+                                 Result<MaskBuffer> failed,
+                                 CudaStream stream) {
   try {
     const auto batch = initial_beta.dimensions();
     const auto samples = genotype.dimensions();
@@ -407,46 +410,41 @@ Error fit_compact_pseudo(FloatBuffer genotype,
         !(offset.dimensions() == samples) || !(phenotype.dimensions() == samples)) {
       return Error::InvalidArgument("compact Firth expects exactly 64 samples per candidate and matching prefixes");
     }
-    const auto lanes_match = [batch](const auto&... buffers) { return ((buffers.dimensions() == batch) && ...); };
-    if (!lanes_match(adjustment,
-                     initial_score,
-                     initial_information,
-                     tolerance,
-                     budget,
-                     step_limit,
-                     *beta,
-                     *score,
-                     *information,
-                     *previous_step,
-                     *iteration,
-                     *converged,
-                     *failed)) {
-      return Error::InvalidArgument("mismatched compact Firth parameter or output shape");
-    }
+    const auto lane_data = [batch](const auto& buffer) {
+      if (!(buffer.dimensions() == batch)) {
+        fail_handler(ErrorCode::kInvalidArgument, "mismatched compact Firth parameter or output shape");
+      }
+      return buffer.untyped_data();
+    };
     const std::size_t lane_count = checked_lane_count(initial_beta);
     if (lane_count > std::numeric_limits<std::int32_t>::max()) {
       return Error::InvalidArgument("compact Firth candidate count exceeds the CUDA grid domain");
     }
     // The driver takes host addresses of the device pointer arguments in kernel order.
-    std::array<void*, 18> addresses = {genotype.untyped_data(),
-                                       active.untyped_data(),
-                                       offset.untyped_data(),
-                                       phenotype.untyped_data(),
-                                       adjustment.untyped_data(),
-                                       initial_score.untyped_data(),
-                                       initial_information.untyped_data(),
-                                       initial_beta.untyped_data(),
-                                       tolerance.untyped_data(),
-                                       budget.untyped_data(),
-                                       step_limit.untyped_data(),
-                                       beta->untyped_data(),
-                                       score->untyped_data(),
-                                       information->untyped_data(),
-                                       previous_step->untyped_data(),
-                                       iteration->untyped_data(),
-                                       converged->untyped_data(),
-                                       failed->untyped_data()};
-    std::array<void*, 18> arguments{};
+    std::array addresses = {
+        genotype.untyped_data(),
+        active.untyped_data(),
+        offset.untyped_data(),
+        phenotype.untyped_data(),
+        lane_data(initial_score_adjustment),
+        lane_data(initial_score),
+        lane_data(initial_information),
+        lane_data(initial_beta),
+        lane_data(tolerance),
+        lane_data(inner_budget),
+        lane_data(step_limit),
+        lane_data(outer_budget),
+        lane_data(non_active_deviance),
+        lane_data(minimum_variance),
+        lane_data(initial_penalized_deviance),
+        lane_data(initial_valid),
+        lane_data(*beta),
+        lane_data(*information),
+        lane_data(*penalized_deviance),
+        lane_data(*converged),
+        lane_data(*failed),
+    };
+    decltype(addresses) arguments{};
     for (std::size_t index = 0; index < addresses.size(); ++index) {
       if (addresses[index] == nullptr) {
         return Error::InvalidArgument("compact Firth received a null device pointer");
@@ -511,7 +509,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(g_firth_components_ffi,
                                   .Ctx<xla::ffi::PlatformStream<CudaStream>>());
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(g_firth_compact_pseudo_ffi,
-                              fit_compact_pseudo,
+                              solve_compact_pseudo_firth,
                               xla::ffi::Ffi::Bind()
                                   .Arg<FloatBuffer>()
                                   .Arg<MaskBuffer>()
@@ -524,11 +522,14 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(g_firth_compact_pseudo_ffi,
                                   .Arg<FloatBuffer>()
                                   .Arg<IntegerBuffer>()
                                   .Arg<FloatBuffer>()
+                                  .Arg<IntegerBuffer>()
+                                  .Arg<FloatBuffer>()
+                                  .Arg<FloatBuffer>()
+                                  .Arg<FloatBuffer>()
+                                  .Arg<MaskBuffer>()
                                   .Ret<FloatBuffer>()
                                   .Ret<FloatBuffer>()
                                   .Ret<FloatBuffer>()
-                                  .Ret<FloatBuffer>()
-                                  .Ret<IntegerBuffer>()
                                   .Ret<MaskBuffer>()
                                   .Ret<MaskBuffer>()
                                   .Ctx<xla::ffi::PlatformStream<CudaStream>>());

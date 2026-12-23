@@ -10,6 +10,44 @@
 - Exact stage timings/trace mode diagnostic; can perturb perf.
 - GPU via SLURM on `landau`; broad CPU via configured CPU SLURM.
 
+## Overlapping uploads and compact pseudo-Firth on V100
+
+The production kernel in job 107856 uses a warp per compact candidate for
+both iteration loops. The five general component outputs matched the earlier
+kernel bit for bit for 114,688 lanes over 14 widths (107861). The five
+compact outputs matched the JAX loop with the general component reduction
+on 32,768 test lanes, including repeated edge cases (107864).
+On a hot chr22 Firth scan, JAX traces 107853 and 107860 counted 9,637 and
+8,281 GPU kernel launches respectively. One-byte device-to-host copies fell
+from 1,308 to 1,091. Copies within the device fell from 748 to 178.
+These traces isolate the loop change. They exclude the scheduling change.
+
+On chr10, the fused solver with the candidate permutation disabled saved
+4.03% over 14 hot pairs (107861). The code skips the permutation on CUDA
+only for plans fitting in two batches. This is the tested geometry of
+1,024 candidates and a batch size of 512. Selection and output order are
+unchanged. The isolated producer change (107866) saved 14.31% for binary
+score and 17.76% for quantitative over 12 pairs each. The Firth interval
+included zero. The component measurements cannot be added together.
+
+Job 107877 compared the combined release to the prior release on chr10.
+Each process warmed up twice per mode, then ran 24 alternating pairs.
+The 1KG zlib input and Parquet output used tmpfs. A V100 16 GiB ran with
+eight host cores, four writers, 16,384 variants per block, no resident cache
+and no GPU preallocation. Profiling and output checks were outside timing.
+
+| Analysis | Prior median (ms) | Combined median (ms) | Median paired saving | Faster pairs | Paired interval (ms) |
+|---|---:|---:|---:|---:|---:|
+| Binary score | 545.60 | 472.34 | 14.20% | 24/24 | 55.38 to 86.09 |
+| Approximate Firth | 829.76 | 807.60 | 3.41% | 19/24 | 3.53 to 47.05 |
+| Quantitative | 525.85 | 449.72 | 14.93% | 24/24 | 67.28 to 88.37 |
+
+Intervals use paired differences and the conservative two-sided sign test
+at 95%. The percentages are medians of paired reductions in elapsed time.
+One prior Firth scan took 4.35 seconds. Removing that pair yields a 3.09%
+saving. All 72 pairs had identical Parquet digests. The detailed comparison
+of 1,515,830 rows per mode preserved all 62,875 Firth corrections.
+
 ## Compact Firth pseudo-logistic loop on V100
 
 The 64-position CUDA prototype was compared with JAX 0.11.0 on Landau.

@@ -176,13 +176,20 @@ impl<BackendError> SchedulerControl<BackendError> {
     }
 
     fn record_error(&self, error: SchedulerError<BackendError>) {
-        {
-            let mut first_error = self.first_error.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if first_error.is_none() {
-                *first_error = Some(error);
-            }
+        let mut first_error = self.first_error.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if first_error.is_none() {
+            *first_error = Some(error);
         }
         self.abort();
+    }
+
+    fn check_active(&self) -> SchedulerResult<(), BackendError> {
+        // Acquire the abort flag before consuming the published worker error.
+        // Successful submissions and polls never need the error mutex.
+        if self.is_aborted() {
+            return Err(self.take_error().unwrap_or(SchedulerError::Aborted));
+        }
+        Ok(())
     }
 
     fn take_error(&self) -> Option<SchedulerError<BackendError>> {
@@ -435,6 +442,33 @@ where
         Ok(())
     }
 
+    /// Wait for the compute queue to open or return one completed batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns a worker failure or a closed or aborted pipeline error.
+    pub(crate) fn wait_for_capacity_or_result(
+        &mut self,
+    ) -> SchedulerResult<Option<CompletedAssociationBatch>, Backend::Error> {
+        loop {
+            self.ensure_running()?;
+            let sender = self.compute_sender.as_ref().ok_or(SchedulerError::Closed)?;
+            if !sender.is_full() {
+                return Ok(None);
+            }
+            // Watch both queues without reserving a slot or transferring another
+            // batch. Readiness can be spurious, so recheck before acting on it.
+            let mut selection = crossbeam_channel::Select::new();
+            selection.send(sender);
+            let result = selection.recv(&self.event_receiver);
+            if selection.ready_timeout(CHANNEL_POLL_INTERVAL) == Ok(result)
+                && let Some(completed) = self.try_receive()?
+            {
+                return Ok(Some(completed));
+            }
+        }
+    }
+
     /// Receive the next submitted batch.
     ///
     /// # Errors
@@ -465,53 +499,35 @@ where
     }
 
     fn receive_scheduler_event(&mut self) -> SchedulerResult<AssociationSchedulerEvent, Backend::Error> {
-        if let Some(error) = self.control.take_error() {
-            return Err(error);
-        }
-        if self.control.is_aborted() {
-            return Err(SchedulerError::Aborted);
-        }
+        self.control.check_active()?;
         if !self.has_pending_event() {
             return Err(SchedulerError::NoPendingBatch);
         }
         loop {
             match self.event_receiver.recv_timeout(CHANNEL_POLL_INTERVAL) {
                 Ok(event) => return self.record_event(event),
-                Err(RecvTimeoutError::Timeout) => {
-                    if let Some(error) = self.control.take_error() {
-                        return Err(error);
-                    }
-                    if self.control.is_aborted() {
-                        return Err(SchedulerError::Aborted);
-                    }
-                }
+                Err(RecvTimeoutError::Timeout) => self.control.check_active()?,
                 Err(RecvTimeoutError::Disconnected) => {
-                    return match self.control.take_error() {
-                        Some(error) => Err(error),
-                        None if self.control.is_aborted() => Err(SchedulerError::Aborted),
-                        None => Err(SchedulerError::ChannelDisconnected { queue: COMPLETED_BATCH_QUEUE }),
-                    };
+                    self.control.check_active()?;
+                    return Err(SchedulerError::ChannelDisconnected { queue: COMPLETED_BATCH_QUEUE });
                 }
             }
         }
     }
 
     fn try_receive_scheduler_event(&mut self) -> SchedulerResult<Option<AssociationSchedulerEvent>, Backend::Error> {
-        if let Some(error) = self.control.take_error() {
-            return Err(error);
-        }
-        if self.control.is_aborted() {
-            return Err(SchedulerError::Aborted);
-        }
+        self.control.check_active()?;
         match self.event_receiver.try_recv() {
             Ok(event) => self.record_event(event).map(Some),
             Err(TryRecvError::Empty) => Ok(None),
-            Err(TryRecvError::Disconnected) => match self.control.take_error() {
-                Some(error) => Err(error),
-                None if self.control.is_aborted() => Err(SchedulerError::Aborted),
-                None if !self.has_pending_event() && self.compute_sender.is_none() => Ok(None),
-                None => Err(SchedulerError::ChannelDisconnected { queue: COMPLETED_BATCH_QUEUE }),
-            },
+            Err(TryRecvError::Disconnected) => {
+                self.control.check_active()?;
+                if !self.has_pending_event() && self.compute_sender.is_none() {
+                    Ok(None)
+                } else {
+                    Err(SchedulerError::ChannelDisconnected { queue: COMPLETED_BATCH_QUEUE })
+                }
+            }
         }
     }
 
@@ -549,12 +565,7 @@ where
     }
 
     fn ensure_running(&self) -> SchedulerResult<(), Backend::Error> {
-        if let Some(error) = self.control.take_error() {
-            return Err(error);
-        }
-        if self.control.is_aborted() {
-            return Err(SchedulerError::Aborted);
-        }
+        self.control.check_active()?;
         if self.compute_sender.is_none() {
             return Err(SchedulerError::Closed);
         }
