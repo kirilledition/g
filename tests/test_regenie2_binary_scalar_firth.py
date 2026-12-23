@@ -498,22 +498,24 @@ def test_mixed_scalar_batch_preserves_independent_solver_results(
         newton_initial_state,
         failed_null_initial_state,
     )
-    observed = jax.jit(regenie2_binary_firth_batch_compute.resolve_initialized_scalar_firth_batch)(
-        initial_states=initial_states,
-        solver_active_mask=jnp.asarray([True, True, False, False]),
-    )
+    solve_batch = jax.jit(regenie2_binary_firth_batch_compute.resolve_initialized_scalar_firth_batch)
     reference = regenie2_binary_firth_scalar_approx.finalize_scalar_firth_terminal_result(
         jax.tree.map(lambda *values: jnp.stack(values), pseudo_reference, newton_reference)
     )
-    np.testing.assert_array_equal(observed.valid_mask, np.asarray([True, True, False, False]))
-    for field_name in ("beta", "standard_error", "chi_squared", "log10_p_value"):
-        observed_values = np.asarray(getattr(observed, field_name))
-        tests.numerical.assert_absolute_difference_less_than(
-            observed_values[:2],
-            np.asarray(getattr(reference, field_name)),
-            1.0e-10,
-        )
-        assert bool(np.all(np.isnan(observed_values[2:])))
+    # Exercise the same executable with a Newton lane, only a pseudo success,
+    # and no active lanes. Masked Newton outputs must never replace a valid fit.
+    for active_count in (2, 1, 0):
+        active_mask = np.arange(4) < active_count
+        observed = solve_batch(initial_states=initial_states, solver_active_mask=jnp.asarray(active_mask))
+        np.testing.assert_array_equal(observed.valid_mask, active_mask)
+        for field_name in ("beta", "standard_error", "chi_squared", "log10_p_value"):
+            observed_values = np.asarray(getattr(observed, field_name))
+            tests.numerical.assert_absolute_difference_less_than(
+                observed_values[:active_count],
+                np.asarray(getattr(reference, field_name))[:active_count],
+                1.0e-10,
+            )
+            assert bool(np.all(np.isnan(observed_values[active_count:])))
 
 
 def test_finalization_uses_chi_square_tail_without_changing_status() -> None:

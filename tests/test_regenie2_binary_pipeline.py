@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import math
+import os
 from dataclasses import dataclass
 
 import jax
@@ -929,7 +930,9 @@ def test_zero_candidate_pipeline_retains_score_results(*, include_untestable_var
         )
     prepared = prepare_firth_pipeline(
         fixture=fixture,
-        kernel_config=build_binary_kernel_config(candidate_capacity=2, batch_size=2),
+        kernel_config=build_binary_kernel_config(
+            candidate_capacity=2, batch_size=1 if include_untestable_variant else 2
+        ),
     )
     observed = run_production_firth_pipeline(
         prepared=prepared,
@@ -994,6 +997,67 @@ def test_sparse_lane_at_compact_capacity_boundary(expected_carrier_count: int) -
         np.asarray([[types.BinaryCorrectionCode.FIRTH_SUCCESS.value]], dtype=np.uint8),
     )
     assert_firth_association_matches_references(observed.association, [[sparse_reference]])
+
+
+@pytest.mark.parametrize(
+    "carrier_counts",
+    [
+        (65, 64, 66, 67, 68),
+        (64, 65, 63, 62, 61),
+        (65, 66, 64, 67, 68, 69, 70, 71),
+        (64, 63, 65, 62, 61, 60, 59, 58),
+    ],
+    ids=["second-dense-batch", "second-compact-batch", "third-dense-batch", "third-compact-batch"],
+)
+def test_interleaved_firth_candidates_keep_original_variant_order(carrier_counts: tuple[int, ...]) -> None:
+    """Recover each sparse fit across the 64/65 boundary and a partially filled final batch."""
+    fixture = build_sparse_capacity_fixture(64)
+    genotypes = np.concatenate(
+        [build_sparse_capacity_fixture(count).genotype_matrix_by_variant for count in carrier_counts]
+    )
+    fixture = dataclasses.replace(
+        fixture,
+        genotype_matrix_by_variant=genotypes,
+        native_genotype_mean=genotypes.mean(axis=1),
+        sparse_candidate_mask=np.ones(len(carrier_counts), dtype=np.bool_),
+    )
+    config = build_binary_kernel_config(candidate_capacity=len(carrier_counts), batch_size=3)
+    if os.environ.get("GWAS_ENGINE_TEST_NATIVE_CUDA_FIRTH") == "1":
+        config = dataclasses.replace(
+            config, approximate_firth=dataclasses.replace(config.approximate_firth, use_cuda_components=True)
+        )
+    prepared = prepare_firth_pipeline(fixture=fixture, kernel_config=config)
+
+    def fit(inputs: FirthPipelineFixture) -> regenie2_binary_result.CorrectedMultiBinaryScoreChunkResult:
+        return run_production_firth_pipeline(
+            prepared=dataclasses.replace(prepared, fixture=inputs),
+            firth_se=False,
+            p_threshold=1.0,
+            kernel_config=config,
+            chromosome_state=prepared.chromosome_state,
+        )
+
+    observed = fit(fixture)
+    assert int(observed.firth_candidate_count) == len(carrier_counts)
+    np.testing.assert_array_equal(
+        observed.association.correction_code,
+        np.full((1, len(carrier_counts)), types.BinaryCorrectionCode.FIRTH_SUCCESS.value, dtype=np.uint8),
+    )
+    # Keep the same executable and input shape. Each isolated variant is the
+    # only active lane in its stream, regardless of its position in the chunk.
+    for index in range(len(carrier_counts)):
+        isolated = np.zeros_like(genotypes)
+        isolated[index] = genotypes[index]
+        reference = fit(
+            dataclasses.replace(
+                fixture, genotype_matrix_by_variant=isolated, native_genotype_mean=isolated.mean(axis=1)
+            )
+        )
+        assert int(reference.firth_candidate_count) == 1
+        for actual, expected in zip(
+            jax.tree.leaves(observed.association), jax.tree.leaves(reference.association), strict=True
+        ):
+            np.testing.assert_array_equal(actual[:, index], expected[:, index], strict=True)
 
 
 def test_firth_se_uses_likelihood_ratio_standard_error(

@@ -397,16 +397,23 @@ def run_scalar_line_search_with_minimum_variance(
     )
 
 
-def run_initialized_scalar_newton_raphson_firth_solver(
+def uses_cuda_newton_solver(
     initial_state: regenie2_binary_firth_types.ScalarApproximateFirthInitialState,
-) -> regenie2_binary_firth_types.ScalarFirthTerminalResult:
-    """Run Newton-Raphson Firth from a shared scalar initialization."""
+) -> bool:
+    """Select the same Newton implementation for a lane or a whole batch."""
     parameters = initial_state.solver_parameters
     # Compact carrier batches pass a dynamic step limit. Dense cohorts of
     # exactly the same width use the static-limit JAX program instead.
     width = initial_state.genotype_vector.shape[-1]
     compact_width = width == regenie2_binary_firth_cuda_components.COMPACT_PSEUDO_SAMPLE_COUNT
-    if parameters.use_cuda_components and compact_width == parameters.compact_carriers:
+    return parameters.use_cuda_components and compact_width == parameters.compact_carriers
+
+
+def run_initialized_scalar_newton_raphson_firth_solver(
+    initial_state: regenie2_binary_firth_types.ScalarApproximateFirthInitialState,
+) -> regenie2_binary_firth_types.ScalarFirthTerminalResult:
+    """Run Newton-Raphson Firth from a shared scalar initialization."""
+    if uses_cuda_newton_solver(initial_state):
         outcome = regenie2_binary_firth_cuda_components.solve_firth(initial_state, newton=True)
     else:
         outcome = run_newton_firth_iterations(initial_state)

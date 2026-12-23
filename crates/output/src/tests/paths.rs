@@ -24,13 +24,41 @@ fn output_directory_resolution_preserves_links_before_parent_components() {
 }
 
 #[test]
+fn output_directory_resolution_preserves_missing_suffix_below_chained_links() {
+    let directory = TestDirectory::new("linked-output-prefix");
+    let target = directory.path.join("target/nested");
+    std::fs::create_dir_all(&target).expect("link target exists");
+    std::os::unix::fs::symlink("target/nested", directory.path.join("link")).expect("relative link exists");
+    std::os::unix::fs::symlink("link", directory.path.join("alias")).expect("chained link exists");
+    let physical = target.canonicalize().expect("target canonicalizes");
+    for suffix in ["", "new.run", "new.run/parts"] {
+        let configured = directory.path.join("alias").join(suffix);
+        let resolved = crate::paths::resolve_output_directory(&configured).expect("output path resolves");
+        assert_eq!(resolved, physical.join(suffix));
+    }
+    assert!(!target.join("new.run").exists());
+}
+
+#[test]
 fn output_directory_resolution_rejects_dangling_links_and_non_directories() {
     let directory = TestDirectory::new("invalid-output-paths");
     directory.write("file", b"sentinel");
     std::os::unix::fs::symlink("missing", directory.path.join("dangling")).expect("dangling link exists");
-    for suffix in
-        ["file", "file/child.run", "file/../child.run", "dangling", "dangling/child.run", "dangling/../child.run"]
-    {
+    std::os::unix::fs::symlink("dangling", directory.path.join("alias")).expect("chained dangling link exists");
+    std::os::unix::fs::symlink("cycle", directory.path.join("cycle")).expect("link cycle exists");
+    for suffix in [
+        "file",
+        "file/",
+        "file/child.run",
+        "file/../child.run",
+        "dangling",
+        "dangling/",
+        "dangling/.",
+        "dangling/child.run",
+        "dangling/../child.run",
+        "alias/new.run/parts",
+        "cycle/new.run",
+    ] {
         assert!(crate::paths::resolve_output_directory(&directory.path.join(suffix)).is_err(), "accepted {suffix}");
     }
     assert_eq!(std::fs::read(directory.path.join("file")).expect("sentinel is readable"), b"sentinel");

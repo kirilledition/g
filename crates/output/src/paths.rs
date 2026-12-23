@@ -7,6 +7,33 @@ use crate::error::{OutputError, OutputResult};
 
 pub(crate) fn resolve_output_directory(path: &Path) -> OutputResult<PathBuf> {
     let absolute_path = std::path::absolute(path).map_err(OutputError::runtime)?;
+    if !absolute_path.components().any(|component| component == Component::ParentDir) {
+        // Strip trailing separators before lstat so a dangling link such as
+        // `broken/` is visible. Probe the suffix without resolving every prefix.
+        let normalized: PathBuf = absolute_path.components().collect();
+        for ancestor in normalized.ancestors() {
+            match ancestor.symlink_metadata() {
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Ok(_) => {
+                    // The first existing entry may itself be a dangling link.
+                    // Never skip over it on a failed canonicalization.
+                    let Ok(mut resolved) = ancestor.canonicalize() else { break };
+                    if !resolved.metadata().map_err(OutputError::runtime)?.is_dir() {
+                        break;
+                    }
+                    let suffix = normalized.strip_prefix(ancestor).map_err(OutputError::runtime)?;
+                    if !suffix.as_os_str().is_empty() {
+                        resolved.push(suffix);
+                    }
+                    return Ok(resolved);
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
+    // Preserve component-specific diagnostics on errors. Paths with `..`
+    // must resolve each existing link before interpreting the parent.
     let mut resolved_path = PathBuf::new();
     for component in absolute_path.components() {
         match component {

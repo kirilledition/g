@@ -82,11 +82,21 @@ mask. Padded slots stay inactive even on overflow. The solver uses the same
 count that the host receives for its capacity check. The immutable chunk
 policy excludes settings used only for fitting the null model.
 
-A split batch always contains at least one compact candidate. The compact
-stream therefore runs unconditionally within this branch. One conditional
-covers both the solve and scatter for the potentially empty dense stream.
-The compact limit remains 64 carriers. Variants above that limit retain
-their carrier mask in dense storage.
+Active candidates precede padding, including after optional grouping.
+The split uses a single inclusive prefix sum of the compact mask.
+For an active compact lane its position in the compact stream is the prefix
+minus one. For an active dense lane its position in the dense stream is the
+original zero-based lane index minus the prefix. These positions also read
+the results back in candidate order before the final merge into the
+association arrays. Inactive lanes get the empty result. The compact limit
+remains 64 carriers. Variants above that limit retain their carrier mask in
+dense storage.
+
+The split branch guarantees a nonempty compact stream. It checks for dense
+candidates before starting the dense solver. The unsplit branch also checks
+for an empty candidate set. For one or two batches this lets the first batch
+start without another host predicate. The second batch runs only if its
+first lane is active. Larger plans use a bounded loop with a per-batch guard.
 
 For compressed input, only the Firth finalizer accumulates the two counts
 used to decide sparse eligibility. The linear and binary score-only kernels
@@ -156,8 +166,12 @@ the original FP64 block reduction. Other widths outside these two cases
 keep the JAX pseudo-Firth loops.
 
 JAX retains initialization, terminal statistics and selection of candidates
-for Newton fallback. One CUDA block runs the Newton iterations and the
-step-halving search for each candidate that needs them. A failed search
+for Newton fallback. When the native Newton solver is available, JAX
+passes the fallback mask into the solver's initial validity flags on the
+device. This avoids a host check even when no lane needs Newton. CUDA
+blocks for inactive lanes skip the iterations, and the merge keeps every
+successful pseudo-Firth result. The JAX fallback still checks whether any
+lane needs Newton before starting its loops. A failed search
 leaves the previous state intact. The compact path divides by its dynamic
 step limit, while the dense path multiplies by the reciprocal of the
 constant limit. For a dense cohort of exactly 64 samples the Newton loop

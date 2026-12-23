@@ -88,7 +88,14 @@ with `[output].resume = true` when the existing manifest belongs to the same pla
 Planning a new or resumed run only inspects the selected output paths. `g` does
 not create phenotype run directories until input preparation and validation of
 every selected phenotype output have succeeded. Missing paths are treated as
-absent; other directory or manifest inspection errors stop planning.
+absent. Other directory or manifest inspection errors stop planning.
+
+For ordinary paths, each check resolves the nearest existing directory
+and appends any missing suffix without creating it. A path containing
+`..` is resolved component by component so that relative traversal follows
+the target of an existing symbolic link. Dangling links and paths through
+regular files are rejected. The engine rechecks the planned directories
+before initializing output.
 
 ## Enabling Resume
 
