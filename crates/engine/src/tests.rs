@@ -188,7 +188,7 @@ impl AssociationBackend for TestBackend {
             || matches!(self.failure_stage, TestFailureStage::Upload | TestFailureStage::UploadPanic)
     }
 
-    fn wait_for_upload(&self, input: &Self::TransferredInput) -> Result<(), Self::Error> {
+    fn wait_for_upload(&self, input: Self::TransferredInput) -> Result<Self::TransferredInput, Self::Error> {
         assert_ne!(self.failure_stage, TestFailureStage::UploadPanic, "intentional upload panic");
         if self.failure_stage == TestFailureStage::Upload {
             return Err(TestBackendError("upload"));
@@ -200,7 +200,7 @@ impl AssociationBackend for TestBackend {
             gate.release.recv_timeout(TEST_SYNCHRONIZATION_TIMEOUT).expect("test releases the upload gate");
         }
         self.record_event(format!("ready:{}", input.variant_start_index));
-        Ok(())
+        Ok(input)
     }
 
     fn compute_batch(

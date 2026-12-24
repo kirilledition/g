@@ -203,8 +203,8 @@ pub trait AssociationBackend: Send + Sync {
     /// # Errors
     ///
     /// Returns an error if an asynchronous upload failed.
-    fn wait_for_upload(&self, _input: &Self::TransferredInput) -> Result<(), Self::Error> {
-        Ok(())
+    fn wait_for_upload(&self, input: Self::TransferredInput) -> Result<Self::TransferredInput, Self::Error> {
+        Ok(input)
     }
 
     /// Submit one transferred genotype batch and return an opaque device result.

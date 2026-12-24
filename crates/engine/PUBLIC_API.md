@@ -69,8 +69,11 @@ with a dosage-required variant receives host dosage decoding. The other
 pending chunks determine the compressed slab shape. A group with only dosage
 chunks left needs no compressed transfer preparation. Mixed groups execute
 individually, each with its own aligned sample selection. The pipeline
-borrows group state so sample selection is prepared once and reused by every
-transfer without another allocation or reference count. Host-decoded statistics
+borrows group state so sample selection is prepared once. When a backend
+opts into upload prefetch, the upload worker takes ownership of the
+transferred input. Its `wait_for_upload` returns the ready input or an
+error. The backend can retain shared group state until that handoff.
+Host-decoded statistics
 travel through the backend's opaque
 batch lifecycle without cloning; compressed batches materialize exact integer
 summaries, which the genotype crate validates and converts on the

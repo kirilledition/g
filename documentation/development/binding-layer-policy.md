@@ -86,7 +86,7 @@ XLA cache identity.
 | `g.bgen.packed8_deflate.v2` | Approximate Firth | The same pairs and moments, two genotype counts for sparse selection and validation statuses |
 | `g.bgen.packed8_source_deflate.v1` | Shared source | Full-source probability pairs and validation statuses |
 
-For ordinary compressed batches the producer submits both device uploads.
+For ordinary compressed batches the producer starts the transfer.
 The compute queue holds either the input or a receiver for that input.
 When that queue fills, the Rust producer waits for either a free compute
 slot or a completed host result. A free slot allows the next transfer while
@@ -97,11 +97,35 @@ for every outstanding batch.
 
 For ordinary compressed approximate-Firth batches outside the resident cache,
 Rust starts one upload worker on first use. The queue slot holds the batch
-context and a single-use receiver while the worker checks the slab, metadata
-and sample indices together with `jax.block_until_ready`. On success it moves
-the same upload to the receiver. The compute worker can process the previous
-batch during that wait. Each completion channel holds one value so cancellation
+context and a single-use receiver. The worker owns the input until it can
+publish a ready batch. The compute worker can process the previous batch
+during that wait. Each completion channel holds one value so cancellation
 cannot strand the worker on a send. The pipeline joins it on shutdown.
+
+On Linux with a single local CUDA device, the producer copies the DEFLATE
+bytes into pinned storage and submits a device copy on a nonblocking stream.
+The upload worker waits for that stream before entering Python. It submits
+the metadata via JAX, imports the slab with a single-use DLPack capsule and
+checks slab, metadata and sample indices together with `jax.block_until_ready`.
+The frozen metadata owner outlives its NumPy view. The DLPack consumer
+owns the slot until its final release. Abandoning an unconsumed capsule
+also releases its slot. A returned slot can serve another block only after
+the upload has succeeded and the consumer has finished reading it.
+
+Each backend has four slots. A full pool or unavailable staging storage
+uses the existing JAX upload path. Submission, stream synchronization and
+context restoration failures abort the run. A failed or cancelled copy
+is never reused. If the driver cannot confirm completion even during
+cleanup, storage is left for process teardown. A late DLPack release
+after backend shutdown delegates cleanup to a new thread so a driver
+callback never calls CUDA. If that thread cannot start, the allocation
+also remains until process exit.
+
+The decoder compiles from uncommitted input shapes to preserve the JAX
+placement of its outputs. Calling the ordinary JIT directly on a committed
+DLPack input can change downstream floating-point results. The executable
+cache holds at most 16 device and geometry combinations. Slab contents,
+metadata and the actual sample indices remain runtime arguments.
 
 The decoder checks readiness on every path. Only a successful wait on this
 exact upload allows the decoder to skip a second wait. New and replaced

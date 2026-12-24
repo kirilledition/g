@@ -429,6 +429,94 @@ def test_prefetched_compressed_upload_waits_only_once(monkeypatch: pytest.Monkey
         assert backend.resolve_genotypes(upload).packed8
 
 
+def test_native_upload_verifies_all_operands_before_publication(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A completed native slab cannot hide a failed metadata or selection transfer."""
+    selection = transport.prepare_compressed_transfer_selection(120, 100, 10, None)
+    assert selection is not None
+    group = contracts.DeviceGroupState(association_state=object(), compressed_transfer_selection=selection)
+    slab = jax.device_put(tests.test_compressed_genotype.build_compressed_slab())
+    metadata = tests.test_compressed_genotype.build_compressed_metadata()
+
+    def reject_upload(operands: tuple[jax.Array, ...]) -> typing.Never:
+        assert operands[0].shape == slab.shape
+        assert operands[1].shape == metadata.shape
+        assert operands[2] is selection.selected_sample_indices
+        raise RuntimeError("incomplete metadata transfer")
+
+    monkeypatch.setattr(jax, "block_until_ready", reject_upload)
+    with pytest.raises(RuntimeError, match="incomplete metadata transfer"):
+        CompressedTestBackend().finish_native_upload(group, slab, metadata, 4)
+
+
+def test_native_upload_keeps_ordinary_output_placement_and_dynamic_inputs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Use real DLPack and lowering while replacing only the external CUDA operation."""
+    outputs = tests.test_compressed_genotype.build_foreign_outputs()
+    backend = CompressedTestBackend()
+
+    def fake_ffi_call(
+        target_name: str,
+        result_shape_dtypes: tuple[jax.ShapeDtypeStruct, ...],
+    ) -> tests.test_compressed_genotype.Packed8ForeignCall:
+        assert target_name == compressed_genotype.PACKED8_DEFLATE_FFI_TARGET
+        assert len(result_shape_dtypes) == len(outputs)
+
+        def foreign_call(
+            compressed_slab: jax.Array,
+            compressed_metadata: jax.Array,
+            selected_sample_indices: jax.Array,
+            *,
+            source_sample_count: int,
+            selection_start: int,
+        ) -> tests.test_compressed_genotype.Packed8ForeignOutputs:
+            assert source_sample_count == 120 and selection_start == -1
+            marker = compressed_slab[0] + compressed_metadata[0, 2] + selected_sample_indices[0]
+            return (*outputs[:5], outputs[5].at[0].set(marker))
+
+        return foreign_call
+
+    monkeypatch.setattr(jax.ffi, "ffi_call", fake_ffi_call)
+    try:
+        for offset in (0, 1):
+            selection = transport.prepare_compressed_transfer_selection(
+                120, 100, None, np.arange(offset, offset + 100, dtype=np.uint32)
+            )
+            group = contracts.DeviceGroupState(association_state=object(), compressed_transfer_selection=selection)
+            slab = tests.test_compressed_genotype.build_compressed_slab()
+            metadata = tests.test_compressed_genotype.build_compressed_metadata()
+            slab[0] = offset
+            metadata[0, 2] = 2 * offset
+            ordinary = backend.transfer_compressed_batch(group, slab, metadata, 4, None, 0)
+            expected = backend.resolve_genotypes(ordinary)
+            upload = backend.finish_native_upload(group, jax.device_put(slab), metadata, 4)
+            assert upload.ready and upload.slab.committed
+            observed = backend.resolve_genotypes(upload)
+            assert not observed.genotype_values.committed
+            assert not observed.genotype_mean.committed
+            assert observed.raw_packed8_statistics is not None and expected.raw_packed8_statistics is not None
+            assert int(observed.raw_packed8_statistics.statuses[0]) == 4 * offset
+            np.testing.assert_array_equal(
+                observed.raw_packed8_statistics.statuses, expected.raw_packed8_statistics.statuses
+            )
+            np.testing.assert_array_equal(observed.genotype_values, expected.genotype_values)
+            np.testing.assert_array_equal(observed.genotype_mean, expected.genotype_mean)
+            np.testing.assert_array_equal(observed.sparse_candidate_mask, expected.sparse_candidate_mask)
+    finally:
+        # Never let a test-only FFI executable escape to another decoder call.
+        transport.compile_native_decoder.cache_clear()
+        jax.clear_caches()
+
+
+@pytest.mark.parametrize("shape", [(4,), (4, 2), (0, 3), (5, 4)])
+def test_native_upload_rejects_invalid_geometry_before_import(shape: tuple[int, ...]) -> None:
+    """Malformed metadata must not consume the external slab."""
+    group = contracts.DeviceGroupState(
+        association_state=object(),
+        compressed_transfer_selection=transport.prepare_compressed_transfer_selection(120, 100, 10, None),
+    )
+    with pytest.raises(ValueError, match="metadata geometry"):
+        CompressedTestBackend().finish_native_upload(group, object(), np.zeros(shape, dtype=np.uint32), 4)
+
+
 def test_transfer_compressed_batch_maps_indexed_selection(monkeypatch: pytest.MonkeyPatch) -> None:
     tests.test_compressed_genotype.install_fake_packed8_ffi(
         monkeypatch,

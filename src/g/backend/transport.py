@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import dataclasses
+import functools
+import typing
 from dataclasses import dataclass
 
 import jax
+import jax.dlpack
 import numpy as np
 import numpy.typing as npt
 
@@ -129,6 +132,74 @@ class CompressedUpload:
         )
 
 
+@functools.lru_cache(maxsize=16)
+def compile_native_decoder(
+    device: jax.Device,
+    slab_shape: tuple[int, ...],
+    metadata_shape: tuple[int, ...],
+    indices_shape: tuple[int, ...],
+    *,
+    source_sample_count: int,
+    selected_sample_count: int,
+    selection_start: int,
+    compute_variant_count: int,
+    retain_imputed_dosage_square_sum: bool,
+    collect_sparse_candidate_mask: bool,
+) -> jax.stages.Compiled:
+    """Compile from uncommitted shapes so DLPack placement cannot change Firth arithmetic."""
+    # A DLPack input commits the outputs of an ordinary jit to its device.
+    # That changes downstream compilation and can change the score statistics.
+    # Cache only executable geometry. Slabs and sample indices stay dynamic.
+    with jax.default_device(device):
+        return compressed_genotype.decode_packed8_deflate_batch.lower(
+            jax.ShapeDtypeStruct(slab_shape, np.uint8),
+            jax.ShapeDtypeStruct(metadata_shape, np.uint32),
+            jax.ShapeDtypeStruct(indices_shape, np.uint32),
+            source_sample_count=source_sample_count,
+            selected_sample_count=selected_sample_count,
+            selection_start=selection_start,
+            compute_variant_count=compute_variant_count,
+            retain_imputed_dosage_square_sum=retain_imputed_dosage_square_sum,
+            collect_sparse_candidate_mask=collect_sparse_candidate_mask,
+        ).compile()
+
+
+class NativeCompressedUpload(CompressedUpload):
+    """An externally allocated slab consumed with the ordinary decoder's output placement."""
+
+    __slots__ = ()
+
+    @typing.override
+    def decode(
+        self,
+        *,
+        retain_imputed_dosage_square_sum: bool,
+        collect_sparse_candidate_mask: bool,
+    ) -> compressed_genotype.DecodedPacked8DeflateBatch:
+        """Run the checked native slab through the same packed8 decoder as a JAX upload."""
+        self.wait_until_ready()
+        indices = self.selection.selected_sample_indices
+        device = self.slab.device
+        if not isinstance(device, jax.Device) or self.metadata.device != device or indices.device != device:
+            raise ValueError("Native packed8 operands must share one device.")
+        decoder = compile_native_decoder(
+            device,
+            self.slab.shape,
+            self.metadata.shape,
+            indices.shape,
+            source_sample_count=self.selection.source_sample_count,
+            selected_sample_count=self.selection.selected_sample_count,
+            selection_start=self.selection.selection_start,
+            compute_variant_count=self.compute_variant_count,
+            retain_imputed_dosage_square_sum=retain_imputed_dosage_square_sum,
+            collect_sparse_candidate_mask=collect_sparse_candidate_mask,
+        )
+        decoded: compressed_genotype.DecodedPacked8DeflateBatch = decoder(self.slab, self.metadata, indices)
+        if decoded.packed_probability_pairs_by_variant.committed:
+            raise RuntimeError("Native packed8 decoding unexpectedly changed output placement.")
+        return decoded
+
+
 type TransferredGenotypes = contracts.DeviceGenotypeBatch | CompressedUpload
 
 
@@ -207,6 +278,37 @@ class BackendTransport:
         return device_genotype_batch_from_decoded(
             selected, reservation=entry if logical_variant_count == compute_variant_count else None
         )
+
+    def finish_native_upload[AssociationState](
+        self,
+        group_state: contracts.DeviceGroupState[AssociationState],
+        slab: object,
+        compressed_metadata: npt.NDArray[np.uint32],
+        compute_variant_count: int,
+    ) -> CompressedUpload:
+        """Import a synchronized Rust slab and confirm all operands before publishing the upload."""
+        selection = group_state.compressed_transfer_selection
+        if selection is None:
+            raise ValueError("Native upload requires a prepared compressed group selection.")
+        if (
+            compressed_metadata.ndim != 2
+            or compressed_metadata.shape[1] not in (3, 4)
+            or compressed_metadata.dtype != np.uint32
+            or not 0 < compressed_metadata.shape[0] <= compute_variant_count
+        ):
+            raise ValueError("Invalid native packed8 metadata geometry.")
+        metadata = jax.device_put(compressed_metadata, may_alias=False)
+        device_slab = jax.dlpack.from_dlpack(slab, copy=False)
+        if device_slab.ndim != 1 or device_slab.dtype != np.uint8 or device_slab.size == 0:
+            raise ValueError("Native packed8 slabs require a nonempty byte vector.")
+        pending = NativeCompressedUpload(
+            slab=device_slab,
+            metadata=metadata,
+            selection=selection,
+            compute_variant_count=compute_variant_count,
+        )
+        pending.wait_until_ready()
+        return pending
 
     def transfer_compressed_batch[AssociationState](
         self,

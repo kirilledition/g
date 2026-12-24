@@ -7,6 +7,9 @@ use std::fmt;
 #[cfg(target_os = "linux")]
 use std::ptr::NonNull;
 
+#[cfg(target_os = "linux")]
+pub use crate::upload::{PendingUpload, UploadError, UploadPool, UploadedSlab};
+
 /// Stable JAX FFI target registered by the private Python binding boundary.
 pub const PACKED8_DEFLATE_FFI_TARGET: &str = "g.bgen.packed8_deflate.v2";
 

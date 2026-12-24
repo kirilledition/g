@@ -4,5 +4,7 @@
 compile_error!("g requires a 64-bit target.");
 
 mod api;
+#[cfg(target_os = "linux")]
+mod upload;
 
 pub use api::*;

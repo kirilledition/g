@@ -5,9 +5,11 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -427,6 +429,151 @@ class StreamMemoryApi {
   CudaMemFreeAsync release_async_ = nullptr;
   CudaMemAlloc allocate_ = nullptr;
   CudaMemFree release_ = nullptr;
+};
+
+// One slot is owned exclusively by the producer, the upload worker or the
+// DLPack consumer. Rust recycles it only after the last consumer releases it.
+// Load optional upload symbols independently of the ordinary decoder path.
+class Packed8Upload {
+ public:
+  explicit Packed8Upload(std::size_t capacity) : capacity_(capacity) {}
+  Packed8Upload(const Packed8Upload&) = delete;
+  Packed8Upload& operator=(const Packed8Upload&) = delete;
+
+  ~Packed8Upload() noexcept {
+    if (context_ == nullptr) {
+      return;
+    }
+    // Cancellation can bypass finish(). If the driver cannot confirm the
+    // copy has stopped, leave the affected buffers to process teardown.
+    static_cast<void>(with_context([this]() noexcept {
+      if (pending_ && synchronize_(stream_) != 0) {
+        return kDriverError;
+      }
+      if (stream_ != nullptr) {
+        static_cast<void>(destroy_stream_(stream_));
+      }
+      if (device_data_ != 0) {
+        static_cast<void>(free_device_(device_data_));
+      }
+      if (host_ != nullptr) {
+        static_cast<void>(free_host_(host_));
+      }
+      return g::cuda_native::kCudaSuccess;
+    }));
+    static_cast<void>(release_(device_));
+  }
+
+  CudaResult initialize(std::int32_t ordinal) noexcept {
+    CudaResult status = get_device_(&device_, ordinal);
+    if (status != 0) {
+      return status;
+    }
+    status = retain_(&context_, device_);
+    if (status != 0) {
+      context_ = nullptr;
+      return status;
+    }
+    return with_context([this]() noexcept {
+      constexpr unsigned int nonblocking = 1;
+      CudaResult result = create_stream_(&stream_, nonblocking);
+      if (result == 0) {
+        result = allocate_host_(&host_, capacity_);
+      }
+      if (result == 0) {
+        result = allocate_device_(&device_data_, capacity_);
+      }
+      return result;
+    });
+  }
+
+  CudaResult start(const std::uint8_t* source, std::size_t size) noexcept {
+    if (pending_ || source == nullptr || size == 0 || size > capacity_) {
+      return kInvalidValue;
+    }
+    std::memcpy(host_, source, size);
+    return with_context([this, size]() noexcept {
+      pending_ = true;
+      return copy_(device_data_, host_, size, stream_);
+    });
+  }
+
+  CudaResult finish(void** output) noexcept {
+    if (!pending_) {
+      return kInvalidValue;
+    }
+    const CudaResult status = with_context([this]() noexcept { return synchronize_(stream_); });
+    if (status == 0) {
+      pending_ = false;
+      *output = std::bit_cast<void*>(device_data_);
+    }
+    return status;
+  }
+
+  static constexpr CudaResult kInvalidValue = 1;
+  static constexpr CudaResult kDriverError = 999;
+
+ private:
+  // Submission and completion run on different host threads. Push/pop
+  // preserves even an unrelated context that was current on entry.
+  template <typename Operation>
+  CudaResult with_context(Operation operation) const noexcept {
+    const CudaResult pushed = push_(context_);
+    if (pushed != 0) {
+      return pushed;
+    }
+    const CudaResult status = operation();
+    CudaContext previous = nullptr;
+    const CudaResult popped = pop_(&previous);
+    // A damaged context stack makes fallback unsafe even after allocation failure.
+    if (popped != 0 || previous != context_) {
+      return kDriverError;
+    }
+    return status;
+  }
+
+  template <typename Function>
+  Function load(const char* name) const {
+    return g::cuda_native::load_dynamic_library_symbol<Function, CudaErrorFactory>(
+        library_.get(),
+        "CUDA driver",
+        name,
+        InitializationStatus::kRequiredSymbolUnavailable);
+  }
+
+  DynamicLibrary library_ =
+      g::cuda_native::open_dynamic_library<CudaErrorFactory>("libcuda.so.1",
+                                                             InitializationStatus::kCudaDriverUnavailable);
+  g::cuda_native::CudaDeviceGet get_device_ = load<g::cuda_native::CudaDeviceGet>("cuDeviceGet");
+  using Retain = CudaResult (*)(CudaContext*, CudaDevice);
+  using Release = CudaResult (*)(CudaDevice);
+  using Push = CudaResult (*)(CudaContext);
+  using Pop = CudaResult (*)(CudaContext*);
+  using CreateStream = CudaResult (*)(CudaStream*, unsigned int);
+  using StreamOperation = CudaResult (*)(CudaStream);
+  using AllocateHost = CudaResult (*)(void**, std::size_t);
+  using FreeHost = CudaResult (*)(void*);
+  using Copy = CudaResult (*)(CudaDevicePointer, const void*, std::size_t, CudaStream);
+  Retain retain_ = load<Retain>("cuDevicePrimaryCtxRetain");
+  Release release_ = load<Release>("cuDevicePrimaryCtxRelease_v2");
+  Push push_ = load<Push>("cuCtxPushCurrent_v2");
+  Pop pop_ = load<Pop>("cuCtxPopCurrent_v2");
+  CreateStream create_stream_ = load<CreateStream>("cuStreamCreate");
+  StreamOperation destroy_stream_ = load<StreamOperation>("cuStreamDestroy_v2");
+  StreamOperation synchronize_ = load<StreamOperation>("cuStreamSynchronize");
+  CudaMemAlloc allocate_device_ = load<CudaMemAlloc>("cuMemAlloc_v2");
+  CudaMemFree free_device_ = load<CudaMemFree>("cuMemFree_v2");
+  AllocateHost allocate_host_ = load<AllocateHost>("cuMemAllocHost_v2");
+  FreeHost free_host_ = load<FreeHost>("cuMemFreeHost");
+  Copy copy_ = load<Copy>("cuMemcpyHtoDAsync_v2");
+
+  std::size_t capacity_;
+  CudaDevice device_ = 0;
+  CudaContext context_ = nullptr;
+  CudaStream stream_ = nullptr;
+  void* host_ = nullptr;
+  CudaDevicePointer device_data_ = 0;
+  bool pending_ = false;
 };
 
 class StreamWorkspace {
@@ -1058,6 +1205,46 @@ Error decode_packed8_source(BufferR1<DataType::U8> compressed_slab,
 }
 
 }  // namespace
+
+extern "C" std::int32_t g_packed8_upload_create(std::int32_t device_ordinal,
+                                                std::size_t capacity,
+                                                void** slot) noexcept {
+  if (slot == nullptr) {
+    return Packed8Upload::kInvalidValue;
+  }
+  *slot = nullptr;
+  if (capacity == 0 || device_ordinal < 0) {
+    return Packed8Upload::kInvalidValue;
+  }
+  try {
+    auto upload = std::make_unique<Packed8Upload>(capacity);
+    const CudaResult status = upload->initialize(device_ordinal);
+    if (status == 0) {
+      *slot = upload.release();
+    }
+    return status;
+  } catch (const InitializationFailure&) {
+    return kCudaNotSupported;
+  } catch (const std::bad_alloc&) {
+    return 2;  // CUDA_ERROR_OUT_OF_MEMORY
+  } catch (...) {
+    return Packed8Upload::kDriverError;
+  }
+}
+
+extern "C" std::int32_t g_packed8_upload_start(void* slot, const std::uint8_t* data, std::size_t size) noexcept {
+  return slot == nullptr ? Packed8Upload::kInvalidValue : static_cast<Packed8Upload*>(slot)->start(data, size);
+}
+
+extern "C" std::int32_t g_packed8_upload_finish(void* slot, void** device_data) noexcept {
+  if (device_data == nullptr) {
+    return Packed8Upload::kInvalidValue;
+  }
+  *device_data = nullptr;
+  return slot == nullptr ? Packed8Upload::kInvalidValue : static_cast<Packed8Upload*>(slot)->finish(device_data);
+}
+
+extern "C" void g_packed8_upload_destroy(void* slot) noexcept { delete static_cast<Packed8Upload*>(slot); }
 
 extern "C" std::int32_t g_genotype_cuda_initialize_nvcomp_runtime(std::int32_t device_ordinal,
                                                                   std::size_t member_alignment,

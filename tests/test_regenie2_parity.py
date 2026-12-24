@@ -9,11 +9,14 @@ import importlib.metadata
 import json
 import os
 import subprocess
+import sys
 import time
 import typing
 from dataclasses import dataclass
 from pathlib import Path
 
+import jax
+import jax.dlpack
 import pytest
 
 import g._core
@@ -776,3 +779,74 @@ def test_resident_packed8_rejects_a_failed_native_fill(
         assert cache.hits == 0
         observed = tests.parity.harness.read_direct_parquet_dataset(tmp_path / "retry")
         assert observed.equals(binary_score_only_parity_results.observed_results)
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux"
+    or os.environ.get("GWAS_ENGINE_TEST_NATIVE_CUDA_PACKED8") != "1"
+    or configured_workflow_device(BINARY_APPROXIMATE_FIRTH_WORKFLOW) != "gpu",
+    reason="Requires a Linux CUDA packed8 Firth parity run.",
+)
+def test_scheduled_packed8_firth_recovers_failed_export_and_retains_slabs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    parity_jax_cache_directory: Path,
+    binary_approximate_firth_parity_results: RegenieParityResults,
+) -> None:
+    """Exercise unconsumed capsules, full-pool fallback and leases outliving the backend."""
+    devices = jax.local_devices()
+    if len(devices) != 1 or devices[0].platform != "gpu":
+        pytest.skip("Native slab upload requires one visible GPU.")
+
+    class SlabExport(typing.Protocol):
+        def __dlpack__(self, *, stream: int | None) -> object: ...
+
+    def run_scan(name: str) -> g._core.cli.NativeCliRunResult:
+        config_path = write_native_cli_config(
+            BINARY_APPROXIMATE_FIRTH_WORKFLOW,
+            output_root=tmp_path / name,
+            jax_cache_directory=parity_jax_cache_directory,
+        )
+        return g._core.cli.run(["regenie", "--config", str(config_path)])
+
+    def reject_import(slab: SlabExport, *, copy: bool) -> typing.Never:
+        assert not copy
+        capsule = slab.__dlpack__(stream=None)
+        with pytest.raises(RuntimeError, match="already exported"):
+            slab.__dlpack__(stream=None)
+        # The capsule still owns the lease because no consumer took it.
+        del capsule
+        raise RuntimeError("injected unconsumed slab")
+
+    with monkeypatch.context() as rejected:
+        rejected.setattr(jax.dlpack, "from_dlpack", reject_import)
+        failed = run_scan("failed-export")
+    assert failed.exit_code != 0
+    assert "injected unconsumed slab" in "".join(failed.stderr_chunks)
+
+    original_import = jax.dlpack.from_dlpack
+    retained: list[jax.Array] = []
+    digests: list[bytes] = []
+
+    def retain_import(slab: SlabExport, *, copy: bool) -> jax.Array:
+        assert not copy
+        array = original_import(slab, copy=False)
+        retained.append(array)
+        digests.append(hashlib.sha256(array.copy().tobytes()).digest())
+        return array
+
+    try:
+        with monkeypatch.context() as retained_imports:
+            retained_imports.setattr(jax.dlpack, "from_dlpack", retain_import)
+            retry = run_scan("retained-slabs")
+        assert retry.exit_code == 0, retry.stderr_chunks
+        # All four slot leases are still live. Later chunks must use JAX transfers.
+        assert len(retained) == 4
+        workflow = BINARY_APPROXIMATE_FIRTH_WORKFLOW
+        assert workflow.expected_row_count > len(retained) * metadata_integer(workflow.g_cli_options, "chunk_size")
+        observed = tests.parity.harness.read_direct_parquet_dataset(tmp_path / "retained-slabs")
+        assert observed.equals(binary_approximate_firth_parity_results.observed_results)
+        # Read fresh device copies after backend teardown, bypassing any cached host values.
+        assert [hashlib.sha256(array.copy().tobytes()).digest() for array in retained] == digests
+    finally:
+        retained.clear()

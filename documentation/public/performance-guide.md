@@ -404,9 +404,15 @@ private JAX FFI target are initialized lazily only when a compressed packed8
 group is prepared, so those fallback paths do not pay its initialization cost.
 
 For ordinary compressed packed8 runs with approximate Firth, the scheduler
-can check the next upload while the GPU processes the previous block. This
-happens automatically outside the resident cache. The benefit depends on
-the workload. See the [warm GPU measurements](../development/gpu-architecture-review-2026-12-23.md#overlapping-upload-checks-with-firth-computation)
+can [check the next upload](../development/gpu-architecture-review-2026-12-23.md#overlapping-upload-checks-with-firth-computation)
+while the GPU processes the previous block. This happens automatically
+outside the resident cache. On Linux with one local
+CUDA device, Rust transfers compressed bytes on a separate stream and
+passes the completed buffer to JAX. Up to four buffers per backend can
+each hold one compressed block in pinned host memory and one copy on the
+GPU. These buffers are separate from the decoder workspace. If no slot
+or staging memory is available, the engine uses the usual JAX transfer.
+See the [warm GPU measurements](../development/gpu-architecture-review-2026-12-23.md#native-firth-uploads)
 for the two chromosome sizes tested.
 
 Current default values are in `crates/interface/src/config.default.toml`.

@@ -20,6 +20,8 @@ See [reuse of validated statistics](#reuse-of-validated-statistics) for
 the subsequent first-hit measurements and [Parquet writers and resident Arrow columns](#parquet-writers-and-resident-arrow-columns)
 for the warm output study. The [private CUDA workspace pool](#private-cuda-workspace-pool)
 targets repeated allocation costs in scans that still need decompression.
+The [native Firth upload study](#native-firth-uploads) examines Python
+scheduling during the transfer of the compressed input.
 
 ## Decision
 
@@ -1419,3 +1421,146 @@ property layout against the installed CUDA headers and simulated 13
 driver scenarios, including refused pool creation, allocation failure
 and cleanup during exception handling. The fallback checks used a
 simulated driver. The performance results apply to the V100.
+
+## Native Firth uploads
+
+The control for this study is `a25593bf`, with the decoder workspace
+pool enabled. The change applies to ordinary approximate Firth on
+Linux with one local CUDA device and the resident cache closed.
+
+### Where the compute worker waited
+
+In job 109055 all 276 transitions in three warmed chr10 traces had
+both input copies complete before the next decoder needed the data.
+The median GPU idle time overlapping the upload check and entry to
+Python was 33.90 ms per scan. Passing the ready batch through the
+channel accounted for 0.29 ms. Of 164 delays above 50 microseconds,
+132 primarily overlapped JAX calls that materialized results. This
+timing alone cannot identify the thread holding the Python lock.
+
+Rust now stages the compressed bytes and waits for their CUDA stream
+without entering Python. The worker imports the completed buffer into
+JAX using DLPack. Python still submits metadata and confirms all three
+operands before decode. A separate [ownership description](binding-layer-policy.md)
+covers cancellation, fallback and buffer reuse.
+
+### Choosing the handoff
+
+Giving the compute worker priority by holding back the next producer
+submission failed to improve throughput in jobs 109075 and 109076.
+Deferring materialization until the next compute call entered Python
+saved a median 26.98 ms on chr10 with the old transfer in job 109105.
+After native staging, this extra policy saved 8.45 ms in job 109124
+but won only 18 of 34 pairs in the reversed comparison 109144. The
+scheduler keeps its existing result delivery order.
+
+The first direct import changed the output placement of the JAX
+decoder. In job 109087, forcing explicit device placement on the old
+JAX transfer reproduced the changed values. The largest absolute
+chi-square change was 0.00012136. That implementation was rejected.
+Compiling the decoder from uncommitted shapes restored the original
+placement. All 32 timed chr10 scans in the new comparison 109107
+matched the original Parquet digest.
+
+Sending metadata through a second native transfer gave an inconclusive
+result in the separate prototype comparison 109174. It won 18 of 28
+pairs with a median saving of 5.98 ms. The implemented path leaves this
+smaller transfer with JAX.
+
+### Transfer overlap
+
+The [GPU traces](gpu-firth-overlap-2026-12-24.csv) compare three
+warmed scans per build on chr10. Jobs 109058 and 109150 used the
+control and pilot builds respectively. In every scan the trace
+contained the same counts by kernel name, with 6,578 launches in
+total. Each scan copied 442,040,160 bytes of compressed input and
+24,253,280 bytes of metadata in 93 transfers of each kind.
+
+For each of the 92 block transitions, measure from the end of
+`input_scatter_fusion_6` to the next `build_nvcomp_descriptors`.
+The table reports independent medians of the per-scan totals. A
+gap is idle when no GPU kernel, copy or memset is active.
+
+| Metric on chr10 | Control | Native upload |
+| --- | ---: | ---: |
+| Time between blocks without a kernel | 53.34 ms | 15.84 ms |
+| Time between blocks with only copies active | 3.76 ms | 0.76 ms |
+| Idle time between blocks | 47.09 ms | 14.92 ms |
+| Compressed input copy time in the full scan | 47.30 ms | 49.72 ms |
+| Fraction of that copy time overlapping a kernel | 79.43% | 97.87% |
+
+The copy duration increased slightly. More of the copy overlapped GPU
+work. The paired timings below were collected without the profiler.
+
+### Paired measurements
+
+Each pair compares two warmed processes on the same V100 PCIe 16 GiB
+with x64 enabled, eight pinned physical CPU cores, four Parquet writers
+and private memory-backed input and output. Timings include the full
+native analysis through output completion. Compilation during measurement
+was forbidden. The runs alternated the order within pairs and varied
+the order of the three phenotypes. The [paired times](gpu-firth-upload-2026-12-24.csv)
+include every measured call. The pilot used the same transfer before
+a fix to error handling during CUDA context restoration. The second
+series uses the final release. A separate chr22 replication starts
+the two processes in the opposite order and compares Firth alone over
+96 pairs. Each row reports two medians, the median percentage saved
+within pairs and the median time saved with a distribution-free 95%
+sign interval. Positive values favor the new build.
+
+| Job | Chromosome | Mode | Control ms | Native ms | Saved | Saved ms [95% interval] | Wins |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 109141 | 10 | Firth | 537.00 | 494.50 | +7.05% | +37.31 [+26.46, +49.93] | 22/24 |
+| 109141 | 10 | Binary score | 417.05 | 420.18 | −2.03% | −8.30 [−15.02, +11.25] | 9/24 |
+| 109141 | 10 | Quantitative | 395.60 | 400.86 | −0.43% | −1.75 [−21.86, +24.56] | 11/24 |
+| 109143 | 22 | Firth | 186.67 | 181.32 | +2.00% | +3.75 [−2.77, +11.90] | 16/24 |
+| 109143 | 22 | Binary score | 161.71 | 164.99 | −2.51% | −4.15 [−8.95, +2.38] | 8/24 |
+| 109143 | 22 | Quantitative | 154.56 | 154.41 | −0.07% | −0.09 [−7.27, +6.18] | 12/24 |
+| 109159 | 10 | Firth | 530.86 | 489.42 | +8.42% | +44.47 [+38.20, +52.11] | 23/24 |
+| 109159 | 10 | Binary score | 414.97 | 414.94 | +0.69% | +2.85 [−6.13, +11.02] | 14/24 |
+| 109159 | 10 | Quantitative | 378.32 | 380.42 | −0.53% | −1.99 [−12.06, +15.38] | 10/24 |
+| 109160 | 22 | Firth | 184.05 | 179.49 | +2.76% | +5.00 [−1.00, +12.51] | 15/24 |
+| 109160 | 22 | Binary score | 158.78 | 156.42 | +0.14% | +0.23 [−3.70, +5.55] | 13/24 |
+| 109160 | 22 | Quantitative | 151.67 | 152.90 | −1.57% | −2.36 [−7.46, +6.72] | 11/24 |
+| 109185 | 22 | Firth | 184.42 | 179.62 | +2.13% | +3.97 [+1.88, +6.31] | 67/96 |
+
+The largest improvement is ordinary Firth on chr10. On chr22 the
+initial intervals included zero. The separate 96-pair run confirmed
+a smaller saving. Both orders improved, with median savings of 2.39 ms
+when the control ran first and 4.39 ms when the new build ran first.
+The other two modes use the existing transfer path. All their intervals
+include zero. All 768 timed Parquet datasets across the five comparisons
+matched their corresponding reference SHA-256 digests. The numbers of
+rows, chunks and files matched for each chromosome.
+
+The long pauses need separate investigation. In the pilot, one native
+chr10 Firth call took 2,569 ms. In the final paired series the slowest
+Firth call took 1,185 ms versus 713 ms in the control. For that 1,185 ms call, 498 ms
+elapsed between the execution plan and the completed artifacts messages.
+The separate control stress test also had one 2,573 ms call. The traces
+do not identify a single cause or establish a tail latency improvement.
+
+### Failure and recovery checks
+
+Job 109166 observed native upload and decode of all 93 blocks in each
+of two warmed chr10 calls. Rejecting the third DLPack import after
+creating an unconsumed capsule stopped decoding after block two.
+A second export of the same allocation failed. The next clean run in
+the same process matched the original digest. A separate simulated
+driver test in job 109152 checked 13 paths, including context restoration
+failure during an allocation error.
+
+In a GPU regression test, retaining four imported arrays across the
+whole chr22 call forced the remaining batches onto the fallback path.
+The complete output matched the ordinary run and the four arrays
+remained readable with identical bytes after the backend was released.
+All three chr22 workflows passed the existing REGENIE 4.1 checks on
+418,943 variants each. The maximum absolute Firth chi-square difference
+was 0.000086.
+
+Jobs 109099 and 109167 each ran 128 consecutive warmed Firth scans of
+chr10, first with the control build and separately with the final build.
+Every output matched the same digest and contained 1,515,830 rows in
+93 blocks. Median times were 537.00 and 488.87 ms respectively. One
+control run and two native runs exceeded 900 ms. The maximum in the
+native stress series was 1,681 ms.

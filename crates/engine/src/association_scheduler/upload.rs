@@ -34,9 +34,9 @@ impl<Input: Send + 'static> Worker<Input> {
                     }
                     // Publish the cause before disconnecting the waiting consumer.
                     let result =
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| backend.wait_for_upload(&input)));
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| backend.wait_for_upload(input)));
                     let error = match result {
-                        Ok(Ok(())) => {
+                        Ok(Ok(input)) => {
                             if ready.send(input).is_err() {
                                 break;
                             }

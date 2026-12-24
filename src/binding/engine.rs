@@ -2,6 +2,8 @@
 
 mod array_conversion;
 mod ffi_registration;
+#[cfg(target_os = "linux")]
+mod slab;
 
 use std::sync::{Arc, OnceLock};
 
@@ -20,6 +22,8 @@ pub(crate) struct PyJaxBackend {
     genotype_delivery_capability: native_engine::GenotypeDeliveryCapability,
     kind: BackendKind,
     resident_packed8: bool,
+    #[cfg(target_os = "linux")]
+    upload_pool: Option<g_genotype_cuda::UploadPool>,
 }
 
 impl PyJaxBackend {
@@ -39,6 +43,12 @@ enum BackendKind {
 #[pyclass(frozen)]
 struct OutputColumnOwner {
     columns: Arc<OnceLock<g_output::NativeChunkHandle>>,
+}
+
+pub(crate) enum JaxInput {
+    Device(JaxBatch),
+    #[cfg(target_os = "linux")]
+    Upload(Box<slab::Upload>),
 }
 
 enum BatchStatistics {
@@ -84,18 +94,35 @@ pub(crate) fn create_jax_backend(
     // The producer stays in the initiating execution context for the whole run.
     let resident_packed8 = device == g_plan::Device::Gpu
         && PyModule::import(py, "g.backend.packed8_cache")?.call_method0("cache_active")?.is_truthy()?;
+    #[cfg(target_os = "linux")]
+    let upload_pool = if matches!(plan, g_runner::JaxAssociationBackendPlan::BinaryFirth { .. })
+        && device == g_plan::Device::Gpu
+        && !resident_packed8
+    {
+        slab::single_device_pool(py)?
+    } else {
+        None
+    };
+    let create = |backend, kind| PyJaxBackend {
+        backend,
+        genotype_delivery_capability,
+        kind,
+        resident_packed8,
+        #[cfg(target_os = "linux")]
+        upload_pool,
+    };
     match plan {
         g_runner::JaxAssociationBackendPlan::Linear(kernel) => {
             let keyword_arguments = PyDict::new(py);
             keyword_arguments.set_item("minimum_variance", kernel.minimum_variance.get())?;
             keyword_arguments.set_item("relative_variance_tolerance", kernel.relative_variance_tolerance.get())?;
             let backend = backend_module.getattr("LinearJaxBackend")?.call((), Some(&keyword_arguments))?.unbind();
-            Ok(PyJaxBackend { backend, genotype_delivery_capability, resident_packed8, kind: BackendKind::Linear })
+            Ok(create(backend, BackendKind::Linear))
         }
         g_runner::JaxAssociationBackendPlan::BinaryScore(kernels) => {
             let keyword_arguments = binary_score_backend_keyword_arguments(py, kernels)?;
             let backend = backend_module.getattr("BinaryScoreJaxBackend")?.call((), Some(&keyword_arguments))?.unbind();
-            Ok(PyJaxBackend { backend, genotype_delivery_capability, resident_packed8, kind: BackendKind::BinaryScore })
+            Ok(create(backend, BackendKind::BinaryScore))
         }
         g_runner::JaxAssociationBackendPlan::BinaryFirth { correction, kernels } => {
             let use_cuda_firth_components =
@@ -103,7 +130,7 @@ pub(crate) fn create_jax_backend(
             let keyword_arguments =
                 binary_firth_backend_keyword_arguments(py, kernels, *correction, use_cuda_firth_components)?;
             let backend = backend_module.getattr("BinaryFirthJaxBackend")?.call((), Some(&keyword_arguments))?.unbind();
-            Ok(PyJaxBackend { backend, genotype_delivery_capability, resident_packed8, kind: BackendKind::BinaryFirth })
+            Ok(create(backend, BackendKind::BinaryFirth))
         }
     }
 }
@@ -157,11 +184,11 @@ fn binary_firth_backend_keyword_arguments<'py>(
 
 impl native_engine::AssociationBackend for PyJaxBackend {
     type ChromosomeState = Py<PyAny>;
-    type TransferredInput = JaxBatch;
+    type TransferredInput = JaxInput;
     type SharedSourceBatch = Py<PyAny>;
     type DeviceResult = JaxBatch;
     type Error = PyJaxBackendError;
-    type GroupState = Py<PyAny>;
+    type GroupState = Arc<Py<PyAny>>;
 
     fn genotype_delivery_capability(&self) -> native_engine::GenotypeDeliveryCapability {
         self.genotype_delivery_capability
@@ -208,7 +235,7 @@ impl native_engine::AssociationBackend for PyJaxBackend {
                 .bind(py)
                 .call_method1("select_shared_source", (group.bind(py), source.bind(py)))
                 .map(Bound::unbind)
-                .map(|payload| JaxBatch { payload, statistics: BatchStatistics::Packed8(None) })
+                .map(|payload| JaxInput::Device(JaxBatch { payload, statistics: BatchStatistics::Packed8(None) }))
                 .map(Some)
                 .map_err(PyJaxBackendError::Python)
         })
@@ -231,6 +258,7 @@ impl native_engine::AssociationBackend for PyJaxBackend {
                     .into_pyarray(py);
             prepare_python_group(py, self.backend.bind(py), &phenotype_matrix, &covariate_matrix, genotype_transfer)
                 .map(Bound::unbind)
+                .map(Arc::new)
                 .map_err(PyJaxBackendError::Python)
         })
     }
@@ -330,7 +358,7 @@ impl native_engine::AssociationBackend for PyJaxBackend {
                 })?;
                 BatchStatistics::Cached(columns.clone())
             };
-            Ok(Some(JaxBatch { payload: input.unbind(), statistics }))
+            Ok(Some(JaxInput::Device(JaxBatch { payload: input.unbind(), statistics })))
         })
     }
 
@@ -339,23 +367,41 @@ impl native_engine::AssociationBackend for PyJaxBackend {
         group: &Self::GroupState,
         input: native_genotype::GenotypeBatch,
     ) -> Result<Self::TransferredInput, Self::Error> {
+        #[cfg(target_os = "linux")]
+        if let Some(pool) = &self.upload_pool
+            && let native_genotype::GenotypeBatchPayload::CompressedPacked8(batch) = &input.payload
+            && let Some(pending) = pool.start(batch.raw_deflate_slab())?
+        {
+            // Keep the group and immutable descriptor owner in Rust until the
+            // upload worker has confirmed the slab on its own CUDA stream.
+            return Ok(JaxInput::Upload(Box::new(slab::Upload { pending, group: Arc::clone(group), input })));
+        }
         Python::attach(|py| {
             transfer_genotype_batch(py, self.backend.bind(py), group.bind(py), input, self.resident_packed8)
+                .map(JaxInput::Device)
         })
     }
 
     fn prefetch_uploads(&self, input: &Self::TransferredInput) -> bool {
         matches!(self.kind, BackendKind::BinaryFirth)
             && !self.resident_packed8
-            && matches!(input.statistics, BatchStatistics::Packed8(_))
+            && match input {
+                JaxInput::Device(batch) => matches!(batch.statistics, BatchStatistics::Packed8(_)),
+                #[cfg(target_os = "linux")]
+                JaxInput::Upload(_) => true,
+            }
     }
 
-    fn wait_for_upload(&self, input: &Self::TransferredInput) -> Result<(), Self::Error> {
-        if matches!(input.statistics, BatchStatistics::Packed8(_)) {
-            Python::attach(|py| input.payload.bind(py).call_method0("wait_until_ready").map(|_| ()))
-                .map_err(PyJaxBackendError::Python)?;
+    fn wait_for_upload(&self, input: Self::TransferredInput) -> Result<Self::TransferredInput, Self::Error> {
+        match input {
+            #[cfg(target_os = "linux")]
+            JaxInput::Upload(upload) => upload.finish(&self.backend).map(JaxInput::Device),
+            JaxInput::Device(batch) => {
+                Python::attach(|py| batch.payload.bind(py).call_method0("wait_until_ready").map(|_| ()))
+                    .map_err(PyJaxBackendError::Python)?;
+                Ok(JaxInput::Device(batch))
+            }
         }
-        Ok(())
     }
 
     fn compute_batch(
@@ -363,6 +409,13 @@ impl native_engine::AssociationBackend for PyJaxBackend {
         chromosome: &Self::ChromosomeState,
         input: Self::TransferredInput,
     ) -> Result<Self::DeviceResult, Self::Error> {
+        let input = match input {
+            JaxInput::Device(input) => input,
+            #[cfg(target_os = "linux")]
+            JaxInput::Upload(_) => {
+                return Err(PyJaxBackendError::InvalidInput("Cannot compute an unfinished slab upload.".to_string()));
+            }
+        };
         Python::attach(|py| {
             let payload = self
                 .backend

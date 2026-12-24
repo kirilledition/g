@@ -64,6 +64,24 @@ pub(super) fn compressed_batch_arrays(
         PyArray1::borrow_from_array(&slab_view, owner.clone().into_any())
     };
     slab.readwrite().make_nonwriteable();
+    let metadata = metadata_view(&owner, logical_variant_count)?;
+    Ok(CompressedBatchArrays { slab, metadata })
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn compressed_metadata(
+    py: Python<'_>,
+    batch: native_genotype::CompressedPacked8Batch,
+    logical_variant_count: usize,
+) -> Result<Bound<'_, PyArray2<u32>>, PyJaxBackendError> {
+    let owner = Bound::new(py, CompressedPacked8BatchOwner { batch }).map_err(PyJaxBackendError::Python)?;
+    metadata_view(&owner, logical_variant_count)
+}
+
+fn metadata_view<'py>(
+    owner: &Bound<'py, CompressedPacked8BatchOwner>,
+    logical_variant_count: usize,
+) -> Result<Bound<'py, PyArray2<u32>>, PyJaxBackendError> {
     let batch = &owner.get().batch;
     let metadata_view = match batch.scheduled_member_metadata() {
         Some(schedule) => ArrayView2::from_shape((logical_variant_count, 4), schedule.as_flattened()),
@@ -76,7 +94,7 @@ pub(super) fn compressed_batch_arrays(
         PyArray2::borrow_from_array(&metadata_view, owner.clone().into_any())
     };
     metadata.readwrite().make_nonwriteable();
-    Ok(CompressedBatchArrays { slab, metadata })
+    Ok(metadata)
 }
 
 pub(super) fn into_python_genotype_batch(
