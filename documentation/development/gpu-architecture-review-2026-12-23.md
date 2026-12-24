@@ -21,7 +21,9 @@ the subsequent first-hit measurements and [Parquet writers and resident Arrow co
 for the warm output study. The [private CUDA workspace pool](#private-cuda-workspace-pool)
 targets repeated allocation costs in scans that still need decompression.
 The [native Firth upload study](#native-firth-uploads) examines Python
-scheduling during the transfer of the compressed input.
+scheduling during the transfer of the compressed input. The
+[verification study](#concurrent-native-library-verification) investigates
+the occasional multi-second stalls seen with both upload paths.
 
 ## Decision
 
@@ -1564,3 +1566,132 @@ Every output matched the same digest and contained 1,515,830 rows in
 93 blocks. Median times were 537.00 and 488.87 ms respectively. One
 control run and two native runs exceeded 900 ms. The maximum in the
 native stress series was 1,681 ms.
+
+## Concurrent native library verification
+
+On 2026-12-24 we reproduced the multi-second pauses from the upload
+study on the landau node. The trigger was a second process computing
+a checksum of the same loaded extension. Changing how the tools read
+that file removed the long pauses on this BeeGFS installation.
+The engine and the statistical calculations are unchanged.
+
+### Evidence from archived runs
+
+Across 31 jobs with 3,598 measured calls,
+[22 calls lasted more than 900 ms](gpu-long-calls-2026-12-24.csv).
+All were on chr10. Nineteen intersected a window in which a second job
+on the same node verified the same build, including 13 at
+shutdown, two at startup and four during REGENIE qualification. Two
+more overlapped a broader launch window that included `sha256sum`.
+One 973 ms call remains unexplained. The windows use report timestamps
+and filesystem times with one-second resolution. They identify
+candidates but cannot establish the cause of each historical delay.
+
+On this node the BeeGFS client uses buffered I/O with
+`tuneCoherentBuffers=1`. Its ordinary read path in
+`FhgfsOpsFile.c` calls `invalidate_inode_pages2` on the file's mapping.
+A running worker then faults code pages back into memory. It can block
+before preparing the plan, during computation or after producing results.
+During one 25.01 s Firth scan the worker incurred 14,466 major page faults
+and threads waited in `folio_wait_bit_common`. In four deliberate
+`sha256sum` trials, both workers using that extension on separate GPUs
+stalled together for 20–30 s each time (jobs 109425 and 109426).
+
+A CPU-only reproduction in job 109435 mapped 8 MiB of a library and
+revisited every page. Hashing that file with `hashlib.file_digest` in a
+second process caused 117 and 116 major faults in the observer. Hashing
+a byte-identical copy with a different inode caused zero. The same
+experiment on tmpfs produced zero in both cases.
+
+### Controlled GPU measurements
+
+[Individual calls and reader timings](gpu-file-verification-2026-12-24.csv)
+cover one exploratory study and two repetitions of the comparison.
+Each job used a private BeeGFS copy of the 53,646,240-byte extension
+from `13ef17eb` with SHA-256
+`4891138fd2b6170148363472bbd35922b67baac2d7e4cb22bfa7547f6ccee8b0`.
+The worker ran on a V100 PCIe 16 GiB with x64, eight physical
+CPU cores, four Parquet writers and the resident genotype cache closed.
+Inputs, JAX cache and outputs lived on tmpfs. After three warmups per
+mode, the harness rejected compilation and checked that the cache tree
+stayed unchanged.
+
+For the four-way test each cycle shuffled `[none, actual, stream, parity]`
+with `random.Random(141 + cycle)`. The two-way test shuffled `[none, actual]`.
+For each operation the worker ran approximate Firth (`firth`), quantitative
+(`qt`) and binary score-only (`bt`) in that order. A second process on the
+host waited 120 ms after releasing the worker before reading. The CSV
+reports the actual offset from the worker's start marker, the reader duration
+and the scan wall time through output completion separately. The scan
+time excludes any wait for the reader after the worker returned.
+Use a disposable copy for the entire experiment, including loading the
+library into the worker.
+
+| CSV action | Concurrent operation on the loaded library |
+| --- | --- |
+| `none` | No reader |
+| `stream` | Previous benchmark command, `hashlib.file_digest(source, "sha256")` on a newly opened binary stream |
+| `parity` | Previous parity command, `tests.parity.harness.sha256_file(path)` using 1 MiB reads |
+| `actual` | `tooling.common.native_artifacts.file_digest(path)` |
+
+Exploratory job 109439 ran four cycles of Firth alone. The median was
+491.88 ms with no reader, 493.85 ms for opening the file (`open`),
+487.29 ms for hashing a separate inode (`separate`) and 558.36 ms with
+`ldd`. Mapped hashing (`map`) and a pipe prototype (`splice`) took
+483.63 and 487.27 ms respectively. The pipe lets us handle a file
+truncated during verification without accessing a truncated mapping.
+
+Jobs 109443 and 109444 tested the initial helper. Jobs 109464 and
+109465 repeated both comparisons after adding a regular-file check
+before opening the path. In the first four-way comparison all 48 scans
+with a legacy reader exceeded 900 ms. The longest took 4,311.67 ms.
+Across both initial jobs the longest of 168 scans with the new reader
+took 518.01 ms.
+
+The four-way comparison in job 109464 measured eight calls per cell.
+All values are median scan times in milliseconds. The old benchmark and
+parity columns deliberately reproduce a read during every call.
+
+| Mode | No reader | Old benchmark | Old parity | New reader |
+| --- | ---: | ---: | ---: | ---: |
+| Approximate Firth | 499.16 | 3,353.83 | 2,829.48 | 497.95 |
+| Binary score only | 420.96 | 2,987.92 | 2,573.69 | 435.05 |
+| Quantitative | 419.42 | 3,034.81 | 2,562.57 | 415.19 |
+
+Job 109465 paired 48 scans per mode with a reader and 48 without.
+The paired difference subtracts the no-reader time from the reader time
+within each cycle. All columns are in milliseconds.
+
+| Mode | No reader median | New reader median | Median paired difference | New reader maximum |
+| --- | ---: | ---: | ---: | ---: |
+| Approximate Firth | 492.73 | 491.50 | -1.32 | 504.20 |
+| Binary score only | 418.38 | 418.75 | -0.27 | 461.39 |
+| Quantitative | 397.88 | 401.16 | +1.36 | 429.64 |
+
+Across these two final jobs, 48 of 48 scans with the old readers, 0 of
+168 with the new reader and 0 of 168 without a reader exceeded 900 ms.
+Their maxima were 4,316.62, 506.14 and 754.42 ms, respectively.
+Median major page faults per call were 1,598, 0 and 0.
+These measurements describe the cost of interference. They provide
+no evidence of a faster standalone calculation.
+
+### Verification and scope
+
+Each measured call produced the same per-mode Parquet SHA-256 as the
+reference from job 108542, covering 1,515,830 rows in 93 chunks and
+12 files. Every reader that computed a checksum matched the extension
+digest. In a separate workload, job 109458 ran 285 warm calls while
+job 109460 compared all three modes with REGENIE 4.1 on chr22
+(418,943 variants each). The two jobs used the same extension on
+separate GPUs. All comparisons passed. The longest chr10 call took
+683.01 ms. All three qualification report timestamps fell inside
+calls with zero major faults.
+
+The benchmark, comparison matrix, Workbench and parity reports hash
+native artifacts through a bounded pipe on Linux. The helper checks
+file identity and size, rejects concurrent changes and restarts at
+byte zero if the filesystem does not support `splice`. Ordinary fallback
+reads and external readers can still evict pages. Dependency inspection
+with `ldd` also remains a source of smaller delays. See
+[benchmarking guidance](benchmarking.md) for collecting checksums
+during a run.

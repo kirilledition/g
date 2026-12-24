@@ -23,6 +23,7 @@ import g._core
 import g.backend.packed8_cache
 import g.backend.transport
 import tests.parity.harness
+from tooling.common import native_artifacts
 
 if typing.TYPE_CHECKING:
     import numpy as np
@@ -457,7 +458,7 @@ def write_qualification_report(
             "git_status_sha256": sha256_bytes(git_status),
             "git_diff_sha256": sha256_bytes(git_diff),
             "native_library_path": str(native_library_path),
-            "native_library_sha256": tests.parity.harness.sha256_file(native_library_path),
+            "native_library_sha256": native_artifacts.file_digest(native_library_path).sha256,
             "cargo_lock_sha256": tests.parity.harness.sha256_file(REPOSITORY_ROOT / "Cargo.lock"),
             "uv_lock_sha256": tests.parity.harness.sha256_file(REPOSITORY_ROOT / "uv.lock"),
         },

@@ -71,6 +71,29 @@ headline contains only telemetry-off same-process hot lifecycles after one
 discarded warm lifecycle. Fresh-process and `telemetry="profile"` stage-timing
 runs are diagnostics and are never mixed into the headline.
 
+On BeeGFS with coherent buffered reads, a second process hashing the
+loaded `_core` library on the same host can stall a warm scan. Large
+spikes in major page faults during otherwise unrelated stages are a clue.
+Use the same helper as the benchmark and parity reports to record the
+library identity from a checkout.
+
+```python
+from pathlib import Path
+
+import g._core
+from tooling.common import native_artifacts
+
+identity = native_artifacts.file_digest(Path(g._core.__file__))
+print(identity.sha256, identity.size_bytes)
+```
+
+On Linux the helper hashes every byte through a pipe when the filesystem
+supports `splice`. It falls back to regular reads if unsupported. Run
+external tools such as `sha256sum` outside the measurement window, or
+verify a separate copy prepared before the run. A hard link still shares
+the original file's pages. See the
+[concurrent verification measurements](gpu-architecture-review-2026-12-23.md#concurrent-native-library-verification).
+
 Do not report a speedup without naming the baseline command.
 
 For competitor comparisons, state the semantic and input-format boundary in the

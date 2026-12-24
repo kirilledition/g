@@ -18,7 +18,7 @@ import typing
 import uuid
 from pathlib import Path
 
-from tooling.common import g_regenie
+from tooling.common import g_regenie, native_artifacts
 from tooling.workbench import manifest, outputs, preflight, profile, storage
 
 CANCELLATION_GRACE_SECONDS = 30.0
@@ -297,7 +297,7 @@ def launcher_native_identity() -> dict[str, object]:
     identities: dict[str, object] = {}
     for location in locations or ():
         for path in sorted(Path(location).glob("_core*.so")):
-            identities[str(path)] = dataclasses.asdict(storage.file_digest(path))
+            identities[str(path)] = dataclasses.asdict(native_artifacts.file_digest(path))
     return identities
 
 
@@ -310,7 +310,7 @@ def provenance_document(
 ) -> dict[str, object]:
     """Record reproducible content identity and scoped runtime settings."""
     executable = shutil.which(command[0])
-    executable_digest = storage.file_digest(Path(executable)) if executable is not None else None
+    executable_digest = native_artifacts.file_digest(Path(executable)) if executable is not None else None
     return {
         "schema_version": 1,
         "created_at_utc": utc_timestamp(),

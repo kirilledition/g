@@ -21,6 +21,7 @@ import pyarrow as pa
 import pyarrow.parquet
 
 from tooling.common import g_regenie as tooling_g_regenie
+from tooling.common import native_artifacts
 
 CHILD_RUN_SOURCE = """
 import json
@@ -301,7 +302,7 @@ def collect_environment(
         "dependency_lock_sha256": sha256_file(repository_root / "uv.lock"),
         "cargo_lock_sha256": sha256_file(repository_root / "Cargo.lock"),
         "native_library_path": str(native_library_path),
-        "native_library_sha256": sha256_file(native_library_path),
+        "native_library_sha256": native_artifacts.file_digest(native_library_path).sha256,
         "rustflags": os.environ.get("RUSTFLAGS"),
         "python": sys.version,
         "platform": platform.platform(),

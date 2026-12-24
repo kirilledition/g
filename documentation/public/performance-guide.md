@@ -31,6 +31,7 @@ portable guarantee.
 | --- | --- |
 | GPU visible but little speedup | Single phenotype, small chunks, BGEN decode, host-device transfer, or output may dominate. |
 | First run slow but repeated work faster | JAX backend initialization and compilation are likely visible. |
+| Occasional multi-second pauses on a warm GPU with BeeGFS | Check for spikes in major page faults when another job on the host [reads the same native library](../development/gpu-architecture-review-2026-12-23.md#concurrent-native-library-verification). Schedule external checksum tools outside the scan. |
 | Approximate Firth much slower than binary score test | Candidate density from `--pThresh` and Firth solver work dominate. |
 | Output stage slow | Storage throughput and writer threads. |
 | Resume startup slow | Manifest validation and strict chunk reconciliation. |

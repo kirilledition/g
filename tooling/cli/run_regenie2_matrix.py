@@ -26,6 +26,7 @@ from tooling.common import hydra_arguments as tooling_hydra_arguments
 from tooling.common import hydra_compat as tooling_hydra_compat
 from tooling.common import jax_cache as tooling_jax_cache
 from tooling.common import logging as tooling_logging
+from tooling.common import native_artifacts
 from tooling.common import paths as tooling_paths
 from tooling.common import reports as tooling_reports
 
@@ -790,7 +791,7 @@ def build_comparison_identity(arguments: MatrixArguments) -> ComparisonIdentity:
     implementation_provenance = {
         "git_commit": native_lifecycle.command_output(["git", "-C", str(REPOSITORY_ROOT), "rev-parse", "HEAD"]),
         "native_library_path": str(native_library_path),
-        "native_library_sha256": native_lifecycle.sha256_file(native_library_path),
+        "native_library_sha256": native_artifacts.file_digest(native_library_path).sha256,
         "dependency_lock_sha256": native_lifecycle.sha256_file(REPOSITORY_ROOT / "uv.lock"),
         "cargo_lock_sha256": native_lifecycle.sha256_file(REPOSITORY_ROOT / "Cargo.lock"),
         "runner_prefix": list(arguments.runner_prefix),
