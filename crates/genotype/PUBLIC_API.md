@@ -47,20 +47,23 @@ validated bitmap. Both layout planning and packing reject any range that
 includes a dosage-required variant. The host packed8 path still requires
 compatibility across the entire source.
 
-Repeated opens also reuse the last successfully parsed immutable index within
-the process when its estimated allocation is at most 256 MiB. This separate single-entry
-cache shares metadata and offset arrays, retains one opened descriptor to
-prevent inode reuse, and retains no mapping or genotype payload. Cache identity
+Repeated opens can share immutable metadata and offset arrays within one
+process. The index cache holds up to `BGEN_INDEX_CACHE_CAPACITY` (eight)
+sources, including observations on probation. Each pins one descriptor to
+prevent inode reuse. The cache retains no mapping or genotype payload.
+The least recently used source leaves first when all slots are occupied.
+A 256 MiB aggregate limit also evicts the least recently used published
+indexes as needed, preserving pending observations. Cache identity
 uses device, inode, nanosecond change/modify times, and size from the newly
-opened file; aliases of the same unchanged file can share an index. Every open
+opened file. Aliases of the same unchanged file can share an index. Every open
 still validates its header and embedded sample block, maps its own file, and
 checks both the opened descriptor and configured path before returning. Failed
-parses are not cached. Larger indexes are used normally without retention;
-cache entries live until replacement or process exit. Active readers retain
+parses are not cached. An index larger than 256 MiB is used without
+retention. Cache entries live until eviction or process exit. Active readers retain
 their own shared references independently of cache eviction. The 256 MiB
 allocation budget includes shared index buffers, Arc reference counts, and
-alignment padding; allocator overhead and the single entry's paths are
-additional small allocations. It is not a process RSS bound.
+alignment padding. The cache table and allocator overhead are additional.
+Process RSS can exceed this budget.
 
 Index admission requires at least two monotonic seconds observing the same
 file identity, followed by a fresh successful parse. During this probation

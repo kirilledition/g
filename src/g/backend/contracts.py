@@ -102,6 +102,7 @@ class DeviceGenotypeBatch:
         imputed_dosage_square_sum: Linear-test square sums when required.
         sparse_candidate_mask: Binary-Firth sparse candidates when required.
         packed8: Whether genotype values contain packed probability pairs.
+        borrows_cached_moments: Whether the score kernel must preserve the cache's mean and square sums.
         raw_packed8_statistics: Exact compressed-input summaries when applicable.
         reservation: Verified cache entry supplying or receiving native Arrow columns.
 
@@ -112,6 +113,7 @@ class DeviceGenotypeBatch:
     imputed_dosage_square_sum: jax.Array | None
     sparse_candidate_mask: jax.Array | None
     packed8: bool
+    borrows_cached_moments: bool
     raw_packed8_statistics: DevicePacked8RawStatistics | None
     reservation: packed8_cache.CacheEntry | None
 

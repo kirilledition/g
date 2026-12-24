@@ -103,17 +103,22 @@ timestamps can hide concurrent edits from metadata checks, while deferred row
 hashes still verify consumed prediction bytes. Inputs must remain unchanged
 during execution. The persisted manifest schema and digest recipe are unchanged.
 
-Genotype owns a process-local, single-entry BGEN index cache. It retains shared
-immutable index arrays and an inode-pinning descriptor, with a 256 MiB estimated
-index-allocation limit. Admission requires a monotonic stability interval and
-a subsequent fresh parse to handle coarse filesystem timestamps. Every reader
-still owns a fresh validated mapping.
+Genotype owns a process-local BGEN index cache for up to eight sources,
+including pending observations. Each source pins one descriptor. Shared
+immutable index arrays have a combined estimated allocation limit of 256 MiB.
+Both limits use least-recently-used eviction. Each source needs its own
+monotonic stability interval and a subsequent fresh parse to handle coarse
+filesystem timestamps. Every reader owns a fresh validated mapping.
 Engine separately keeps one compressed-layout plan per prepared input, keyed
 by exact ordered pending chunk ranges. Neither cache retains decoded genotypes,
 sample masks, LOCO matrices, or device state. On index publication, the
 reader assigns a process-local generation. An explicitly scoped
 [device cache](../public/performance-guide.md#reuse-decoded-batches-across-python-calls)
 can reuse validated contiguous selections by generation and block geometry.
+The device cache keeps one active generation even when multiple file indexes
+are warm. Linear scoring reads the cached mean and imputed dosage square
+sum directly without giving XLA ownership of either array. Fresh batches
+and binary computations keep their private, disposable operands.
 The producer reserves payload bytes and enqueues an upload. The compute
 worker completes the reservation while preparing the association operands.
 On a successful CLI return, the native host confirms the backend's full

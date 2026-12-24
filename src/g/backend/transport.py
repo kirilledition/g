@@ -28,6 +28,7 @@ def device_genotype_batch_from_decoded(
         imputed_dosage_square_sum=decoded_batch.imputed_dosage_square_sum,
         sparse_candidate_mask=decoded_batch.sparse_candidate_mask,
         packed8=True,
+        borrows_cached_moments=False,
         raw_packed8_statistics=(
             decoded_batch.raw_packed8_statistics if reservation is None or reservation.output_columns is None else None
         ),
@@ -208,6 +209,7 @@ class BackendTransport:
 
     # Changing the score width can change binary variance decisions near zero.
     supports_compact_packed8 = False
+    borrow_cached_moments = False
     retain_compressed_imputed_dosage_square_sum: bool
     collect_compressed_sparse_candidate_mask: bool
 
@@ -236,6 +238,7 @@ class BackendTransport:
             ),
             sparse_candidate_mask=(None if sparse_candidate_mask is None else jax.device_put(sparse_candidate_mask)),
             packed8=packed8,
+            borrows_cached_moments=False,
             raw_packed8_statistics=None,
             reservation=None,
         )
@@ -270,14 +273,30 @@ class BackendTransport:
         )
         if entry is None or entry.decoded is None:
             return None
+        # A padded tail still borrows the moments, but Rust must check its
+        # logical prefix and cannot reuse cached output columns.
+        reservation = entry if logical_variant_count == compute_variant_count else None
+        if self.borrow_cached_moments:
+            return contracts.DeviceGenotypeBatch(
+                genotype_values=entry.decoded.packed_probability_pairs_by_variant,
+                genotype_mean=entry.decoded.genotype_mean,
+                imputed_dosage_square_sum=entry.decoded.imputed_dosage_square_sum,
+                sparse_candidate_mask=None,
+                packed8=True,
+                borrows_cached_moments=True,
+                raw_packed8_statistics=(
+                    entry.decoded.raw_packed8_statistics
+                    if reservation is None or reservation.output_columns is None
+                    else None
+                ),
+                reservation=reservation,
+            )
         selected = packed8_cache.select_operands(
             entry.decoded,
             retain_imputed_dosage_square_sum=self.retain_compressed_imputed_dosage_square_sum,
             collect_sparse_candidate_mask=self.collect_compressed_sparse_candidate_mask,
         )
-        return device_genotype_batch_from_decoded(
-            selected, reservation=entry if logical_variant_count == compute_variant_count else None
-        )
+        return device_genotype_batch_from_decoded(selected, reservation=reservation)
 
     def finish_native_upload[AssociationState](
         self,

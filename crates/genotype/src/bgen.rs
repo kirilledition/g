@@ -13,6 +13,7 @@ mod simd;
 
 pub use error::BgenError;
 pub(in crate::bgen) use format::CompressionType;
+pub use index_cache::BGEN_INDEX_CACHE_CAPACITY;
 pub use raw_deflate::{
     CompressedPacked8Batch, CompressedPacked8BatchLayout, CompressedPacked8SampleSelection, CompressedPacked8Transfer,
 };

@@ -1695,3 +1695,69 @@ reads and external readers can still evict pages. Dependency inspection
 with `ldd` also remains a source of smaller delays. See
 [benchmarking guidance](benchmarking.md) for collecting checksums
 during a run.
+
+## Repeated quantitative scans and alternating inputs
+
+These [per-call measurements](gpu-index-and-moments-2026-12-24.csv)
+separate two independent uses of memory. The GPU cache keeps one active
+generation. The host index cache can serve multiple files. Each experiment
+ran on one 16 GiB Tesla V100 with eight CPU cores, 16,384 variants per
+block and automatic writer selection. The full 1KG inputs contained
+1,515,830 rows on chr10 and 418,943 on chr22. Timings include output
+completion. Warm-up, index admission and Parquet hashing were outside the
+timed calls. The harness rejected new JAX compilations during measurement.
+
+### Borrowed moments for quantitative scoring
+
+Jobs 109575 and 109576 each filled a 9 GiB resident cache with a Firth
+scan. After warming both quantitative entry points, the harness switched
+the production transfer and compute methods in one process and alternated
+which ran first. Every call reused all 93 or 26 blocks, including the
+padded tail. The control copied the two moment arrays for input donation.
+The new path preserves both arrays and uses the same scoring function.
+
+| Input | Copy, ms | Read only, ms | Paired saving, ms | 95% interval, ms | Faster pairs |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| chr10 | 158.02 | 144.83 | 14.41 | 11.80–17.47 | 38/40 |
+| chr22 | 88.60 | 82.74 | 3.38 | 2.17–8.03 | 29/40 |
+
+Arm times are medians. Savings use the median of individual differences
+with a percentile interval from 4,000 bootstrap samples of whole pairs
+(seed 108542). In the same cache, six further pairs per binary mode and
+chromosome checked that subsequent calls could still use the operands.
+This change applies only to verified quantitative hits.
+
+### Alternating BGEN inputs
+
+Two rounds compared the old single slot with eight slots under the same
+256 MiB aggregate budget. Both builds contained the quantitative change.
+The GPU cache was disabled. Each process bracketed alternating scans with
+four same-file calls per mode and chromosome on either side. The second
+round reversed the build order within one GPU allocation. Each cell below
+summarizes 16 calls from two processes per version. Preparation is the
+native preparation stage within the complete elapsed time.
+
+| Input and mode | Alternating preparation, ms | Alternating total, ms | Reduction | Same-file total, ms |
+| --- | ---: | ---: | ---: | ---: |
+| chr10 quantitative | 255.44 → 9.60 | 632.30 → 374.52 | 40.8% | 378.40 → 383.69 |
+| chr10 binary | 259.09 → 9.12 | 665.59 → 410.19 | 38.4% | 411.76 → 416.80 |
+| chr10 approximate Firth | 253.44 → 9.06 | 743.27 → 491.41 | 33.9% | 489.96 → 484.31 |
+| chr22 quantitative | 76.88 → 9.17 | 210.23 → 142.65 | 32.1% | 142.68 → 142.42 |
+| chr22 binary | 76.58 → 8.72 | 219.70 → 155.19 | 29.4% | 150.03 → 154.01 |
+| chr22 approximate Firth | 77.03 → 8.78 | 242.57 → 174.60 | 28.0% | 172.23 → 174.02 |
+
+The arrows compare medians from one slot to eight. Jobs 109578 and
+109582 ran in that order. Job 109586 ran the eight-slot version (B)
+then the control (A). Alternating scans improved in both rounds for
+every mode. Same-file medians varied from 1.2% faster to 2.7% slower.
+The largest slowdown changed sign between rounds. Same-file chr10
+quantitative scans were 2.3% and 1.4% slower in the two rounds. Index
+preparation already took about 9 ms on that workload. There is no
+demonstrated benefit for repeated access to one file from the host change.
+
+Across all 592 timed calls in these two experiments, every set of Parquet
+files matched the reference SHA-256 for its chromosome and mode. The
+combined release also passed the three independent upstream REGENIE
+comparisons in job 109583. A process that reads each file only once,
+exceeds either host cache limit, or has yet to pass the file observation
+interval should not expect the alternating-file savings.

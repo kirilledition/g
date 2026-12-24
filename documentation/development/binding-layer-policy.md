@@ -213,7 +213,11 @@ The association decoders derive floating-point moments in JAX from the same
 exact integer totals. The static sparse-selection policy determines the target
 before execution. With the optional in-process cache enabled, eligible
 entries retain all moments and sparse counts for reuse across modes.
-A hit creates fresh copies of donated mean and square-sum operands.
+On a verified range hit, linear association borrows the cached mean and
+square sum through a JIT entry point without input donation. The batch
+keeps the arrays alive through dispatch even when a padded tail cannot
+reuse native output columns. Binary association, fresh decodes and byte
+comparisons keep private copies of any moments donated to XLA.
 The cache never retains Rust-owned input buffers or association results.
 
 Rust checks the status of every logical row and the bounds on both integer

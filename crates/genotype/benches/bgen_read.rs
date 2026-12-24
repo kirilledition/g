@@ -5,7 +5,9 @@ use std::time::Duration;
 
 use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 
-use g_genotype::{BgenReadSession, BgenReaderCore, ChunkStatisticsPolicy, Packed8Compatibility};
+use g_genotype::{
+    BGEN_INDEX_CACHE_CAPACITY, BgenReadSession, BgenReaderCore, ChunkStatisticsPolicy, Packed8Compatibility,
+};
 
 const CHUNK_SIZES: [usize; 5] = [1024, 2048, 4096, 8192, 16384];
 const GPU_HOST_DELIVERY_CHUNK_SIZES: [usize; 2] = [8192, 16384];
@@ -23,34 +25,40 @@ struct PackedBatchBenchmarkCase {
 }
 
 struct IndexEvictionFixture {
-    path: PathBuf,
+    directory: PathBuf,
+    paths: [PathBuf; BGEN_INDEX_CACHE_CAPACITY],
 }
 
 impl IndexEvictionFixture {
     fn create() -> Self {
         let directory = std::env::temp_dir().join(format!("g-bgen-index-benchmark-{}", std::process::id()));
-        fs::create_dir_all(&directory).expect("benchmark fixture directory should be created");
-        let path = directory.join("empty.bgen");
-        let mut header = vec![0_u8; 24];
+        fs::create_dir(&directory).expect("benchmark fixture directory should be created");
+        let mut header = [0_u8; 24];
         header[0..4].copy_from_slice(&20_u32.to_le_bytes());
         header[4..8].copy_from_slice(&20_u32.to_le_bytes());
         header[16..20].copy_from_slice(b"bgen");
         header[20..24].copy_from_slice(&(2_u32 << 2).to_le_bytes());
-        fs::write(&path, header).expect("cache-eviction fixture should be written");
-        Self { path }
+        let paths = std::array::from_fn(|slot| {
+            let path = directory.join(format!("empty-{slot}.bgen"));
+            fs::write(&path, header).expect("cache-eviction fixture should be written");
+            path
+        });
+        Self { directory, paths }
     }
 
     fn evict(&self) {
-        drop(BgenReaderCore::open(&self.path).expect("distinct-inode fixture should replace the cached index"));
+        for path in &self.paths {
+            drop(BgenReaderCore::open(path).expect("cache-eviction fixture should open"));
+        }
     }
 }
 
 impl Drop for IndexEvictionFixture {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-        if let Some(directory) = self.path.parent() {
-            let _ = fs::remove_dir(directory);
+        for path in &self.paths {
+            let _ = fs::remove_file(path);
         }
+        let _ = fs::remove_dir(&self.directory);
     }
 }
 
@@ -121,15 +129,15 @@ fn benchmark_bgen_open(criterion: &mut Criterion) {
     let mut open_group = criterion.benchmark_group("bgen_open_and_index");
     open_group.throughput(Throughput::Bytes(source_byte_count));
     open_group.bench_function("sequential_index", |benchmark| {
-        // Eviction is untimed and uses a distinct inode. Source aliases must
-        // hit the cache, so alternate symlink paths are not a cold-index probe.
+        // Touch a full cache of distinct inodes outside the timed interval.
+        // Both observations and published indexes occupy LRU slots.
         benchmark.iter_batched(
             || eviction_fixture.evict(),
             |()| {
-                std::hint::black_box(
-                    BgenReaderCore::open(std::hint::black_box(&bgen_path))
-                        .expect("native Rust BGEN reader should index benchmark input"),
-                );
+                let reader = BgenReaderCore::open(std::hint::black_box(&bgen_path))
+                    .expect("native Rust BGEN reader should index benchmark input");
+                assert!(reader.verified_index_generation().is_none(), "index eviction failed");
+                std::hint::black_box(reader);
             },
             BatchSize::PerIteration,
         );
@@ -138,15 +146,21 @@ fn benchmark_bgen_open(criterion: &mut Criterion) {
     // waiting and the required fresh promotion parse are outside hit timing.
     drop(BgenReaderCore::open(&bgen_path).expect("repeated-open source observation should begin"));
     std::thread::sleep(Duration::from_secs(2));
-    drop(BgenReaderCore::open(&bgen_path).expect("repeated-open benchmark index should be promoted"));
-    open_group.bench_function("cached_reopen", |benchmark| {
-        benchmark.iter(|| {
-            std::hint::black_box(
-                BgenReaderCore::open(std::hint::black_box(&bgen_path))
-                    .expect("native Rust BGEN reader should open benchmark input"),
-            );
+    let generation = BgenReaderCore::open(&bgen_path)
+        .expect("repeated-open benchmark input should reopen")
+        .verified_index_generation();
+    if let Some(generation) = generation {
+        open_group.bench_function("cached_reopen", |benchmark| {
+            benchmark.iter(|| {
+                let reader = BgenReaderCore::open(std::hint::black_box(&bgen_path))
+                    .expect("native Rust BGEN reader should open benchmark input");
+                assert_eq!(reader.verified_index_generation(), Some(generation));
+                std::hint::black_box(reader);
+            });
         });
-    });
+    } else {
+        eprintln!("Skipping cached_reopen because the index was not retained.");
+    }
     open_group.finish();
 }
 

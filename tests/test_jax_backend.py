@@ -1160,6 +1160,7 @@ def build_decoded_genotype_batch(
             None if sparse_candidate_mask is None else jnp.asarray(sparse_candidate_mask, dtype=jnp.bool_)
         ),
         packed8=False,
+        borrows_cached_moments=False,
         raw_packed8_statistics=None,
         reservation=None,
     )

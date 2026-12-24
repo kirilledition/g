@@ -10,6 +10,8 @@ use g_genotype_contracts::BgenSourceIdentity;
 use super::index::ParsedVariantIndex;
 use super::packed8_cache::ValidationCacheSource;
 
+/// Maximum number of pinned sources, including those still on probation.
+pub const BGEN_INDEX_CACHE_CAPACITY: usize = 8;
 const MAXIMUM_INDEX_STORAGE_BYTES: usize = 256 * 1024 * 1024;
 // BeeGFS may expose one-second ctime resolution. A same-size rewrite with
 // restored mtime can alias an earlier snapshot inside that second. Observe a
@@ -46,22 +48,27 @@ pub(super) struct IndexCacheLookup {
 }
 
 pub(super) struct IndexCache {
-    entry: Option<CachedIndex>,
+    // Oldest first. A short linear scan avoids maintaining a second key index.
+    entries: Vec<CachedIndex>,
     maximum_storage_bytes: usize,
 }
 
 impl IndexCache {
     pub(super) fn new(maximum_storage_bytes: usize) -> Self {
-        Self { entry: None, maximum_storage_bytes }
+        Self { entries: Vec::new(), maximum_storage_bytes }
     }
 
     pub(super) fn lookup(&mut self, source: &ValidationCacheSource) -> IndexCacheLookup {
         let observed_at = Instant::now();
-        if let Some(entry) = self.entry.as_ref()
+        if let Some(entry) = self
+            .entries
+            .iter()
+            .position(|entry| same_inode(&entry.identity, &source.identity))
+            .map(|position| self.entries.remove(position))
             && same_source_identity(&entry.identity, &source.identity)
             && source.matches_opened_file(&entry.file).ok() == Some(true)
         {
-            return match &entry.state {
+            let lookup = match &entry.state {
                 CachedIndexState::Ready { index } => {
                     IndexCacheLookup { index: Some(index.clone()), admission_observed_at: None }
                 }
@@ -71,12 +78,19 @@ impl IndexCache {
                         .then_some(*first_observed_at),
                 },
             };
+            self.entries.push(entry);
+            return lookup;
         }
-        self.entry = source.file.try_clone().ok().map(|file| CachedIndex {
-            identity: source.identity.clone(),
-            file,
-            state: CachedIndexState::Observing { observed_at },
-        });
+        if let Ok(file) = source.file.try_clone() {
+            if self.entries.len() == BGEN_INDEX_CACHE_CAPACITY {
+                self.entries.remove(0);
+            }
+            self.entries.push(CachedIndex {
+                identity: source.identity.clone(),
+                file,
+                state: CachedIndexState::Observing { observed_at },
+            });
+        }
         IndexCacheLookup::default()
     }
 
@@ -89,26 +103,49 @@ impl IndexCache {
         if index.retained_storage_bytes > self.maximum_storage_bytes {
             return;
         }
-        let Some(entry) = self.entry.as_mut() else {
+        // Parsing runs outside the lock. Another open can move, replace or
+        // publish an entry, so find the original observation again by identity.
+        let Some(position) = self.entries.iter().position(|entry| {
+            same_source_identity(&entry.identity, &source.identity)
+                && matches!(entry.state, CachedIndexState::Observing { observed_at } if observed_at == admission_observed_at)
+                && source.matches_opened_file(&entry.file).ok() == Some(true)
+        }) else {
             return;
         };
-        if !same_source_identity(&entry.identity, &source.identity)
-            || source.matches_opened_file(&entry.file).ok() != Some(true)
-        {
+        let Some(generation) = allocate_generation(&NEXT_INDEX_GENERATION) else {
             return;
-        }
-        if let CachedIndexState::Observing { observed_at } = entry.state
-            && observed_at == admission_observed_at
-            && let Some(generation) = allocate_generation(&NEXT_INDEX_GENERATION)
-        {
-            index.generation = Some(generation);
-            entry.state = CachedIndexState::Ready { index: index.clone() };
-        }
+        };
+
+        let mut entry = self.entries.remove(position);
+        let available = self.maximum_storage_bytes - index.retained_storage_bytes;
+        let mut retained = self.retained_storage_bytes();
+        self.entries.retain(|other| {
+            if retained > available
+                && let CachedIndexState::Ready { index } = &other.state
+            {
+                retained -= index.retained_storage_bytes;
+                return false;
+            }
+            true
+        });
+        index.generation = Some(generation);
+        entry.state = CachedIndexState::Ready { index: index.clone() };
+        self.entries.push(entry);
+    }
+
+    pub(super) fn retained_storage_bytes(&self) -> usize {
+        self.entries
+            .iter()
+            .map(|entry| match &entry.state {
+                CachedIndexState::Ready { index } => index.retained_storage_bytes,
+                CachedIndexState::Observing { .. } => 0,
+            })
+            .sum()
     }
 
     #[cfg(test)]
     pub(super) fn age_observation_for_test(&mut self, elapsed: Duration) {
-        if let Some(entry) = self.entry.as_mut()
+        if let Some(entry) = self.entries.last_mut()
             && let CachedIndexState::Observing { observed_at } = &mut entry.state
         {
             *observed_at = Instant::now().checked_sub(elapsed).expect("test observation should fit monotonic time");
@@ -121,9 +158,12 @@ pub(super) fn process_index_cache() -> &'static Mutex<IndexCache> {
     INDEX_CACHE.get_or_init(|| Mutex::new(IndexCache::new(MAXIMUM_INDEX_STORAGE_BYTES)))
 }
 
+fn same_inode(left: &BgenSourceIdentity, right: &BgenSourceIdentity) -> bool {
+    left.device_identifier == right.device_identifier && left.inode_identifier == right.inode_identifier
+}
+
 fn same_source_identity(left: &BgenSourceIdentity, right: &BgenSourceIdentity) -> bool {
-    left.device_identifier == right.device_identifier
-        && left.inode_identifier == right.inode_identifier
+    same_inode(left, right)
         && left.change_time_nanoseconds == right.change_time_nanoseconds
         && left.modification_time_nanoseconds == right.modification_time_nanoseconds
         && left.file_size == right.file_size

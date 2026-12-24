@@ -47,9 +47,10 @@ pub struct BgenReadSession<'reader> {
 impl BgenReaderCore {
     /// Open and index a Layout 2 BGEN source.
     ///
-    /// Repeated opens can share the last verified index within this process.
-    /// The cache limits estimated index allocation to 256 `MiB` and one descriptor,
-    /// without retaining a mapping, until eviction or process exit. Each open
+    /// Repeated opens can share verified indexes within this process.
+    /// The cache retains up to eight descriptors and 256 `MiB` of estimated
+    /// index allocation in total, evicting least recently used entries first.
+    /// It retains no mapping. Each open
     /// still maps its own source and checks source identity before publishing
     /// any reused metadata.
     /// Admission requires observing the same opened-file identity for two
@@ -771,15 +772,77 @@ mod tests {
     }
 
     #[test]
-    fn index_cache_eviction_preserves_existing_reader() {
+    fn index_cache_refreshes_recency_across_sources_and_counts_pending_opens() {
+        let cache = Mutex::new(index_cache::IndexCache::new(TEST_INDEX_STORAGE_BYTES));
+        let paths: Vec<_> = (0..=index_cache::BGEN_INDEX_CACHE_CAPACITY)
+            .map(|number| {
+                let path = temporary_bgen_path(&format!("index-cache-lru-{number}"));
+                write_single_variant_bgen(&path);
+                path
+            })
+            .collect();
+        let first = open_with_mature_index(&paths[0], &cache);
+        let second = open_with_mature_index(&paths[1], &cache);
+        let open =
+            |path: &Path| BgenReaderCore::open_with_index_cache(path, &cache).expect("stable fixture should open");
+        for path in &paths[2..index_cache::BGEN_INDEX_CACHE_CAPACITY] {
+            assert_eq!(open(path).verified_index_generation(), None);
+        }
+        let hit = open(&paths[0]);
+        assert!(Arc::ptr_eq(&first.variant_records, &hit.variant_records));
+        assert!(Arc::ptr_eq(&first.variant_metadata, &hit.variant_metadata));
+        assert_eq!(open(&paths[index_cache::BGEN_INDEX_CACHE_CAPACITY]).verified_index_generation(), None);
+        assert_eq!(open(&paths[0]).verified_index_generation(), first.verified_index_generation());
+        assert!(second.verified_index_generation().is_some());
+        assert_eq!(open(&paths[1]).verified_index_generation(), None);
+        assert_reader_decodes_fixture(&second);
+        for path in paths {
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    #[test]
+    fn index_cache_rejects_late_publication_after_reobserving_the_same_inode() {
+        let path = temporary_bgen_path("index-cache-late");
+        write_single_variant_bgen(&path);
+        let reference = Mutex::new(index_cache::IndexCache::new(TEST_INDEX_STORAGE_BYTES));
+        let reader = open_with_mature_index(&path, &reference);
+        let mut parsed =
+            reference.lock().expect("reference cache").lookup(&reader.source).index.expect("fixture index");
+        parsed.generation = None;
+        let mut cache = index_cache::IndexCache::new(TEST_INDEX_STORAGE_BYTES);
+        cache.lookup(&reader.source);
+        cache.age_observation_for_test(Duration::from_secs(2));
+        let admission = cache.lookup(&reader.source).admission_observed_at.expect("mature observation");
+        for number in 0..index_cache::BGEN_INDEX_CACHE_CAPACITY {
+            let other = temporary_bgen_path(&format!("index-cache-other-{number}"));
+            write_single_variant_bgen(&other);
+            let source = super::super::packed8_cache::ValidationCacheSource::open(&other).expect("other source");
+            cache.lookup(&source);
+            let _ = fs::remove_file(other);
+        }
+        assert!(cache.lookup(&reader.source).admission_observed_at.is_none());
+        cache.insert(&reader.source, &mut parsed, admission);
+        assert_eq!(parsed.generation, None);
+        assert!(cache.lookup(&reader.source).index.is_none());
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn index_cache_byte_budget_eviction_preserves_existing_reader() {
         let first_path = temporary_bgen_path("index-cache-eviction-first");
         let second_path = temporary_bgen_path("index-cache-eviction-second");
         write_single_variant_bgen(&first_path);
         write_single_variant_bgen(&second_path);
         replace_fixture_identifier(&second_path, *b"xy");
-        let cache = Mutex::new(index_cache::IndexCache::new(TEST_INDEX_STORAGE_BYTES));
+        let reference = Mutex::new(index_cache::IndexCache::new(TEST_INDEX_STORAGE_BYTES));
+        drop(open_with_mature_index(&first_path, &reference));
+        let single_size = reference.lock().expect("reference cache").retained_storage_bytes();
+        assert!(single_size > 0);
+        let cache = Mutex::new(index_cache::IndexCache::new(2 * single_size - 1));
         let first = open_with_mature_index(&first_path, &cache);
         let second = open_with_mature_index(&second_path, &cache);
+        assert_eq!(cache.lock().expect("local cache").retained_storage_bytes(), single_size);
 
         assert_reader_decodes_fixture(&first);
         assert_reader_decodes_fixture(&second);

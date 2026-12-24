@@ -9,6 +9,8 @@ import jax
 import numpy as np
 import pytest
 
+import tests.test_jax_backend
+import tests.test_regenie2_binary_pipeline
 from g.backend import contracts, packed8_cache, transport
 from g.compute.common import compressed_genotype
 
@@ -396,6 +398,22 @@ def test_verified_range_rejects_changed_input_or_geometry(batch: DecodeRequest) 
         assert backend.reuse_compressed_batch(group, 6, 0, 3, 4, 16) is None
 
 
+def test_returning_to_previous_generation_cannot_resurrect_a_borrowed_batch(batch: DecodeRequest) -> None:
+    """Keeping a borrowed batch alive must not preserve its retired native identity."""
+    backend = tests.test_jax_backend.build_linear_backend()
+    group = contracts.DeviceGroupState(association_state=object(), compressed_transfer_selection=batch.selection)
+    with packed8_cache.resident_packed8(maximum_bytes=BATCH_BYTES):
+        batch.generation = 5
+        batch.run(square=True)
+        borrowed = backend.reuse_compressed_batch(group, 5, 0, 3, 4, 16)
+        assert borrowed is not None and borrowed.borrows_cached_moments
+        batch.generation = 6
+        batch.run(square=True)
+        assert backend.reuse_compressed_batch(group, 6, 0, 3, 4, 16) is not None
+        assert backend.reuse_compressed_batch(group, 5, 0, 3, 4, 16) is None
+        assert not borrowed.genotype_mean.is_deleted()
+
+
 def test_verified_range_requires_valid_and_live_arrays(batch: DecodeRequest, monkeypatch: pytest.MonkeyPatch) -> None:
     """Pending validation, error statuses and donated arrays cannot serve early lookups."""
     backend = transport.BackendTransport()
@@ -617,9 +635,7 @@ def test_only_full_verified_hits_can_reuse_native_columns(
 ) -> None:
     """The first read and any locally revalidated hit must still deliver raw statistics."""
     batch.compute_variant_count = width
-    backend = transport.BackendTransport()
-    backend.retain_compressed_imputed_dosage_square_sum = True
-    backend.collect_compressed_sparse_candidate_mask = False
+    backend = tests.test_jax_backend.build_linear_backend()
     group = contracts.DeviceGroupState(association_state=object(), compressed_transfer_selection=batch.selection)
     full = jax.block_until_ready(
         batch.decode(retain_imputed_dosage_square_sum=True, collect_sparse_candidate_mask=True)
@@ -633,15 +649,91 @@ def test_only_full_verified_hits_can_reuse_native_columns(
         upload.reservation.output_columns = columns
         first = backend.resolve_genotypes(upload)
         assert first.output_columns is None and first.raw_packed8_statistics is full.raw_packed8_statistics
+        assert not first.borrows_cached_moments
+        assert first.genotype_mean is not full.genotype_mean
+        assert first.imputed_dosage_square_sum is not full.imputed_dosage_square_sum
         backend.packed8_validation.complete = complete
         for _ in range(2):
             hit = backend.reuse_compressed_batch(group, 9, 0, 3, width, batch.slab.size)
             assert hit is not None and hit.genotype_values is first.genotype_values
+            assert hit.borrows_cached_moments and hit.sparse_candidate_mask is None
+            assert hit.genotype_mean is full.genotype_mean
+            assert hit.imputed_dosage_square_sum is not None
+            assert hit.imputed_dosage_square_sum is full.imputed_dosage_square_sum
             if width == 3 and complete and published:
                 assert hit.output_columns is columns and hit.raw_packed8_statistics is None
             else:
                 assert hit.output_columns is None and hit.raw_packed8_statistics is full.raw_packed8_statistics
                 assert upload.reservation.output_columns is None
+
+
+@pytest.mark.parametrize("width", [3, 4])
+def test_repeated_linear_scores_preserve_cached_moments(batch: DecodeRequest, width: int) -> None:
+    """Repeated full and padded scores must agree with donation of private copies."""
+    backend = tests.test_jax_backend.build_linear_backend()
+    group = backend.prepare_group(
+        phenotype_matrix=np.asarray([[0, 2, 1, 4, 3]], dtype=np.float32),
+        covariate_matrix=np.ones((5, 1), dtype=np.float32),
+        source_sample_count=batch.selection.source_sample_count,
+        selected_sample_count=batch.selection.selected_sample_count,
+        selection_start=batch.selection.selection_start,
+        selected_sample_indices=None,
+    )
+    chromosome = backend.prepare_chromosome(group, np.zeros((1, 5), dtype=np.float32))
+    batch.generation = 5
+    batch.compute_variant_count = width
+    batch.dosage_sum = 5 * 255
+    batch.dosage_square_sum = 9 * 255**2
+    dosages = np.tile(np.asarray([0, 0, 1, 2, 2], dtype=np.float64), (width, 1))
+    packed = tests.test_regenie2_binary_pipeline.encode_integer_dosages_as_packed8(dosages)
+    decoded = dataclasses.replace(
+        batch.decode(retain_imputed_dosage_square_sum=True, collect_sparse_candidate_mask=True),
+        packed_probability_pairs_by_variant=jax.device_put(packed),
+        imputed_dosage_square_sum=jax.device_put(np.full(width, 9, dtype=np.float32)),
+    )
+    assert decoded.imputed_dosage_square_sum is not None
+    with packed8_cache.resident_packed8(maximum_bytes=BATCH_BYTES):
+        entry = batch.prepare()
+        assert entry is not None
+        entry.fill(jax.block_until_ready(decoded), backend.packed8_validation)
+        backend.packed8_validation.complete = True
+        private = transport.device_genotype_batch_from_decoded(batch.run(square=True), reservation=None)
+        assert not private.borrows_cached_moments
+        assert private.genotype_mean is not decoded.genotype_mean
+        assert private.imputed_dosage_square_sum is not decoded.imputed_dosage_square_sum
+        expected = jax.device_get(backend.compute_batch(chromosome, private).association)
+        assert np.all(np.isfinite(expected.beta))
+        for _ in range(2):
+            hit = backend.reuse_compressed_batch(group, 5, 0, 3, width, batch.slab.size)
+            assert hit is not None and hit.borrows_cached_moments
+            observed = jax.device_get(backend.compute_batch(chromosome, hit).association)
+            for actual, reference in zip(jax.tree.leaves(observed), jax.tree.leaves(expected), strict=True):
+                np.testing.assert_array_equal(actual, reference)
+            assert not decoded.genotype_mean.is_deleted()
+            assert not decoded.imputed_dosage_square_sum.is_deleted()
+
+
+def test_binary_hits_can_donate_private_means_after_linear_reuse(batch: DecodeRequest) -> None:
+    """Binary scores and Firth must keep their private mean even after a linear hit."""
+    linear = tests.test_jax_backend.build_linear_backend()
+    group = contracts.DeviceGroupState(association_state=object(), compressed_transfer_selection=batch.selection)
+    with packed8_cache.resident_packed8(maximum_bytes=BATCH_BYTES):
+        batch.generation = 5
+        batch.run(square=True)
+        borrowed = linear.reuse_compressed_batch(group, 5, 0, 3, 4, 16)
+        assert borrowed is not None and borrowed.borrows_cached_moments
+        for backend in (
+            tests.test_jax_backend.build_binary_score_backend(),
+            tests.test_jax_backend.build_firth_backend(),
+        ):
+            binary = backend.reuse_compressed_batch(group, 5, 0, 3, 4, 16)
+            assert binary is not None and not binary.borrows_cached_moments
+            assert binary.genotype_mean is not borrowed.genotype_mean
+            assert binary.imputed_dosage_square_sum is None
+            assert (binary.sparse_candidate_mask is not None) == backend.collect_compressed_sparse_candidate_mask
+            binary.genotype_mean.delete()
+            assert not borrowed.genotype_mean.is_deleted()
+        assert linear.reuse_compressed_batch(group, 5, 0, 3, 4, 16) is not None
 
 
 @pytest.mark.parametrize("success", [True, False])

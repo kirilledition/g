@@ -128,7 +128,7 @@ uv run --no-sync g batch \
 Batch mode constructs every frontend config and checks output-root and
 process-policy compatibility before starting. Run-owned input, output, and
 resume preflight remains per entry. The process reuses JAX/CUDA state, compiled
-executables, and one verified BGEN index. Shape changes may compile an additional
+executables, and verified BGEN indexes. Shape changes may compile an additional
 executable, so group configs with stable shapes when throughput is the priority.
 
 Approximate-Firth chunk executables specialize on correction settings and
@@ -139,20 +139,24 @@ candidate geometry can still compile a separate executable. This reduces
 repeated setup work across compatible scans; it does not make an already
 compiled chunk kernel faster.
 
-The process-local BGEN cache retains at most one index with an estimated
-allocation size of 256 MiB or less, plus one open file descriptor. It retains
-no mapping or genotype payload. Larger indexes are usable but are not cached.
-Each open still validates the source and creates its own mapping; matching
+The process-local BGEN cache tracks up to eight files, including files
+still under observation, with one open descriptor per file. All retained
+indexes together have a 256 MiB estimated allocation budget. When either
+limit is reached the cache evicts the least recently used sources or indexes
+as needed. Larger individual indexes remain usable without retention.
+The cache holds no mapping or genotype payload.
+Each open still validates the source and creates its own mapping. Matching
 device, inode, size, modification time, and change time permit index reuse,
 including through path aliases. An index remains reusable after the previous
-reader closes. This helps repeated scans within one process, not independent
-CLI processes. Allocator bookkeeping and retained free pages can make process
+reader closes. This helps when a process alternates between files
+whose indexes fit together. A single pass over distinct files or a new CLI
+process still pays the indexing cost. Allocator bookkeeping and retained free pages can make process
 RSS larger than the cache's allocation budget.
 Before admitting an index, the cache observes an unchanged physical identity
 for at least two seconds using a monotonic clock, then reparses the source.
 This avoids stale reuse when filesystem timestamps have only second precision.
-The initial opens can therefore still pay indexing cost; admission never waits
-or blocks a run for that interval.
+Each file has its own observation interval. Runs proceed without waiting
+for the interval to expire.
 
 In the [September 2026 measurements](../development/performance-review-2026-09-23.md),
 repeated hot binary scans took 11.8% less time on the chromosome-22 fixture.
@@ -264,6 +268,13 @@ on the two measured chromosomes, including the first fill. A
 [follow-up comparing cache versions](../development/gpu-architecture-review-2026-12-23.md#first-fill-and-repeated-scans)
 measured the benefit of overlapping the first fill with computation.
 Every analysis still computes the association and writes its own output.
+On verified GPU cache hits, quantitative scoring reads the genotype mean
+and imputed dosage square sum directly, including on padded tail blocks.
+Fresh uploads and both binary modes retain their existing buffer ownership.
+The [warm measurements](../development/gpu-architecture-review-2026-12-23.md#repeated-quantitative-scans-and-alternating-inputs)
+separate this saving from the benefit of keeping multiple BGEN indexes.
+The GPU cache still switches to one active file generation at a time.
+
 By default the cache retains contiguous sample selections through the
 ordinary compressed GPU path. The producer reserves space before it
 submits the upload and the compute worker fills each entry during

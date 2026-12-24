@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import functools
 import typing
 
 import jax
@@ -18,15 +17,10 @@ if typing.TYPE_CHECKING:
 type Regenie2MultiLinearChunkResult = association_result.AssociationResult[jax.Array, None]
 
 
-@functools.partial(
-    jax.jit,
-    static_argnames=("linear_minimum_variance", "linear_relative_variance_tolerance"),
-    donate_argnames=(
-        "native_genotype_mean",
-        "genotype_imputed_dosage_square_sum",
-    ),
-)
-def compute_multi_linear_chunk_packed8_donating_inputs(
+LINEAR_STATIC_ARGUMENTS = ("linear_minimum_variance", "linear_relative_variance_tolerance")
+
+
+def compute_multi_linear_chunk_packed8_core(
     chromosome_state: regenie2_linear_state.Regenie2MultiLinearChromosomeState,
     packed_probability_pairs_by_variant: jax.Array,
     native_genotype_mean: jax.Array,
@@ -46,6 +40,17 @@ def compute_multi_linear_chunk_packed8_donating_inputs(
         linear_minimum_variance=linear_minimum_variance,
         linear_relative_variance_tolerance=linear_relative_variance_tolerance,
     )
+
+
+compute_multi_linear_chunk_packed8 = jax.jit(
+    compute_multi_linear_chunk_packed8_core,
+    static_argnames=LINEAR_STATIC_ARGUMENTS,
+)
+compute_multi_linear_chunk_packed8_donating_inputs = jax.jit(
+    compute_multi_linear_chunk_packed8_core,
+    static_argnames=LINEAR_STATIC_ARGUMENTS,
+    donate_argnames=("native_genotype_mean", "genotype_imputed_dosage_square_sum"),
+)
 
 
 def compute_regenie2_linear_chunk_trait_major_variant_major_core(

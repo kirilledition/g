@@ -87,6 +87,7 @@ class LinearJaxBackend(transport.BackendTransport):
     """Execute linear REGENIE kernels without runtime mode dispatch."""
 
     supports_compact_packed8 = True
+    borrow_cached_moments = True
     retain_compressed_imputed_dosage_square_sum = True
     collect_compressed_sparse_candidate_mask = False
 
@@ -167,7 +168,12 @@ class LinearJaxBackend(transport.BackendTransport):
         if batch.imputed_dosage_square_sum is None:
             raise ValueError("Linear association requires imputed dosage square sums.")
         if batch.packed8:
-            association = self._linear_score.compute_multi_linear_chunk_packed8_donating_inputs(
+            score = (
+                self._linear_score.compute_multi_linear_chunk_packed8
+                if batch.borrows_cached_moments
+                else self._linear_score.compute_multi_linear_chunk_packed8_donating_inputs
+            )
+            association = score(
                 chromosome_state=chromosome_state,
                 packed_probability_pairs_by_variant=batch.genotype_values,
                 native_genotype_mean=batch.genotype_mean,
