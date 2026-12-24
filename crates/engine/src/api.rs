@@ -5,5 +5,5 @@ pub use crate::backend::{
     MaterializedAssociationBatch, MaterializedGenotypeStatistics, PreparedChromosome, SampleMajorCovariateMatrix,
     TraitMajorMatrix,
 };
-pub use crate::run::RunHooks;
+pub use crate::run::{ResidentScan, RunHooks};
 pub use crate::run_coordinator::{EngineRunError, PhenotypeRunArtifact, execute_coordinated_run};

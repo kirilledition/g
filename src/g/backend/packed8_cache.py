@@ -83,6 +83,8 @@ class CacheEntry:
     selected_sample_count: int
     decoded: compressed_genotype.DecodedPacked8DeflateBatch | None
     validation: StatisticsValidation | None
+    output_columns: object | None
+    needs_padding_check: bool
 
     def fill(
         self, decoded: compressed_genotype.DecodedPacked8DeflateBatch, validation: StatisticsValidation | None
@@ -251,7 +253,7 @@ class Packed8Cache:
         self,
         key: _BatchKey,
         slab: npt.NDArray[np.uint8] | None,
-    ) -> compressed_genotype.DecodedPacked8DeflateBatch | None:
+    ) -> CacheEntry | None:
         """Check source identity or exact bytes and admit only successfully decoded data."""
         entries = self._prepared if isinstance(key.identity, _VerifiedRange) else self._unverified
         batch = entries.get(key)
@@ -269,8 +271,11 @@ class Packed8Cache:
         decoded = batch.decoded
         try:
             if matches and decoded is not None and not any(array.is_deleted() for array in jax.tree.leaves(decoded)):
-                if batch.validation is not None and batch.validation.complete:
-                    return decoded
+                if batch.validation is not None and batch.validation.complete and not batch.needs_padding_check:
+                    return batch
+                # A local device check cannot publish native columns from an
+                # interrupted writer, even if the statistics themselves are valid.
+                batch.output_columns = None
                 statistics = decoded.raw_packed8_statistics
                 if not all(array_is_ready(array) for array in jax.tree.leaves(statistics)):
                     return None
@@ -278,7 +283,8 @@ class Packed8Cache:
                     # Local validation covers only this entry. Never acknowledge
                     # other blocks from an incomplete native run.
                     batch.validation = StatisticsValidation(complete=True)
-                    return decoded
+                    batch.needs_padding_check = False
+                    return batch
         except Exception:
             # A failed device query must not leave the entry eligible again.
             del entries[key]
@@ -294,20 +300,21 @@ class Packed8Cache:
         key: _BatchKey,
         slab: npt.NDArray[np.uint8],
         metadata: npt.NDArray[np.uint32],
-    ) -> compressed_genotype.DecodedPacked8DeflateBatch | CacheEntry | None:
+    ) -> CacheEntry | None:
         """Return a hit, reserve a pending entry, or fall back to ordinary delivery."""
-        decoded = self.lookup(key, slab)
+        batch = self.lookup(key, slab)
         verified = isinstance(key.identity, _VerifiedRange)
-        if decoded is None and verified and key not in self._prepared and self._unverified:
+        if batch is None and verified and key not in self._prepared and self._unverified:
             # A first scan may precede publication of the immutable native
             # index. Promote its byte-checked entry without charging it twice.
             previous = dataclasses.replace(key, identity=metadata.tobytes())
-            decoded = self.lookup(previous, slab)
-            if decoded is not None:
-                self._prepared[key] = dataclasses.replace(self._unverified.pop(previous), prefix=None)
-        if decoded is not None:
+            batch = self.lookup(previous, slab)
+            if batch is not None:
+                batch = dataclasses.replace(self._unverified.pop(previous), prefix=None, output_columns=None)
+                self._prepared[key] = batch
+        if batch is not None:
             self.hits += 1
-            return decoded
+            return batch
 
         self.misses += 1
         # Two probabilities per sample, two float32 moments, a boolean mask,
@@ -337,6 +344,8 @@ class Packed8Cache:
             selected_sample_count=key.selected_sample_count,
             decoded=None,
             validation=None,
+            output_columns=None,
+            needs_padding_check=key.logical_variant_count < key.compute_variant_count,
         )
         self._remaining_bytes -= expected_bytes
         entries[key] = reservation
@@ -465,9 +474,7 @@ def reuse_verified_batch(
     compute_variant_count: int,
     slab_size: int,
     transfer_selection: contracts.DeviceCompressedTransferSelection,
-    retain_imputed_dosage_square_sum: bool,
-    collect_sparse_candidate_mask: bool,
-) -> compressed_genotype.DecodedPacked8DeflateBatch | None:
+) -> CacheEntry | None:
     """Look up a previously decoded block before reading the compressed source."""
     cache = _active.get()
     if cache is None or cache._closed:
@@ -482,16 +489,12 @@ def reuse_verified_batch(
     )
     if key is None:
         return None
-    decoded = cache.lookup(key, None)
-    if decoded is None:
+    batch = cache.lookup(key, None)
+    if batch is None:
         return None
     cache.hits += 1
     cache.prepared_hits += 1
-    return select_operands(
-        decoded,
-        retain_imputed_dosage_square_sum=retain_imputed_dosage_square_sum,
-        collect_sparse_candidate_mask=collect_sparse_candidate_mask,
-    )
+    return batch
 
 
 def valid_compressed_input(slab: npt.NDArray[np.uint8], metadata: npt.NDArray[np.uint32]) -> bool:
@@ -515,12 +518,9 @@ def prepare_cached_batch(
     compressed_metadata: npt.NDArray[np.uint32],
     transfer_selection: contracts.DeviceCompressedTransferSelection,
     compute_variant_count: int,
-    retain_imputed_dosage_square_sum: bool,
-    collect_sparse_candidate_mask: bool,
-) -> compressed_genotype.DecodedPacked8DeflateBatch | CacheEntry | None:
+) -> CacheEntry | None:
     """Check for reuse or reserve an entry before scheduling an upload."""
     cache = _active.get()
-    decoded = None
     if cache is not None and not cache._closed and valid_compressed_input(compressed_slab, compressed_metadata):
         cache.select_generation(index_generation)
         identity = (
@@ -532,15 +532,8 @@ def prepare_cached_batch(
             transfer_selection, compute_variant_count, compressed_metadata.shape[0], compressed_slab.size, identity
         )
         if key is not None:
-            decoded = cache.reserve_or_reuse(key, compressed_slab, compressed_metadata)
-    if decoded is None or isinstance(decoded, CacheEntry):
-        return decoded
-
-    return select_operands(
-        decoded,
-        retain_imputed_dosage_square_sum=retain_imputed_dosage_square_sum,
-        collect_sparse_candidate_mask=collect_sparse_candidate_mask,
-    )
+            return cache.reserve_or_reuse(key, compressed_slab, compressed_metadata)
+    return None
 
 
 def select_operands(
@@ -560,4 +553,48 @@ def select_operands(
         if retain_imputed_dosage_square_sum and square_sum is not None
         else None,
         sparse_candidate_mask=decoded.sparse_candidate_mask if collect_sparse_candidate_mask else None,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _ResidentScan:
+    generation: int
+    selection_start: int
+    sample_count: int
+    chunk_size: int
+    chunk_stops: list[int]
+
+
+def resident_scan() -> _ResidentScan | None:
+    """Describe contiguous confirmed coverage for scheduling, without touching the GPU.
+
+    The native reader matches generation, selection and every planned range.
+    Actual reuse still goes through the full per-batch checks.
+    """
+    cache = _active.get()
+    if cache is None or cache._closed or cache._generation is None or not cache._prepared:
+        return None
+    first = next(iter(cache._prepared))
+    stops: list[int] = []
+    for key, entry in cache._prepared.items():
+        if (
+            entry.decoded is None
+            or entry.validation is None
+            or not entry.validation.complete
+            or not isinstance(key.identity, _VerifiedRange)
+            or key.identity.generation != cache._generation
+            or key.identity.variant_start != (stops[-1] if stops else 0)
+            or key.device != first.device
+            or key.selection_start != first.selection_start
+            or key.selected_sample_count != first.selected_sample_count
+            or key.compute_variant_count != first.compute_variant_count
+        ):
+            return None
+        stops.append(key.identity.variant_start + key.logical_variant_count)
+    return _ResidentScan(
+        generation=cache._generation,
+        selection_start=first.selection_start,
+        sample_count=first.selected_sample_count,
+        chunk_size=first.compute_variant_count,
+        chunk_stops=stops,
     )

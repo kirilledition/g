@@ -217,13 +217,13 @@ impl OutputWriterSession {
 }
 
 pub(crate) fn validate_output_writer_settings(
-    output_plan: &g_plan::OutputPlan,
+    writer_thread_count: u32,
     output_run_count: usize,
 ) -> Result<(), OutputError> {
     if output_run_count == 0 {
         return Ok(());
     }
-    let writer_thread_count = usize::try_from(output_plan.writer_thread_count).map_err(OutputError::runtime)?;
+    let writer_thread_count = usize::try_from(writer_thread_count).map_err(OutputError::runtime)?;
     OutputWriterPool::validate_settings(writer_thread_count, crate::WRITER_QUEUE_DEPTH)
 }
 
@@ -236,7 +236,7 @@ pub(crate) fn validate_output_writer_settings(
 pub(crate) fn create_output_writer_sessions(
     run_directories: Vec<PathBuf>,
     parts_directories: Vec<PathBuf>,
-    output_plan: &g_plan::OutputPlan,
+    writer_thread_count: u32,
     collect_stage_timings: bool,
 ) -> Result<Vec<OutputWriterSession>, OutputError> {
     if run_directories.len() != parts_directories.len() {
@@ -246,11 +246,11 @@ pub(crate) fn create_output_writer_sessions(
             parts_directories.len()
         )));
     }
-    validate_output_writer_settings(output_plan, run_directories.len())?;
+    validate_output_writer_settings(writer_thread_count, run_directories.len())?;
     if run_directories.is_empty() {
         return Ok(Vec::new());
     }
-    let writer_thread_count = usize::try_from(output_plan.writer_thread_count).map_err(OutputError::runtime)?;
+    let writer_thread_count = usize::try_from(writer_thread_count).map_err(OutputError::runtime)?;
     let writer_pool = OutputWriterPool::new(writer_thread_count, crate::WRITER_QUEUE_DEPTH)?;
     // Never let a pool shared across phenotypes wait for another chunk.
     // A producer blocked on a full queue could otherwise starve every worker.
@@ -308,29 +308,21 @@ mod tests {
     use super::{create_output_writer_sessions, finish_output_writer_sessions};
     use crate::manifest::TerminalRunState;
 
-    fn output_plan(writer_thread_count: u32) -> g_plan::OutputPlan {
-        g_plan::OutputPlan { output_run_root: "unused".to_string(), resume: false, writer_thread_count }
-    }
-
     #[test]
     fn session_creation_validates_directory_geometry_and_writer_count() {
-        let mismatch = create_output_writer_sessions(vec![PathBuf::from("run")], Vec::new(), &output_plan(1), false)
+        let mismatch = create_output_writer_sessions(vec![PathBuf::from("run")], Vec::new(), 1, false)
             .err()
             .expect("directory count mismatch is rejected");
         assert!(mismatch.to_string().contains("run directory count (1)"));
 
-        let empty = create_output_writer_sessions(Vec::new(), Vec::new(), &output_plan(0), false)
+        let empty = create_output_writer_sessions(Vec::new(), Vec::new(), 0, false)
             .expect("empty session set needs no workers");
         assert!(empty.is_empty());
 
-        let zero_workers = create_output_writer_sessions(
-            vec![PathBuf::from("run")],
-            vec![PathBuf::from("parts")],
-            &output_plan(0),
-            false,
-        )
-        .err()
-        .expect("nonempty session set needs workers");
+        let zero_workers =
+            create_output_writer_sessions(vec![PathBuf::from("run")], vec![PathBuf::from("parts")], 0, false)
+                .err()
+                .expect("nonempty session set needs workers");
         assert!(zero_workers.to_string().contains("Writer thread count must be at least 1"));
     }
 

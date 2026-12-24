@@ -99,6 +99,7 @@ struct ManagedOutputRun {
 pub struct OutputManager {
     run_plan: Arc<g_plan::RunPlan>,
     effective_config_toml: String,
+    writer_thread_count: u32,
     runs: Vec<ManagedOutputRun>,
     run_indices_by_phenotype: BTreeMap<String, usize>,
     writer_sessions: Option<Vec<Arc<OutputWriterSession>>>,
@@ -146,6 +147,7 @@ impl OutputManager {
             run.existing_manifest_json = inspect_output_run(&run.paths, run_plan.output.resume)?;
         }
         Ok(Self {
+            writer_thread_count: run_plan.output.writer_thread_count,
             run_plan,
             effective_config_toml,
             runs,
@@ -153,6 +155,23 @@ impl OutputManager {
             writer_sessions: None,
             terminal: false,
         })
+    }
+
+    /// Expand the implicit pool only for at least two full waves of Parquet files.
+    /// Keep two cores for the producer and result materialization.
+    pub fn tune_resident_writers(&mut self, chunk_count: usize) {
+        const RESIDENT_WRITERS: u16 = 6;
+        const MINIMUM_CPUS: u16 = RESIDENT_WRITERS + 2;
+        let file_count = chunk_count.div_ceil(crate::CHUNKS_PER_PARQUET_FILE);
+        if self.writer_sessions.is_none()
+            && self.writer_thread_count == 4
+            && self.runs.len() == 1
+            && file_count >= 2 * usize::from(RESIDENT_WRITERS)
+            && self.run_plan.compute.cpu_thread_count.is_none_or(|count| count >= u32::from(MINIMUM_CPUS))
+            && std::thread::available_parallelism().is_ok_and(|count| count.get() >= usize::from(MINIMUM_CPUS))
+        {
+            self.writer_thread_count = u32::from(RESIDENT_WRITERS);
+        }
     }
 
     /// Return the concrete GPU genotype format recorded by an existing manifest.
@@ -187,7 +206,7 @@ impl OutputManager {
             return Err(OutputError::InvalidInput("Output manager is already initialized.".to_string()));
         }
         validate_output_directory_ownership(&self.runs)?;
-        validate_output_writer_settings(&self.run_plan.output, self.runs.len())?;
+        validate_output_writer_settings(self.writer_thread_count, self.runs.len())?;
         let mut headers_by_phenotype = BTreeMap::new();
         let mut fingerprint_cache = ManifestFileFingerprintCache::default();
         for current_header_input in current_header_inputs {
@@ -252,7 +271,7 @@ impl OutputManager {
                 run.existing_manifest_json.as_deref(),
                 &current_header,
                 resumed_chunk_commits,
-                manifest_metadata_from_plan(&self.run_plan, run)?,
+                manifest_metadata_from_plan(&self.run_plan, run, self.writer_thread_count)?,
             )?;
             run.committed_chunk_identifiers = Arc::new(
                 committed_chunk_identifiers
@@ -271,7 +290,7 @@ impl OutputManager {
         let writer_sessions = create_output_writer_sessions(
             self.runs.iter().map(|run| run.paths.run_directory.clone()).collect(),
             self.runs.iter().map(|run| run.paths.parts_directory.clone()).collect(),
-            &self.run_plan.output,
+            self.writer_thread_count,
             collect_stage_timings,
         )?;
         self.writer_sessions = Some(writer_sessions.into_iter().map(Arc::new).collect());
@@ -333,7 +352,7 @@ impl OutputManager {
         let writer_sessions = self.writer_sessions.as_deref().ok_or_else(|| {
             OutputError::InvalidInput("Output manager must be initialized before completion.".to_string())
         })?;
-        let thread_count = finish_thread_count(&self.run_plan.output, writer_sessions.len())?;
+        let thread_count = finish_thread_count(self.writer_thread_count, writer_sessions.len())?;
         finish_output_writer_sessions(writer_sessions, thread_count, terminal_state)?;
         self.terminal = true;
         Ok(())
@@ -413,8 +432,8 @@ impl Drop for OutputManager {
     }
 }
 
-fn finish_thread_count(output_plan: &g_plan::OutputPlan, writer_session_count: usize) -> OutputResult<usize> {
-    let requested_thread_count = usize::try_from(output_plan.writer_thread_count).map_err(OutputError::runtime)?;
+fn finish_thread_count(writer_thread_count: u32, writer_session_count: usize) -> OutputResult<usize> {
+    let requested_thread_count = usize::try_from(writer_thread_count).map_err(OutputError::runtime)?;
     if requested_thread_count == 0 && writer_session_count != 0 {
         return Err(OutputError::InvalidInput("Writer finish thread count must be positive.".to_string()));
     }
@@ -453,6 +472,7 @@ struct ManifestRuntime {
 fn manifest_metadata_from_plan(
     run_plan: &g_plan::RunPlan,
     run: &ManagedOutputRun,
+    writer_threads: u32,
 ) -> OutputResult<RunManifestMetadata> {
     let command = serde_json::to_value(ManifestCommand {
         interface: COMMAND_INTERFACE,
@@ -463,7 +483,7 @@ fn manifest_metadata_from_plan(
     let runtime = serde_json::to_value(ManifestRuntime {
         device: run_plan.compute.device.as_str(),
         cpu_threads: run_plan.compute.cpu_thread_count,
-        writer_threads: run_plan.output.writer_thread_count,
+        writer_threads,
         writer_queue_depth: crate::WRITER_QUEUE_DEPTH,
         chunks_per_parquet_file: crate::CHUNKS_PER_PARQUET_FILE,
         parquet_compression: "zstd",
@@ -476,17 +496,13 @@ fn manifest_metadata_from_plan(
 mod tests {
     use super::finish_thread_count;
 
-    fn output_plan(writer_thread_count: u32) -> g_plan::OutputPlan {
-        g_plan::OutputPlan { output_run_root: "unused".to_string(), resume: false, writer_thread_count }
-    }
-
     #[test]
     fn finish_thread_count_is_bounded_by_sessions_and_rejects_zero_with_work() {
-        assert_eq!(finish_thread_count(&output_plan(8), 3).expect("thread count is valid"), 3);
-        assert_eq!(finish_thread_count(&output_plan(2), 3).expect("thread count is valid"), 2);
-        assert_eq!(finish_thread_count(&output_plan(0), 0).expect("empty output needs no threads"), 0);
+        assert_eq!(finish_thread_count(8, 3).expect("thread count is valid"), 3);
+        assert_eq!(finish_thread_count(2, 3).expect("thread count is valid"), 2);
+        assert_eq!(finish_thread_count(0, 0).expect("empty output needs no threads"), 0);
 
-        let error = finish_thread_count(&output_plan(0), 1).expect_err("zero threads with output is rejected");
+        let error = finish_thread_count(0, 1).expect_err("zero threads with output is rejected");
         assert!(error.to_string().contains("must be positive"));
     }
 }

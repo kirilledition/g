@@ -6,10 +6,12 @@ use serde::Serialize;
 use super::partial::PartialConfig;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools, reason = "Each flag records an independent user option across config layers.")]
 pub(crate) struct ConfigProvenance {
     pub(crate) fallback_method: bool,
     pub(crate) p_threshold: bool,
     pub(crate) firth_se: bool,
+    pub(crate) writer_threads: bool,
 }
 
 impl ConfigProvenance {
@@ -18,6 +20,7 @@ impl ConfigProvenance {
             fallback_method: partial_config.binary.fallback_method.is_some(),
             p_threshold: partial_config.binary.p_threshold.is_some(),
             firth_se: partial_config.binary.firth_se.is_some(),
+            writer_threads: partial_config.output.writer_threads.is_some(),
         }
     }
 
@@ -25,6 +28,7 @@ impl ConfigProvenance {
         self.fallback_method |= override_provenance.fallback_method;
         self.p_threshold |= override_provenance.p_threshold;
         self.firth_se |= override_provenance.firth_se;
+        self.writer_threads |= override_provenance.writer_threads;
     }
 }
 

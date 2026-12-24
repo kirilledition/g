@@ -72,6 +72,15 @@ pub trait NativeRunHost: Send {
     /// Python-boundary error type.
     type Error: std::error::Error + Send + Sync + 'static;
 
+    /// Return a hint for sizing the writer pool of an already resident scan.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the host cannot read its active cache.
+    fn resident_scan(&self) -> Result<Option<g_engine::ResidentScan>, Self::Error> {
+        Ok(None)
+    }
+
     /// Install the Python logging bridge after Rust initialized logging sinks.
     ///
     /// # Errors
@@ -149,6 +158,7 @@ pub trait NativeRunHost: Send {
 
 struct HostRunHooks<'host, Host> {
     host: &'host mut Host,
+    resident_scan: Option<g_engine::ResidentScan>,
 }
 
 impl<Host> RunHooks for HostRunHooks<'_, Host>
@@ -157,6 +167,10 @@ where
 {
     type BackendError = <Host::Backend as AssociationBackend>::Error;
     type Error = Host::Error;
+
+    fn resident_scan(&self) -> Option<&g_engine::ResidentScan> {
+        self.resident_scan.as_ref()
+    }
 
     fn check_interruption(&mut self) -> Result<(), Self::Error> {
         check_interruption(self.host)
@@ -197,14 +211,14 @@ where
 {
     if compiled_runs.len() == 1 {
         let compiled_run = compiled_runs.pop().expect("one compiled run was checked");
-        return run_compiled_cli(compiled_run.run_plan, compiled_run.effective_config_toml, host);
+        return run_compiled_cli(compiled_run, host);
     }
     if let Err(error) = preflight_compiled_runs(&compiled_runs, host) {
         return Ok(failed_terminal_result(host, None, &error, None));
     }
     let mut output = CliRunResult::default();
     for (run_index, compiled_run) in compiled_runs.into_iter().enumerate() {
-        let run_result = run_compiled_cli(compiled_run.run_plan, compiled_run.effective_config_toml, host)?;
+        let run_result = run_compiled_cli(compiled_run, host)?;
         let run_failed = run_result.exit_code != 0;
         output.append(run_result);
         if run_failed {
@@ -275,16 +289,13 @@ where
     Ok(())
 }
 
-fn run_compiled_cli<Host>(
-    run_plan: g_plan::RunPlan,
-    effective_config_toml: String,
-    host: &mut Host,
-) -> Result<CliRunResult, Host::Error>
+fn run_compiled_cli<Host>(compiled_run: CompiledCliRun, host: &mut Host) -> Result<CliRunResult, Host::Error>
 where
     Host: NativeRunHost,
     Host::Backend: AssociationBackend + 'static,
 {
     let mut output = CliRunResult::default();
+    let CompiledCliRun { run_plan, effective_config_toml, writer_threads_explicit } = compiled_run;
     let native_session_policy = project_native_run_session_policy(&run_plan);
     let mut native_session = match open_compatible_native_run_session(host, native_session_policy) {
         Ok(session) => session,
@@ -312,9 +323,19 @@ where
                 stage_timing_recorder.as_deref_mut(),
             )?)
         };
+        let resident_scan = if !writer_threads_explicit
+            && !run_plan.output.resume
+            && run_plan.compute.device == g_plan::Device::Gpu
+            && run_plan.phenotype_runs.len() == 1
+            && run_plan.correction.method == g_plan::BinaryFallbackMethod::ScoreOnly
+        {
+            host.resident_scan()?
+        } else {
+            None
+        };
         let thread_name_for_run = thread_name.as_str();
         let execution_result = Host::detach(|| {
-            let mut hooks = HostRunHooks { host };
+            let mut hooks = HostRunHooks { host, resident_scan };
             g_engine::execute_coordinated_run(
                 run_plan,
                 effective_config_toml,
@@ -662,7 +683,11 @@ mod tests {
     use crate::{CliRunResult, NativeRunInterruption};
 
     fn compiled_run(run_plan: g_plan::RunPlan) -> CompiledCliRun {
-        CompiledCliRun { run_plan, effective_config_toml: "[test]\nfixture = true\n".to_string() }
+        CompiledCliRun {
+            run_plan,
+            writer_threads_explicit: false,
+            effective_config_toml: "[test]\nfixture = true\n".to_string(),
+        }
     }
 
     #[test]
@@ -747,7 +772,7 @@ mod tests {
             interruption_results: [Err(interruption.clone())].into(),
             ..TestNativeRunHost::default()
         };
-        let mut hooks = HostRunHooks { host: &mut host };
+        let mut hooks = HostRunHooks { host: &mut host, resident_scan: None };
         assert_eq!(hooks.check_interruption(), Err(interruption.clone()));
         assert_eq!(
             <HostRunHooks<'_, TestNativeRunHost> as RunHooks>::interruption_signal_name(&interruption),
@@ -922,8 +947,8 @@ mod tests {
         let mut run_plan = fixture.run_plan(g_plan::AssociationMode::Regenie2Linear);
         run_plan.compute.jax_cache_directory = Some(fixture.root_path().join("jax-cache").display().to_string());
         let mut host = TestNativeRunHost::default();
-        let output = run_compiled_cli(run_plan, "[test]\nfixture = true\n".to_string(), &mut host)
-            .expect("engine failure should become terminal output");
+        let output =
+            run_compiled_cli(compiled_run(run_plan), &mut host).expect("engine failure should become terminal output");
 
         assert_eq!(output.exit_code, 1);
         let error_text = output.stderr_chunks.concat();
@@ -953,7 +978,7 @@ mod tests {
         let mut host =
             TestNativeRunHost { current_thread_error: Some(expected_error.clone()), ..TestNativeRunHost::default() };
         let result =
-            run_compiled_cli(fixture.run_plan(g_plan::AssociationMode::Regenie2Linear), String::new(), &mut host);
+            run_compiled_cli(compiled_run(fixture.run_plan(g_plan::AssociationMode::Regenie2Linear)), &mut host);
         assert_eq!(result, Err(expected_error));
         assert_eq!(host.calls, ["current_thread_name"]);
     }

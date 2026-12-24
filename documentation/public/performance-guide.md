@@ -293,7 +293,17 @@ before reuse. This [first-repeat optimization](../development/gpu-architecture-r
 requires no additional settings. It applies to the ordinary resident
 cache across calls in the same Python process.
 
-The budget covers retained array payloads. Leave room for the association
+A verified full block can also reuse the Arrow columns for variant
+metadata, allele frequency, observation count and INFO. A hit skips
+the transfer and conversion of the two integer sums and row statuses.
+The engine computes the phenotype statistics and Firth decisions again
+for every output. The final padded block still follows the regular
+statistics path. A block promoted by exact byte comparison can supply
+columns after that verified call succeeds.
+
+The budget covers retained device array payloads. Host memory also
+holds the immutable Arrow columns and their source metadata until
+the entries are released. Leave room for the association
 working set, temporary copies, allocator reservations and CUDA workspaces.
 A batch needs approximately `variants × (2 × selected_samples + 29)` bytes
 including padding. Before promotion, host memory also holds a copy of the
@@ -353,7 +363,7 @@ Use the current packaged defaults first. Override only with measurements.
 | `[compute] mixed_genotype_delivery` | Allow packed8 delivery for compatible GPU blocks in zlib files that also need dosage. |
 | `[compute] cpu_threads` | Native Rayon worker count for Rust-owned work. |
 | `[compute] multi_phenotype_sample_mode` | Per-phenotype or shared complete-case sample alignment. |
-| `[output] writer_threads` | Output writer worker count. |
+| `[output] writer_threads` | Fix the Parquet writer count or omit it for [automatic sizing](#parquet-output). |
 | `[compute] firth_batch_size` | Approximate-Firth candidate batch size. |
 | `[compute] firth_candidate_capacity` | Per-trait scaling value for the aggregate hard approximate-Firth capacity; larger values increase the static executable shape. |
 | `[compute] jax_cache_dir` | Optional location override for the always-enabled persistent JAX compilation cache. |
@@ -462,6 +472,25 @@ before changing production scripts.
 Each phenotype run writes a `parts/` Parquet dataset. `writer_threads` is the
 public filesystem-throughput control. Queue depth, part grouping, and
 compression are internal output policies.
+
+Omit `writer_threads` to use the four-worker default with automatic
+expansion to six for a large repeated GPU scan. Expansion requires all
+of the following conditions.
+
+- A single quantitative or binary score phenotype without Firth.
+- A verified packed8 index and confirmed resident coverage of the same
+  contiguous sample selection and planned blocks.
+- At least 12 Parquet files and at least eight available CPU threads.
+  An explicit `cpu_threads` setting below eight disables expansion.
+- A fresh output run. Resume keeps the configured count.
+
+An explicit `writer_threads` value, including `4`, fixes the pool size.
+The manifest records the actual count in `runtime.writer_threads`.
+The execution plan and effective TOML retain the base count, keeping
+the resume hash stable when cache coverage changes. Running the saved
+TOML directly fixes that count. Remove its `writer_threads` line to
+enable automatic sizing again. See the [paired measurements](../development/gpu-architecture-review-2026-12-23.md#parquet-writers-and-resident-arrow-columns)
+for the tested workloads.
 
 For a single phenotype, a worker starts encoding each file when its first
 chunk arrives. Closing one file can overlap encoding the next. For multiple

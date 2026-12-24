@@ -731,7 +731,13 @@ fn seed_committed_chunks(plan: g_plan::RunPlan, committed_chunks: &[&[usize]]) {
     seed_format(plan, committed_chunks, g_plan::GpuGenotypeFormat::Packed8);
 }
 
-fn seed_format(plan: g_plan::RunPlan, committed_chunks: &[&[usize]], format: g_plan::GpuGenotypeFormat) {
+struct SeedOutput {
+    reader: g_genotype::BgenReaderCore,
+    manager: g_output::OutputManager,
+    phenotype_names: Vec<String>,
+}
+
+fn prepare_seed_output(plan: g_plan::RunPlan, format: g_plan::GpuGenotypeFormat) -> SeedOutput {
     let plan = Arc::new(plan);
     let reader = g_genotype::BgenReaderCore::open(std::path::Path::new(&plan.input.bgen_path))
         .expect("compressed source opens for resume seeding");
@@ -788,6 +794,11 @@ fn seed_format(plan: g_plan::RunPlan, committed_chunks: &[&[usize]], format: g_p
     let mut manager = g_output::OutputManager::open(plan, String::new()).expect("seeding opens output lifecycle");
     let chunk_ranges = (0..reader.variant_count()).map(|start| start..start + 1).collect::<Vec<_>>();
     manager.initialize(initializations, &chunk_ranges, false).expect("seeding initializes every planned chunk");
+    SeedOutput { reader, manager, phenotype_names }
+}
+
+fn seed_format(plan: g_plan::RunPlan, committed_chunks: &[&[usize]], format: g_plan::GpuGenotypeFormat) {
+    let SeedOutput { reader, manager, phenotype_names } = prepare_seed_output(plan, format);
     assert_eq!(phenotype_names.len(), committed_chunks.len());
     for (phenotype_name, chunks) in phenotype_names.iter().zip(committed_chunks) {
         let delivery = manager
@@ -802,7 +813,7 @@ fn seed_format(plan: g_plan::RunPlan, committed_chunks: &[&[usize]], format: g_p
                 None,
                 variant_start_index,
                 NativeVariantMetadataHandle::try_new(&metadata).expect("fixture metadata is valid"),
-                build_output_statistics(1),
+                CompletedGenotypeStatistics::Fresh { statistics: build_output_statistics(1), output_columns: None },
                 Regenie2StatisticBatch {
                     trait_count: 1,
                     variant_count: 1,
@@ -919,6 +930,62 @@ fn preserved_seeded_parts(fixture: &RunPreparationFixture) -> Vec<PreservedPart>
             PreservedPart { path, bytes }
         })
         .collect()
+}
+
+#[test]
+fn packed8_columns_require_valid_summaries_and_fresh_trait_results() {
+    let fixture = three_trait_fixture();
+    let SeedOutput { reader, manager, phenotype_names } =
+        prepare_seed_output(three_trait_run_plan(&fixture), g_plan::GpuGenotypeFormat::Packed8);
+    let delivery = manager.delivery_state_for_phenotypes(&phenotype_names[..2]).expect("same sample selection");
+    let columns = Arc::new(std::sync::OnceLock::new());
+    let fresh = |status| {
+        CompletedGenotypeStatistics::try_from(MaterializedGenotypeStatistics::Packed8Raw {
+            statistics: g_genotype::Packed8RawStatistics {
+                dosage_sums: vec![255],
+                dosage_square_sums: vec![65_025],
+                statuses: vec![status],
+                selected_sample_count: 3,
+            },
+            output_columns: Some(Arc::clone(&columns)),
+        })
+    };
+    let write = |statistics, active_trait, beta| {
+        let metadata = reader.variant_metadata_slice(0, 1).expect("valid metadata slice");
+        crate::output_write::write_host_association_batch(
+            &delivery.writer_sessions,
+            Some(&[active_trait]),
+            0,
+            NativeVariantMetadataHandle::try_new(&metadata).expect("valid metadata"),
+            statistics,
+            Regenie2StatisticBatch {
+                trait_count: 1,
+                variant_count: 1,
+                beta,
+                standard_error: vec![1.0],
+                chi_squared: vec![2.0],
+                log10_p_value: vec![3.0],
+                correction_code: None,
+            },
+        )
+    };
+    assert!(fresh(1).is_err());
+    assert!(write(fresh(0).expect("valid summaries"), 0, vec![]).is_err());
+    assert!(columns.get().is_none());
+    write(fresh(0).expect("valid summaries"), 0, vec![1.0]).expect("first trait is written");
+
+    let cached = || {
+        let handle = columns.get().expect("successful write published the columns").clone();
+        CompletedGenotypeStatistics::try_from(MaterializedGenotypeStatistics::Cached(handle)).expect("cached columns")
+    };
+    assert!(write(cached(), 1, vec![]).is_err());
+    assert!(write(cached(), 2, vec![2.0]).is_err());
+    write(cached(), 1, vec![2.0]).expect("second trait uses its own association result");
+    manager.finish_interrupted("SIGINT").expect("both selected traits flush");
+    for phenotype in &phenotype_names[..2] {
+        assert_eq!(fixture.manifest(phenotype)["committed_chunks"].as_array().expect("commits").len(), 1);
+    }
+    assert!(fixture.manifest("trait-b")["committed_chunks"].as_array().expect("commits").is_empty());
 }
 
 #[test]
@@ -1067,7 +1134,7 @@ fn mixed_opt_in_preserves_cpu_dosage_and_allows_both_gpu_binary_modes() {
             plan.compute.device = device;
             plan.compute.mixed_genotype_delivery = true;
             plan.correction.method = correction;
-            let prepared = crate::run::RunEngine::open(plan, String::new()).unwrap().prepare().unwrap();
+            let prepared = crate::run::RunEngine::open(plan, String::new()).unwrap().prepare(None).unwrap();
             let expected = match device {
                 g_plan::Device::Cpu => g_plan::GpuGenotypeFormat::Dosage,
                 g_plan::Device::Gpu => g_plan::GpuGenotypeFormat::Mixed,
@@ -1084,7 +1151,7 @@ fn mixed_opt_in_cannot_downgrade_a_packed8_manifest() {
     let mut plan = shared_run_plan(&fixture);
     plan.compute.mixed_genotype_delivery = true;
     plan.output.resume = true;
-    let prepared = crate::run::RunEngine::open(plan, String::new()).unwrap().prepare();
+    let prepared = crate::run::RunEngine::open(plan, String::new()).unwrap().prepare(None);
     assert!(matches!(prepared, Err(RunPreparationError::ResumedPacked8Incompatible)));
 }
 

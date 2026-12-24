@@ -1073,6 +1073,7 @@ def build_decoded_genotype_batch(
         ),
         packed8=False,
         raw_packed8_statistics=None,
+        reservation=None,
     )
 
 

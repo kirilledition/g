@@ -5,7 +5,7 @@
 mod upload;
 
 use std::any::Any;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -13,7 +13,7 @@ use crate::backend::{AssociationBackend, MaterializedAssociationBatch, Materiali
 use crossbeam_channel::{Receiver, RecvTimeoutError, SendTimeoutError, Sender, TryRecvError};
 use g_genotype::{GenotypeBatch, GenotypeBatchPayload, OwnedGenotypeBuffer};
 use g_genotype_contracts::ChunkOutputStatistics;
-use g_output::NativeVariantMetadataHandle;
+use g_output::{NativeChunkHandle, NativeVariantMetadataHandle};
 
 use crate::output_schedule::ActiveTraitSelection;
 
@@ -71,11 +71,32 @@ pub(crate) struct AssociationBatchContext {
     pub(crate) active_trait_selection: ActiveTraitSelection,
 }
 
+/// The worker validates device summaries before handing the result to the writer.
+#[derive(Debug)]
+pub(crate) enum CompletedGenotypeStatistics {
+    Fresh { statistics: ChunkOutputStatistics, output_columns: Option<Arc<OnceLock<NativeChunkHandle>>> },
+    Cached(NativeChunkHandle),
+}
+
+impl TryFrom<MaterializedGenotypeStatistics> for CompletedGenotypeStatistics {
+    type Error = g_genotype::GenotypeError;
+
+    fn try_from(source: MaterializedGenotypeStatistics) -> Result<Self, Self::Error> {
+        match source {
+            MaterializedGenotypeStatistics::Ready(statistics) => Ok(Self::Fresh { statistics, output_columns: None }),
+            MaterializedGenotypeStatistics::Packed8Raw { statistics, output_columns } => {
+                Ok(Self::Fresh { statistics: statistics.into_output_statistics()?, output_columns })
+            }
+            MaterializedGenotypeStatistics::Cached(columns) => Ok(Self::Cached(columns)),
+        }
+    }
+}
+
 /// One completed host result and the resources that produced it.
 #[derive(Debug)]
 pub(crate) struct CompletedAssociationBatch {
     pub(crate) context: AssociationBatchContext,
-    pub(crate) statistics: ChunkOutputStatistics,
+    pub(crate) statistics: CompletedGenotypeStatistics,
     pub(crate) result: g_output::Regenie2StatisticBatch,
 }
 
@@ -773,16 +794,11 @@ fn run_materialization_worker<Backend>(
                 }
             };
         let MaterializedAssociationBatch { association, genotype_statistics } = materialized;
-        let statistics = match genotype_statistics {
-            MaterializedGenotypeStatistics::Ready(statistics) => statistics,
-            MaterializedGenotypeStatistics::Packed8Raw(raw_statistics) => {
-                match raw_statistics.into_output_statistics() {
-                    Ok(statistics) => statistics,
-                    Err(source) => {
-                        control.record_error(SchedulerError::Genotype(source));
-                        break;
-                    }
-                }
+        let statistics = match CompletedGenotypeStatistics::try_from(genotype_statistics) {
+            Ok(statistics) => statistics,
+            Err(source) => {
+                control.record_error(SchedulerError::Genotype(source));
+                break;
             }
         };
         let event = AssociationSchedulerEvent::Completed(CompletedAssociationBatch {

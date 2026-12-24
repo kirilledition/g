@@ -15,6 +15,8 @@ from g.compute.common import compressed_genotype
 
 def device_genotype_batch_from_decoded(
     decoded_batch: compressed_genotype.DecodedPacked8DeflateBatch,
+    *,
+    reservation: packed8_cache.CacheEntry | None,
 ) -> contracts.DeviceGenotypeBatch:
     """Adapt decoded values and private statistics to the compute boundary."""
     return contracts.DeviceGenotypeBatch(
@@ -23,7 +25,10 @@ def device_genotype_batch_from_decoded(
         imputed_dosage_square_sum=decoded_batch.imputed_dosage_square_sum,
         sparse_candidate_mask=decoded_batch.sparse_candidate_mask,
         packed8=True,
-        raw_packed8_statistics=decoded_batch.raw_packed8_statistics,
+        raw_packed8_statistics=(
+            decoded_batch.raw_packed8_statistics if reservation is None or reservation.output_columns is None else None
+        ),
+        reservation=reservation,
     )
 
 
@@ -161,6 +166,7 @@ class BackendTransport:
             sparse_candidate_mask=(None if sparse_candidate_mask is None else jax.device_put(sparse_candidate_mask)),
             packed8=packed8,
             raw_packed8_statistics=None,
+            reservation=None,
         )
 
     def reuse_compressed_batch[AssociationState](
@@ -183,17 +189,24 @@ class BackendTransport:
             if key is not None and (source := cache.lookup_source(key)) is not None:
                 return self.select_shared_source(group_state, source)
             return None
-        decoded = packed8_cache.reuse_verified_batch(
+        entry = packed8_cache.reuse_verified_batch(
             index_generation=index_generation,
             variant_start=variant_start,
             logical_variant_count=logical_variant_count,
             compute_variant_count=compute_variant_count,
             slab_size=slab_size,
             transfer_selection=selection,
+        )
+        if entry is None or entry.decoded is None:
+            return None
+        selected = packed8_cache.select_operands(
+            entry.decoded,
             retain_imputed_dosage_square_sum=self.retain_compressed_imputed_dosage_square_sum,
             collect_sparse_candidate_mask=self.collect_compressed_sparse_candidate_mask,
         )
-        return None if decoded is None else device_genotype_batch_from_decoded(decoded)
+        return device_genotype_batch_from_decoded(
+            selected, reservation=entry if logical_variant_count == compute_variant_count else None
+        )
 
     def transfer_compressed_batch[AssociationState](
         self,
@@ -239,20 +252,32 @@ class BackendTransport:
             return upload(None)
 
         if packed8_cache.cache_active():
-            decoded = packed8_cache.prepare_cached_batch(
+            entry = packed8_cache.prepare_cached_batch(
                 index_generation=index_generation,
                 variant_start=variant_start,
                 compressed_slab=compressed_slab,
                 compressed_metadata=compressed_metadata,
                 transfer_selection=selection,
                 compute_variant_count=compute_variant_count,
-                retain_imputed_dosage_square_sum=self.retain_compressed_imputed_dosage_square_sum,
-                collect_sparse_candidate_mask=self.collect_compressed_sparse_candidate_mask,
             )
-            if isinstance(decoded, packed8_cache.CacheEntry):
-                return upload(decoded)
-            if decoded is not None:
-                return device_genotype_batch_from_decoded(decoded)
+            if entry is not None:
+                if entry.decoded is None:
+                    return upload(entry)
+                selected = packed8_cache.select_operands(
+                    entry.decoded,
+                    retain_imputed_dosage_square_sum=self.retain_compressed_imputed_dosage_square_sum,
+                    collect_sparse_candidate_mask=self.collect_compressed_sparse_candidate_mask,
+                )
+                # Promotion has established byte identity. Bind the first set of
+                # native columns to this run's verified metadata and success flag.
+                if (
+                    index_generation is not None
+                    and compressed_metadata.shape[0] == compute_variant_count
+                    and entry.output_columns is None
+                ):
+                    entry.validation = self.packed8_validation
+                    return device_genotype_batch_from_decoded(selected, reservation=entry)
+                return device_genotype_batch_from_decoded(selected, reservation=None)
 
         # Rust puts unique descriptors first and leaves unused lengths zero.
         # Reject full schedules in O(1). Check every logical slot before
@@ -273,21 +298,20 @@ class BackendTransport:
         if isinstance(batch, CompressedUpload):
             if batch.reservation is not None:
                 decoded = batch.decode(retain_imputed_dosage_square_sum=True, collect_sparse_candidate_mask=True)
-                # Native materialization trims padding. Only complete blocks
-                # have every cached row checked by Rust before a successful exit.
-                full_width = batch.metadata.shape[0] == batch.compute_variant_count
-                batch.reservation.fill(decoded, self.packed8_validation if full_width else None)
+                # Completion predicts resident coverage. Padded rows still
+                # require a local check because Rust sees only the logical prefix.
+                batch.reservation.fill(decoded, self.packed8_validation)
                 selected = packed8_cache.select_operands(
                     decoded,
                     retain_imputed_dosage_square_sum=self.retain_compressed_imputed_dosage_square_sum,
                     collect_sparse_candidate_mask=self.collect_compressed_sparse_candidate_mask,
                 )
-                return device_genotype_batch_from_decoded(selected)
+                return device_genotype_batch_from_decoded(selected, reservation=None)
             decoded = batch.decode(
                 retain_imputed_dosage_square_sum=self.retain_compressed_imputed_dosage_square_sum,
                 collect_sparse_candidate_mask=self.collect_compressed_sparse_candidate_mask,
             )
-            return device_genotype_batch_from_decoded(decoded)
+            return device_genotype_batch_from_decoded(decoded, reservation=None)
         return batch
 
     def prepare_shared_source(
@@ -339,6 +363,6 @@ class BackendTransport:
             retain_imputed_dosage_square_sum=self.retain_compressed_imputed_dosage_square_sum,
             collect_sparse_candidate_mask=self.collect_compressed_sparse_candidate_mask,
         )
-        return device_genotype_batch_from_decoded(decoded_batch)
+        return device_genotype_batch_from_decoded(decoded_batch, reservation=None)
 
     materialize_batch = staticmethod(materialization.materialize_batch)

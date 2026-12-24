@@ -119,6 +119,16 @@ fn cli_help_version_and_errors_use_current_dispatch_contract() {
 }
 
 #[test]
+fn explicit_default_writer_count_pins_the_pool() {
+    let fixture = CliFixture::new("writer-count");
+    let config =
+        fixture.write_config("writers.toml", &["trait"], &fixture.directory.path().join("out"), "writer_threads = 4");
+    let run = one_compiled_run(&["regenie".to_string(), "--config".to_string(), path_text(&config).to_string()]);
+    assert_eq!(run.run_plan.output.writer_thread_count, 4);
+    assert!(run.writer_threads_explicit);
+}
+
+#[test]
 fn defaults_toml_and_cli_layers_follow_precedence() {
     let fixture = CliFixture::new("overlay");
     let toml_output_root = fixture.directory.path().join("toml-output-root");
@@ -155,6 +165,7 @@ fn defaults_toml_and_cli_layers_follow_precedence() {
     assert_eq!(compiled_run.run_plan.compute.kernels.firth.batch_size, 64);
     assert_eq!(compiled_run.run_plan.compute.kernels.firth.candidate_capacity, 128);
     assert_eq!(compiled_run.run_plan.output.writer_thread_count, 8);
+    assert!(compiled_run.writer_threads_explicit);
     assert!(compiled_run.run_plan.output.resume);
     assert_eq!(compiled_run.run_plan.output.output_run_root, toml_output_root.display().to_string());
     assert!(compiled_run.effective_config_toml.contains(path_text(&cli_output_prefix)));
@@ -365,6 +376,7 @@ fn run_plan_and_batch_dispatch_preserve_geometry_and_disjoint_outputs() {
     let compiled_run = one_compiled_run(&arguments);
     assert_eq!(compiled_run.run_plan.chunk_size, 8192);
     assert_eq!(compiled_run.run_plan.output.writer_thread_count, 4);
+    assert!(!compiled_run.writer_threads_explicit);
     assert_eq!(compiled_run.run_plan.compute.kernels.firth.batch_size, 512);
     assert_eq!(compiled_run.run_plan.compute.kernels.firth.candidate_capacity, 1024);
     assert_eq!(compiled_run.run_plan.phenotype_runs[0].output_directory_name, "trait_0001_alpha");

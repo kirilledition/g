@@ -59,9 +59,7 @@ class DecodeRequest:
             ),
         )
 
-    def prepare(
-        self, *, square: bool = False, sparse: bool = False
-    ) -> compressed_genotype.DecodedPacked8DeflateBatch | packed8_cache.CacheEntry | None:
+    def prepare(self) -> packed8_cache.CacheEntry | None:
         return packed8_cache.prepare_cached_batch(
             index_generation=self.generation,
             variant_start=self.start,
@@ -69,20 +67,20 @@ class DecodeRequest:
             compressed_metadata=self.metadata,
             transfer_selection=self.selection,
             compute_variant_count=self.compute_variant_count,
-            retain_imputed_dosage_square_sum=square,
-            collect_sparse_candidate_mask=sparse,
         )
 
     def run(self, *, square: bool = False, sparse: bool = False) -> compressed_genotype.DecodedPacked8DeflateBatch:
-        decoded = self.prepare(square=square, sparse=sparse)
-        if isinstance(decoded, packed8_cache.CacheEntry):
-            full = self.decode(retain_imputed_dosage_square_sum=True, collect_sparse_candidate_mask=True)
-            decoded.fill(full, None)
+        entry = self.prepare()
+        if entry is None:
+            decoded = self.decode(retain_imputed_dosage_square_sum=square, collect_sparse_candidate_mask=sparse)
+        else:
+            full = entry.decoded
+            if full is None:
+                full = self.decode(retain_imputed_dosage_square_sum=True, collect_sparse_candidate_mask=True)
+                entry.fill(full, None)
             decoded = packed8_cache.select_operands(
                 full, retain_imputed_dosage_square_sum=square, collect_sparse_candidate_mask=sparse
             )
-        if decoded is None:
-            decoded = self.decode(retain_imputed_dosage_square_sum=square, collect_sparse_candidate_mask=sparse)
         return jax.block_until_ready(decoded)
 
 
@@ -608,3 +606,93 @@ def test_successful_run_still_checks_unmaterialized_padding(
         backend.packed8_validation.complete = True
         assert backend.reuse_compressed_batch(group, 1, 0, 3, 4, 16) is None
         assert cache.resident_bytes == 0 and cache.hits == 0
+
+
+@pytest.mark.parametrize(
+    ("width", "complete", "published"),
+    [(3, True, True), (3, False, True), (3, True, False), (4, True, True)],
+)
+def test_only_full_verified_hits_can_reuse_native_columns(
+    batch: DecodeRequest, monkeypatch: pytest.MonkeyPatch, width: int, *, complete: bool, published: bool
+) -> None:
+    """The first read and any locally revalidated hit must still deliver raw statistics."""
+    batch.compute_variant_count = width
+    backend = transport.BackendTransport()
+    backend.retain_compressed_imputed_dosage_square_sum = True
+    backend.collect_compressed_sparse_candidate_mask = False
+    group = contracts.DeviceGroupState(association_state=object(), compressed_transfer_selection=batch.selection)
+    full = jax.block_until_ready(
+        batch.decode(retain_imputed_dosage_square_sum=True, collect_sparse_candidate_mask=True)
+    )
+    monkeypatch.setattr(transport.CompressedUpload, "decode", lambda *_args, **_kwargs: full)
+    with packed8_cache.resident_packed8(maximum_bytes=BATCH_BYTES):
+        upload = backend.transfer_compressed_batch(group, batch.slab, batch.metadata, width, 9, 0)
+        assert isinstance(upload, transport.CompressedUpload) and upload.reservation is not None
+        assert upload.reservation.output_columns is None
+        columns = object() if published else None
+        upload.reservation.output_columns = columns
+        first = backend.resolve_genotypes(upload)
+        assert first.output_columns is None and first.raw_packed8_statistics is full.raw_packed8_statistics
+        backend.packed8_validation.complete = complete
+        for _ in range(2):
+            hit = backend.reuse_compressed_batch(group, 9, 0, 3, width, batch.slab.size)
+            assert hit is not None and hit.genotype_values is first.genotype_values
+            if width == 3 and complete and published:
+                assert hit.output_columns is columns and hit.raw_packed8_statistics is None
+            else:
+                assert hit.output_columns is None and hit.raw_packed8_statistics is full.raw_packed8_statistics
+                assert upload.reservation.output_columns is None
+
+
+@pytest.mark.parametrize("success", [True, False])
+def test_verified_promotion_requires_its_own_success_flag(batch: DecodeRequest, *, success: bool) -> None:
+    """A byte hit may publish Arrow columns only for the newly verified source."""
+    backend = transport.BackendTransport()
+    backend.retain_compressed_imputed_dosage_square_sum = True
+    backend.collect_compressed_sparse_candidate_mask = False
+    group = contracts.DeviceGroupState(association_state=object(), compressed_transfer_selection=batch.selection)
+    batch.compute_variant_count = len(batch.metadata)
+    with packed8_cache.resident_packed8(maximum_bytes=BATCH_BYTES):
+        original = batch.run()
+        assert packed8_cache.resident_scan() is None
+        promoted = backend.transfer_compressed_batch(group, batch.slab, batch.metadata, 3, 17, 0)
+        assert isinstance(promoted, contracts.DeviceGenotypeBatch)
+        assert promoted.raw_packed8_statistics is original.raw_packed8_statistics
+        assert promoted.reservation is not None and promoted.reservation.validation is backend.packed8_validation
+        columns = object()
+        promoted.reservation.output_columns = columns
+        assert packed8_cache.resident_scan() is None
+        backend.packed8_validation.complete = success
+        assert (packed8_cache.resident_scan() is not None) == success
+        hit = backend.reuse_compressed_batch(group, 17, 0, 3, 3, 16)
+        assert hit is not None
+        if success:
+            assert hit.output_columns is columns and hit.raw_packed8_statistics is None
+        else:
+            assert hit.output_columns is None and hit.raw_packed8_statistics is original.raw_packed8_statistics
+    assert packed8_cache.resident_scan() is None
+
+
+def test_resident_hint_requires_contiguous_confirmed_blocks_and_keeps_padding_checks(batch: DecodeRequest) -> None:
+    """A completed tail contributes to the planning hint even before its first local validation."""
+    batch.generation = 7
+    validation = packed8_cache.StatisticsValidation(complete=False)
+    with packed8_cache.resident_packed8(maximum_bytes=3 * BATCH_BYTES):
+        for start in (0, 3, 8):
+            batch.start = start
+            entry = batch.prepare()
+            assert entry is not None
+            assert packed8_cache.resident_scan() is None
+            entry.fill(
+                batch.decode(retain_imputed_dosage_square_sum=True, collect_sparse_candidate_mask=True), validation
+            )
+            if start == 0:
+                assert packed8_cache.resident_scan() is None
+                validation.complete = True
+            scan = packed8_cache.resident_scan()
+            if start == 8:
+                assert scan is None
+            else:
+                assert scan is not None and scan.chunk_stops[-1] == start + 3
+                assert scan.selection_start == 1 and scan.sample_count == 5 and scan.generation == 7
+                assert entry.needs_padding_check

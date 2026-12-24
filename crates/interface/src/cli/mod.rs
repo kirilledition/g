@@ -24,6 +24,8 @@ pub enum CliDispatch {
 pub struct CompiledCliRun {
     pub run_plan: g_plan::RunPlan,
     pub effective_config_toml: String,
+    /// Explicit counts, including the default value, always pin the writer pool.
+    pub writer_threads_explicit: bool,
 }
 
 #[must_use]
@@ -96,7 +98,7 @@ fn compile_run(config_path: Option<&str>, cli_layer: ConfigLayer) -> ConfigResul
     validate_config_for_run(&config)?;
     let run_plan = compile_run_plan(&config)?;
     let effective_config_toml = dumps_toml(&config)?;
-    Ok(CompiledCliRun { run_plan, effective_config_toml })
+    Ok(CompiledCliRun { run_plan, effective_config_toml, writer_threads_explicit: config.provenance.writer_threads })
 }
 
 fn validate_disjoint_output_roots(compiled_runs: &[CompiledCliRun]) -> ConfigResult<()> {

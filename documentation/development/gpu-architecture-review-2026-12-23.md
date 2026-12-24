@@ -17,7 +17,8 @@ the remaining Firth transfer stalls after those changes. The
 [resident cache follow-up](#deferred-decoding-for-the-resident-cache)
 covers faster first fills and sequential source reuse across sample masks.
 See [reuse of validated statistics](#reuse-of-validated-statistics) for
-the subsequent first-hit measurements.
+the subsequent first-hit measurements and [Parquet writers and resident Arrow columns](#parquet-writers-and-resident-arrow-columns)
+for the warm output study.
 
 ## Decision
 
@@ -1136,3 +1137,148 @@ with the same length, changed sample selection, constrained budgets,
 invalid compressed data and interleaved Firth runs. Unit tests cover
 a failed backend with both valid and invalid blocks, deleted arrays,
 promotion from a byte match and an invalid status confined to padding.
+
+## Parquet writers and resident Arrow columns
+
+The December 24 follow-up compares the production release at
+`5cd3c0f3` with automatic writer sizing and reuse of validated Arrow
+columns. It measures the full native call through publication of the
+Parquet files. The workload uses the 1KG fixtures and GPU settings in
+the [measurement contract](#measurement-contract), with a 9 GiB limit
+on cached device payloads. Each worker had one V100 with 16 GiB and
+eight pinned CPU cores. Separate allocations on the node could overlap.
+The input and output paths used private memory-backed storage.
+Filesystem latency on production storage can change the tradeoff.
+
+### Decisions and guardrails
+
+A single phenotype produces 12 files on chr10 and four on chr22.
+Six workers allow two full waves of file encoding on chr10.
+The engine requires at least 12 planned files, eight available CPU
+threads, an implicit writer count and complete resident coverage for
+one GPU score or quantitative phenotype. The hint checks the index
+generation, contiguous sample selection, width and block boundaries.
+It never skips the regular cache checks. Firth, smaller workloads,
+partial caches and resumed runs keep the base count. Explicit counts
+always win. The manifest separates the runtime pool from the plan
+used for resume.
+
+The new native owner shares variant columns and the validated
+A1FREQ, N and INFO arrays, including the INFO validity bitmap.
+An eligible block no longer returns two uint64 sums and a uint32
+status per variant from the GPU. That removes 28.75 MiB of logical
+payload on chr10 and 7.81 MiB on chr22 per fully resident scan.
+These are array sizes, excluding transport overhead. Reuse increases
+host memory for retained arrays and metadata. It leaves the GPU
+payload budget unchanged.
+
+The cache must have an exact verified range and a successful native
+call. A byte match during index promotion binds new columns to the
+new reader and the current call's success flag. An unsuccessful
+call cannot authorize reuse of its columns. Padded blocks keep
+their local validation and ordinary statistics transfer. The
+association, active traits and Firth capacity checks remain live.
+
+### Paired measurements
+
+Each condition ran after warmup with an unchanged compilation cache.
+The harness rejected backend compilation during timed calls, checked
+coverage and hashed each Parquet dataset outside the measured interval.
+Each pair uses the same chromosome, mode and cache state. The tables
+give median elapsed milliseconds for each arm and median paired savings.
+The intervals use ordered paired time differences and a two-sided 95%
+sign interval. Positive values indicate less elapsed time. Slow runs
+remain in the sample. The intervals describe these runs on one node.
+Consecutive observations within a worker can be correlated.
+
+Jobs 108867 and 108877 first tested adaptive writers and then added
+Arrow reuse. Each ran 12 pairs per mode and route on chr10. With
+resident data, writer sizing saved 13.63% for binary score and 11.24%
+for quantitative analysis. Adding Arrow saved a further 8.90% and
+12.84% in that comparison. These percentages come from separate
+experiments and cannot be added. Several ordinary runs were slower,
+including a 5.85% median slowdown for quantitative in the second
+comparison. The separate ordinary control below tests that finding.
+
+Jobs 108888 and 108890 compare separate warmed releases with both
+changes active, using 18 pairs per mode and route. Workers rotated
+the mode order and alternated ordinary and resident calls. On chr10
+the two resident processes would exceed one card's capacity. Four
+sequential processes therefore ran in baseline, candidate, candidate,
+baseline order. On chr22 the two warmed workers alternated by round.
+
+| Chr | Route | Mode | Before ms | After ms | Time saved | Saved ms [95% interval] | Wins |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 10 | ordinary | Binary score | 424.05 | 422.78 | +1.38% | +6.05 [-4.29, +16.95] | 11/18 |
+| 10 | ordinary | Binary with Firth | 553.78 | 567.41 | -2.22% | -12.24 [-27.99, +7.16] | 6/18 |
+| 10 | ordinary | Quantitative | 380.43 | 386.57 | -1.76% | -6.61 [-17.11, +5.21] | 5/18 |
+| 10 | resident | Binary score | 211.11 | 166.67 | +18.11% | +37.45 [+27.31, +50.66] | 17/18 |
+| 10 | resident | Binary with Firth | 228.91 | 207.71 | +6.85% | +15.54 [+8.61, +24.28] | 16/18 |
+| 10 | resident | Quantitative | 202.65 | 162.62 | +20.08% | +41.23 [+23.01, +52.11] | 18/18 |
+| 22 | ordinary | Binary score | 162.28 | 161.39 | +1.38% | +2.20 [-5.02, +8.94] | 12/18 |
+| 22 | ordinary | Binary with Firth | 194.31 | 196.26 | -0.47% | -0.92 [-10.15, +10.48] | 8/18 |
+| 22 | ordinary | Quantitative | 154.53 | 155.08 | +0.11% | +0.19 [-5.89, +9.23] | 9/18 |
+| 22 | resident | Binary score | 104.15 | 92.25 | +12.35% | +12.47 [+7.13, +18.43] | 17/18 |
+| 22 | resident | Binary with Firth | 108.28 | 102.08 | +6.26% | +7.11 [+3.95, +11.63] | 14/18 |
+| 22 | resident | Quantitative | 100.60 | 91.77 | +9.69% | +9.50 [+2.63, +17.13] | 15/18 |
+
+The chr10 resident binary score trial includes a 1,439.61 ms outlier
+with the changes enabled. The comparison measures typical elapsed
+time and does not establish a reduction in tail latency.
+
+### Independent controls
+
+Job 108882 held Arrow reuse constant and compared four writers with
+the automatic pool in one process. Six workers reduced elapsed time
+by 10.93% for binary score (18 of 18 pairs) and 11.37% for quantitative
+analysis (16 of 18) on chr10.
+
+Jobs 108898 and 108899 held writer counts constant and disabled only
+the cached output columns between calls in the same warmed process.
+Warmup instrumentation confirmed that 92 full blocks on chr10 and
+25 on chr22 skipped the raw arrays. The final padded block on each
+chromosome still returned them. The probes were removed before timing.
+
+| Chr | Route | Mode | Before ms | After ms | Time saved | Saved ms [95% interval] | Wins |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 10 | resident | Binary score | 183.53 | 168.78 | +8.48% | +15.30 [+12.50, +22.84] | 21/24 |
+| 10 | resident | Binary with Firth | 219.24 | 209.28 | +4.26% | +9.30 [+6.45, +15.10] | 20/24 |
+| 10 | resident | Quantitative | 181.02 | 164.40 | +7.59% | +13.61 [+9.08, +29.65] | 22/24 |
+| 22 | resident | Binary score | 104.10 | 94.31 | +8.24% | +8.52 [+6.31, +14.40] | 23/24 |
+| 22 | resident | Binary with Firth | 114.18 | 107.80 | +4.90% | +5.31 [+1.16, +11.67] | 19/24 |
+| 22 | resident | Quantitative | 102.81 | 93.05 | +8.40% | +8.67 [+3.40, +14.38] | 19/24 |
+
+On chr10, job 108905 alternated both optimizations in one process.
+Its control requested four writers and disabled output column reuse.
+Job 108904 used two independently warmed releases with the genotype
+cache closed for the entire run. All three ordinary intervals include
+zero. In particular, the data allow a small slowdown for ordinary
+Firth. Neither change targets that path.
+
+| Chr | Route | Mode | Before ms | After ms | Time saved | Saved ms [95% interval] | Wins |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 10 | resident | Binary score | 211.53 | 163.45 | +22.88% | +47.02 [+39.90, +55.55] | 23/24 |
+| 10 | resident | Binary with Firth | 227.31 | 206.46 | +8.10% | +19.16 [+12.12, +25.67] | 23/24 |
+| 10 | resident | Quantitative | 200.09 | 166.25 | +17.85% | +35.82 [+29.09, +42.32] | 23/24 |
+| 10 | ordinary | Binary score | 424.18 | 425.10 | +0.06% | +0.29 [-9.31, +13.07] | 12/24 |
+| 10 | ordinary | Binary with Firth | 565.86 | 570.98 | -0.72% | -4.08 [-17.63, +2.21] | 7/24 |
+| 10 | ordinary | Quantitative | 380.77 | 377.42 | +1.04% | +3.99 [-4.33, +24.64] | 16/24 |
+
+### Reproducibility and validation
+
+The [paired timings](gpu-output-2026-12-24.csv) include all 684 pairs.
+A value of one in `base_first` means the control ran first. The
+`writers`, `columns` and `joint` experiments isolate the writer,
+column and combined changes. The `release` and `uncached` rows compare
+builds. The prototype rows record the earlier screening runs. Percentages
+use the median of the per-pair time savings relative to the control.
+The median times in the two arms are computed independently.
+
+The 1,368 timed datasets matched one reference hash per chromosome
+and mode, with 1,515,830 rows on chr10 and 418,943 on chr22. Job
+108887 also checked that resuming an interrupted six-writer scan
+without a cache used four workers and preserved the plan hash and
+results. Job 108889 checked chr22 against REGENIE 4.1 in all three
+modes using the existing tolerances and exercised rejection of invalid
+cached statistics. The largest absolute Firth chi-square difference
+from the reference was 0.000086, below the 0.003 tolerance.

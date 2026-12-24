@@ -55,10 +55,41 @@ pub(crate) enum RunPreparationError {
     ResumedMixedIncompatible,
 }
 
+/// Scheduling hint from a single decoded selection. It never authorizes a cache hit.
+pub struct ResidentScan {
+    pub generation: u64,
+    pub selection_start: usize,
+    pub sample_count: usize,
+    pub chunk_size: usize,
+    pub chunk_stops: Vec<usize>,
+}
+
+impl ResidentScan {
+    fn covers(
+        &self,
+        generation: Option<u64>,
+        sample_indices: &[usize],
+        chunk_size: usize,
+        chunks: &[Range<usize>],
+    ) -> bool {
+        generation == Some(self.generation)
+            && self.chunk_size == chunk_size
+            && self.sample_count == sample_indices.len()
+            && self.chunk_stops.len() == chunks.len()
+            && chunks.iter().zip(&self.chunk_stops).all(|(chunk, stop)| chunk.end == *stop)
+            && sample_indices.iter().copied().eq((self.selection_start..).take(self.sample_count))
+    }
+}
+
 /// Binding-owned hooks used at the native run boundary.
 pub trait RunHooks {
     type BackendError: std::error::Error + Send + Sync + 'static;
     type Error: std::error::Error + Send + Sync + 'static;
+
+    /// Identify confirmed resident coverage when the writer count is automatic.
+    fn resident_scan(&self) -> Option<&ResidentScan> {
+        None
+    }
 
     /// Check whether execution must stop.
     ///
@@ -140,7 +171,7 @@ impl RunEngine {
     ///
     /// Returns a typed error when BGEN preparation, input alignment, preflight,
     /// manifest construction, resume validation, or output initialization fails.
-    pub(crate) fn prepare(self) -> Result<PreparedRun, RunPreparationError> {
+    pub(crate) fn prepare(self, resident_scan: Option<&ResidentScan>) -> Result<PreparedRun, RunPreparationError> {
         let Self { run_plan, mut output_manager } = self;
         let chunk_size = positive_u32_as_usize(run_plan.chunk_size, "analysis chunk size")?;
         let genotype_input = PreparedGenotypeInput::new(
@@ -167,6 +198,18 @@ impl RunEngine {
             g_input::resolve_prediction_loco_paths(Path::new(&run_plan.input.prediction_list_path), &phenotype_names)?;
         let groups = load_groups(&run_plan, &genotype_input, &phenotype_names, &prediction_loco_paths)?;
         validate_groups(&run_plan, &groups)?;
+        if let Some(scan) = resident_scan
+            && resolved_gpu_genotype_format == GpuGenotypeFormat::Packed8
+            && let [group] = groups.as_slice()
+            && scan.covers(
+                genotype_input.reader.verified_index_generation(),
+                &group.sample_indices,
+                chunk_size,
+                &planned_chunk_ranges,
+            )
+        {
+            output_manager.tune_resident_writers(planned_chunk_ranges.len());
+        }
         let prepared_groups = prepare_output_groups(
             &run_plan,
             groups,
@@ -579,5 +622,29 @@ where
             Ok(()) => Err(RunExecutionError::Delivery(delivery)),
             Err(output) => Err(RunExecutionError::DeliveryAbort { delivery: Box::new(delivery), output }),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ResidentScan;
+
+    #[test]
+    fn writer_hint_requires_the_same_generation_selection_and_complete_chunk_plan() {
+        let resident = ResidentScan {
+            generation: 7,
+            selection_start: 2,
+            sample_count: 3,
+            chunk_size: 8,
+            chunk_stops: vec![8, 13],
+        };
+        let chunks = [0..8, 8..13];
+        assert!(resident.covers(Some(7), &[2, 3, 4], 8, &chunks));
+        assert!(!resident.covers(None, &[2, 3, 4], 8, &chunks));
+        assert!(!resident.covers(Some(8), &[2, 3, 4], 8, &chunks));
+        assert!(!resident.covers(Some(7), &[2, 4, 5], 8, &chunks));
+        assert!(!resident.covers(Some(7), &[2, 3, 4], 16, &chunks));
+        assert!(!resident.covers(Some(7), &[2, 3, 4], 8, &[0..7, 7..13]));
+        assert!(!resident.covers(Some(7), &[2, 3, 4], 8, &[0..8, 8..13, 13..18]));
     }
 }

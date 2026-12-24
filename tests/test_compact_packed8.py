@@ -154,7 +154,7 @@ def test_compact_linear_score_preserves_order_and_logical_statuses() -> None:
 
     matrix = jnp.asarray(random.normal(size=(4, SAMPLE_COUNT)) * 0.01, dtype=jnp.float32)
     physical = decoded(np.arange(COMPACT_ROWS, dtype=np.uint32))
-    expanded = transport.device_genotype_batch_from_decoded(decoded(slots))
+    expanded = transport.device_genotype_batch_from_decoded(decoded(slots), reservation=None)
 
     backend = tests.test_jax_backend.build_linear_backend()
     state = linear_state.Regenie2MultiLinearChromosomeState(

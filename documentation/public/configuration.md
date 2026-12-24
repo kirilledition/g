@@ -229,6 +229,11 @@ trait count. Larger values enlarge the compiled approximate-Firth executable.
 If a batch exceeds the aggregate capacity, the run fails after normal batch
 synchronization instead of truncating candidates; increase the value and rerun.
 
+Setting `[output] writer_threads` fixes the Parquet writer count.
+Omitting it allows [automatic sizing](performance-guide.md#parquet-output)
+from four to six workers for large, fully cached GPU score scans.
+Check `runtime.writer_threads` in the output manifest for the actual count.
+
 The engine controls decode tiling, scheduler queue depths, Parquet grouping
 and compression, and packed8 compatibility checks internally.
 

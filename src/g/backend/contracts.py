@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import typing
 from dataclasses import dataclass
 
 import jax
@@ -11,6 +12,9 @@ import numpy.typing as npt
 
 from g.compute.common import compressed_genotype
 from g.compute.common import result as association_result
+
+if typing.TYPE_CHECKING:
+    from g.backend import packed8_cache
 
 type DeviceAssociationResult = (
     association_result.AssociationResult[jax.Array, jax.Array] | association_result.AssociationResult[jax.Array, None]
@@ -99,6 +103,7 @@ class DeviceGenotypeBatch:
         sparse_candidate_mask: Binary-Firth sparse candidates when required.
         packed8: Whether genotype values contain packed probability pairs.
         raw_packed8_statistics: Exact compressed-input summaries when applicable.
+        reservation: Verified cache entry supplying or receiving native Arrow columns.
 
     """
 
@@ -108,6 +113,12 @@ class DeviceGenotypeBatch:
     sparse_candidate_mask: jax.Array | None
     packed8: bool
     raw_packed8_statistics: DevicePacked8RawStatistics | None
+    reservation: packed8_cache.CacheEntry | None
+
+    @property
+    def output_columns(self) -> object | None:
+        """Expose only previously confirmed columns when the native producer retrieves a hit."""
+        return self.reservation.output_columns if self.reservation is not None else None
 
 
 @dataclass(frozen=True, slots=True)

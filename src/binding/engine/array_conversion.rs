@@ -14,7 +14,7 @@ use g_engine as native_engine;
 use g_genotype as native_genotype;
 use g_output as native_output;
 
-use super::PyJaxBackendError;
+use super::{BatchStatistics, PyJaxBackendError};
 
 #[pyclass(frozen)]
 struct Packed8ArrayOwner {
@@ -112,29 +112,33 @@ pub(super) fn into_python_genotype_batch(
 pub(super) fn parse_host_materialized_batch(
     py: Python<'_>,
     payload: &Bound<'_, PyAny>,
-    output_statistics: Option<g_genotype_contracts::ChunkOutputStatistics>,
+    output_statistics: BatchStatistics,
     logical_variant_count: usize,
 ) -> PyResult<native_engine::MaterializedAssociationBatch> {
     let association_payload = payload.getattr("association")?;
     let association = parse_host_association_batch(py, &association_payload, logical_variant_count)?;
     let raw_statistics_payload = payload.getattr("raw_packed8_statistics")?;
     let genotype_statistics = match (output_statistics, raw_statistics_payload.is_none()) {
-        (Some(statistics), true) => native_engine::MaterializedGenotypeStatistics::Ready(statistics),
-        (Some(_), false) => {
+        (BatchStatistics::Decoded(statistics), true) => {
+            native_engine::MaterializedGenotypeStatistics::Ready(statistics)
+        }
+        (BatchStatistics::Cached(columns), true) => native_engine::MaterializedGenotypeStatistics::Cached(columns),
+        (BatchStatistics::Decoded(_) | BatchStatistics::Cached(_), false) => {
             return Err(PyValueError::new_err(
-                "Host-decoded association output unexpectedly included packed8 raw statistics.",
+                "Association output with native columns unexpectedly included packed8 raw statistics.",
             ));
         }
-        (None, true) => {
+        (BatchStatistics::Packed8(_), true) => {
             return Err(PyValueError::new_err(
                 "Compressed packed8 association output omitted its raw genotype statistics.",
             ));
         }
-        (None, false) => native_engine::MaterializedGenotypeStatistics::Packed8Raw(parse_packed8_raw_statistics(
-            py,
-            &raw_statistics_payload,
-            logical_variant_count,
-        )?),
+        (BatchStatistics::Packed8(output_columns), false) => {
+            native_engine::MaterializedGenotypeStatistics::Packed8Raw {
+                statistics: parse_packed8_raw_statistics(py, &raw_statistics_payload, logical_variant_count)?,
+                output_columns,
+            }
+        }
     };
     Ok(native_engine::MaterializedAssociationBatch { association, genotype_statistics })
 }

@@ -158,7 +158,7 @@ Important runtime knobs include:
 | `[compute].mixed_genotype_delivery` | Allow [per-block format selection](configuration.md#mixed-genotype-delivery) for zlib BGEN on GPU. |
 | `[compute].cpu_threads` | Native Rayon worker count. |
 | `[compute].multi_phenotype_sample_mode` | Per-phenotype or shared complete-case sample alignment. |
-| `[output].writer_threads` | Output writer worker count. |
+| `[output].writer_threads` | Pin the worker count or omit it for [automatic sizing](performance-guide.md#parquet-output). |
 | `[compute].firth_batch_size` | Binary approximate-Firth batch size. |
 | `[compute].jax_cache_dir` | Override for the always-enabled persistent JAX compilation cache directory. |
 

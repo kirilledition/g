@@ -44,6 +44,25 @@ impl native_runner::NativeRunHost for PythonRunHost {
     type Backend = PyJaxBackend;
     type Error = PyErr;
 
+    fn resident_scan(&self) -> PyResult<Option<g_engine::ResidentScan>> {
+        if self.pending_validations.is_empty() {
+            return Ok(None);
+        }
+        Python::attach(|py| {
+            let scan = PyModule::import(py, "g.backend.packed8_cache")?.call_method0("resident_scan")?;
+            if scan.is_none() {
+                return Ok(None);
+            }
+            Ok(Some(g_engine::ResidentScan {
+                generation: scan.getattr("generation")?.extract()?,
+                selection_start: scan.getattr("selection_start")?.extract()?,
+                sample_count: scan.getattr("sample_count")?.extract()?,
+                chunk_size: scan.getattr("chunk_size")?.extract()?,
+                chunk_stops: scan.getattr("chunk_stops")?.extract()?,
+            }))
+        })
+    }
+
     fn install_python_logging(&mut self) -> PyResult<()> {
         Python::attach(logging::install_python_logging)
     }

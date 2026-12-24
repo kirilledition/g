@@ -1,5 +1,7 @@
 //! Python-free association backend contract.
 
+use std::sync::{Arc, OnceLock};
+
 /// Owned trait-major values with shape `traits x samples`.
 #[derive(Debug, PartialEq)]
 pub struct TraitMajorMatrix {
@@ -50,19 +52,26 @@ pub struct PreparedChromosome<State> {
 }
 
 /// Association values and optional device-produced packed8 summaries.
-#[derive(Debug, PartialEq)]
+#[derive(Debug)]
 pub struct MaterializedAssociationBatch {
     pub association: g_output::Regenie2StatisticBatch,
     pub genotype_statistics: MaterializedGenotypeStatistics,
 }
 
 /// Exactly one source of output-facing genotype statistics.
-#[derive(Debug, PartialEq)]
+#[derive(Debug)]
 pub enum MaterializedGenotypeStatistics {
     /// Statistics computed while decoding genotypes on the host.
     Ready(g_genotype_contracts::ChunkOutputStatistics),
     /// Exact packed8 integer summaries computed on the device.
-    Packed8Raw(g_genotype::Packed8RawStatistics),
+    Packed8Raw {
+        statistics: g_genotype::Packed8RawStatistics,
+        /// Empty slot owned by this exact verified block and sample selection.
+        output_columns: Option<Arc<OnceLock<g_output::NativeChunkHandle>>>,
+    },
+    /// Validated genotype columns for the same verified block and selection.
+    /// Association results and the active trait selection always belong to the current run.
+    Cached(g_output::NativeChunkHandle),
 }
 
 /// Chunk-oriented association compute implemented by the device runtime.

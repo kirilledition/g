@@ -22,8 +22,11 @@ import g.backend.transport
 import tests.parity.harness
 
 if typing.TYPE_CHECKING:
+    import numpy as np
+    import numpy.typing as npt
     import polars as pl
 
+    from g.backend import contracts
     from g.compute.common import compressed_genotype
 
 REPOSITORY_ROOT = Path(__file__).resolve().parent.parent
@@ -677,6 +680,22 @@ def test_resident_packed8_preserves_all_three_workflows(
         (QUANTITATIVE_WORKFLOW, quantitative_parity_results),
         (BINARY_APPROXIMATE_FIRTH_WORKFLOW, binary_approximate_firth_parity_results),
     )
+    reused_columns = 0
+    original_materialize = g.backend.transport.BackendTransport.materialize_batch
+
+    def observe_columns(
+        result: contracts.DeviceAssociationBatch,
+        active: npt.NDArray[np.int32] | None,
+        width: int,
+    ) -> contracts.HostMaterializedAssociationBatch:
+        nonlocal reused_columns
+        host = original_materialize(result, active, width)
+        if result.raw_packed8_statistics is None:
+            assert host.raw_packed8_statistics is None
+            reused_columns += 1
+        return host
+
+    monkeypatch.setattr(g.backend.transport.BackendTransport, "materialize_batch", staticmethod(observe_columns))
     # Only a complete block fits. Its statistics were already checked by
     # Rust on the first successful scan, even before index publication.
     monkeypatch.setattr(
@@ -691,6 +710,7 @@ def test_resident_packed8_preserves_all_three_workflows(
                 jax_cache_directory=parity_jax_cache_directory,
             )
             previous_prepared = cache.prepared_hits
+            previous_columns = reused_columns
             result = g._core.cli.run(["regenie", "--config", str(config_path)])
             assert result.exit_code == 0, result.stderr_chunks
             observed = tests.parity.harness.read_direct_parquet_dataset(output_root)
@@ -703,6 +723,7 @@ def test_resident_packed8_preserves_all_three_workflows(
                 time.sleep(2.1)
             if index == 2:
                 assert cache.prepared_hits == previous_prepared + 1
+                assert reused_columns == previous_columns + 1
     assert cache.resident_bytes == 0
 
 

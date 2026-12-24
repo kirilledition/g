@@ -194,7 +194,7 @@ where
         &EmptyDiagnosticFields {},
     )?;
     let preparation_start_time = Instant::now();
-    let prepared_run = RunEngine::open(run_plan, effective_config_toml)?.prepare()?;
+    let prepared_run = RunEngine::open(run_plan, effective_config_toml)?.prepare(hooks.resident_scan())?;
     let resolved_gpu_genotype_format = prepared_run.resolved_gpu_genotype_format();
     let execution_plan_fields = ExecutionPlanPreparedTelemetryFields {
         association_mode: association_mode.as_str(),

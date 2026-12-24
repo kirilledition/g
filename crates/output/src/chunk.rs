@@ -139,6 +139,16 @@ pub struct NativeChunkHandle {
     pub(crate) writer_arrays: Arc<NativeChunkWriterArrays>,
 }
 
+impl std::fmt::Debug for NativeChunkHandle {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("NativeChunkHandle")
+            .field("chunk_identifier", &self.chunk_identifier)
+            .field("row_count", &self.row_count())
+            .finish_non_exhaustive()
+    }
+}
+
 impl NativeChunkHandle {
     /// Build one output chunk while validating its row counts and nullable columns.
     ///
@@ -164,6 +174,33 @@ impl NativeChunkHandle {
     #[must_use]
     pub fn row_count(&self) -> usize {
         self.writer_arrays.metadata.row_count()
+    }
+
+    /// Verify a cached chunk against the current delivery's source and range.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the chunk identifier, row count, immutable metadata
+    /// store or selected metadata range differs from the original chunk.
+    pub fn validate_reuse(
+        &self,
+        metadata: &NativeVariantMetadataHandle,
+        chunk_identifier: i64,
+    ) -> Result<(), OutputError> {
+        if self.chunk_identifier != chunk_identifier {
+            return Err(OutputError::InvalidInput(format!(
+                "Cached chunk identifier {} does not match expected {chunk_identifier}.",
+                self.chunk_identifier
+            )));
+        }
+        validate_row_count("cached chunk", self.row_count(), metadata.row_count())?;
+        let cached = &self.writer_arrays.metadata.source.metadata;
+        if !cached.shares_source_range(&metadata.source.metadata) {
+            return Err(OutputError::InvalidInput(
+                "Cached chunk metadata source or variant range differs from the requested block.".to_string(),
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) fn variant_stop_index(&self) -> Result<i64, OutputError> {
@@ -194,7 +231,7 @@ mod tests {
 
     use super::{NativeChunkHandle, NativeVariantMetadataHandle, validate_utf8_column_width};
 
-    fn metadata_columns(row_count: usize) -> VariantMetadataColumns {
+    fn metadata_store(row_count: usize) -> Arc<VariantMetadataStore> {
         let dictionary: Box<[Arc<str>]> = ["22", "A", "C", "G"].map(Arc::<str>::from).into();
         let identifiers = (0..row_count).map(|index| format!("variant-{index}-β")).collect::<Vec<_>>();
         let mut identifier_text = String::new();
@@ -203,7 +240,7 @@ mod tests {
             identifier_text.push_str(identifier);
             identifier_offsets.push(u32::try_from(identifier_text.len()).expect("test identifiers fit uint32"));
         }
-        let store = Arc::new(
+        Arc::new(
             VariantMetadataStore::from_parts(
                 dictionary,
                 vec![0_u32; row_count].into_boxed_slice(),
@@ -217,8 +254,12 @@ mod tests {
                 vec![2_u32; row_count].into_boxed_slice(),
             )
             .expect("test metadata store should satisfy its invariants"),
-        );
-        VariantMetadataColumns::new(store, 0..row_count).expect("test metadata range should be valid")
+        )
+    }
+
+    fn metadata_columns(row_count: usize) -> VariantMetadataColumns {
+        VariantMetadataColumns::new(metadata_store(row_count), 0..row_count)
+            .expect("test metadata range should be valid")
     }
 
     fn statistics(
@@ -325,6 +366,24 @@ mod tests {
     }
 
     #[test]
+    fn cached_chunk_requires_the_same_store_range_length_and_identifier() {
+        let store = metadata_store(4);
+        let select = |range| {
+            let selected = VariantMetadataColumns::new(Arc::clone(&store), range).expect("valid metadata range");
+            NativeVariantMetadataHandle::try_new(&selected).expect("valid metadata")
+        };
+        let chunk = NativeChunkHandle::try_new(select(0..3), statistics(3, 3, 3, vec![7]), 0).expect("valid chunk");
+        let reopened = select(0..3);
+        chunk.validate_reuse(&reopened, 0).expect("independent handles share the same source rows");
+        assert!(chunk.validate_reuse(&reopened, 1).is_err());
+        assert!(chunk.validate_reuse(&select(0..2), 0).is_err());
+        assert!(chunk.validate_reuse(&select(1..4), 0).is_err());
+        let unrelated = NativeVariantMetadataHandle::try_new(&metadata_columns(3)).expect("valid second source");
+        assert!(chunk.validate_reuse(&unrelated, 0).is_err());
+        assert!(chunk.writer_arrays.metadata.source.arrays.get().is_none());
+    }
+
+    #[test]
     fn metadata_clones_share_lazy_arrays_with_independent_group_statistics() {
         let metadata_handle = NativeVariantMetadataHandle::try_new(&metadata_columns(3)).expect("metadata is valid");
         let second_metadata_handle = metadata_handle.clone();
@@ -406,8 +465,7 @@ mod tests {
                 statistics(allele_frequency_count, info_count, observation_count, vec![0b0000_0111]),
                 0,
             )
-            .err()
-            .expect("mismatched column must fail");
+            .expect_err("mismatched column must fail");
             assert!(error.to_string().contains(expected_column));
         }
     }
@@ -422,8 +480,7 @@ mod tests {
                 statistics(row_count, row_count, row_count, validity_bytes),
                 0,
             )
-            .err()
-            .expect("malformed INFO bitmap must fail");
+            .expect_err("malformed INFO bitmap must fail");
             assert!(error.to_string().contains("INFO validity bitmap"));
         }
     }

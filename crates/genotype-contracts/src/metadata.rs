@@ -153,6 +153,12 @@ impl VariantMetadataColumns {
         Ok(Self { store, range })
     }
 
+    /// Check identity of the immutable source and selected rows without scanning any columns.
+    #[must_use]
+    pub fn shares_source_range(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.store, &other.store) && self.range == other.range
+    }
+
     /// Largest UTF-8 value in the dictionary shared by chromosome and both allele columns.
     ///
     /// This may include entries outside the selected range.

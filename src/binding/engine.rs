@@ -3,6 +3,8 @@
 mod array_conversion;
 mod ffi_registration;
 
+use std::sync::{Arc, OnceLock};
+
 use numpy::ndarray::Array2;
 use numpy::{IntoPyArray, PyArray1, PyArray2, PyArrayMethods};
 use pyo3::prelude::*;
@@ -33,14 +35,21 @@ enum BackendKind {
     BinaryFirth,
 }
 
-pub(crate) enum TransferredGenotypeInput {
-    Decoded { input: Py<PyAny>, output_statistics: g_genotype_contracts::ChunkOutputStatistics },
-    CompressedPacked8(Py<PyAny>),
+/// A verified cache entry owns the columns only for the lifetime of its decoded block.
+#[pyclass(frozen)]
+struct OutputColumnOwner {
+    columns: Arc<OnceLock<g_output::NativeChunkHandle>>,
 }
 
-pub(crate) enum DeviceAssociationResult {
-    Decoded { result: Py<PyAny>, output_statistics: g_genotype_contracts::ChunkOutputStatistics },
-    CompressedPacked8(Py<PyAny>),
+enum BatchStatistics {
+    Decoded(g_genotype_contracts::ChunkOutputStatistics),
+    Packed8(Option<Arc<OnceLock<g_output::NativeChunkHandle>>>),
+    Cached(g_output::NativeChunkHandle),
+}
+
+pub(crate) struct JaxBatch {
+    payload: Py<PyAny>,
+    statistics: BatchStatistics,
 }
 
 /// Error crossing the engine-to-Python backend boundary.
@@ -148,9 +157,9 @@ fn binary_firth_backend_keyword_arguments<'py>(
 
 impl native_engine::AssociationBackend for PyJaxBackend {
     type ChromosomeState = Py<PyAny>;
-    type TransferredInput = TransferredGenotypeInput;
+    type TransferredInput = JaxBatch;
     type SharedSourceBatch = Py<PyAny>;
-    type DeviceResult = DeviceAssociationResult;
+    type DeviceResult = JaxBatch;
     type Error = PyJaxBackendError;
     type GroupState = Py<PyAny>;
 
@@ -199,7 +208,7 @@ impl native_engine::AssociationBackend for PyJaxBackend {
                 .bind(py)
                 .call_method1("select_shared_source", (group.bind(py), source.bind(py)))
                 .map(Bound::unbind)
-                .map(TransferredGenotypeInput::CompressedPacked8)
+                .map(|payload| JaxBatch { payload, statistics: BatchStatistics::Packed8(None) })
                 .map(Some)
                 .map_err(PyJaxBackendError::Python)
         })
@@ -306,7 +315,22 @@ impl native_engine::AssociationBackend for PyJaxBackend {
                     ),
                 )
                 .map_err(PyJaxBackendError::Python)?;
-            Ok((!input.is_none()).then(|| TransferredGenotypeInput::CompressedPacked8(input.unbind())))
+            if input.is_none() {
+                return Ok(None);
+            }
+            let owner = input.getattr("output_columns").map_err(PyJaxBackendError::Python)?;
+            let statistics = if owner.is_none() {
+                BatchStatistics::Packed8(None)
+            } else {
+                let owner = owner
+                    .cast::<OutputColumnOwner>()
+                    .map_err(|error| PyJaxBackendError::InvalidInput(error.to_string()))?;
+                let columns = owner.get().columns.get().ok_or_else(|| {
+                    PyJaxBackendError::InvalidInput("Verified block has no published output columns.".to_string())
+                })?;
+                BatchStatistics::Cached(columns.clone())
+            };
+            Ok(Some(JaxBatch { payload: input.unbind(), statistics }))
         })
     }
 
@@ -315,18 +339,20 @@ impl native_engine::AssociationBackend for PyJaxBackend {
         group: &Self::GroupState,
         input: native_genotype::GenotypeBatch,
     ) -> Result<Self::TransferredInput, Self::Error> {
-        Python::attach(|py| transfer_genotype_batch(py, self.backend.bind(py), group.bind(py), input))
+        Python::attach(|py| {
+            transfer_genotype_batch(py, self.backend.bind(py), group.bind(py), input, self.resident_packed8)
+        })
     }
 
     fn prefetch_uploads(&self, input: &Self::TransferredInput) -> bool {
         matches!(self.kind, BackendKind::BinaryFirth)
             && !self.resident_packed8
-            && matches!(input, TransferredGenotypeInput::CompressedPacked8(_))
+            && matches!(input.statistics, BatchStatistics::Packed8(_))
     }
 
     fn wait_for_upload(&self, input: &Self::TransferredInput) -> Result<(), Self::Error> {
-        if let TransferredGenotypeInput::CompressedPacked8(upload) = input {
-            Python::attach(|py| upload.bind(py).call_method0("wait_until_ready").map(|_| ()))
+        if matches!(input.statistics, BatchStatistics::Packed8(_)) {
+            Python::attach(|py| input.payload.bind(py).call_method0("wait_until_ready").map(|_| ()))
                 .map_err(PyJaxBackendError::Python)?;
         }
         Ok(())
@@ -337,21 +363,13 @@ impl native_engine::AssociationBackend for PyJaxBackend {
         chromosome: &Self::ChromosomeState,
         input: Self::TransferredInput,
     ) -> Result<Self::DeviceResult, Self::Error> {
-        Python::attach(|py| match input {
-            TransferredGenotypeInput::Decoded { input, output_statistics } => self
+        Python::attach(|py| {
+            let payload = self
                 .backend
                 .bind(py)
-                .call_method1("compute_batch", (chromosome.bind(py), input))
-                .map(Bound::unbind)
-                .map(|result| DeviceAssociationResult::Decoded { result, output_statistics })
-                .map_err(PyJaxBackendError::Python),
-            TransferredGenotypeInput::CompressedPacked8(input) => self
-                .backend
-                .bind(py)
-                .call_method1("compute_batch", (chromosome.bind(py), input))
-                .map(Bound::unbind)
-                .map(DeviceAssociationResult::CompressedPacked8)
-                .map_err(PyJaxBackendError::Python),
+                .call_method1("compute_batch", (chromosome.bind(py), input.payload))
+                .map_err(PyJaxBackendError::Python)?;
+            Ok(JaxBatch { payload: payload.unbind(), statistics: input.statistics })
         })
     }
 
@@ -362,10 +380,7 @@ impl native_engine::AssociationBackend for PyJaxBackend {
         logical_variant_count: usize,
     ) -> Result<native_engine::MaterializedAssociationBatch, Self::Error> {
         Python::attach(|py| {
-            let (result, output_statistics) = match result {
-                DeviceAssociationResult::Decoded { result, output_statistics } => (result, Some(output_statistics)),
-                DeviceAssociationResult::CompressedPacked8(result) => (result, None),
-            };
+            let JaxBatch { payload: result, statistics: output_statistics } = result;
             let active_trait_indices = active_trait_indices.map(|indices| {
                 indices
                     .iter()
@@ -438,7 +453,8 @@ fn transfer_genotype_batch(
     backend: &Bound<'_, PyAny>,
     group: &Bound<'_, PyAny>,
     input: native_genotype::GenotypeBatch,
-) -> Result<TransferredGenotypeInput, PyJaxBackendError> {
+    resident_packed8: bool,
+) -> Result<JaxBatch, PyJaxBackendError> {
     let native_genotype::GenotypeBatch {
         variant_start_index,
         logical_variant_count,
@@ -468,20 +484,33 @@ fn transfer_genotype_batch(
                     ),
                 )
                 .map(Bound::unbind)
-                .map(|input| TransferredGenotypeInput::Decoded { input, output_statistics })
+                .map(|payload| JaxBatch { payload, statistics: BatchStatistics::Decoded(output_statistics) })
                 .map_err(PyJaxBackendError::Python)
         }
         native_genotype::GenotypeBatchPayload::CompressedPacked8(batch) => {
             let generation = batch.verified_index_generation();
             let arrays = array_conversion::compressed_batch_arrays(py, batch, logical_variant_count)?;
-            backend
+            let upload = backend
                 .call_method1(
                     "transfer_compressed_batch",
                     (group, arrays.slab, arrays.metadata, compute_variant_count, generation, variant_start_index),
                 )
-                .map(Bound::unbind)
-                .map(TransferredGenotypeInput::CompressedPacked8)
-                .map_err(PyJaxBackendError::Python)
+                .map_err(PyJaxBackendError::Python)?;
+            let columns = if resident_packed8
+                && generation.is_some()
+                && logical_variant_count == compute_variant_count
+                && let Some(entry) = upload.getattr_opt("reservation").map_err(PyJaxBackendError::Python)?
+                && !entry.is_none()
+            {
+                let columns = Arc::new(OnceLock::new());
+                let owner = Bound::new(py, OutputColumnOwner { columns: Arc::clone(&columns) })
+                    .map_err(PyJaxBackendError::Python)?;
+                entry.setattr("output_columns", owner).map_err(PyJaxBackendError::Python)?;
+                Some(columns)
+            } else {
+                None
+            };
+            Ok(JaxBatch { payload: upload.unbind(), statistics: BatchStatistics::Packed8(columns) })
         }
     }
 }

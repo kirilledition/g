@@ -12,7 +12,9 @@ use g_genotype_contracts::{
 };
 use g_output::{ManifestFileFingerprintCache, NativeVariantMetadataHandle, Regenie2StatisticBatch};
 
-use crate::association_scheduler::{AssociationBatchPipeline, ScheduledAssociationBatch, SchedulerError};
+use crate::association_scheduler::{
+    AssociationBatchPipeline, CompletedGenotypeStatistics, ScheduledAssociationBatch, SchedulerError,
+};
 use crate::backend::{
     AssociationBackend, GenotypeDeliveryCapability, GroupPreparationInput, MaterializedAssociationBatch,
     MaterializedGenotypeStatistics, PreparedChromosome,
@@ -396,7 +398,11 @@ fn scheduler_preserves_batch_order_context_and_chromosome_lifecycle() {
     assert_eq!(completed_batches[1].context.variant_start_index, 2);
     assert!((completed_batches[0].result.beta[0] - 0.0).abs() < f32::EPSILON);
     assert!((completed_batches[1].result.beta[0] - 2.0).abs() < f32::EPSILON);
-    assert_eq!(completed_batches[0].statistics.observation_count, vec![3, 3]);
+    let CompletedGenotypeStatistics::Fresh { statistics, output_columns: None } = &completed_batches[0].statistics
+    else {
+        panic!("host decoding must produce fresh statistics without a cache slot");
+    };
+    assert_eq!(statistics.observation_count, vec![3, 3]);
     assert_eq!(completed_batches[1].context.metadata.row_count(), TEST_VARIANT_COUNT);
 
     finish_pipeline(&mut pipeline);
@@ -1316,7 +1322,7 @@ fn run_preparation_accepts_intercept_only_binary_and_quantitative_inputs() {
             run_plan.compute.multi_phenotype_sample_mode = sample_mode;
             let prepared_run = crate::run::RunEngine::open(run_plan, String::new())
                 .expect("valid run plan opens")
-                .prepare()
+                .prepare(None)
                 .expect("omitted covariates should prepare an intercept-only design");
             assert_eq!(prepared_run.resolved_gpu_genotype_format(), g_plan::GpuGenotypeFormat::Dosage);
             let expected_sample_count =
@@ -1340,7 +1346,7 @@ fn run_preparation_rejects_covariate_names_without_a_file() {
     let fixture = RunPreparationFixture::new();
     let mut run_plan = fixture.run_plan();
     run_plan.input.covariate_names = vec!["age".to_string()];
-    let result = crate::run::RunEngine::open(run_plan, String::new()).expect("valid output plan opens").prepare();
+    let result = crate::run::RunEngine::open(run_plan, String::new()).expect("valid output plan opens").prepare(None);
     assert!(matches!(
         result,
         Err(RunPreparationError::Input(g_input::InputError::SampleAlignment(message)))
@@ -1357,7 +1363,7 @@ fn run_preparation_preserves_explicit_empty_and_named_covariate_selections() {
         run_plan.input.covariate_names.clone_from(&covariate_names);
         let prepared_run = crate::run::RunEngine::open(run_plan, String::new())
             .expect("valid output plan opens")
-            .prepare()
+            .prepare(None)
             .expect("unselected invalid covariates must not be inferred or parsed");
         let mut expected_covariate_names = vec!["intercept".to_string()];
         expected_covariate_names.extend(covariate_names);
@@ -1377,7 +1383,7 @@ fn run_preparation_validates_explicitly_selected_covariate_values() {
     let mut run_plan = fixture.run_plan();
     run_plan.input.covariate_path = Some(fixture.path_text("covariates.tsv"));
     run_plan.input.covariate_names = vec!["invalid".to_string()];
-    let result = crate::run::RunEngine::open(run_plan, String::new()).expect("valid output plan opens").prepare();
+    let result = crate::run::RunEngine::open(run_plan, String::new()).expect("valid output plan opens").prepare(None);
     assert!(matches!(
         result,
         Err(RunPreparationError::Input(g_input::InputError::NonFiniteCovariateValue { covariate_name, value }))

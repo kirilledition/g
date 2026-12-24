@@ -201,6 +201,21 @@ local check attaches a new flag to that entry alone. The cache checks
 identity and buffer liveness on every lookup. Shared Firth sources keep
 their separate full-source status check.
 
+For a full block with a verified generation, the producer can bind an
+opaque, frozen native owner to a resident reservation. Its one-time
+slot receives the immutable native chunk handle after validation and
+successful writer submission. A promoted entry uses the current
+backend's success flag. A local recheck drops any unconfirmed owner.
+The native handle holds only variant metadata and genotype columns.
+It has no Python or GPU references and never holds a trait result.
+
+On a confirmed hit the producer carries a clone of the handle beside
+the JAX payload. The result tree omits the raw integer summaries.
+The materializer still checks each association and Firth capacity.
+Before writing, Rust checks the chunk identifier, length, metadata
+store identity and exact slice. A separate coverage hint can size
+the writer pool. This hint grants no permission to reuse a block.
+
 The compressed GPU adapter supports immutable source sharing. The engine
 enables it for up to eight linear groups or exactly eight binary score
 groups sharing all pending ranges. Approximate Firth keeps sequential
