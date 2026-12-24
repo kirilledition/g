@@ -159,12 +159,21 @@ reported independently. The layout limit of 126,789,562 samples permits
 32-bit offsets within a row. Addresses across rows, weighted products
 and checksum accumulators remain 64-bit.
 
-The CUDA driver owns this per-call workspace. On devices with memory pools
-its allocation, descriptor setup, inflation, finalization and release execute
-in order on the same XLA stream. Devices without pool support use the
-synchronous driver allocator. Count the workspace separately from JAX's
+The CUDA driver owns this per-call workspace. Allocation, descriptor
+setup, inflation, finalization and release execute in order on the same
+XLA stream on devices with memory pools. The cached CUDA context owns a
+private pool with a 192 MiB release threshold. Only the driver can reuse
+its free pages. The decoder keeps no live allocation between calls and
+does not set the current pool or change its attributes. Context teardown
+destroys the private pool before unloading the driver library.
+
+If the driver denies private pool creation or reports it unsupported,
+the decoder uses the previous stream allocator. Devices without pool
+support use the synchronous driver allocator. Allocation failures
+propagate through the FFI. Count the workspace separately from JAX's
 allocator metrics when sizing workloads. For a 16,384-row batch of 2,504
-samples the inflated rows alone require 120 MiB.
+samples the inflated rows alone require 120 MiB. See the
+[workspace measurements](gpu-architecture-review-2026-12-23.md#private-cuda-workspace-pool).
 
 The opt-in regression `test_scheduled_packed8_preserves_logical_rows_and_isolates_invalid_mappings`
 runs with `GWAS_ENGINE_TEST_NATIVE_CUDA_PACKED8=1` in a GPU pytest process.

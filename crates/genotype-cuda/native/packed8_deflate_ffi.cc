@@ -312,6 +312,32 @@ using CudaMemAllocAsync = CudaResult (*)(CudaDevicePointer*, std::size_t, CudaSt
 using CudaMemFreeAsync = CudaResult (*)(CudaDevicePointer, CudaStream);
 static_assert(sizeof(CudaDevicePointer) == sizeof(void*));
 
+// Linux CUDA Driver ABI for CUmemPoolProps_v1. The final 64 bytes
+// (maxSize, usage and reserved in recent headers) stay zero on every driver.
+struct CudaMemoryPoolProperties {
+  std::uint32_t allocation_type = 1;  // CU_MEM_ALLOCATION_TYPE_PINNED
+  std::uint32_t handle_types = 0;     // CU_MEM_HANDLE_TYPE_NONE
+  std::uint32_t location_type = 1;    // CU_MEM_LOCATION_TYPE_DEVICE
+  CudaDevice device;
+  void* security_attributes = nullptr;
+  std::array<std::uint8_t, 64> reserved{};
+};
+
+static_assert(std::is_standard_layout_v<CudaMemoryPoolProperties>);
+static_assert(sizeof(CudaMemoryPoolProperties) == 88);
+static_assert(offsetof(CudaMemoryPoolProperties, device) == 12);
+static_assert(offsetof(CudaMemoryPoolProperties, reserved) == 24);
+
+struct CudaMemoryPoolOpaque;
+using CudaMemoryPool = CudaMemoryPoolOpaque*;
+using CudaMemPoolCreate = CudaResult (*)(CudaMemoryPool*, const CudaMemoryPoolProperties*);
+using CudaMemPoolDestroy = CudaResult (*)(CudaMemoryPool);
+using CudaMemPoolSetAttribute = CudaResult (*)(CudaMemoryPool, std::uint32_t, void*);
+using CudaMemAllocFromPoolAsync = CudaResult (*)(CudaDevicePointer*, std::size_t, CudaMemoryPool, CudaStream);
+constexpr std::uint32_t kReleaseThresholdAttribute = 4;  // CU_MEMPOOL_ATTR_RELEASE_THRESHOLD
+constexpr CudaResult kCudaNotPermitted = 800;
+constexpr CudaResult kCudaNotSupported = 801;
+
 void check_memory_status(CudaResult status, std::string_view operation) {
   if (status != g::cuda_native::kCudaSuccess) {
     fail_runtime(std::string(operation) + " failed with CUDA driver status " + std::to_string(status));
@@ -329,19 +355,43 @@ class StreamMemoryApi {
     std::int32_t supported = 0;
     check_memory_status(current_device(&device), "cuCtxGetDevice");
     check_memory_status(device_attribute(&supported, memory_pools_supported, device), "cuDeviceGetAttribute");
-    if (supported != 0) {
-      allocate_async_ = load<CudaMemAllocAsync>("cuMemAllocAsync");
-      release_async_ = load<CudaMemFreeAsync>("cuMemFreeAsync");
-    } else {
+    if (supported == 0) {
       // On devices without memory pools, cuMemFree waits for outstanding use.
       allocate_ = load<CudaMemAlloc>("cuMemAlloc_v2");
       release_ = load<CudaMemFree>("cuMemFree_v2");
+      return;
     }
+
+    release_async_ = load<CudaMemFreeAsync>("cuMemFreeAsync");
+    const auto create_pool = load<CudaMemPoolCreate>("cuMemPoolCreate");
+    const auto destroy_pool = load<CudaMemPoolDestroy>("cuMemPoolDestroy");
+    const auto set_attribute = load<CudaMemPoolSetAttribute>("cuMemPoolSetAttribute");
+    const CudaMemoryPoolProperties properties{.device = device};
+    CudaMemoryPool pool = nullptr;
+    const CudaResult status = create_pool(&pool, &properties);
+    if (status == kCudaNotPermitted || status == kCudaNotSupported) {
+      // Keep the original allocator when private pools are unavailable.
+      allocate_async_ = load<CudaMemAllocAsync>("cuMemAllocAsync");
+      return;
+    }
+    check_memory_status(status, "cuMemPoolCreate");
+    if (pool == nullptr) {
+      fail_runtime("CUDA returned a null packed8 workspace pool");
+    }
+    workspace_pool_ = {pool, destroy_pool};
+    // Retain free backing pages across stream synchronizations. Larger
+    // workspaces may still grow this private pool beyond the threshold.
+    std::uint64_t retained_bytes = 192ULL * 1024 * 1024;
+    check_memory_status(set_attribute(pool, kReleaseThresholdAttribute, &retained_bytes), "cuMemPoolSetAttribute");
+    allocate_from_pool_ = load<CudaMemAllocFromPoolAsync>("cuMemAllocFromPoolAsync");
   }
 
   [[nodiscard]] CudaDevicePointer allocate(std::size_t byte_count, CudaStream stream) const {
     CudaDevicePointer address = 0;
-    if (allocate_async_ != nullptr) {
+    if (workspace_pool_) {
+      check_memory_status(allocate_from_pool_(&address, byte_count, workspace_pool_.get(), stream),
+                          "cuMemAllocFromPoolAsync");
+    } else if (allocate_async_ != nullptr) {
       check_memory_status(allocate_async_(&address, byte_count, stream), "cuMemAllocAsync");
     } else {
       check_memory_status(allocate_(&address, byte_count), "cuMemAlloc");
@@ -369,6 +419,10 @@ class StreamMemoryApi {
   DynamicLibrary library_ =
       g::cuda_native::open_dynamic_library<CudaErrorFactory>("libcuda.so.1",
                                                              InitializationStatus::kCudaDriverUnavailable);
+  // Destroy the private pool before unloading the driver, including on
+  // construction failure. CUDA defers reclamation until pending frees finish.
+  std::unique_ptr<CudaMemoryPoolOpaque, CudaMemPoolDestroy> workspace_pool_{nullptr, nullptr};
+  CudaMemAllocFromPoolAsync allocate_from_pool_ = nullptr;
   CudaMemAllocAsync allocate_async_ = nullptr;
   CudaMemFreeAsync release_async_ = nullptr;
   CudaMemAlloc allocate_ = nullptr;

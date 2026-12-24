@@ -80,11 +80,16 @@ The status vector already has that order. Binary score, Firth and shared-source
 decoding retain the ordinary layout.
 
 Each invocation owns one workspace for descriptors, inflated rows, statuses
-and nvCOMP temporary storage. Devices with CUDA memory pools enqueue
-`cuMemAllocAsync`, the processing kernels and `cuMemFreeAsync` on the
-same XLA stream. Devices without pool support use `cuMemAlloc` and
-`cuMemFree`. The owner retains the original allocation across alignment and
-releases it on exceptional exits. No pointer is retained for future calls.
+and nvCOMP temporary storage. A private pool per cached CUDA context
+queues `cuMemAllocFromPoolAsync`, the processing kernels and
+`cuMemFreeAsync` on the same XLA stream. The 192 MiB release threshold
+lets the driver retain free pages across stream synchronizations. It
+does not cap allocations or change the device's current pool. If the
+driver refuses private pool creation with `CUDA_ERROR_NOT_PERMITTED`
+or `CUDA_ERROR_NOT_SUPPORTED`, allocation uses `cuMemAllocAsync`.
+Devices without pool support use `cuMemAlloc` and `cuMemFree`. The
+owner retains the original allocation across alignment and releases
+it on exceptional exits. The decoder keeps no pointer for future calls.
 
 The inflated slab and each output slot start on a 128-byte boundary. The
 physical stride rounds the row length plus 32 guard bytes up to the next

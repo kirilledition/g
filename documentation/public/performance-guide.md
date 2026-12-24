@@ -305,6 +305,12 @@ The budget covers retained device array payloads. Host memory also
 holds the immutable Arrow columns and their source metadata until
 the entries are released. Leave room for the association
 working set, temporary copies, allocator reservations and CUDA workspaces.
+On supported GPUs the packed8 decoder uses a [private CUDA memory pool](../development/gpu-architecture-review-2026-12-23.md#private-cuda-workspace-pool)
+even when the genotype cache is off. Its release threshold is 192 MiB
+per CUDA context. The driver can keep free pages across synchronizations
+and larger batches may need more space. Closing the genotype cache
+does not close this pool.
+
 A batch needs approximately `variants × (2 × selected_samples + 29)` bytes
 including padding. Before promotion, host memory also holds a copy of the
 used compressed bytes and metadata. Promotion releases these copies.

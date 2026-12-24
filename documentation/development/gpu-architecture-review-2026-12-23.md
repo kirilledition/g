@@ -18,7 +18,8 @@ the remaining Firth transfer stalls after those changes. The
 covers faster first fills and sequential source reuse across sample masks.
 See [reuse of validated statistics](#reuse-of-validated-statistics) for
 the subsequent first-hit measurements and [Parquet writers and resident Arrow columns](#parquet-writers-and-resident-arrow-columns)
-for the warm output study.
+for the warm output study. The [private CUDA workspace pool](#private-cuda-workspace-pool)
+targets repeated allocation costs in scans that still need decompression.
 
 ## Decision
 
@@ -1282,3 +1283,139 @@ results. Job 108889 checked chr22 against REGENIE 4.1 in all three
 modes using the existing tolerances and exercised rejection of invalid
 cached statistics. The largest absolute Firth chi-square difference
 from the reference was 0.000086, below the 0.003 tolerance.
+
+## Private CUDA workspace pool
+
+The December 24 workspace experiment compares `fef70658` with a
+release that changes only the CUDA allocator for packed8 decompression.
+Each scan uses the writer and Arrow policies above. Each allocation
+and free remains ordered on the calling XLA stream. The driver can
+retain free pages in a pool dedicated to this decoder and CUDA context.
+The release threshold is 192 MiB. An ordinary scan with 16,384 variants
+per full block and 2,504 samples needs 120 MiB for the inflated rows
+alone, plus descriptors, status arrays and temporary storage. The
+threshold allows for these buffers and driver allocation granularity.
+Larger workspaces and concurrent calls may use more memory.
+
+### Locating the stall
+
+In job 108915 a warmed, instrumented ordinary Firth scan on chr10 had
+83.46 ms of GPU idle time between blocks. Of that, 32.00 ms occurred
+inside the foreign function before it issued the descriptor kernel,
+22.97 ms during the producer's readiness check after input copies
+and 10.39 ms entering Python on the compute thread. The queue handoff
+accounted for 0.54 ms. The trace maps idle time to overlapping host
+intervals. It does not establish the reason for each host delay.
+
+In the independent Nsight Systems trace 108809 the 93 calls to
+`cuMemAllocAsync` on this path took 41.75 ms in total. All 92 gaps
+between a free and the next allocation included a stream synchronization
+for Firth. Binary score and quantitative analysis had no such
+synchronizations. These measurements motivated retaining free pages
+across synchronizations without changing the device's current pool.
+
+### CUDA driver calls
+
+Jobs 108951 and 108950 captured the control and private pool releases
+in Nsight Systems on chr10. The [per-block API times](gpu-allocator-2026-12-24.csv)
+are host durations for the allocation immediately preceding the CUDA
+descriptor launch. The first block has no preceding free in the trace.
+The count of synchronizations between consecutive blocks was unchanged.
+
+| Mode | Control total ms | Private pool total ms | Control calls ≥ 50 µs | Private calls ≥ 50 µs |
+| --- | ---: | ---: | ---: | ---: |
+| Binary score | 10.58 | 0.82 | 17 | 0 |
+| Binary with Firth | 35.28 | 0.77 | 93 | 0 |
+| Quantitative | 6.05 | 2.50 | 10 | 3 |
+
+The importer reported missing device metadata (`NumTpcs`) and warned
+that CUDA and NVTX events could be incomplete. For each mode in both
+builds, the analysis matched all 93 expected allocations to all 93
+descriptor launches and their kernels. These are single traced scans.
+The unprofiled comparisons below measure the effect on the whole call.
+
+### Timed scans
+
+The workload, timing boundaries, 16 GiB GPU, CPU affinity and paired
+interval method follow the [output study](#parquet-writers-and-resident-arrow-columns).
+Jobs 108934 and 108935 ran two warmed workers with the cache closed
+throughout. Each mode used 24 adjacent pairs with a balanced order.
+
+| Chr | Route | Mode | Before ms | After ms | Time saved | Saved ms [95% interval] | Wins |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 10 | ordinary | Binary score | 422.72 | 419.01 | +0.96% | +4.03 [-2.34, +12.60] | 16/24 |
+| 10 | ordinary | Binary with Firth | 567.72 | 530.85 | +6.10% | +34.59 [+25.84, +40.02] | 22/24 |
+| 10 | ordinary | Quantitative | 385.98 | 382.06 | +0.34% | +1.29 [-16.14, +11.42] | 13/24 |
+| 22 | ordinary | Binary score | 162.85 | 160.37 | +3.44% | +5.42 [-1.90, +10.64] | 15/24 |
+| 22 | ordinary | Binary with Firth | 197.54 | 187.24 | +5.84% | +11.19 [+3.03, +18.17] | 19/24 |
+| 22 | ordinary | Quantitative | 160.91 | 155.48 | +2.99% | +4.73 [+1.27, +8.68] | 18/24 |
+
+Firth saved time on both chromosomes. The other two modes showed
+smaller and less consistent effects. Job 108934 includes a 16.68 s
+Firth run with the private pool, compared with a maximum of 0.63 s
+for the control. A quantitative run with the control reached 1.93 s.
+None of these observations were removed. The unprofiled calls
+provide no breakdown of these stalls. A lower median does not imply
+a lower mean or improved worst-case latency.
+
+### Mixed workload control
+
+Jobs 108952 and 108953 alternated ordinary scans with full cache hits
+in the same workers. The 12 pairs per mode and route used the same
+process schedule as the output study. On chr10 the ordinary Firth
+scan saved time in all 12 pairs. The longest such call with the private
+pool took 540.05 ms. All intervals for full cache hits include zero.
+A resident hit bypasses inflation and allocates no decoder workspace.
+
+| Chr | Route | Mode | Before ms | After ms | Time saved | Saved ms [95% interval] | Wins |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 10 | ordinary | Binary score | 431.44 | 409.85 | +3.15% | +13.50 [-1.77, +41.96] | 9/12 |
+| 10 | ordinary | Binary with Firth | 560.98 | 521.50 | +7.60% | +42.63 [+25.65, +48.63] | 12/12 |
+| 10 | ordinary | Quantitative | 397.32 | 379.78 | +3.00% | +11.69 [-0.04, +35.96] | 9/12 |
+| 10 | resident | Binary score | 173.64 | 168.88 | +1.06% | +2.01 [-5.08, +12.30] | 6/12 |
+| 10 | resident | Binary with Firth | 211.93 | 209.65 | +1.00% | +2.16 [-2.71, +10.12] | 8/12 |
+| 10 | resident | Quantitative | 165.08 | 171.71 | -3.37% | -5.74 [-11.54, +2.87] | 3/12 |
+| 22 | ordinary | Binary score | 158.42 | 159.44 | -2.02% | -3.25 [-18.25, +6.78] | 6/12 |
+| 22 | ordinary | Binary with Firth | 189.95 | 183.91 | +2.20% | +4.16 [-15.99, +11.78] | 8/12 |
+| 22 | ordinary | Quantitative | 150.03 | 152.00 | -2.24% | -3.40 [-9.95, +2.85] | 4/12 |
+| 22 | resident | Binary score | 92.90 | 94.51 | -3.37% | -3.00 [-8.65, +4.84] | 5/12 |
+| 22 | resident | Binary with Firth | 105.68 | 105.97 | -2.02% | -2.00 [-17.40, +7.22] | 5/12 |
+| 22 | resident | Quantitative | 91.96 | 91.87 | -2.84% | -2.41 [-11.31, +2.94] | 4/12 |
+
+### Reversing the process order
+
+Job 108956 repeated the chr10 cache-off comparison with the private
+pool worker launched first. The table keeps the original labels,
+with the previous allocator as the control.
+
+| Chr | Route | Mode | Before ms | After ms | Time saved | Saved ms [95% interval] | Wins |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 10 | ordinary | Binary score | 422.11 | 402.56 | +4.05% | +17.16 [+3.53, +25.75] | 20/24 |
+| 10 | ordinary | Binary with Firth | 556.46 | 522.88 | +5.58% | +31.06 [+27.09, +34.46] | 24/24 |
+| 10 | ordinary | Quantitative | 371.04 | 373.82 | -0.49% | -1.80 [-6.54, +11.53] | 11/24 |
+
+Firth improved in 24 of 24 pairs. Its maximum was 534.14 ms with the
+private pool and 566.30 ms with the previous allocator. The long
+stall did not recur in this series. The consistent benefit across
+the two chromosomes is on ordinary Firth. The binary score and
+quantitative gains vary between series.
+
+### Numerical and resource checks
+
+The [workspace timings](gpu-workspace-2026-12-24.csv) give all 360
+pairs. The `uncached` and `reverse` experiments kept the cache closed
+and the `mixed` runs alternated ordinary and resident scans. Every
+row uses `base_first` to indicate whether the previous allocator ran
+first in that pair. All 720 timed Parquet datasets matched the six
+reference digests from the output study. The writer count matched
+within every pair.
+
+Job 108945 checked the private pool build against REGENIE 4.1 on
+418,943 chr22 variants in each mode. The maximum absolute Firth
+chi-square difference remained 0.000086. The GPU tests also exercised
+invalid mappings, padded slots, cached repeats and the split inflate
+boundary. A separate CPU diagnostic in job 108947 compared the pool
+property layout against the installed CUDA headers and simulated 13
+driver scenarios, including refused pool creation, allocation failure
+and cleanup during exception handling. The fallback checks used a
+simulated driver. The performance results apply to the V100.
