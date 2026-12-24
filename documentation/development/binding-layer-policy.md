@@ -307,6 +307,12 @@ resumed subset, one compiled selection trims the arrays and preserves the
 requested phenotype order. Both paths check the full Firth candidate count
 after the transfer.
 
+For [two-bit hardcalls](../public/performance-guide.md#reuse-exact-genotypes-from-host-memory),
+the native bridge lends a read-only NumPy view to the transfer worker.
+A frozen owner pins the shared Rust allocation for the lifetime of the
+view. The compute worker expands device words and constructs the usual
+packed8 summary and status arrays. No new public binding is required.
+
 The optional `packed8_cache` scope retains decoded device arrays. Before
 index publication it also retains exact copies of the metadata and used
 compressed bytes. Only the native reader issues a process-local generation

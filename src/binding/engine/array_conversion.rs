@@ -26,6 +26,32 @@ struct CompressedPacked8BatchOwner {
     batch: native_genotype::CompressedPacked8Batch,
 }
 
+#[pyclass(frozen)]
+struct HardcallOwner {
+    matrix: native_genotype::HardcallMatrix,
+}
+
+pub(super) fn hardcall_view(
+    py: Python<'_>,
+    matrix: native_genotype::HardcallMatrix,
+    start: usize,
+    count: usize,
+    samples: usize,
+) -> Result<Bound<'_, PyArray2<u32>>, PyJaxBackendError> {
+    let owner = Bound::new(py, HardcallOwner { matrix }).map_err(PyJaxBackendError::Python)?;
+    let words = start
+        .checked_add(count)
+        .and_then(|stop| owner.get().matrix.rows(start..stop, samples))
+        .ok_or_else(|| PyJaxBackendError::InvalidInput("Invalid hardcall range or sample count.".to_string()))?;
+    let view = ArrayView2::from_shape((count, words.len() / count), words)
+        .map_err(|error| PyJaxBackendError::InvalidInput(format!("Invalid hardcall shape: {error}")))?;
+    // SAFETY: the frozen Python owner pins the immutable source matrix through
+    // the last view, even if the process cache evicts it during a transfer.
+    let array = unsafe { PyArray2::borrow_from_array(&view, owner.clone().into_any()) };
+    array.readwrite().make_nonwriteable();
+    Ok(array)
+}
+
 pub(super) struct CompressedBatchArrays<'py> {
     pub(super) slab: Bound<'py, PyArray1<u8>>,
     pub(super) metadata: Bound<'py, PyArray2<u32>>,

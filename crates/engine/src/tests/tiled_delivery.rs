@@ -310,6 +310,7 @@ impl AssociationBackend for SharedBackend {
                 ));
             }
             GenotypeBatchPayload::Decoded { .. } => return Err(TestBackendError("unexpected host batch")),
+            GenotypeBatchPayload::Hardcalls(_) => return Err(TestBackendError("unexpected hardcall batch")),
         }
         Ok(SharedInput {
             group_identifier: group.identifier,

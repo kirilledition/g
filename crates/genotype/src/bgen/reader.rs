@@ -28,7 +28,7 @@ pub struct BgenReaderCore {
     variant_count: usize,
     pub(super) compression_type: CompressionType,
     packed8_validation: OnceLock<Packed8Validation>,
-    can_persist_validation: bool,
+    pub(super) can_persist_validation: bool,
     verified_index_generation: Option<u64>,
     pub(super) variant_records: Arc<[VariantRecord]>,
     variant_metadata: Arc<VariantMetadataStore>,
@@ -339,7 +339,7 @@ impl BgenReaderCore {
         self.contextualize_variant_error(variant_start + relative_variant_index, failure.source)
     }
 
-    fn ensure_source_unchanged(&self, message: &'static str) -> Result<(), BgenError> {
+    pub(super) fn ensure_source_unchanged(&self, message: &'static str) -> Result<(), BgenError> {
         if self.source.is_unchanged()? {
             return Ok(());
         }

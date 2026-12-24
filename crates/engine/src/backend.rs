@@ -86,6 +86,11 @@ pub trait AssociationBackend: Send + Sync {
     /// Return the genotype delivery modes supported by this backend instance.
     fn genotype_delivery_capability(&self) -> GenotypeDeliveryCapability;
 
+    /// Accept prepared two-bit calls for an identity selection without a resident GPU cache.
+    fn supports_prepared_hardcalls(&self) -> bool {
+        false
+    }
+
     /// Promise support for immutable compressed source batches for this backend's lifetime.
     fn supports_shared_source_batches(&self) -> bool {
         false

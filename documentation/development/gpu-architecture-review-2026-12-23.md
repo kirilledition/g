@@ -1965,3 +1965,139 @@ respectively. For Firth, the mean time with memory transfers and no
 active kernels grew from 4.3 to 34.9 ms. These two profiled runs per
 mode help explain why active kernel time can fall while the full call
 gets slower. The unprofiled paired measurements determine the decision.
+
+## Two-bit storage for repeated scans
+
+The [optional host cache](../public/performance-guide.md#reuse-exact-genotypes-from-host-memory)
+removes DEFLATE from repeated GPU passes when the entire BGEN contains
+exact genotypes. The default remains ordinary packed8. The existing GPU
+cache has priority when explicitly requested. A full GPU hit can also
+avoid transferring the block, while the two-bit path leaves device
+memory available between scans.
+
+### Encoding and eligibility
+
+The Rust reader reuses its zlib validation and full sample order.
+It accepts only complete, unphased diploid rows with eight-bit
+probabilities. Each little-endian word stores sixteen calls starting at
+the low end. Codes 0, 1 and 2 reproduce the byte pairs `(255, 0)`,
+`(0, 255)` and `(0, 0)` respectively. Any other input pair disqualifies
+the whole source. On the GPU, code 3 and nonzero tail padding set a
+failure status. Popcounts in the low and high bit planes give the
+heterozygous and homozygous alternate counts H and A. The exact dosage
+numerator is `255 × (H + 2A)` and the square sum is `65025 × (H + 4A)`.
+Both use 64-bit arithmetic before scaling. Scoring, Firth selection,
+correction and output use their existing contracts.
+
+Each file starts with an eight-byte version tag and a 32-byte checksum.
+A fresh load verifies the opened source identity, the complete BGEN
+contents and the complete payload using ordered SHA-256 chunk hashes.
+The loader keeps a private snapshot and writers publish with atomic
+rename. This protects against stale data and accidental damage. Anyone
+who can write to the cache could also compute a new checksum, so use
+only trusted private storage. Only a matching verified process-local
+index generation and cache directory can skip the file checks on a
+later scan. The session still checks the source after delivery.
+
+### What changed on the GPU
+
+Two warm chr10 traces per mode in job 109665 used the same JAX decoder
+as the final build. The ordinary references are from job 109608.
+Numbers are mean milliseconds across the two traces. The decode column
+includes all decoding kernels. Transfer-only time counts GPU memory
+operations outside active kernels.
+
+| Mode | Decode, ordinary → two-bit | All kernels, ordinary → two-bit | Transfer only, ordinary → two-bit |
+| --- | ---: | ---: | ---: |
+| QT | 260.8 → 49.5 | 306.0 → 101.1 | 18.4 → 87.7 |
+| Binary score | 263.9 → 49.4 | 344.3 → 132.6 | 8.7 → 58.1 |
+| Approximate Firth | 264.9 → 49.4 | 406.3 → 194.0 | 4.3 → 71.3 |
+
+No nvCOMP inflation kernel ran on the new path. The larger transfers
+use some of the saved time. With 2,504 samples, each row occupies 628
+bytes. The prepared files are 951,941,280 bytes on chr10 and 263,096,244
+bytes on chr22, compared with 444,776,009 and 123,480,234 bytes for
+the original BGEN files. The original files are still required.
+
+### Warm calls with a prepared host matrix
+
+Jobs 109693 and 109694 used a V100 PCIe with 16 GiB on landau, eight
+physical CPU cores, four writers and memory-backed local storage.
+The two arms ran in the same process using one release, without the
+resident GPU cache. Each timed call included association and completed
+Parquet output. Setup, warmup and checking the results were outside
+timing. After warming both paths, compilation was forbidden and each
+call had to leave the populated JAX cache unchanged.
+
+The [paired observations](gpu-hardcall-storage-2026-12-25.csv) include
+all twelve pairs per job and mode, six in each order, with rotating mode order.
+Times are separate medians in milliseconds. Savings are medians of
+within-pair percentages. The interval is for median milliseconds saved
+in 4,000 bootstrap samples stratified by order within each process.
+
+| Input | Mode | Ordinary | Two-bit | Time saved | 95% interval (ms) | Faster pairs |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| chr10 | QT | 386.0 | 252.4 | 35.8% | 116.2–149.3 | 12/12 |
+| chr10 | Binary score | 418.3 | 256.3 | 38.5% | 153.1–163.3 | 11/12 |
+| chr10 | Approximate Firth | 493.1 | 404.5 | 17.7% | 81.4–96.8 | 11/12 |
+| chr22 | QT | 160.6 | 118.4 | 26.1% | 35.0–45.7 | 12/12 |
+| chr22 | Binary score | 160.3 | 120.3 | 24.0% | 34.5–44.8 | 12/12 |
+| chr22 | Approximate Firth | 185.6 | 150.5 | 18.8% | 28.5–37.2 | 12/12 |
+
+### Cost of creating and reopening the file
+
+Each job also measured one build and one first load per mode, each
+followed by a scan using the same matrix. The table uses the median
+additional time across the three modes. Build includes conversion,
+verification and publication. Load includes reading and verifying the
+source and payload. Reopening the same file under another directory
+forced a fresh load. The file identity and digest had to stay unchanged.
+
+The last two columns estimate the first profitable total number of
+scans in a single process, in QT / binary score / Firth order. Each
+estimate divides the one-time cost by the median paired saving for that
+mode and takes the next higher integer. The estimate assumes a warm
+verified index, stable throughput and no intervening matrix eviction.
+
+| Input | Build (ms) | Load (ms) | Starting from BGEN | Starting from a prepared file |
+| --- | ---: | ---: | ---: | ---: |
+| chr10 | 4342 | 1375 | 32 / 28 / 50 | 10 / 9 / 16 |
+| chr22 | 1181 | 423 | 29 / 31 / 34 | 11 / 11 / 13 |
+
+A separate process warmed its GPU using a copy of the prepared file
+before opening the original. The original file kept the same inode,
+modification time and SHA-256. On chr10 a Firth scan took 520, 1,830 and 359 ms
+for ordinary delivery, first load and immediate reuse respectively.
+The corresponding times on chr22 were 180, 551 and 136 ms. These are single
+observations with warm executables and a verified index. Separate
+one-shot CLI invocations cannot retain the in-memory copy. Slower
+storage can make both preparation and loading more expensive.
+
+### Replication and verification
+
+The final native extension in both jobs had SHA-256
+`ed7e0725880bea60269a11a4e6f78ee4578117c4c9b77671faaf0bbc4a1cefff`.
+Other work shared the host during part of the final chr10 job. The
+binary score and Firth scans took 525 and 788 ms in the two pairs
+where ordinary delivery was faster. The analysis keeps both pairs.
+The timings alone cannot establish the cause of the delays.
+
+The CSV also includes jobs 109680 and 109681 before adding explicit
+checked size conversions in the checksum and tests. All 72 pairs in
+those two jobs favored two-bit delivery. Median time savings for QT,
+binary score and Firth were 38.3%, 38.8% and 22.8% on chr10 and 28.7%,
+26.8% and 15.2% on chr22. The table above uses only the final build.
+
+Every timed call had to reproduce the reference Parquet SHA-256
+from job 108542, the row and file counts, and the same execution plan
+as its paired call. Instrumented passes before and after timing checked
+all 93 blocks on chr10 and 26 blocks on chr22, including the partial
+tails. A separate fault test in job 109686 changed the format tag,
+checksum and payload in turn on chr22. Each scan reconstructed the
+original cache bytes and produced the reference output.
+
+The CUDA parity test compares all 418,943 ordered chr22 rows and their
+schema against ordinary results in all three modes. It checks that the
+native bridge supplies a read-only view for each batch and that all three
+modes use the same prepared file. The ordinary workflows also run the
+project's independent REGENIE 4.1 comparisons with existing tolerances.

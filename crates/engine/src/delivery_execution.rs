@@ -42,6 +42,7 @@ pub(crate) struct AssociationDeliveryReport {
 enum PlannedGenotypeDelivery {
     Host,
     CompressedPacked8(Arc<g_genotype::CompressedPacked8BatchLayout>),
+    Hardcalls(g_genotype::HardcallMatrix),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -144,9 +145,10 @@ where
     Backend: AssociationBackend + 'static,
     CheckInterruption: FnMut() -> Result<(), InterruptionError>,
 {
-    let genotype_delivery = plan_genotype_delivery(genotype_input, backend.as_ref(), &request.settings, &chunk_specs)?;
+    let genotype_delivery =
+        plan_genotype_delivery(genotype_input, read_session, backend.as_ref(), &request.settings, &chunk_specs)?;
     let genotype_transfer = match &genotype_delivery {
-        PlannedGenotypeDelivery::Host => GenotypeTransferPreparation::Host,
+        PlannedGenotypeDelivery::Host | PlannedGenotypeDelivery::Hardcalls(_) => GenotypeTransferPreparation::Host,
         PlannedGenotypeDelivery::CompressedPacked8(_) => {
             GenotypeTransferPreparation::CompressedPacked8(read_session.compressed_packed8_transfer().clone())
         }
@@ -268,6 +270,13 @@ impl PlannedGenotypeDelivery {
                 request.settings.gpu_genotype_format == g_plan::GpuGenotypeFormat::Packed8,
                 request.settings.statistics_policy,
             )?,
+            Self::Hardcalls(matrix) => GenotypeBatch {
+                variant_start_index: variants.start,
+                logical_variant_count: variants.len(),
+                compute_variant_count,
+                sample_count,
+                payload: GenotypeBatchPayload::Hardcalls(matrix.clone()),
+            },
             Self::CompressedPacked8(layout) => GenotypeBatch {
                 variant_start_index: variants.start,
                 logical_variant_count: variants.len(),
@@ -287,6 +296,7 @@ impl PlannedGenotypeDelivery {
 
 fn plan_genotype_delivery<Backend, InterruptionError>(
     genotype_input: &PreparedGenotypeInput,
+    read_session: &g_genotype::BgenReadSession<'_>,
     backend: &Backend,
     settings: &AssociationDeliverySettings,
     chunk_specs: &[g_genotype::ChunkSpec],
@@ -296,6 +306,12 @@ where
 {
     if chunk_specs.is_empty() || settings.gpu_genotype_format == g_plan::GpuGenotypeFormat::Dosage {
         return Ok(PlannedGenotypeDelivery::Host);
+    }
+    if settings.gpu_genotype_format == g_plan::GpuGenotypeFormat::Packed8
+        && backend.supports_prepared_hardcalls()
+        && let Some(matrix) = read_session.prepared_hardcalls()?
+    {
+        return Ok(PlannedGenotypeDelivery::Hardcalls(matrix));
     }
     let compatible_chunks;
     let compressed_chunks = if settings.gpu_genotype_format == g_plan::GpuGenotypeFormat::Mixed {

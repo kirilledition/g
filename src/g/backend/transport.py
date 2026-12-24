@@ -13,7 +13,7 @@ import numpy as np
 import numpy.typing as npt
 
 from g.backend import contracts, materialization, packed8_cache
-from g.compute.common import compressed_genotype
+from g.compute.common import compressed_genotype, hardcall
 
 
 def device_genotype_batch_from_decoded(
@@ -201,7 +201,20 @@ class NativeCompressedUpload(CompressedUpload):
         return decoded
 
 
-type TransferredGenotypes = contracts.DeviceGenotypeBatch | CompressedUpload
+@dataclass(frozen=True, slots=True)
+class HardcallUpload:
+    """Device words for a full-sample batch awaiting two-bit expansion."""
+
+    words: jax.Array
+    sample_count: int
+    compute_variant_count: int
+
+    def wait_until_ready(self) -> None:
+        """Complete the optional Firth upload worker's readiness check."""
+        self.words.block_until_ready()
+
+
+type TransferredGenotypes = contracts.DeviceGenotypeBatch | CompressedUpload | HardcallUpload
 
 
 class BackendTransport:
@@ -241,6 +254,27 @@ class BackendTransport:
             borrows_cached_moments=False,
             raw_packed8_statistics=None,
             reservation=None,
+        )
+
+    def transfer_hardcalls(
+        self,
+        words: npt.NDArray[np.uint32],
+        sample_count: int,
+        compute_variant_count: int,
+    ) -> HardcallUpload:
+        """Transfer two-bit words asynchronously and let the compute worker expand them."""
+        if (
+            sample_count <= 0
+            or words.dtype != np.uint32
+            or words.ndim != 2
+            or not 0 < words.shape[0] <= compute_variant_count
+            or words.shape[1] != (sample_count + hardcall.SAMPLES_PER_WORD - 1) // hardcall.SAMPLES_PER_WORD
+        ):
+            raise ValueError("Invalid two-bit hardcall batch geometry or dtype.")
+        return HardcallUpload(
+            words=jax.device_put(words, may_alias=False),
+            sample_count=sample_count,
+            compute_variant_count=compute_variant_count,
         )
 
     def reuse_compressed_batch[AssociationState](
@@ -416,6 +450,15 @@ class BackendTransport:
 
     def resolve_genotypes(self, batch: TransferredGenotypes) -> contracts.DeviceGenotypeBatch:
         """Finish a pending compressed upload before running the association kernel."""
+        if isinstance(batch, HardcallUpload):
+            decoded = hardcall.decode_hardcalls(
+                batch.words,
+                sample_count=batch.sample_count,
+                compute_variant_count=batch.compute_variant_count,
+                retain_imputed_dosage_square_sum=self.retain_compressed_imputed_dosage_square_sum,
+                collect_sparse_candidate_mask=self.collect_compressed_sparse_candidate_mask,
+            )
+            return device_genotype_batch_from_decoded(decoded, reservation=None)
         if isinstance(batch, CompressedUpload):
             if batch.reservation is not None:
                 decoded = batch.decode(retain_imputed_dosage_square_sum=True, collect_sparse_candidate_mask=True)

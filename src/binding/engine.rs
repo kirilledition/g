@@ -236,6 +236,11 @@ impl native_engine::AssociationBackend for PyJaxBackend {
         self.genotype_delivery_capability
     }
 
+    fn supports_prepared_hardcalls(&self) -> bool {
+        !self.resident_packed8
+            && self.genotype_delivery_capability == native_engine::GenotypeDeliveryCapability::RawDeflatePacked8
+    }
+
     fn supports_shared_source_batches(&self) -> bool {
         self.genotype_delivery_capability == native_engine::GenotypeDeliveryCapability::RawDeflatePacked8
     }
@@ -582,6 +587,14 @@ fn transfer_genotype_batch(
                 .map(Bound::unbind)
                 .map(|payload| JaxBatch { payload, statistics: BatchStatistics::Decoded(output_statistics) })
                 .map_err(PyJaxBackendError::Python)
+        }
+        native_genotype::GenotypeBatchPayload::Hardcalls(matrix) => {
+            let words =
+                array_conversion::hardcall_view(py, matrix, variant_start_index, logical_variant_count, sample_count)?;
+            let payload = backend
+                .call_method1("transfer_hardcalls", (words, sample_count, compute_variant_count))
+                .map_err(PyJaxBackendError::Python)?;
+            Ok(JaxBatch { payload: payload.unbind(), statistics: BatchStatistics::Packed8(None) })
         }
         native_genotype::GenotypeBatchPayload::CompressedPacked8(batch) => {
             let generation = batch.verified_index_generation();

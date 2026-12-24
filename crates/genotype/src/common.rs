@@ -163,6 +163,8 @@ pub enum GenotypeBatchPayload {
     Decoded { genotypes: OwnedGenotypeBuffer, statistics: ChunkStats },
     /// Raw-DEFLATE members to decode directly on the device.
     CompressedPacked8(CompressedPacked8Batch),
+    /// Exact two-bit calls for the unchanged source sample order.
+    Hardcalls(crate::bgen::HardcallMatrix),
 }
 
 /// Exact integer packed8 summaries materialized after device computation.

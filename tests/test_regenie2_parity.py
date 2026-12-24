@@ -665,6 +665,76 @@ def test_binary_approximate_firth_full_chr22_matches_upstream_regenie(
     )
 
 
+@pytest.fixture(scope="module")
+def packed8_workflows(
+    binary_score_only_parity_results: RegenieParityResults,
+    quantitative_parity_results: RegenieParityResults,
+    binary_approximate_firth_parity_results: RegenieParityResults,
+) -> list[tuple[tests.parity.harness.GoldenWorkflow, RegenieParityResults]]:
+    """Pair each chr22 workflow with its ordinary output in the same process."""
+    return [
+        (BINARY_SCORE_ONLY_WORKFLOW, binary_score_only_parity_results),
+        (QUANTITATIVE_WORKFLOW, quantitative_parity_results),
+        (BINARY_APPROXIMATE_FIRTH_WORKFLOW, binary_approximate_firth_parity_results),
+    ]
+
+
+def assert_repeated_scan_matches(
+    workflow: tests.parity.harness.GoldenWorkflow,
+    ordinary: RegenieParityResults,
+    directory: Path,
+    jax_cache_directory: Path,
+) -> None:
+    """Compare the schema and every ordered output row, including correction decisions."""
+    output_root = directory / workflow.identifier
+    config_path = write_native_cli_config(workflow, output_root=output_root, jax_cache_directory=jax_cache_directory)
+    result = g._core.cli.run(["regenie", "--config", str(config_path)])
+    assert result.exit_code == 0, result.stderr_chunks
+    observed = tests.parity.harness.read_direct_parquet_dataset(output_root)
+    assert observed.schema == ordinary.observed_results.schema
+    assert observed.equals(ordinary.observed_results)
+
+
+@pytest.mark.skipif(
+    os.environ.get("GWAS_ENGINE_TEST_NATIVE_CUDA_PACKED8") != "1"
+    or configured_workflow_device(QUANTITATIVE_WORKFLOW) != "gpu",
+    reason="Requires a CUDA packed8 parity run.",
+)
+def test_hardcall_packed8_preserves_all_three_workflows(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    parity_jax_cache_directory: Path,
+    packed8_workflows: list[tuple[tests.parity.harness.GoldenWorkflow, RegenieParityResults]],
+) -> None:
+    """Require two-bit delivery for every full block and the partial chr22 tail."""
+    directory = tmp_path / "hardcalls"
+    monkeypatch.setenv("GWAS_ENGINE_HARDCALL_CACHE_DIR", str(directory))
+    original = g.backend.transport.BackendTransport.transfer_hardcalls
+    transferred_rows: list[int] = []
+
+    def observe_transfer(
+        backend: g.backend.transport.BackendTransport,
+        words: npt.NDArray[np.uint32],
+        sample_count: int,
+        compute_variant_count: int,
+    ) -> g.backend.transport.HardcallUpload:
+        assert not words.flags.writeable
+        transferred_rows.append(words.shape[0])
+        return original(backend, words, sample_count, compute_variant_count)
+
+    monkeypatch.setattr(g.backend.transport.BackendTransport, "transfer_hardcalls", observe_transfer)
+    # The ordinary scans started index observation. Allow publication even
+    # on a filesystem that only records change times to the nearest second.
+    time.sleep(2.1)
+    for workflow, ordinary in packed8_workflows:
+        transferred_rows.clear()
+        assert_repeated_scan_matches(workflow, ordinary, tmp_path, parity_jax_cache_directory)
+        width = metadata_integer(workflow.g_cli_options, "chunk_size")
+        rows = workflow.expected_row_count
+        assert transferred_rows == [min(width, rows - start) for start in range(0, rows, width)]
+    assert len(list(directory.glob("*.hardcall"))) == 1
+
+
 @pytest.mark.skipif(
     os.environ.get("GWAS_ENGINE_TEST_NATIVE_CUDA_PACKED8") != "1"
     or configured_workflow_device(QUANTITATIVE_WORKFLOW) != "gpu",
@@ -674,16 +744,9 @@ def test_resident_packed8_preserves_all_three_workflows(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     parity_jax_cache_directory: Path,
-    binary_score_only_parity_results: RegenieParityResults,
-    quantitative_parity_results: RegenieParityResults,
-    binary_approximate_firth_parity_results: RegenieParityResults,
+    packed8_workflows: list[tuple[tests.parity.harness.GoldenWorkflow, RegenieParityResults]],
 ) -> None:
     """Mix prepared and streamed blocks in one scan and compare every ordered row."""
-    workflows = (
-        (BINARY_SCORE_ONLY_WORKFLOW, binary_score_only_parity_results),
-        (QUANTITATIVE_WORKFLOW, quantitative_parity_results),
-        (BINARY_APPROXIMATE_FIRTH_WORKFLOW, binary_approximate_firth_parity_results),
-    )
     reused_columns = 0
     original_materialize = g.backend.transport.BackendTransport.materialize_batch
 
@@ -706,20 +769,10 @@ def test_resident_packed8_preserves_all_three_workflows(
         g.backend.packed8_cache, "valid_statistics", lambda _: pytest.fail("rechecked a confirmed full block")
     )
     with g.backend.packed8_cache.resident_packed8(maximum_bytes=128 * 1024**2) as cache:
-        for index, (workflow, ordinary) in enumerate(workflows):
-            output_root = tmp_path / workflow.identifier
-            config_path = write_native_cli_config(
-                workflow,
-                output_root=output_root,
-                jax_cache_directory=parity_jax_cache_directory,
-            )
+        for index, (workflow, ordinary) in enumerate(packed8_workflows):
             previous_prepared = cache.prepared_hits
             previous_columns = reused_columns
-            result = g._core.cli.run(["regenie", "--config", str(config_path)])
-            assert result.exit_code == 0, result.stderr_chunks
-            observed = tests.parity.harness.read_direct_parquet_dataset(output_root)
-            assert observed.schema == ordinary.observed_results.schema
-            assert observed.equals(ordinary.observed_results)
+            assert_repeated_scan_matches(workflow, ordinary, tmp_path, parity_jax_cache_directory)
             assert cache.hits == index
             if index == 0:
                 # Allow the native index probation period to elapse even on a

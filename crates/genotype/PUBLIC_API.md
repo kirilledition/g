@@ -18,6 +18,9 @@ delivery path.
 Compressed delivery exposes `CompressedPacked8Batch`, its opaque run-planned
 layout, one immutable session transfer descriptor with contiguous or indexed
 sample selection, and the canonical exact-integer device statistics payload.
+The optional `GenotypeBatchPayload::Hardcalls` holds a shared
+`HardcallMatrix`. Its checked `rows` method borrows a consecutive range
+of full-source rows with 16 two-bit calls per little-endian word.
 Backend capability and group preparation belong to `g-engine`. Shared
 output-facing metadata and columns are owned by `g-genotype-contracts` and are
 not re-exported here.
@@ -35,6 +38,15 @@ decode state is exposed. Source metadata is captured from the opened file and
 rechecked after indexing, before each session, and after delivery. The exact
 opened-file identity is also exposed to the engine for strict output-manifest
 compatibility. Callers obtain the identity directly from the reader.
+
+`BgenReadSession::prepared_hardcalls` is opt-in through an absolute
+`GWAS_ENGINE_HARDCALL_CACHE_DIR`. It requires full identity selection,
+validated zlib packed8 input and exact complete calls throughout. It returns
+`None` for ineligible input. Opening a persisted matrix verifies the source
+and payload checksums. Only a published index generation can reuse the
+process-local result, including a rejection. The cache retains one result
+of up to 2 GiB and active batches can outlive its replacement. Callers must
+still finish the read session.
 
 A complete compatibility scan validates every file sample and records one
 dosage-required bit per source variant. The versioned persistent cache binds

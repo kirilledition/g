@@ -370,6 +370,51 @@ A warm JAX compilation cache alone does not make an index eligible.
 See the [warm GPU measurements](../development/gpu-architecture-review-2026-12-23.md#sequential-firth-source-reuse)
 for the tested workload and limitations.
 
+### Reuse exact genotypes from host memory
+
+For many GPU analyses of the same complete sample set, you can keep a
+two-bit copy of the genotypes in host memory and upload one block at a
+time. This leaves GPU space for scoring and Firth correction. If you
+already use `resident_packed8`, that policy takes precedence.
+
+Set **`GWAS_ENGINE_HARDCALL_CACHE_DIR`** to an absolute path in a private,
+trusted directory before starting your analysis process. For example,
+on a machine with a private home directory, run the following in the
+shell that launches your Python workflow.
+
+```sh
+export GWAS_ENGINE_HARDCALL_CACHE_DIR="$HOME/.cache/g/hardcalls"
+mkdir -p -m 700 "$GWAS_ENGINE_HARDCALL_CACHE_DIR"
+```
+
+Run the same sequence of `cli.run` calls as usual with separate output
+directories, outside the GPU cache context. Leave the variable unset
+for ordinary delivery. Relative paths also disable the feature.
+
+- The first eligible scan converts the entire source. A single uncertain
+  probability or missing call prevents conversion. The engine never
+  rounds probabilities. This path requires zlib Layout 2 packed8,
+  unphased diploid calls, the original full sample order, little-endian
+  storage and a matrix of at most 2 GiB. Subsets, reordered samples,
+  mixed delivery and paired group execution use their existing paths.
+- The process retains the most recent eligible source or rejection
+  after the reader publishes its verified index. This requires another
+  open at least two seconds after the first observation. On filesystems
+  with whole-second change times, creating a persistent copy also
+  requires a later open in the same process.
+- Each file uses `40 + 4 × variants × ceil(samples / 16)` bytes. It holds
+  **sensitive genotype data**. Files are private to the creating user
+  and remain until you remove them. Keep the original BGEN. A new process
+  reads and verifies both files, which can cost more than one ordinary
+  scan. A damaged file is ignored and the engine can rebuild it. If
+  writing fails, the prepared matrix can still be used in memory.
+
+On the tested V100, [warm timings and preparation costs](../development/gpu-architecture-review-2026-12-23.md#two-bit-storage-for-repeated-scans)
+suggested about 28–50 scans to recover the cost of preparing a new file,
+or 9–16 scans when loading an existing copy. These estimates assume
+a verified index and memory-backed local storage. Leave the option off
+for one-off analyses.
+
 ## Runtime Knobs
 
 Use the current packaged defaults first. Override only with measurements.
@@ -406,7 +451,7 @@ candidates is not truncated: it finishes the normal device-to-host result
 synchronization and then fails with an instruction to increase
 `[compute] firth_candidate_capacity`.
 
-For compatible zlib-compressed packed8 input, GPU runs transfer aligned raw
+By default, for compatible zlib-compressed packed8 input, GPU runs transfer aligned raw
 DEFLATE members and decode them on the active device with nvCOMP. Selection,
 exact integer summaries, and packed probability-pair construction stay on the
 device; association kernels consume that representation without first

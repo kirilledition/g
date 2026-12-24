@@ -2,7 +2,7 @@
 
 pub use crate::bgen::{
     BGEN_INDEX_CACHE_CAPACITY, BgenError, BgenReadSession, BgenReaderCore, CompressedPacked8Batch,
-    CompressedPacked8BatchLayout, CompressedPacked8SampleSelection, CompressedPacked8Transfer,
+    CompressedPacked8BatchLayout, CompressedPacked8SampleSelection, CompressedPacked8Transfer, HardcallMatrix,
 };
 pub use crate::common::{
     ChunkComputeStatistics, ChunkSpec, ChunkStatisticsPolicy, ChunkStats, GenotypeBatch, GenotypeBatchPayload,

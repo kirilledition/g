@@ -61,7 +61,12 @@ are not duplicated into the compute payload. Binary correction codes use their
 natural one-byte domain until output maps them to dictionary labels.
 
 The backend advertises compressed-delivery capability once. Compatible zlib
-sources use raw-DEFLATE packed8 transfer. With `compute.mixed_genotype_delivery`
+sources normally use raw-DEFLATE packed8 transfer. A backend advertising
+`supports_prepared_hardcalls` can receive a range of the prepared two-bit
+matrix for sequential packed8 delivery. The session checks eligibility
+before the first batch. This route uses host transfer preparation and
+the same packed8 device summary validation. The capability defaults to
+false. With `compute.mixed_genotype_delivery`
 enabled on GPU, a zlib source with both compatible and dosage-required chunks
 uses the mixed backend. The engine resolves that choice against the entire
 chromosome-aware chunk plan and records it in the manifest. Each pending chunk
