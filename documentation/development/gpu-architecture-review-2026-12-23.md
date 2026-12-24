@@ -24,6 +24,8 @@ The [native Firth upload study](#native-firth-uploads) examines Python
 scheduling during the transfer of the compressed input. The
 [verification study](#concurrent-native-library-verification) investigates
 the occasional multi-second stalls seen with both upload paths.
+The [nvCOMP overlap experiment](#overlapping-nvcomp-and-association-on-a-v100)
+measures concurrent decompression and association across all three modes.
 
 ## Decision
 
@@ -1839,3 +1841,127 @@ all three modes with upstream REGENIE. The partial-cache recovery test
 also interrupted a native import, retried with one resident block and
 held all four staging leases to force JAX fallback. The retry counted
 each miss once and reproduced every ordered output row.
+
+## Overlapping nvCOMP and association on a V100
+
+The ordinary packed8 path in `6f81d0e6` schedules the DEFLATE kernels and
+association on the same compute stream. A resident cache hit skips
+decompression, so this experiment kept the decoded GPU cache closed.
+Keep the current execution order on this evidence. All three concurrent
+implementations increased median wall time in every tested configuration.
+
+### Overlap experiment setup
+
+Each experiment used one 16 GiB Tesla V100 PCIe, eight physical CPU cores,
+four output writers and one warm JAX 0.11 process per chromosome. Inputs
+and outputs used local memory-backed storage. The full chr10 and chr22
+scans covered 1,515,830 and 418,943 variants respectively. The block
+width was 16,384. Approximate Firth used a 0.05 threshold, a batch size
+of 512 and a candidate capacity of 1,024.
+
+Within each build a switch selected ordinary execution or private
+CUDA streams. Each mode ran three warmup pairs before disabling further
+JAX compilation. The timed phase rotated modes and reversed the order of
+the two arms each round. Times include the full native call through
+Parquet completion. Checks of the plan hash, chunk counts, row counts
+and complete Parquet digest ran outside the timer. The expected digests
+came from both arms of the earlier comparison in job 108542.
+
+### Correctness gate
+
+The early prototype failed warmup in jobs 109616 and 109620. The
+producer could overwrite a decoded buffer while an asynchronous consumer
+was still reading it. In job 109620, 12 whole binary score blocks had
+the exact BETA values of the block two positions ahead. Two more
+blocks had partially overwritten inputs. Splitting the output into two views
+alone still failed the digest check in jobs 109621 and 109622. All timed
+comparisons kept both views alive through result materialization.
+
+The existing Firth path stages compressed bytes. A separate check
+delayed that path with extra GPU work every fifth block. In job 109628
+all seven Firth scans produced the expected output across 651 native
+uploads. This stress check only covers the tested ordering.
+
+### Implementations
+
+The prototype copied descriptors and compressed bytes together, ran
+the existing nvCOMP decoder and moment kernels on a private stream
+per slot and waited for that stream on the upload worker. Only full
+scheduled blocks with contiguous samples were eligible. The tail
+used the ordinary decoder.
+
+- **Split** exposed probabilities and statistics as two DLPack views.
+  A Python reference held both through the return from `jax.device_get`.
+  The four slots used exact output sizes.
+- **Pooled** held inputs in Rust, reserved five slots and reused the full
+  output allocation for both 13,312 and 16,384 physical rows. Both arms
+  of this comparison used the same slot count.
+- **Direct** retained the pooled layout and exported an array of shape
+  (physical rows, selected samples, 2). JAX processed the small buffer
+  of moments separately and used the full-size genotype array directly.
+  The full-width score and correction functions were compiled from
+  shapes with the original placement. The compact QT path kept its
+  fused calculation.
+
+In an initial direct import without this compilation step, jobs
+109639 and 109642 produced different Firth Parquet digests during
+warmup. The maximum absolute change in chi-square was 0.00011921 on
+chr10 and 0.00003862 on chr22. Variant metadata, frequencies, INFO,
+sample counts, correction methods and statuses matched. These runs
+are excluded from the timing comparison.
+
+### Warm end-to-end comparisons
+
+The [paired timings](gpu-nvcomp-overlap-2026-12-24.csv) retain every
+timed observation. The CSV uses `qt` for quantitative traits, `bt` for
+binary score and `firth` for approximate Firth. Each cell reports the
+median percentage increase in runtime within 12 adjacent pairs. A
+positive value means slower execution.
+The control in each pair used the same build, process and input.
+
+| Variant | Jobs for chr10 / chr22 | chr10 QT | chr10 score | chr10 Firth | chr22 QT | chr22 score | chr22 Firth |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Split | 109624 / 109627 | 24.6% | 10.2% | 10.2% | 15.6% | 7.2% | 5.8% |
+| Pooled | 109632 / 109634 | 14.3% | 6.9% | 10.1% | 12.3% | 9.1% | 11.0% |
+| Direct | 109646 / 109648 | 16.8% | 7.0% | 12.4% | 7.3% | 12.0% | 11.1% |
+
+All 432 timed calls matched the reference digests and counts. The
+experimental path was faster in six of 216 pairs. For every combination
+of implementation, mode and chromosome, the 95% bootstrap interval for
+the median paired time difference lay on the slower side of zero. Each
+of 4,000 resamples drew six pairs with replacement from each order.
+These intervals describe variation within the tested processes.
+
+### Interpreting the trace
+
+Separate JAX traces on chr10 measured the intersection of active
+nvCOMP inflation intervals with score and correction kernels across
+all GPU streams. Each column uses the mean of two traces. The active
+time is the union of all GPU kernel intervals. It excludes periods
+with only memory transfers and idle time. The ordinary trace in job
+109608 and the JAX stream annotation trial in job 109609 both showed
+zero overlap. The pooled implementation in job 109637 processed all
+92 full blocks per scan on private streams during the instrumented
+warmups, including 61 compact blocks for QT.
+
+| Mode | Inflation, ordinary → pooled (ms) | Association, ordinary → pooled (ms) | Overlap, pooled (ms) | Active, ordinary → pooled (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| QT | 229.1 → 254.6 | 44.9 → 49.9 | 34.8 | 306.0 → 302.8 |
+| Binary score | 229.5 → 253.4 | 79.6 → 90.9 | 37.7 | 344.3 → 349.6 |
+| Approximate Firth | 229.7 → 249.3 | 139.8 → 151.0 | 45.0 | 406.3 → 408.7 |
+
+The longer inflation and association kernels consumed much of the
+overlap. JAX also issued a `memcpy128` kernel while unpacking each
+full-width result from the private stream. These copies occupied about
+21 ms in binary score, 20 ms in Firth and 8 ms in QT. The 61 compact QT
+blocks avoided the copy by scoring the packed data in the same compiled
+call. Transfers and gaps between kernels added time outside the active
+intervals.
+
+Job 109649 confirmed that direct import removed the large `memcpy128`
+kernel. Mean overlap was 31.0 ms for QT, 42.8 ms for binary score and
+47.95 ms for Firth. Active kernel time fell to 299.5, 334.4 and 389.0 ms
+respectively. For Firth, the mean time with memory transfers and no
+active kernels grew from 4.3 to 34.9 ms. These two profiled runs per
+mode help explain why active kernel time can fall while the full call
+gets slower. The unprofiled paired measurements determine the decision.
