@@ -1761,3 +1761,81 @@ combined release also passed the three independent upstream REGENIE
 comparisons in job 109583. A process that reads each file only once,
 exceeds either host cache limit, or has yet to pass the file observation
 interval should not expect the alternating-file savings.
+
+## Firth transfers with a partial cache
+
+On Linux with one visible CUDA device, approximate Firth can now use
+the existing Rust upload worker for an eligible block that cannot fit
+in the GPU cache. The producer checks the verified generation, the
+selection, pending entries, possible byte promotions and the remaining
+budget. Each retained entry continues through the original path. The
+upload worker only handles actual native transfers. If no staging slot
+is available the usual JAX transfer accounts for the miss.
+
+The [per-call results](gpu-partial-firth-2026-12-24.csv) cover complete
+warm calls including file output. Each pair used two fresh cache scopes
+and ran the same phenotype twice per scope. The first call filled the
+available space and the repeat used whatever fit. Job 109588 varied
+budget order and alternated the two transfer policies within one process
+per chromosome. The control declined native staging for capacity misses.
+The experiment used the same 16 GiB V100 setup as the other cache tests,
+with four writers. Warm-up counted native imports. The measured calls
+ran without this instrumentation and rejected further JAX compilation.
+
+### Partial retention on chr10
+
+With 96 MiB, 1 of 93 blocks fit. With 2 GiB, 26 fit. Warm-up observed
+92 and 67 native uploads per scan respectively. A 9 GiB budget held
+all 93 blocks and the capacity path never ran. Times below are medians.
+Paired savings use 14 differences with the same bootstrap procedure
+as for quantitative scoring.
+
+| Budget | Pass | Control, ms | Native, ms | Paired saving, ms | 95% interval, ms | Faster pairs |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 96 MiB | Fill | 535.90 | 491.72 | 50.39 | 38.21–61.07 | 13/14 |
+| 96 MiB | Repeat | 526.27 | 481.55 | 45.15 | 37.57–52.24 | 14/14 |
+| 2 GiB | Fill | 533.36 | 509.61 | 24.65 | 8.24–31.02 | 12/14 |
+| 2 GiB | Repeat | 438.15 | 410.24 | 25.39 | 16.27–31.38 | 14/14 |
+| 9 GiB | Fill | 534.25 | 532.38 | −0.71 | −16.53–17.55 | 7/14 |
+| 9 GiB | Repeat | 202.18 | 204.67 | −1.13 | −4.98–1.96 | 5/14 |
+
+A separate release comparison (job 109595, nine calls per cell) ran
+the previous build A followed by the prototype B without switching
+methods. Repeat medians were 558.13 → 481.03 ms at 96 MiB and
+461.47 → 417.11 ms at 2 GiB. With all blocks resident, the median
+rose from 201.55 to 205.00 ms. This fixed-order comparison also
+includes process variation. Expect a benefit only on misses.
+
+### Smaller input and recovery
+
+On chr22, 96 MiB held one block and 768 MiB held nine of 26. The first
+14 pairs at 768 MiB produced a median repeat saving of −4.02 ms, with
+opposite signs by execution order. At 9 GiB, where neither policy
+transferred a block on repeat, the apparent saving was also negative
+(−4.17 ms). Both intervals included zero. A longer series followed
+on the final build, which also counts a miss if CUDA submission fails.
+
+Job 109604 used 32 pairs per budget on chr22.
+
+| Budget | Pass | Control, ms | Native, ms | Paired saving, ms | 95% interval, ms | Faster pairs |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 96 MiB | Fill | 184.75 | 177.04 | 8.32 | [6.32, 12.26] | 27/32 |
+| 96 MiB | Repeat | 183.41 | 171.43 | 4.84 | [2.20, 14.07] | 24/32 |
+| 768 MiB | Fill | 184.21 | 186.88 | -1.62 | [-7.02, 2.72] | 12/32 |
+| 768 MiB | Repeat | 147.56 | 148.94 | -2.96 | [-4.80, 2.56] | 14/32 |
+| 9 GiB | Fill | 187.25 | 184.20 | 3.89 | [-1.36, 6.57] | 20/32 |
+| 9 GiB | Repeat | 104.76 | 104.61 | 0.64 | [-0.97, 1.26] | 19/32 |
+
+On the smaller input, only the 96 MiB budget showed a clear benefit.
+At 768 MiB, the median repeat was slower in both experiments. The final
+paired estimate was a 2.96 ms slowdown, and its interval still included
+zero. These results cover one GPU model and two inputs. They do not
+establish a portable cut-off by cache size or number of remaining uploads.
+
+All 828 timed Firth calls matched the reference Parquet digest and row
+count for their chromosome. Each comparison preserved the hit and miss
+counts and bytes retained. The final GPU checks in job 109603 compared
+all three modes with upstream REGENIE. The partial-cache recovery test
+also interrupted a native import, retried with one resident block and
+held all four staging leases to force JAX fallback. The retry counted
+each miss once and reproduced every ordered output row.

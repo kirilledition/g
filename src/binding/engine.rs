@@ -27,6 +27,50 @@ pub(crate) struct PyJaxBackend {
 }
 
 impl PyJaxBackend {
+    #[cfg(target_os = "linux")]
+    fn try_upload(
+        &self,
+        pool: &g_genotype_cuda::UploadPool,
+        group: &Py<PyAny>,
+        input: &native_genotype::GenotypeBatch,
+        batch: &native_genotype::CompressedPacked8Batch,
+    ) -> Result<Option<g_genotype_cuda::PendingUpload>, PyJaxBackendError> {
+        let slab = batch.raw_deflate_slab();
+        if !self.resident_packed8 {
+            return Ok(pool.start(slab)?);
+        }
+        let Some(generation) = batch.verified_index_generation() else {
+            return Ok(None);
+        };
+        let cache = Python::attach(|py| -> PyResult<_> {
+            let selection = group.bind(py).getattr("compressed_transfer_selection")?;
+            PyModule::import(py, "g.backend.packed8_cache")?
+                .call_method1(
+                    "uncacheable_upload",
+                    (
+                        selection,
+                        generation,
+                        input.variant_start_index,
+                        input.logical_variant_count,
+                        input.compute_variant_count,
+                        slab.len(),
+                    ),
+                )
+                .map(|value| (!value.is_none()).then(|| value.unbind()))
+        })
+        .map_err(PyJaxBackendError::Python)?;
+        let Some(cache) = cache else {
+            return Ok(None);
+        };
+        // Unavailable slots fall back to the regular path, which counts its own miss.
+        let pending = pool.start(slab);
+        if !matches!(pending, Ok(None)) {
+            Python::attach(|py| cache.bind(py).call_method0("record_miss").map(|_| ()))
+                .map_err(PyJaxBackendError::Python)?;
+        }
+        Ok(pending?)
+    }
+
     pub(super) fn packed8_validation(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
         self.resident_packed8.then(|| self.backend.getattr(py, "packed8_validation")).transpose()
     }
@@ -95,14 +139,12 @@ pub(crate) fn create_jax_backend(
     let resident_packed8 = device == g_plan::Device::Gpu
         && PyModule::import(py, "g.backend.packed8_cache")?.call_method0("cache_active")?.is_truthy()?;
     #[cfg(target_os = "linux")]
-    let upload_pool = if matches!(plan, g_runner::JaxAssociationBackendPlan::BinaryFirth { .. })
-        && device == g_plan::Device::Gpu
-        && !resident_packed8
-    {
-        slab::single_device_pool(py)?
-    } else {
-        None
-    };
+    let upload_pool =
+        if matches!(plan, g_runner::JaxAssociationBackendPlan::BinaryFirth { .. }) && device == g_plan::Device::Gpu {
+            slab::single_device_pool(py)?
+        } else {
+            None
+        };
     let create = |backend, kind| PyJaxBackend {
         backend,
         genotype_delivery_capability,
@@ -370,7 +412,7 @@ impl native_engine::AssociationBackend for PyJaxBackend {
         #[cfg(target_os = "linux")]
         if let Some(pool) = &self.upload_pool
             && let native_genotype::GenotypeBatchPayload::CompressedPacked8(batch) = &input.payload
-            && let Some(pending) = pool.start(batch.raw_deflate_slab())?
+            && let Some(pending) = self.try_upload(pool, group, &input, batch)?
         {
             // Keep the group and immutable descriptor owner in Rust until the
             // upload worker has confirmed the slab on its own CUDA stream.
@@ -384,9 +426,10 @@ impl native_engine::AssociationBackend for PyJaxBackend {
 
     fn prefetch_uploads(&self, input: &Self::TransferredInput) -> bool {
         matches!(self.kind, BackendKind::BinaryFirth)
-            && !self.resident_packed8
             && match input {
-                JaxInput::Device(batch) => matches!(batch.statistics, BatchStatistics::Packed8(_)),
+                JaxInput::Device(batch) => {
+                    !self.resident_packed8 && matches!(batch.statistics, BatchStatistics::Packed8(_))
+                }
                 #[cfg(target_os = "linux")]
                 JaxInput::Upload(_) => true,
             }

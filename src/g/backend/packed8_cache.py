@@ -37,6 +37,11 @@ class _BatchKey:
     logical_variant_count: int
     identity: bytes | _VerifiedRange
 
+    @property
+    def size(self) -> int:
+        """Count both probabilities, two moments, the mask, two totals and one status."""
+        return self.compute_variant_count * (2 * self.selected_sample_count + 8 + 1 + 16 + 4)
+
 
 @dataclass(frozen=True, slots=True)
 class SourceKey:
@@ -295,6 +300,10 @@ class Packed8Cache:
         self._remaining_bytes += batch.size
         return None
 
+    def record_miss(self) -> None:
+        """Count a miss once the producer has chosen its transfer route."""
+        self.misses += 1
+
     def reserve_or_reuse(
         self,
         key: _BatchKey,
@@ -316,10 +325,8 @@ class Packed8Cache:
             self.hits += 1
             return batch
 
-        self.misses += 1
-        # Two probabilities per sample, two float32 moments, a boolean mask,
-        # two uint64 totals and one uint32 status per padded variant.
-        expected_bytes = key.compute_variant_count * (2 * key.selected_sample_count + 8 + 1 + 16 + 4)
+        self.record_miss()
+        expected_bytes = key.size
         entries = self._prepared if verified else self._unverified
         if key in entries:
             return None
@@ -464,6 +471,33 @@ def batch_key(
         logical_variant_count=logical_variant_count,
         identity=identity,
     )
+
+
+def uncacheable_upload(
+    selection: contracts.DeviceCompressedTransferSelection | None,
+    generation: int,
+    variant_start: int,
+    logical_variant_count: int,
+    compute_variant_count: int,
+    slab_size: int,
+) -> Packed8Cache | None:
+    """Allow a native transfer only when neither reuse nor reservation is possible."""
+    cache = _active.get()
+    if (
+        selection is None
+        or cache is None
+        or cache._closed
+        or cache.share_firth_sources
+        or cache._generation != generation
+        or cache._unverified
+    ):
+        return None
+    key = batch_key(
+        selection, compute_variant_count, logical_variant_count, slab_size, _VerifiedRange(generation, variant_start)
+    )
+    if key is None or key in cache._prepared or key.size <= cache._remaining_bytes:
+        return None
+    return cache
 
 
 def reuse_verified_batch(

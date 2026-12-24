@@ -95,8 +95,9 @@ this queue, and it checks capacity before transferring each batch.
 Completed batches remain in FIFO order, and chromosome release still waits
 for every outstanding batch.
 
-For ordinary compressed approximate-Firth batches outside the resident cache,
-Rust starts one upload worker on first use. The queue slot holds the batch
+For ordinary compressed approximate-Firth batches, Rust starts one upload
+worker on first use. In the resident cache scope, the worker also handles
+verified blocks that cannot fit in the remaining budget. The queue slot holds the batch
 context and a single-use receiver. The worker owns the input until it can
 publish a ready batch. The compute worker can process the previous batch
 during that wait. Each completion channel holds one value so cancellation
@@ -111,6 +112,16 @@ The frozen metadata owner outlives its NumPy view. The DLPack consumer
 owns the slot until its final release. Abandoning an unconsumed capsule
 also releases its slot. A returned slot can serve another block only after
 the upload has succeeded and the consumer has finished reading it.
+
+The producer checks for a capacity miss on the single visible GPU only
+when the source has a published generation. The active generation must
+match, the selection must be contiguous and eligible, and the key must
+be absent even among pending reservations. An unmatched byte entry could
+still be promoted or release space. Its presence therefore keeps the
+ordinary path, as does shared-source caching. Both admission and the
+capacity check use the same padded array size. An accepted native upload
+charges one miss. If the pool declines the transfer, the usual admission
+path accounts for that block instead.
 
 Each backend has four slots. A full pool or unavailable staging storage
 uses the existing JAX upload path. Submission, stream synchronization and

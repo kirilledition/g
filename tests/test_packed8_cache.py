@@ -204,6 +204,48 @@ def test_indexed_selection_and_invalid_geometry_bypass(batch: DecodeRequest) -> 
         assert cache.resident_bytes == 0
 
 
+def test_native_miss_requires_an_absent_verified_range_without_space(batch: DecodeRequest) -> None:
+    """Separate capacity misses from cache hits, pending decodes and fallback uploads."""
+    batch.generation = 7
+    selection = batch.selection
+    bypass = packed8_cache.uncacheable_upload
+    assert bypass(selection, 7, 0, 3, 4, 16) is None
+    with packed8_cache.resident_packed8(maximum_bytes=BATCH_BYTES) as cache:
+        cache.select_generation(7)
+        assert bypass(selection, 7, 0, 3, 4, 16) is None
+        assert batch.prepare() is not None
+        assert bypass(selection, 7, 0, 3, 4, 16) is None
+        assert bypass(selection, 8, 3, 3, 4, 16) is None
+        assert bypass(selection, 7, 3, 5, 4, 16) is None
+        indexed = dataclasses.replace(selection, selected_sample_indices=jax.device_put(np.arange(5, dtype=np.uint32)))
+        assert bypass(indexed, 7, 3, 3, 4, 16) is None
+        cache.share_firth_sources = True
+        assert bypass(selection, 7, 3, 3, 4, 16) is None
+        cache.share_firth_sources = False
+        assert bypass(selection, 7, 3, 3, 4, 16) is cache
+        assert cache.misses == 1
+        # A refused native slot must leave the ordinary path to count its miss.
+        batch.start = 3
+        assert batch.prepare() is None
+        assert cache.misses == 2 and cache.hits == 0 and cache.resident_bytes == BATCH_BYTES
+        cache.record_miss()
+        assert cache.misses == 3
+
+
+def test_native_miss_preserves_byte_promotion_and_verified_hits(batch: DecodeRequest) -> None:
+    """A full byte cache can still supply the first generation-verified range."""
+    with packed8_cache.resident_packed8(maximum_bytes=BATCH_BYTES) as cache:
+        original = batch.run()
+        cache.select_generation(7)
+        assert packed8_cache.uncacheable_upload(batch.selection, 7, 0, 3, 4, 16) is None
+        batch.generation = 7
+        promoted = batch.run()
+        assert promoted.packed_probability_pairs_by_variant is original.packed_probability_pairs_by_variant
+        assert packed8_cache.uncacheable_upload(batch.selection, 7, 0, 3, 4, 16) is None
+        assert packed8_cache.uncacheable_upload(batch.selection, 7, 3, 3, 4, 16) is cache
+        assert cache.hits == cache.misses == 1
+
+
 def test_bounded_admission_preserves_first_batch_across_scans(batch: DecodeRequest) -> None:
     with packed8_cache.resident_packed8(maximum_bytes=BATCH_BYTES - 1) as cache:
         batch.run()

@@ -427,6 +427,13 @@ or staging memory is available, the engine uses the usual JAX transfer.
 See the [warm GPU measurements](../development/gpu-architecture-review-2026-12-23.md#native-firth-uploads)
 for the two chromosome sizes tested.
 
+If the resident GPU cache has too little room for a verified Firth
+block, the same transfer path can handle that block. This preserves
+already retained blocks for the next scan. Pending reservations, possible
+byte comparisons and shared-source caching keep their existing behavior.
+See the [partial cache measurements](../development/gpu-architecture-review-2026-12-23.md#firth-transfers-with-a-partial-cache)
+for the effect at different budgets.
+
 Current default values are in `crates/interface/src/config.default.toml`.
 Older pre-release configurations may contain
 `firth_newton_raphson_zero_start_iterations`. Remove that key when upgrading;

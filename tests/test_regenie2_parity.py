@@ -851,3 +851,32 @@ def test_scheduled_packed8_firth_recovers_failed_export_and_retains_slabs(
         assert [hashlib.sha256(array.copy().tobytes()).digest() for array in retained] == digests
     finally:
         retained.clear()
+
+    # The earlier scans started observation even when this test runs alone.
+    # Keep one full block resident and force both native and fallback transfers
+    # on the suffix after an interrupted upload.
+    time.sleep(2.1)
+    digests.clear()
+    with g.backend.packed8_cache.resident_packed8(maximum_bytes=128 * 1024**2) as cache:
+        filled = run_scan("partial-fill")
+        assert filled.exit_code == 0, filled.stderr_chunks
+        with monkeypatch.context() as rejected:
+            rejected.setattr(jax.dlpack, "from_dlpack", reject_import)
+            failed = run_scan("partial-failure")
+        assert failed.exit_code != 0
+        assert "injected unconsumed slab" in "".join(failed.stderr_chunks)
+        previous_hits = cache.prepared_hits
+        previous_misses = cache.misses
+        with monkeypatch.context() as retained_imports:
+            retained_imports.setattr(jax.dlpack, "from_dlpack", retain_import)
+            retry = run_scan("partial-retry")
+        assert retry.exit_code == 0, retry.stderr_chunks
+        assert len(retained) == 4
+        chunk_size = metadata_integer(workflow.g_cli_options, "chunk_size")
+        block_count = (workflow.expected_row_count + chunk_size - 1) // chunk_size
+        assert cache.prepared_hits - previous_hits == 1
+        assert cache.misses - previous_misses == block_count - 1
+        assert block_count > len(retained) + 1
+        observed = tests.parity.harness.read_direct_parquet_dataset(tmp_path / "partial-retry")
+        assert observed.equals(binary_approximate_firth_parity_results.observed_results)
+        retained.clear()
