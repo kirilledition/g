@@ -1,18 +1,14 @@
 //! Optional posterior filtering on the aligned BGEN samples of a delivery.
 
-use std::ops::Range;
 use std::sync::Arc;
 
-use g_genotype::{BgenError, BgenReaderCore};
+use g_genotype::RegenieInfo;
 use g_input::AlignedPhenotypeGroup;
 
-/// Retain the input reader for a bounded second pass over each completed chunk.
-/// The association kernel and the unfiltered output cache stay independent of the cutoff.
+/// Group-scoped policy. Probability data never outlive dosage decoding.
 pub(crate) struct InfoFilter {
-    reader: Arc<BgenReaderCore>,
     minimum: f64,
-    samples: Vec<usize>,
-    union: Option<Arc<[usize]>>,
+    pub(crate) union: Option<Arc<[usize]>>,
 }
 
 pub(crate) struct InfoSelection {
@@ -21,18 +17,11 @@ pub(crate) struct InfoSelection {
 }
 
 impl InfoFilter {
-    pub(crate) fn new(
-        reader: &Arc<BgenReaderCore>,
-        minimum: f64,
-        samples: &[usize],
-        union: Option<&Arc<[usize]>>,
-    ) -> Self {
-        Self { reader: Arc::clone(reader), minimum, samples: samples.to_vec(), union: union.cloned() }
+    pub(crate) fn new(minimum: f64, union: Option<Arc<[usize]>>) -> Self {
+        Self { minimum, union }
     }
 
-    pub(crate) fn select(&self, variants: Range<usize>) -> Result<InfoSelection, BgenError> {
-        let union = self.union.as_deref().unwrap_or(&self.samples);
-        let measurements = self.reader.regenie_info(variants, &self.samples, union)?;
+    pub(crate) fn select(&self, measurements: Vec<RegenieInfo>) -> InfoSelection {
         let mut scores = Vec::with_capacity(measurements.len());
         let mut keep = Vec::with_capacity(measurements.len());
         for measurement in measurements {
@@ -47,7 +36,7 @@ impl InfoFilter {
             );
             scores.push(trait_info);
         }
-        Ok(InfoSelection { scores, keep })
+        InfoSelection { scores, keep }
     }
 }
 

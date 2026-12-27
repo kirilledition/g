@@ -218,12 +218,22 @@ where
                 while let Some(completed) = pipeline.wait_for_capacity_or_result()? {
                     write_completed_batch(completed, &request.settings)?;
                 }
-                let context =
-                    AssociationBatchContext { variant_start_index: variants.start, metadata, active_trait_selection };
+                let context = AssociationBatchContext {
+                    variant_start_index: variants.start,
+                    metadata,
+                    active_trait_selection,
+                    posterior_info: None,
+                };
                 pipeline.enqueue_pretransferred(context, input, compute_variant_count)?;
             } else {
-                let genotypes = chunk_delivery.read_batch(read_session, variants, compute_variant_count, request)?;
-                let scheduled_batch = ScheduledAssociationBatch { genotypes, metadata, active_trait_selection };
+                let scheduled_batch = chunk_delivery.read_batch(
+                    read_session,
+                    variants,
+                    compute_variant_count,
+                    request,
+                    metadata,
+                    active_trait_selection,
+                )?;
                 submit_batch(&mut pipeline, scheduled_batch, &request.settings)?;
             }
             processed_chunk_count += 1;
@@ -260,9 +270,31 @@ impl PlannedGenotypeDelivery {
         variants: std::ops::Range<usize>,
         compute_variant_count: usize,
         request: &AssociationDeliveryRequest,
-    ) -> Result<GenotypeBatch, BgenError> {
+        metadata: NativeVariantMetadataHandle,
+        active_trait_selection: ActiveTraitSelection,
+    ) -> Result<ScheduledAssociationBatch, BgenError> {
         let sample_count = request.group.sample_indices.len();
-        let batch = match self {
+        // Keep posterior scores with their logical rows across asynchronous
+        // submission and backpressure. Compute padding has no output identity.
+        if let Some(filter) = &request.settings.info_filter {
+            if !matches!(self, Self::Host) || request.settings.gpu_genotype_format != g_plan::GpuGenotypeFormat::Dosage
+            {
+                return Err(BgenError::UnsupportedFormat("Posterior INFO requires CPU dosage delivery.".to_string()));
+            }
+            let decoded = read_session.decode_dosage_batch_with_info(
+                variants,
+                compute_variant_count,
+                request.settings.statistics_policy,
+                filter.union.as_deref(),
+            )?;
+            return Ok(ScheduledAssociationBatch {
+                genotypes: decoded.genotypes,
+                metadata,
+                active_trait_selection,
+                posterior_info: Some(decoded.info),
+            });
+        }
+        let genotypes = match self {
             Self::Host => read_session.decode_variant_major_batch(
                 variants.start,
                 variants.end,
@@ -289,8 +321,8 @@ impl PlannedGenotypeDelivery {
                 )?),
             },
         };
-        debug_assert_eq!(batch.sample_count, sample_count);
-        Ok(batch)
+        debug_assert_eq!(genotypes.sample_count, sample_count);
+        Ok(ScheduledAssociationBatch { genotypes, metadata, active_trait_selection, posterior_info: None })
     }
 }
 
@@ -548,18 +580,17 @@ fn write_completed_batch<BackendError, InterruptionError>(
     settings: &AssociationDeliverySettings,
 ) -> DeliveryResult<(), BackendError, InterruptionError> {
     let CompletedAssociationBatch { context, statistics, result } = completed_batch;
-    let crate::association_scheduler::AssociationBatchContext { variant_start_index, metadata, active_trait_selection } =
-        context;
+    let AssociationBatchContext { variant_start_index, metadata, active_trait_selection, posterior_info } = context;
     let active_trait_indices = match &active_trait_selection {
         ActiveTraitSelection::All => None,
         ActiveTraitSelection::Indices(indices) => Some(indices.as_slice()),
     };
     let variant_count = metadata.row_count();
-    let info = settings
-        .info_filter
-        .as_ref()
-        .map(|filter| filter.select(variant_start_index..variant_start_index + variant_count))
-        .transpose()?;
+    let info = match (&settings.info_filter, posterior_info) {
+        (Some(filter), Some(measurements)) => Some(filter.select(measurements)),
+        (None, None) => None,
+        _ => return Err(DeliveryError::InvalidInput("Posterior INFO and output policy disagree.".to_string())),
+    };
     write_host_association_batch(
         info,
         &settings.writer_sessions,

@@ -613,10 +613,15 @@ for workload details, timings and limits on interpreting them.
 
 ## CPU cost of posterior INFO
 
-The optional `--minINFO` path decodes probabilities from the source again
-for each completed chunk and aligned sample group. Traits sharing that
-group share the calculation. G filters the resulting rows in the native
-writer. Genotype delivery, score tests and Firth selection still cover the
-full input. A smaller output therefore does not guarantee a faster scan.
-Benchmark the same filter definition and report the number of input and
-retained variants. With no cutoff G skips this additional pass.
+With `--minINFO` the CPU decoder computes posterior INFO from the same
+probability block it uses for dosages. Each aligned sample group decodes
+each pending variant once. Traits in that group share the result.
+Only the two binary64 scores per logical variant travel with the batch
+to the writer. No genotype probabilities are retained for output.
+
+The writer applies the cutoff after association testing. Scans still
+compute scores and any Firth corrections for the full input. A smaller
+output therefore does not guarantee a faster scan. Without a cutoff G
+skips posterior calculations. When comparing warm runs, keep the sample
+groups, input blocks, filter scope and threshold fixed. Report both input
+and retained counts.

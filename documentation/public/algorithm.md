@@ -368,8 +368,8 @@ give dosage one. Their posterior variances are zero and one respectively.
 Consequently, a dosage column alone cannot reproduce the posterior filter.
 
 With [`--minINFO`](cli.md#posterior-info-filtering-on-cpu), G evaluates
-posterior INFO from the original unphased diploid BGEN probabilities,
-in BGEN sample order. For each observed call with probabilities
+posterior INFO in BGEN sample order during dosage decoding. The same
+unphased diploid probability block supplies both calculations. For each observed call with probabilities
 `p0, p1, p2` the dosage is `d = p1 + 2*p2` and the posterior variance
 is `v = p1 + 4*p2 - d*d`. For n observed genotypes, G compares
 `1 - sum(v)/(2*n*p*(1-p))` against the inclusive cutoff in binary64.

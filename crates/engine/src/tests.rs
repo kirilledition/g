@@ -329,6 +329,7 @@ fn build_scheduled_batch(
         },
         metadata: NativeVariantMetadataHandle::try_new(&metadata).expect("test metadata is valid"),
         active_trait_selection,
+        posterior_info: None,
     }
 }
 
@@ -611,7 +612,7 @@ fn scheduler_bounds_transfers_and_drains_all_stages_under_sustained_backpressure
     pipeline.prepare_chromosome(22).expect("chromosome is prepared");
     let mut materialization_gate_release = StageGateRelease::new(sender);
     let settings = crate::delivery::AssociationDeliverySettings {
-        info_filter: None,
+        info_filter: Some(crate::info_filter::InfoFilter::new(0.8, None)),
         writer_sessions: Vec::new(),
         committed_chunk_identifier_sets: Vec::new(),
         null_logistic_nonconvergence_policy: g_plan::NullLogisticNonconvergencePolicy::Fail,
@@ -622,7 +623,15 @@ fn scheduler_bounds_transfers_and_drains_all_stages_under_sustained_backpressure
             collect_sparse_candidate_mask: false,
         },
     };
-    let batch = |index| build_scheduled_batch(index * 2, 2, 2, ActiveTraitSelection::All);
+    let batch = |index: usize| {
+        let mut pending = build_scheduled_batch(index * 2, 2, 2, ActiveTraitSelection::All);
+        let score = f64::from(u8::try_from(index).expect("test index fits in one byte")) / 256.0;
+        pending.posterior_info = Some(vec![
+            g_genotype::RegenieInfo { trait_info: score, union_info: 1.0 },
+            g_genotype::RegenieInfo { trait_info: 1.0, union_info: score },
+        ]);
+        pending
+    };
     // With materialization blocked, at most five inputs can be live. One in
     // each worker, two in the device result queue and one in the input queue.
     for index in 0_usize..5 {
@@ -650,6 +659,10 @@ fn scheduler_bounds_transfers_and_drains_all_stages_under_sustained_backpressure
     assert_eq!(completed.len(), 256);
     for (index, result) in completed.iter().enumerate() {
         assert_eq!(result.context.variant_start_index, index * 2);
+        let actual = result.context.posterior_info.as_ref().expect("scores follow the submitted batch");
+        let expected = f64::from(u8::try_from(index).expect("test index fits in one byte")) / 256.0;
+        assert_eq!(actual[0].trait_info.to_bits(), expected.to_bits());
+        assert_eq!(actual[1].union_info.to_bits(), expected.to_bits());
     }
     finish_pipeline(&mut pipeline);
 }
@@ -831,6 +844,10 @@ fn scheduler_validates_batch_shapes_before_transfer() {
     *genotypes = OwnedGenotypeBuffer::Dosage(vec![0.0; 5]);
     assert_invalid_scheduled_batch(wrong_genotype_count, "genotype buffer contains 5 values, expected 6");
 
+    let mut padded_info = build_scheduled_batch(0, 1, 2, ActiveTraitSelection::All);
+    padded_info.posterior_info = Some(vec![g_genotype::RegenieInfo { trait_info: 1.0, union_info: 1.0 }; 2]);
+    assert_invalid_scheduled_batch(padded_info, "posterior INFO contains 2 variants, genotype batch contains 1");
+
     let mut wrong_info_bitmap = build_scheduled_batch(0, 2, 2, ActiveTraitSelection::All);
     let GenotypeBatchPayload::Decoded { statistics, .. } = &mut wrong_info_bitmap.genotypes.payload else {
         unreachable!("test builds decoded statistics")
@@ -859,6 +876,7 @@ fn scheduler_validates_batch_shapes_before_transfer() {
         },
         metadata: NativeVariantMetadataHandle::try_new(&metadata).expect("test metadata is valid"),
         active_trait_selection: ActiveTraitSelection::All,
+        posterior_info: None,
     };
     assert_invalid_scheduled_batch(overflow_batch, "variant and sample counts overflow");
 }

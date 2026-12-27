@@ -1,4 +1,5 @@
 use std::ops::Range;
+use std::sync::OnceLock;
 
 use rayon::prelude::*;
 
@@ -19,8 +20,8 @@ pub struct RegenieInfo {
     pub union_info: f64,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Membership {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Membership {
     Outside,
     UnionOnly,
     Target,
@@ -43,6 +44,46 @@ fn memberships(sample_count: usize, samples: &[usize], union: &[usize]) -> Resul
         result[index] = Membership::Target;
     }
     Ok(result)
+}
+
+/// A session caches its first union and checks the complete key on reuse.
+#[derive(Clone, Debug)]
+pub(in crate::bgen) struct InfoSelection {
+    union: Option<Box<[usize]>>,
+    membership: Vec<Membership>,
+}
+
+impl InfoSelection {
+    pub(in crate::bgen) fn new(
+        sample_count: usize,
+        samples: &super::SampleSelection,
+        union: Option<&[usize]>,
+    ) -> Result<Self, BgenError> {
+        let target: Vec<_> = (0..sample_count).filter(|&index| samples.selected_index(index).is_some()).collect();
+        let membership = memberships(sample_count, &target, union.unwrap_or(&target))?;
+        Ok(Self { union: union.map(Box::from), membership })
+    }
+
+    pub(in crate::bgen) fn matches(&self, union: Option<&[usize]>) -> bool {
+        self.union.as_deref() == union
+    }
+}
+
+/// Write each logical variant exactly once across independently scheduled tiles.
+#[derive(Clone, Copy)]
+pub(in crate::bgen) struct InfoSink<'batch> {
+    pub(in crate::bgen) selection: &'batch InfoSelection,
+    pub(in crate::bgen) scores: &'batch [OnceLock<RegenieInfo>],
+}
+
+impl InfoSink<'_> {
+    pub(super) fn record(&self, index: usize, sums: PanelSums) {
+        self.scores[index].set(sums.finish()).expect("one INFO record per logical variant");
+    }
+
+    pub(super) fn membership(&self) -> &[Membership] {
+        &self.selection.membership
+    }
 }
 
 #[derive(Default)]
@@ -73,13 +114,17 @@ impl PosteriorSums {
 }
 
 #[derive(Default)]
-struct PanelSums {
+pub(super) struct PanelSums {
     union: PosteriorSums,
     excluded: PosteriorSums,
 }
 
 impl PanelSums {
-    fn add(&mut self, membership: Membership, first: u32, second: u32, width: u8, reciprocal: f64) {
+    #[inline]
+    pub(super) fn add(&mut self, membership: Membership, first: u32, second: u32, width: u8, reciprocal: f64) {
+        if membership == Membership::Outside {
+            return;
+        }
         // The REGENIE 4.1.3 binary scales the two weights separately in
         // its specialized 8/16-bit decoders. The generic decoder scales
         // their sum. Validation guarantees the unphased sum fits in u32.

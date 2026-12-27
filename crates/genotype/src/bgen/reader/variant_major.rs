@@ -1,9 +1,12 @@
 use std::mem::MaybeUninit;
+use std::ops::Range;
+use std::sync::OnceLock;
 
 use rayon::prelude::*;
 
 use crate::bgen::decode::{
-    ThreadScratch, VariantMajorSparseCandidateCountsMut, VariantMajorTileDecodeRequest, VariantMajorTileStatsMut,
+    InfoSelection, InfoSink, RegenieInfo, ThreadScratch, VariantMajorSparseCandidateCountsMut,
+    VariantMajorTileDecodeRequest, VariantMajorTileStatsMut, decode_dosage_tile_with_info,
     decode_variant_major_dosage_tile, with_worker_thread_scratch,
 };
 use crate::bgen::error::BgenError;
@@ -87,6 +90,14 @@ struct VariantMajorStatsBuffers {
     homozygous_alternate_count: Option<Vec<i32>>,
 }
 
+/// Owned dosages and posterior INFO for the same logical variant range.
+pub struct DosageBatchWithInfo {
+    /// Dosages and existing statistics, including any compute-only tail.
+    pub genotypes: GenotypeBatch,
+    /// Binary64 scores in source order, excluding the compute-only tail.
+    pub info: Vec<RegenieInfo>,
+}
+
 struct OwnedVariantMajorDecode {
     genotypes: OwnedGenotypeBuffer,
     statistics: ChunkStats,
@@ -142,6 +153,67 @@ impl BgenReadSession<'_> {
         use_packed8: bool,
         statistics_policy: ChunkStatisticsPolicy,
     ) -> Result<GenotypeBatch, BgenError> {
+        self.decode_batch(variant_start..variant_stop, compute_variant_count, use_packed8, statistics_policy, None)
+    }
+
+    /// Decode dosages and reference-first posterior INFO from the same BGEN blocks.
+    ///
+    /// The optional union contains unique zero-based BGEN indices and must include
+    /// the entire session selection. Omitting it reproduces an individual scan.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on invalid bounds, an invalid union, a changed source,
+    /// phased probabilities or a malformed record.
+    pub fn decode_dosage_batch_with_info(
+        &self,
+        variants: Range<usize>,
+        compute_variant_count: usize,
+        statistics_policy: ChunkStatisticsPolicy,
+        union: Option<&[usize]>,
+    ) -> Result<DosageBatchWithInfo, BgenError> {
+        validate_variant_bounds(variants.start, variants.end, self.reader.variant_count)?;
+        self.reader.ensure_source_unchanged("BGEN source changed before INFO calculation.")?;
+        let selection = self.info_selection_for_union(union)?;
+        let scores: Vec<_> = (0..variants.len()).map(|_| OnceLock::new()).collect();
+        let sink = InfoSink { selection: &selection, scores: &scores };
+        let genotypes = self.decode_batch(variants, compute_variant_count, false, statistics_policy, Some(sink))?;
+        self.reader.ensure_source_unchanged("BGEN source changed during INFO calculation.")?;
+        let info = scores
+            .into_iter()
+            .map(OnceLock::into_inner)
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| BgenError::Range("Missing INFO score for a logical variant.".into()))?;
+        Ok(DosageBatchWithInfo { genotypes, info })
+    }
+
+    fn info_selection_for_union(
+        &self,
+        union: Option<&[usize]>,
+    ) -> Result<std::borrow::Cow<'_, InfoSelection>, BgenError> {
+        let build = || InfoSelection::new(self.reader.sample_count, &self.sample_selection, union);
+        if self.info_selection.get().is_none() {
+            let _ = self.info_selection.set(build()?);
+        }
+        let cached = self.info_selection.get().expect("validated INFO selection was installed");
+        if cached.matches(union) {
+            Ok(std::borrow::Cow::Borrowed(cached))
+        } else {
+            // A different union on the same immutable session remains legal.
+            Ok(std::borrow::Cow::Owned(build()?))
+        }
+    }
+
+    fn decode_batch(
+        &self,
+        variants: Range<usize>,
+        compute_variant_count: usize,
+        use_packed8: bool,
+        statistics_policy: ChunkStatisticsPolicy,
+        info: Option<InfoSink<'_>>,
+    ) -> Result<GenotypeBatch, BgenError> {
+        let variant_start = variants.start;
+        let variant_stop = variants.end;
         validate_variant_bounds(variant_start, variant_stop, self.reader.variant_count)?;
         let read_shape = VariantMajorReadShape::from_selection(&self.sample_selection, variant_start, variant_stop);
         if compute_variant_count < read_shape.selected_variant_count {
@@ -153,7 +225,7 @@ impl BgenReadSession<'_> {
         let mut decoded = if use_packed8 {
             self.decode_owned_packed8_batch(read_shape, variant_start, compute_variant_count, statistics_policy)?
         } else {
-            self.decode_owned_dosage_batch(read_shape, variant_start, compute_variant_count, statistics_policy)?
+            self.decode_owned_dosage_batch(read_shape, variant_start, compute_variant_count, statistics_policy, info)?
         };
         pad_compute_statistics(&mut decoded.statistics, compute_variant_count);
 
@@ -172,6 +244,7 @@ impl BgenReadSession<'_> {
         variant_start: usize,
         compute_variant_count: usize,
         statistics_policy: ChunkStatisticsPolicy,
+        info: Option<InfoSink<'_>>,
     ) -> Result<OwnedVariantMajorDecode, BgenError> {
         let logical_output_value_count = read_shape.dosage_value_count()?;
         let compute_output_value_count = compute_variant_count
@@ -187,6 +260,7 @@ impl BgenReadSession<'_> {
                 variant_start + read_shape.selected_variant_count,
                 logical_output,
                 statistics_policy,
+                info,
             )?;
             for dosage in compute_tail {
                 dosage.write(0.0_f64);
@@ -256,11 +330,24 @@ impl BgenReaderCore {
         variant_stop: usize,
         output_values: &mut [MaybeUninit<f64>],
         statistics_policy: ChunkStatisticsPolicy,
+        info: Option<InfoSink<'_>>,
     ) -> Result<ChunkStats, BgenError> {
         validate_variant_bounds(variant_start, variant_stop, self.variant_count)?;
         let read_shape = VariantMajorReadShape::from_selection(sample_selection, variant_start, variant_stop);
         validate_output_value_count(read_shape.dosage_value_count()?, output_values.len(), "BGEN dosage")?;
         if let Some(empty_chunk_stats) = read_shape.empty_chunk_stats(statistics_policy) {
+            if let Some(info) = info {
+                // There are no dosage rows to parallelize for an empty selection.
+                // Still validate the source and collect any union-only calls.
+                self.variant_records[variant_start..variant_stop].par_iter().enumerate().try_for_each(
+                    |(index, record)| {
+                        with_worker_thread_scratch(|scratch| {
+                            crate::bgen::decode::decode_empty_info(record, self, index, info, scratch)
+                                .map_err(|error| self.contextualize_variant_error(variant_start + index, error))
+                        })
+                    },
+                )?;
+            }
             return Ok(empty_chunk_stats);
         }
 
@@ -272,12 +359,14 @@ impl BgenReaderCore {
                 decode_request,
                 output_values,
                 &mut stats_buffers,
+                info,
             )?;
         } else {
             self.decode_preprocessed_variant_major_dosage_tiles::<false>(
                 decode_request,
                 output_values,
                 &mut stats_buffers,
+                info,
             )?;
         }
         stats_buffers.into_chunk_stats(read_shape.selected_sample_count, statistics_policy)
@@ -314,6 +403,7 @@ impl BgenReaderCore {
         request: VariantMajorDecodeRequest<'_>,
         output_values: &mut [MaybeUninit<f64>],
         stats_buffers: &mut VariantMajorStatsBuffers,
+        info: Option<InfoSink<'_>>,
     ) -> Result<(), BgenError> {
         let output_tile_value_count = request.dosage_tile_value_count()?;
         let selected_variant_records = &self.variant_records[request.variant_start..request.variant_stop()];
@@ -322,19 +412,19 @@ impl BgenReaderCore {
                            variant_record_chunk: &[crate::bgen::metadata::VariantRecord],
                            output_tile: &mut [MaybeUninit<f64>],
                            tile_stats: &mut VariantMajorTileStatsMut<'_>| {
-            decode_variant_major_dosage_tile::<LINEAR>(
-                VariantMajorTileDecodeRequest {
-                    mmap: &self.mmap,
-                    compression_type: self.compression_type,
-                    sample_count: self.sample_count,
-                    sample_selection: request.sample_selection,
-                    variant_records: variant_record_chunk,
-                    tile_variant_start_index: tile_index * BGEN_DECODE_TILE_VARIANT_COUNT,
-                },
-                output_tile,
-                tile_stats,
-                thread_scratch,
-            )
+            let tile = VariantMajorTileDecodeRequest {
+                mmap: &self.mmap,
+                compression_type: self.compression_type,
+                sample_count: self.sample_count,
+                sample_selection: request.sample_selection,
+                variant_records: variant_record_chunk,
+                tile_variant_start_index: tile_index * BGEN_DECODE_TILE_VARIANT_COUNT,
+            };
+            if let Some(info) = info {
+                decode_dosage_tile_with_info::<LINEAR, true>(tile, output_tile, tile_stats, thread_scratch, Some(info))
+            } else {
+                decode_variant_major_dosage_tile::<LINEAR>(tile, output_tile, tile_stats, thread_scratch)
+            }
         };
         decode_variant_major_tiles(
             selected_variant_records,

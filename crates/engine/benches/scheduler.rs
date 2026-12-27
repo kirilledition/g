@@ -158,6 +158,7 @@ fn build_batch(metadata: &VariantMetadataColumns, batch_index: usize) -> Schedul
         },
         metadata: NativeVariantMetadataHandle::try_new(metadata).expect("benchmark metadata is valid"),
         active_trait_selection: ActiveTraitSelection::All,
+        posterior_info: None,
     }
 }
 

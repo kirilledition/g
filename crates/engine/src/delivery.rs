@@ -12,7 +12,7 @@ use crate::progress::DeliveryProgress;
 
 /// Prepared genotype input shared by one or more association deliveries.
 pub(crate) struct PreparedGenotypeInput {
-    pub(crate) reader: Arc<g_genotype::BgenReaderCore>,
+    pub(crate) reader: g_genotype::BgenReaderCore,
     pub(crate) chunk_size: usize,
     compressed_layout: RefCell<Option<PreparedCompressedLayout>>,
 }
@@ -24,7 +24,7 @@ struct PreparedCompressedLayout {
 
 impl PreparedGenotypeInput {
     pub(crate) fn new(reader: g_genotype::BgenReaderCore, chunk_size: usize) -> Self {
-        Self { reader: Arc::new(reader), chunk_size, compressed_layout: RefCell::new(None) }
+        Self { reader, chunk_size, compressed_layout: RefCell::new(None) }
     }
 
     /// Reuse compressed geometry only for the exact previous pending chunk plan.

@@ -1,15 +1,16 @@
 use std::mem::MaybeUninit;
 
-use super::super::metadata::VariantRecord;
+use super::super::BgenError;
 use super::super::sample_selection::SampleSelection;
 use super::super::simd;
-use super::super::{BgenError, CompressionType};
+use super::info::{InfoSink, Membership, PanelSums};
 use super::matrix::{
     ThreadScratch, VariantMajorTileStatsMut, exact_eight_bit_probability_pairs, selected_sample_count_to_i32,
 };
 use super::probability::{
-    PackedProbabilityReader, layout_two_probability_byte_count, parse_layout_two_probability_block, read_exact_bytes,
-    read_probability_block, validate_diploid_sample_flags, validate_stored_probability_pair,
+    PackedProbabilityReader, ParsedLayoutTwoProbabilityBlock, layout_two_probability_byte_count,
+    parse_layout_two_probability_block, read_exact_bytes, read_probability_block, validate_diploid_sample_flags,
+    validate_stored_probability_pair,
 };
 use super::{VariantDecodeFailure, VariantMajorTileDecodeRequest};
 use crate::common::DosageSummary;
@@ -21,6 +22,17 @@ pub(in crate::bgen) fn decode_variant_major_dosage_tile<const LINEAR: bool>(
     tile_stats: &mut VariantMajorTileStatsMut<'_>,
     thread_scratch: &mut ThreadScratch,
 ) -> Result<(), VariantDecodeFailure> {
+    decode_dosage_tile_with_info::<LINEAR, false>(request, output_values, tile_stats, thread_scratch, None)
+}
+
+pub(in crate::bgen) fn decode_dosage_tile_with_info<const LINEAR: bool, const INFO: bool>(
+    request: VariantMajorTileDecodeRequest<'_>,
+    output_values: &mut [MaybeUninit<f64>],
+    tile_stats: &mut VariantMajorTileStatsMut<'_>,
+    thread_scratch: &mut ThreadScratch,
+    info: Option<InfoSink<'_>>,
+) -> Result<(), VariantDecodeFailure> {
+    let membership = info.as_ref().map_or(&[][..], InfoSink::membership);
     let VariantMajorTileDecodeRequest {
         mmap,
         compression_type,
@@ -53,20 +65,26 @@ pub(in crate::bgen) fn decode_variant_major_dosage_tile<const LINEAR: bool>(
     for ((tile_variant_index, variant_record), output_row) in
         variant_records.iter().enumerate().zip(output_values.chunks_exact_mut(selected_sample_count))
     {
-        let variant_decode_result = decode_variant_dosages_into_variant_major_row::<LINEAR>(
-            mmap,
-            compression_type,
-            sample_count,
-            sample_selection,
-            variant_record,
-            output_row,
-            collect_sparse_candidate_counts,
-            thread_scratch,
-        )
-        .map_err(|source| VariantDecodeFailure {
-            relative_variant_index: Some(tile_variant_start_index + tile_variant_index),
-            source,
-        })?;
+        let mut sums = PanelSums::default();
+        let variant_decode_result = read_probability_block(mmap, compression_type, variant_record, thread_scratch)
+            .and_then(|block| {
+                decode_variant_dosages_into_variant_major_row::<LINEAR, INFO>(
+                    block,
+                    sample_count,
+                    sample_selection,
+                    output_row,
+                    collect_sparse_candidate_counts,
+                    membership,
+                    &mut sums,
+                )
+            })
+            .map_err(|source| VariantDecodeFailure {
+                relative_variant_index: Some(tile_variant_start_index + tile_variant_index),
+                source,
+            })?;
+        if let Some(info) = info {
+            info.record(tile_variant_start_index + tile_variant_index, sums);
+        }
         tile_stats.dosage_sum[tile_variant_index] = variant_decode_result.dosage_sum;
         tile_stats.dosage_square_sum[tile_variant_index] = variant_decode_result.dosage_square_sum;
         tile_stats.observation_count[tile_variant_index] = variant_decode_result.observation_count;
@@ -76,6 +94,28 @@ pub(in crate::bgen) fn decode_variant_major_dosage_tile<const LINEAR: bool>(
                 variant_decode_result.homozygous_alternate_count;
         }
     }
+    Ok(())
+}
+
+pub(in crate::bgen) fn decode_empty_info(
+    record: &super::VariantRecord,
+    reader: &crate::bgen::BgenReaderCore,
+    index: usize,
+    info: InfoSink<'_>,
+    scratch: &mut ThreadScratch,
+) -> Result<(), BgenError> {
+    let block = read_probability_block(&reader.mmap, reader.compression_type, record, scratch)?;
+    let mut sums = PanelSums::default();
+    decode_variant_dosages_into_variant_major_row::<false, true>(
+        block,
+        reader.sample_count(),
+        &SampleSelection::Contiguous { file_index_start: 0, sample_count: 0 },
+        &mut [],
+        false,
+        info.membership(),
+        &mut sums,
+    )?;
+    info.record(index, sums);
     Ok(())
 }
 
@@ -141,18 +181,10 @@ fn probability_pair_dosage<const LINEAR: bool>(
     }
 }
 
-fn decode_variant_dosages_into_variant_major_row<const LINEAR: bool>(
-    mmap: &[u8],
-    compression_type: CompressionType,
+fn parse_dosage_block<const INFO: bool>(
+    probability_block: &[u8],
     sample_count: usize,
-    sample_selection: &SampleSelection,
-    variant_record: &VariantRecord,
-    output_row: &mut [MaybeUninit<f64>],
-    collect_sparse_candidate_counts: bool,
-    thread_scratch: &mut ThreadScratch,
-) -> Result<DosageSummary, BgenError> {
-    let selected_sample_count = output_row.len();
-    let probability_block = read_probability_block(mmap, compression_type, variant_record, thread_scratch)?;
+) -> Result<ParsedLayoutTwoProbabilityBlock<'_>, BgenError> {
     let parsed_probability_block = parse_layout_two_probability_block(probability_block, sample_count)?;
     if parsed_probability_block.minimum_ploidy != 2 || parsed_probability_block.maximum_ploidy != 2 {
         return Err(BgenError::UnsupportedFormat(format!(
@@ -160,7 +192,6 @@ fn decode_variant_dosages_into_variant_major_row<const LINEAR: bool>(
             parsed_probability_block.minimum_ploidy, parsed_probability_block.maximum_ploidy,
         )));
     }
-    let sample_ploidy_and_missingness = parsed_probability_block.sample_ploidy_and_missingness;
     let phased_flag = parsed_probability_block.phased_flag;
     let probability_bit_count = parsed_probability_block.probability_bit_count;
     if phased_flag > 1 {
@@ -174,19 +205,43 @@ fn decode_variant_dosages_into_variant_major_row<const LINEAR: bool>(
         )));
     }
 
+    if INFO && phased_flag != 0 {
+        return Err(BgenError::UnsupportedFormat("REGENIE INFO requires unphased diploid BGEN probabilities.".into()));
+    }
+
+    Ok(parsed_probability_block)
+}
+
+fn decode_variant_dosages_into_variant_major_row<const LINEAR: bool, const INFO: bool>(
+    probability_block: &[u8],
+    sample_count: usize,
+    sample_selection: &SampleSelection,
+    output_row: &mut [MaybeUninit<f64>],
+    collect_sparse_candidate_counts: bool,
+    membership: &[Membership],
+    sums: &mut PanelSums,
+) -> Result<DosageSummary, BgenError> {
+    let selected_sample_count = output_row.len();
+    let parsed_probability_block = parse_dosage_block::<INFO>(probability_block, sample_count)?;
+    let sample_ploidy_and_missingness = parsed_probability_block.sample_ploidy_and_missingness;
+    let phased_flag = parsed_probability_block.phased_flag;
+    let probability_bit_count = parsed_probability_block.probability_bit_count;
     if phased_flag == 0 && probability_bit_count == 8 {
-        return decode_unphased_eight_bit_dosages_into_variant_major_row::<LINEAR>(
+        return decode_unphased_eight_bit_dosages_into_variant_major_row::<LINEAR, INFO>(
             sample_ploidy_and_missingness,
             parsed_probability_block.probability_bytes,
             sample_selection,
             output_row,
             collect_sparse_candidate_counts,
+            membership,
+            sums,
         );
     }
 
     let maximum_probability_value =
         if probability_bit_count == 32 { u32::MAX } else { (1_u32 << probability_bit_count) - 1 };
     let probability_scale_denominator = f64::from(maximum_probability_value);
+    let reciprocal = 1.0 / probability_scale_denominator;
     let expected_probability_byte_count = layout_two_probability_byte_count(sample_count, probability_bit_count)?;
     if parsed_probability_block.probability_bytes.len() != expected_probability_byte_count {
         return Err(BgenError::InvalidFormat(format!(
@@ -214,6 +269,15 @@ fn decode_variant_dosages_into_variant_major_row<const LINEAR: bool>(
             is_missing,
             file_sample_index,
         )?;
+        if INFO && !is_missing {
+            sums.add(
+                membership[file_sample_index],
+                first_probability,
+                second_probability,
+                probability_bit_count,
+                reciprocal,
+            );
+        }
         let Some(selected_index) = sample_selection.selected_index(file_sample_index) else {
             continue;
         };
@@ -253,12 +317,14 @@ fn decode_variant_dosages_into_variant_major_row<const LINEAR: bool>(
     Ok(DosageSummary { dosage_sum, dosage_square_sum, observation_count, zero_count, homozygous_alternate_count })
 }
 
-fn decode_unphased_eight_bit_dosages_into_variant_major_row<const LINEAR: bool>(
+fn decode_unphased_eight_bit_dosages_into_variant_major_row<const LINEAR: bool, const INFO: bool>(
     sample_ploidy_and_missingness: &[u8],
     packed_probability_bytes: &[u8],
     sample_selection: &SampleSelection,
     output_row: &mut [MaybeUninit<f64>],
     collect_sparse_candidate_counts: bool,
+    membership: &[Membership],
+    sums: &mut PanelSums,
 ) -> Result<DosageSummary, BgenError> {
     let selected_sample_count = output_row.len();
     let expected_probability_byte_count = sample_ploidy_and_missingness.len().checked_mul(2).ok_or_else(|| {
@@ -274,23 +340,32 @@ fn decode_unphased_eight_bit_dosages_into_variant_major_row<const LINEAR: bool>(
     selected_sample_count_to_i32(selected_sample_count)?;
     let all_samples_present = simd::all_samples_present_diploid_simd_or_scalar(sample_ploidy_and_missingness);
 
-    if sample_selection.is_identity() && all_samples_present {
-        let decode_summary = simd::decode_unphased_eight_bit_identity_simd_or_scalar::<LINEAR>(
-            &packed_probability_bytes[..expected_probability_byte_count],
-            output_row,
-            collect_sparse_candidate_counts,
-        )
-        .ok_or_else(invalid_eight_bit_probability_pair)?;
-        return Ok(decode_summary);
-    }
-
     if all_samples_present {
-        return decode_all_present_unphased_eight_bit_subset::<LINEAR>(
-            &packed_probability_bytes[..expected_probability_byte_count],
-            sample_selection,
-            output_row,
-            collect_sparse_candidate_counts,
-        );
+        let summary = if sample_selection.is_identity() {
+            simd::decode_unphased_eight_bit_identity_simd_or_scalar::<LINEAR>(
+                packed_probability_bytes,
+                output_row,
+                collect_sparse_candidate_counts,
+            )
+            .ok_or_else(invalid_eight_bit_probability_pair)?
+        } else {
+            decode_all_present_unphased_eight_bit_subset::<LINEAR>(
+                packed_probability_bytes,
+                sample_selection,
+                output_row,
+                collect_sparse_candidate_counts,
+            )?
+        };
+        // Keep SIMD validation and dosage reduction intact. The same bytes
+        // are already unpacked and INFO must visit them in file order.
+        if INFO {
+            for (&member, &[first, second]) in
+                membership.iter().zip(exact_eight_bit_probability_pairs(packed_probability_bytes))
+            {
+                sums.add(member, u32::from(first), u32::from(second), 8, 1.0 / 255.0);
+            }
+        }
+        return Ok(summary);
     }
 
     let mut integer_summary = simd::EightBitRawIntegerSummary::new(collect_sparse_candidate_counts);
@@ -310,6 +385,15 @@ fn decode_unphased_eight_bit_dosages_into_variant_major_row<const LINEAR: bool>(
             file_sample_index,
         )?;
 
+        if INFO && !is_missing {
+            sums.add(
+                membership[file_sample_index],
+                u32::from(probability_pair[0]),
+                u32::from(probability_pair[1]),
+                8,
+                1.0 / 255.0,
+            );
+        }
         let Some(selected_index) = sample_selection.selected_index(file_sample_index) else {
             continue;
         };
@@ -369,6 +453,9 @@ fn decode_all_present_unphased_eight_bit_subset<const LINEAR: bool>(
     // removes per-sample validation branches from the indexed loop.
     if !simd::all_unphased_eight_bit_probability_pairs_valid_simd_or_scalar(packed_probability_bytes) {
         return Err(invalid_eight_bit_probability_pair());
+    }
+    if output_row.is_empty() {
+        return Ok(simd::EightBitRawIntegerSummary::new(collect_sparse_candidate_counts).into_decode_summary());
     }
     let probability_pairs = exact_eight_bit_probability_pairs(packed_probability_bytes);
     let selected_file_indices = sample_selection

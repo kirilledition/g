@@ -238,15 +238,7 @@ where
     let source_sample_count = genotype_input.reader.sample_count();
     for chunk in chunks {
         check_interruption().map_err(DeliveryError::Interrupted)?;
-        let active_groups = deliveries
-            .iter()
-            .map(|delivery| {
-                delivery
-                    .chunks
-                    .binary_search_by_key(&chunk.variant_start_index, |chunk| chunk.variant_start_index)
-                    .is_ok()
-            })
-            .collect::<Vec<_>>();
+        let active_groups = active_groups_for_chunk(deliveries, chunk.variant_start_index);
         let metadata =
             genotype_input.reader.variant_metadata_slice(chunk.variant_start_index, chunk.variant_stop_index)?;
         let logical_variant_count = chunk.variant_stop_index - chunk.variant_start_index;
@@ -295,6 +287,7 @@ where
                         variant_start_index: chunk.variant_start_index,
                         metadata: output_metadata,
                         active_trait_selection,
+                        posterior_info: None,
                     },
                     compute_variant_count,
                 )?;
@@ -308,7 +301,12 @@ where
                 )?;
                 submit_batch(
                     pipeline,
-                    ScheduledAssociationBatch { genotypes, metadata: output_metadata, active_trait_selection },
+                    ScheduledAssociationBatch {
+                        genotypes,
+                        metadata: output_metadata,
+                        active_trait_selection,
+                        posterior_info: None,
+                    },
                     settings,
                 )?;
             }
@@ -422,6 +420,15 @@ where
         })?;
     pipeline.submit_pretransferred(context, input, compute_variant_count)?;
     Ok(())
+}
+
+fn active_groups_for_chunk(deliveries: &[PlannedDelivery], variant_start_index: usize) -> Vec<bool> {
+    deliveries
+        .iter()
+        .map(|delivery| {
+            delivery.chunks.binary_search_by_key(&variant_start_index, |chunk| chunk.variant_start_index).is_ok()
+        })
+        .collect()
 }
 
 fn compressed_batch(

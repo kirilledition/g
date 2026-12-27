@@ -11,7 +11,7 @@ delivery path.
 
 ## Public types
 
-`BgenReaderCore`, `BgenReadSession`, `RegenieInfo`, `BgenError`,
+`BgenReaderCore`, `BgenReadSession`, `DosageBatchWithInfo`, `RegenieInfo`, `BgenError`,
 `GenotypeError`/`GenotypeResult`, chunk and statistics contracts, the canonical
 `GenotypeBatch`/`GenotypeBatchPayload`, `OwnedGenotypeBuffer`,
 `PooledPacked8Buffer`, and the typed `Packed8Compatibility` negotiation result.
@@ -63,6 +63,17 @@ calls in file order using binary64 and subtracts the omitted samples' totals
 from the union totals to reproduce the joint calculation. Each `RegenieInfo`
 holds unrounded `trait_info` and `union_info`. Fixed alleles return one,
 empty observed sets return `NaN`, and negative scores remain negative.
+
+`BgenReadSession::decode_dosage_batch_with_info` returns `DosageBatchWithInfo`
+with a padded `genotypes` dosage batch and an `info` vector covering only
+logical variants. The optional union defaults to the session selection.
+The session caches the first membership mask and checks the union before
+reuse. Changing the union on the same session is valid. Each variant uses
+one probability block read and one validation pass. Packed probabilities
+feed dosage and posterior moments together. Complete eight-bit calls retain
+the SIMD dosage path and accumulate INFO directly from the validated bytes
+in file order. Neither the dosage precision policy nor the compute tail
+changes the binary64 INFO calculation.
 
 `BgenReadSession::prepared_hardcalls` is opt-in through an absolute
 `GWAS_ENGINE_HARDCALL_CACHE_DIR`. It requires full identity selection,

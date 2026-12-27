@@ -20,4 +20,4 @@ pub use index_cache::BGEN_INDEX_CACHE_CAPACITY;
 pub use raw_deflate::{
     CompressedPacked8Batch, CompressedPacked8BatchLayout, CompressedPacked8SampleSelection, CompressedPacked8Transfer,
 };
-pub use reader::{BgenReadSession, BgenReaderCore};
+pub use reader::{BgenReadSession, BgenReaderCore, DosageBatchWithInfo};

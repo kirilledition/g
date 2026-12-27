@@ -599,9 +599,8 @@ fn prepare_output_groups(
         .into_iter()
         .map(|group| {
             let output = output_manager.delivery_state_for_phenotypes(&group.phenotype_group.phenotype_names)?;
-            let info_filter = run_plan.input.minimum_info.map(|minimum| {
-                crate::info_filter::InfoFilter::new(reader, minimum, &group.sample_indices, union.as_ref())
-            });
+            let info_filter =
+                run_plan.input.minimum_info.map(|minimum| crate::info_filter::InfoFilter::new(minimum, union.clone()));
             Ok(PreparedAssociationGroup { info_filter, group, output })
         })
         .collect()

@@ -35,6 +35,7 @@ pub(crate) struct ScheduledAssociationBatch {
     pub(crate) genotypes: GenotypeBatch,
     pub(crate) metadata: NativeVariantMetadataHandle,
     pub(crate) active_trait_selection: ActiveTraitSelection,
+    pub(crate) posterior_info: Option<Vec<g_genotype::RegenieInfo>>,
 }
 
 impl ScheduledAssociationBatch {
@@ -45,6 +46,17 @@ impl ScheduledAssociationBatch {
                 message: format!(
                     "metadata contains {} variants, genotype batch contains {}",
                     self.metadata.row_count(),
+                    genotypes.logical_variant_count
+                ),
+            });
+        }
+        if let Some(info) = &self.posterior_info
+            && info.len() != genotypes.logical_variant_count
+        {
+            return Err(SchedulerError::InvalidBatch {
+                message: format!(
+                    "posterior INFO contains {} variants, genotype batch contains {}",
+                    info.len(),
                     genotypes.logical_variant_count
                 ),
             });
@@ -69,6 +81,8 @@ pub(crate) struct AssociationBatchContext {
     pub(crate) variant_start_index: usize,
     pub(crate) metadata: NativeVariantMetadataHandle,
     pub(crate) active_trait_selection: ActiveTraitSelection,
+    /// Only logical rows have posterior scores. They stay on the host and out of the backend cache.
+    pub(crate) posterior_info: Option<Vec<g_genotype::RegenieInfo>>,
 }
 
 /// The worker validates device summaries before handing the result to the writer.
@@ -415,13 +429,13 @@ where
         if !self.is_drained() && sender.is_full() {
             return Ok(Some(batch));
         }
-        let ScheduledAssociationBatch { genotypes, metadata, active_trait_selection } = batch;
+        let ScheduledAssociationBatch { genotypes, metadata, active_trait_selection, posterior_info } = batch;
         let variant_start_index = genotypes.variant_start_index;
         let input = self
             .backend
             .transfer_batch(self.group, genotypes)
             .map_err(|source| SchedulerError::Backend { stage: TRANSFER_STAGE, source })?;
-        let context = AssociationBatchContext { variant_start_index, metadata, active_trait_selection };
+        let context = AssociationBatchContext { variant_start_index, metadata, active_trait_selection, posterior_info };
         // Reserve the same compute slot for a pending upload. A separate
         // readiness check must never increase the number of resident batches.
         let command = if self.backend.prefetch_uploads(&input) {

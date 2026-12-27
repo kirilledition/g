@@ -19,6 +19,7 @@ use super::sample_selection::{SampleSelection, build_sample_selection};
 use super::{index, index_cache, packed8};
 
 mod variant_major;
+pub use variant_major::DosageBatchWithInfo;
 
 #[derive(Debug)]
 pub struct BgenReaderCore {
@@ -40,6 +41,7 @@ pub struct BgenReaderCore {
 pub struct BgenReadSession<'reader> {
     pub(super) reader: &'reader BgenReaderCore,
     pub(super) sample_selection: SampleSelection,
+    info_selection: OnceLock<super::decode::InfoSelection>,
     pub(super) packed8_buffer_pool: Arc<Packed8BufferPool>,
     pub(super) compressed_packed8_state: OnceLock<super::raw_deflate::CompressedPacked8SessionState>,
 }
@@ -209,6 +211,7 @@ impl BgenReaderCore {
         Ok(BgenReadSession {
             reader: self,
             sample_selection,
+            info_selection: OnceLock::new(),
             packed8_buffer_pool: Arc::new(Packed8BufferPool::default()),
             compressed_packed8_state: OnceLock::new(),
         })
@@ -989,6 +992,164 @@ mod tests {
             }
         }
         session.finish().expect("fractional source should remain stable");
+        let _ = fs::remove_file(path);
+    }
+
+    fn posterior_test_block(width: u8, offset: u32) -> Vec<u8> {
+        let mut block = trusted_probability_block(&[]);
+        block[12] = width;
+        let scale = (u32::MAX >> (32 - width)) / 255;
+        let calls = [[150 + offset, 12], [47, 108], [7, 111 + offset]];
+        for (index, mut pair) in calls.into_iter().enumerate() {
+            // Every width has complete, partially missing and all-missing markers.
+            let missing = (offset / 4) % 5;
+            if missing == 4 || missing == u32::try_from(index).expect("small fixture index") {
+                block[8 + index] = 0x82;
+                pair = [0, 0];
+            }
+            for value in pair {
+                block.extend_from_slice(&(value * scale).to_le_bytes()[..usize::from(width / 8)]);
+            }
+        }
+        block
+    }
+
+    fn assert_same_dosage_batch(actual: &crate::GenotypeBatch, expected: &crate::GenotypeBatch) {
+        assert_eq!(actual.variant_start_index, expected.variant_start_index);
+        assert_eq!(actual.logical_variant_count, expected.logical_variant_count);
+        assert_eq!(actual.compute_variant_count, expected.compute_variant_count);
+        assert_eq!(actual.sample_count, expected.sample_count);
+        let GenotypeBatchPayload::Decoded { genotypes: OwnedGenotypeBuffer::Dosage(values), statistics } =
+            &actual.payload
+        else {
+            panic!("posterior decode must return f64 dosages");
+        };
+        let GenotypeBatchPayload::Decoded { genotypes: OwnedGenotypeBuffer::Dosage(reference), statistics: summaries } =
+            &expected.payload
+        else {
+            panic!("reference decode must return f64 dosages");
+        };
+        assert_eq!(statistics, summaries);
+        assert_eq!(values.len(), actual.sample_count * actual.compute_variant_count);
+        assert_eq!(values.len(), reference.len());
+        for (value, expected_value) in values.iter().zip(reference) {
+            assert_eq!(value.to_bits(), expected_value.to_bits());
+        }
+        assert!(values[actual.sample_count * actual.logical_variant_count..].iter().all(|value| value.to_bits() == 0));
+    }
+
+    #[test]
+    fn fused_dosage_matches_separate_decodes_across_tiles_masks_and_precisions() {
+        let path = temporary_bgen_path("fused-dosage");
+        let mut bytes = minimal_bgen_header_bytes(36, 3, (2 << 2) | 2);
+        for offset in 0..36 {
+            let width = [8, 16, 24, 32][usize::try_from(offset % 4).expect("small fixture index")];
+            let block = posterior_test_block(width, offset);
+            let mut payload = u32::try_from(block.len()).expect("small fixture").to_le_bytes().to_vec();
+            payload.extend(zstd::bulk::compress(&block, 1).expect("fixture should compress"));
+            bytes.extend(variant_payload(&payload));
+        }
+        fs::write(&path, bytes).expect("compressed INFO fixture should be written");
+        let reader = BgenReaderCore::open(&path).expect("BGEN reader should open");
+        let all = [0, 1, 2];
+        for samples in [all.as_slice(), &[2, 0], &[1], &[]] {
+            let session = reader.read_session(samples).expect("selection should build");
+            for linear in [false, true] {
+                let policy = ChunkStatisticsPolicy {
+                    retain_imputed_dosage_square_sum: linear,
+                    collect_sparse_candidate_mask: !linear,
+                };
+                // Start at a nonzero offset, span a tile boundary and pad the compute tail.
+                let reference = session.decode_variant_major_batch(1, 35, 40, false, policy).expect("dosage decode");
+                for union in [None, Some([2, 1, 0].as_slice()), None] {
+                    let expected = reader.regenie_info(1..35, samples, union.unwrap_or(samples)).expect("INFO decode");
+                    let batch = session.decode_dosage_batch_with_info(1..35, 40, policy, union).expect("fused decode");
+                    assert_same_dosage_batch(&batch.genotypes, &reference);
+                    assert_eq!(batch.info.len(), 34);
+                    for (score, target) in batch.info.iter().zip(expected) {
+                        assert_eq!(score.trait_info.to_bits(), target.trait_info.to_bits());
+                        assert_eq!(score.union_info.to_bits(), target.union_info.to_bits());
+                    }
+                }
+            }
+            session.finish().expect("fixture source should remain stable");
+        }
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn fused_info_uses_file_order_even_when_dosage_rows_are_reversed() {
+        let path = temporary_bgen_path("fused-order");
+        let mut bytes = minimal_bgen_header_bytes(2, 2400, 2 << 2);
+        let mut groups = [[255, 0], [25, 205], [26, 203], [0, 0]];
+        for _ in 0..2 {
+            let mut block = 2400_u32.to_le_bytes().to_vec();
+            block.extend([2, 0, 2, 2]);
+            block.extend([2; 2400]);
+            block.extend([0, 8]);
+            for pair in groups {
+                block.extend(std::iter::repeat_n(pair, 600).flatten());
+            }
+            bytes.extend(variant_payload(&block));
+            groups.reverse();
+        }
+        fs::write(&path, bytes).expect("ordered fixture should be written");
+        let reader = BgenReaderCore::open(&path).expect("BGEN reader should open");
+        let mut samples: Vec<_> = (0..2400).collect();
+        for _ in 0..2 {
+            let session = reader.read_session(&samples).expect("full selection should build");
+            let policy = COMPLETE_STATISTICS_POLICY;
+            let reference = session.decode_variant_major_batch(0, 2, 2, false, policy).expect("dosage decode");
+            let batch = session.decode_dosage_batch_with_info(0..2, 2, policy, None).expect("fused decode");
+            assert_same_dosage_batch(&batch.genotypes, &reference);
+            // Both markers have mathematical INFO 0.8 but straddle the cutoff in binary64.
+            assert!(batch.info[0].trait_info < 0.8);
+            assert!(batch.info[1].trait_info >= 0.8);
+            session.finish().expect("fixture source should remain stable");
+            samples.reverse();
+        }
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn fused_dosage_validates_excluded_calls_padding_and_union_membership() {
+        let path = temporary_bgen_path("fused-invalid");
+        let mut bytes = minimal_bgen_header_bytes(5, 3, 2 << 2);
+        bytes.extend(variant_payload(&trusted_probability_block(&[0, 0, 255, 0, 0, 255])));
+        bytes.extend(variant_payload(&trusted_probability_block(&[0, 0, 255, 1, 0, 255])));
+        let mut invalid_wide = trusted_probability_block(&[]);
+        invalid_wide[12] = 32;
+        for value in [0, 0, u32::MAX, 1, 0, 0] {
+            invalid_wide.extend(value.to_le_bytes());
+        }
+        bytes.extend(variant_payload(&invalid_wide));
+        let mut invalid_padding = trusted_probability_block(&[0, 0, 0, 0x80]);
+        invalid_padding[12] = 5;
+        bytes.extend(variant_payload(&invalid_padding));
+        let mut phased = trusted_probability_block(&[0, 0, 255, 0, 0, 255]);
+        phased[11] = 1;
+        bytes.extend(variant_payload(&phased));
+        fs::write(&path, bytes).expect("invalid fixture should be written");
+        let reader = BgenReaderCore::open(&path).expect("metadata should be valid");
+        let session = reader.read_session(&[2, 0]).expect("middle sample should be excluded");
+        let policy = COMPLETE_STATISTICS_POLICY;
+        assert!(session.decode_dosage_batch_with_info(0..1, 1, policy, None).is_ok());
+        for index in 1..4 {
+            assert!(matches!(
+                session.decode_dosage_batch_with_info(index..index + 1, 1, policy, None),
+                Err(BgenError::InvalidFormat(_))
+            ));
+        }
+        assert!(matches!(
+            session.decode_dosage_batch_with_info(4..5, 1, policy, None),
+            Err(BgenError::UnsupportedFormat(_))
+        ));
+        for union in [&[0, 1][..], &[0, 2, 2], &[0, 2, 3]] {
+            assert!(session.decode_dosage_batch_with_info(0..1, 1, policy, Some(union)).is_err());
+        }
+        assert!(session.decode_dosage_batch_with_info(0..1, 0, policy, None).is_err());
+        assert!(session.decode_dosage_batch_with_info(5..6, 1, policy, None).is_err());
+        session.finish().expect("fixture source should remain stable");
         let _ = fs::remove_file(path);
     }
 
