@@ -81,6 +81,8 @@ pub(crate) fn run_plan(root_path: &Path, association_mode: g_plan::AssociationMo
         association_mode,
         chunk_size: 16,
         input: InputPlan {
+            minimum_info: None,
+            info_scope: g_plan::InfoScope::Joint,
             bgen_path: path_text(&root_path.join("dataset.bgen")),
             sample_path: path_text(&root_path.join("dataset.sample")),
             phenotype_path: path_text(&root_path.join("phenotypes.tsv")),

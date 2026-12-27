@@ -610,3 +610,13 @@ Development benchmark protocols and repository-specific SLURM recipes live in
 [Server Gauss SLURM](../development/server-gauss-slurm.md).
 See the [warm GPU experiments](../development/performance-review-2026-12-21.md)
 for workload details, timings and limits on interpreting them.
+
+## CPU cost of posterior INFO
+
+The optional `--minINFO` path decodes probabilities from the source again
+for each completed chunk and aligned sample group. Traits sharing that
+group share the calculation. G filters the resulting rows in the native
+writer. Genotype delivery, score tests and Firth selection still cover the
+full input. A smaller output therefore does not guarantee a faster scan.
+Benchmark the same filter definition and report the number of input and
+retained variants. With no cutoff G skips this additional pass.

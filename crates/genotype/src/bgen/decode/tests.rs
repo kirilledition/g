@@ -61,7 +61,7 @@ fn pack_probabilities(probabilities: &[u32], bit_count: u8) -> Vec<u8> {
     packed_bytes
 }
 
-fn probability_block(
+pub(super) fn probability_block(
     sample_count: u32,
     ploidy: &[u8],
     phased_flag: u8,

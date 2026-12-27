@@ -11,6 +11,7 @@ pub(crate) enum PipelineOutputPreparationError {
 }
 
 pub(crate) struct RuntimeOutputPlan {
+    pub info_union_fingerprint: Option<Arc<str>>,
     pub variant_count: usize,
     pub resolved_gpu_genotype_format: g_plan::GpuGenotypeFormat,
     pub bgen_source_identity: Arc<g_genotype_contracts::BgenSourceIdentity>,
@@ -72,6 +73,7 @@ pub(crate) fn build_runtime_output_initializations(
         .iter()
         .map(|phenotype_name| CurrentRunManifestHeaderInput {
             phenotype_name: phenotype_name.clone(),
+            info_union_fingerprint: runtime_plan.info_union_fingerprint.clone(),
             bgen_source_identity: Arc::clone(&runtime_plan.bgen_source_identity),
             covariate_names: Arc::clone(&covariate_names),
             prediction_loco_files: Arc::clone(&prediction_loco_files),

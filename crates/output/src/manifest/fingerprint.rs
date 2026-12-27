@@ -191,6 +191,22 @@ pub(crate) fn manifest_file_fingerprint_to_value(file_fingerprint: &ManifestFile
     })
 }
 
+/// Hash the ordered BGEN row indices used to compute joint posterior INFO.
+///
+/// The count and each index are little-endian unsigned 64-bit integers.
+/// Callers supply the same canonical order used by the INFO computation.
+///
+/// # Errors
+/// Returns an error if the count or an index cannot be represented as a `u64`.
+pub fn fingerprint_info_union(samples: &[usize]) -> Result<Arc<str>, OutputError> {
+    let mut digest = Sha256::new();
+    digest.update(u64::try_from(samples.len()).map_err(OutputError::runtime)?.to_le_bytes());
+    for &sample in samples {
+        digest.update(u64::try_from(sample).map_err(OutputError::runtime)?.to_le_bytes());
+    }
+    Ok(Arc::from(hex::encode(digest.finalize())))
+}
+
 fn build_file_content_sha256(path: &Path) -> Result<String, OutputError> {
     let mut file = File::open(path).map_err(OutputError::runtime)?;
     let mut digest = Sha256::new();
@@ -412,6 +428,14 @@ mod tests {
                 .register_indexed_prediction_file_fingerprint(&alias.path, &replacement_metadata, &replacement_digest)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn info_union_fingerprint_binds_ordered_bgen_indices() {
+        let fingerprint = super::fingerprint_info_union(&[0, 2, 513]).expect("union");
+        assert_eq!(fingerprint.as_ref(), "e9890bf26d9c3e63de23c68363b6c5d3f3254a8aa068ee454bcb978b2bd2be24");
+        assert_ne!(fingerprint, super::fingerprint_info_union(&[0, 2, 514]).expect("union"));
+        assert_ne!(fingerprint, super::fingerprint_info_union(&[0, 513, 2]).expect("union"));
     }
 
     #[test]

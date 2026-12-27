@@ -356,25 +356,42 @@ scoring receives `float32` arrays. Output `A1FREQ` and `INFO` use
 | --- | --- |
 | `N` | Observed genotype count after sample alignment. |
 | `A1FREQ` | Observed allele-one frequency: mean observed allele-one dosage divided by `2`. |
-| `INFO` | Observed dosage variance divided by expected Hardy-Weinberg dosage variance, clamped to `[0, 1]`. Missing calls are not counted in the expected denominator. |
+| `INFO` without `--minINFO` | Observed dosage variance divided by expected Hardy-Weinberg dosage variance, clamped to `[0, 1]`. Missing calls are not counted in the expected denominator. |
 
 ### Matching INFO filters on probabilistic genotypes
 
-G measures variation in observed dosages. On unphased diploid BGEN,
+By default G measures variation in observed dosages. On unphased diploid BGEN,
 REGENIE 4.1.3 uses one minus the mean posterior genotype variance divided
 by `2p(1-p)`, where `p` is the observed allele frequency. For example, a
 certain heterozygote and an equal mixture of the two homozygotes both
 give dosage one. Their posterior variances are zero and one respectively.
 Consequently, a dosage column alone cannot reproduce the posterior filter.
 
-For comparisons, establish a common list of eligible variants from the
-original probabilities on each target sample set, excluding missing calls.
-Apply that list to both sets of unfiltered results. Check variant identifiers,
-coordinates and alleles. Thresholding printed INFO can change borderline
-decisions through rounding. At an exact cutoff even the summation order
-can matter. Use the variant keys from separate native runs when matching
-their precise selection. In joint REGENIE scans the union sample can
-also exclude a variant that passes the individual phenotype threshold.
+With [`--minINFO`](cli.md#posterior-info-filtering-on-cpu), G evaluates
+posterior INFO from the original unphased diploid BGEN probabilities,
+in BGEN sample order. For each observed call with probabilities
+`p0, p1, p2` the dosage is `d = p1 + 2*p2` and the posterior variance
+is `v = p1 + 4*p2 - d*d`. For n observed genotypes, G compares
+`1 - sum(v)/(2*n*p*(1-p))` against the inclusive cutoff in binary64.
+A monomorphic observed variant receives INFO one. With no observed
+calls the variant is excluded. Missing calls never contribute imputed
+values to these sums. The filter is independent of other quality controls,
+such as minor allele count or the validity of a score statistic.
+
+The joint calculation first sums over the union of aligned sample sets.
+G obtains the target sums by subtracting the contributions of participants
+outside the target. Both scores must meet the cutoff. The per-phenotype
+calculation instead uses only that phenotype's samples throughout. Both
+modes report the target's posterior INFO. In a joint scan adding a companion
+can remove variants from output even if the target sample is unchanged.
+
+The comparison precedes conversion to the output column's `Float32`
+type. A printed or stored score can therefore imply a different decision
+on re-filtering. Floating-point evaluation close to a cutoff can depend on
+sample order, compression and probability encoding, and the REGENIE build.
+For exact checks preserve the source order and compare retained identifiers,
+coordinates and ordered alleles. G's diploid model makes no sex-specific
+adjustment for non-pseudoautosomal variants.
 
 ## Multi-phenotype behavior
 
@@ -436,7 +453,7 @@ contract, except for ordinary floating-point tolerance.
 | `CHROM`, `GENPOS`, `ID` | Variant identity from BGEN metadata. |
 | `ALLELE0`, `ALLELE1` | Reported alleles. Effects are for `ALLELE1` dosage. |
 | `A1FREQ` | Observed allele-one frequency after sample alignment. |
-| `INFO` | Observed dosage INFO score. |
+| `INFO` | Dosage INFO by default, target posterior INFO with `--minINFO`. |
 | `N` | Observed genotype count after sample alignment. |
 | `BETA` | Additive allele-one effect estimate for the selected mode. |
 | `SE` | Standard error for `BETA`. |

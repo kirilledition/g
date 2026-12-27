@@ -3,10 +3,12 @@
 use serde::{Deserialize, Serialize};
 
 use crate::enums::{
-    AssociationMode, BinaryFallbackMethod, Device, MultiPhenotypeSampleMode, NullLogisticNonconvergencePolicy,
-    PhenotypeComputeGroupMode, TelemetryMode,
+    AssociationMode, BinaryFallbackMethod, Device, InfoScope, MultiPhenotypeSampleMode,
+    NullLogisticNonconvergencePolicy, PhenotypeComputeGroupMode, TelemetryMode,
 };
-use crate::numeric::{DosageThreshold, PositiveF32, PositiveF64, Probability, ProbabilityFloor, StepScale};
+use crate::numeric::{
+    DosageThreshold, MinimumInfo, PositiveF32, PositiveF64, Probability, ProbabilityFloor, StepScale,
+};
 
 #[derive(Debug, Deserialize, PartialEq, Serialize)]
 pub struct RunPlan {
@@ -20,7 +22,7 @@ pub struct RunPlan {
     pub phenotype_runs: Vec<PhenotypeRunPlan>,
 }
 
-#[derive(Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[derive(Debug, Deserialize, PartialEq, Serialize)]
 pub struct InputPlan {
     pub bgen_path: String,
     pub sample_path: String,
@@ -28,6 +30,21 @@ pub struct InputPlan {
     pub prediction_list_path: String,
     pub covariate_path: Option<String>,
     pub covariate_names: Vec<String>,
+    /// Explicit zero still enables posterior INFO filtering.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_minimum_info")]
+    pub minimum_info: Option<f64>,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub info_scope: InfoScope,
+}
+
+fn is_default<Value: Default + PartialEq>(value: &Value) -> bool {
+    value == &Value::default()
+}
+
+fn deserialize_minimum_info<'de, Decoder: serde::Deserializer<'de>>(
+    decoder: Decoder,
+) -> Result<Option<f64>, Decoder::Error> {
+    Ok(Option::<MinimumInfo>::deserialize(decoder)?.map(MinimumInfo::get))
 }
 
 #[derive(Debug, Deserialize, PartialEq, Serialize)]

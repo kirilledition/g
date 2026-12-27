@@ -103,6 +103,8 @@ fn cli_help_version_and_errors_use_current_dispatch_contract() {
     let (regenie_help_code, regenie_help, _) = exit_dispatch(&["regenie", "--help"]);
     assert_eq!(regenie_help_code, 0);
     assert!(regenie_help.contains("--phenoCol"));
+    assert!(regenie_help.contains("--minINFO"));
+    assert!(regenie_help.contains("--info-scope"));
 
     let (version_code, version_stdout, version_stderr) = exit_dispatch(&["--version"]);
     assert_eq!(version_code, 2);
@@ -116,6 +118,68 @@ fn cli_help_version_and_errors_use_current_dispatch_contract() {
     assert_eq!(parse_code, 1);
     assert!(parse_stdout.is_empty());
     assert!(parse_stderr.contains("unexpected argument '--unsupported'"));
+}
+
+#[test]
+fn posterior_info_preserves_zero_and_binary64_cutoffs_across_cli_and_toml() {
+    let fixture = CliFixture::new("posterior-info");
+    let arguments = fixture.valid_cli_arguments(&["first", "second"], "results");
+    let unfiltered = one_compiled_run(&arguments);
+    assert_eq!(unfiltered.run_plan.input.minimum_info, None);
+    assert!(!unfiltered.effective_config_toml.contains("minimum_info"));
+    assert!(!unfiltered.effective_config_toml.contains("info_scope"));
+    for cutoff in ["0", "0.7999999999999999", "0.8", "0.8000000000000002", "1"] {
+        let mut filtered = arguments.clone();
+        filtered.extend(["--minINFO".to_string(), cutoff.to_string()]);
+        let run = one_compiled_run(&filtered);
+        assert_eq!(run.run_plan.input.minimum_info, Some(cutoff.parse::<f64>().unwrap()));
+        assert_eq!(run.run_plan.input.info_scope, g_plan::InfoScope::Joint);
+        assert!(run.effective_config_toml.contains("info_scope = \"joint\""));
+        let path = fixture.directory.write("effective.toml", &run.effective_config_toml);
+        let mut replay = vec!["batch".to_string(), "--config".to_string(), path_text(&path).to_string()];
+        assert_eq!(one_compiled_run(&replay).run_plan, run.run_plan);
+        replay[0] = "regenie".to_string();
+        replay.extend(["--info-scope".to_string(), "per-phenotype".to_string()]);
+        let individual = one_compiled_run(&replay);
+        assert_eq!(individual.run_plan.input.minimum_info, run.run_plan.input.minimum_info);
+        assert_eq!(individual.run_plan.input.info_scope, g_plan::InfoScope::PerPhenotype);
+        assert!(individual.effective_config_toml.contains("info_scope = \"per-phenotype\""));
+    }
+}
+
+#[test]
+fn posterior_info_rejects_invalid_thresholds_missing_cutoffs_and_gpu() {
+    let fixture = CliFixture::new("invalid-posterior-info");
+    let arguments = fixture.valid_cli_arguments(&["first"], "results");
+    for invalid in ["-0.1", "1.0000000000000002", "NaN", "inf", "-inf"] {
+        let mut filtered = arguments.clone();
+        filtered.push(format!("--minINFO={invalid}"));
+        let CliDispatch::Exit { exit_code: 1, stderr, .. } = dispatch_cli(&filtered) else {
+            panic!("invalid threshold {invalid} passed CLI parsing");
+        };
+        assert!(stderr.contains("--minINFO"), "{stderr}");
+    }
+    let mut orphan = arguments.clone();
+    orphan.extend(["--info-scope".to_string(), "joint".to_string()]);
+    let CliDispatch::Exit { exit_code: 1, stderr, .. } = dispatch_cli(&orphan) else {
+        panic!("missing cutoff passed validation");
+    };
+    assert!(stderr.contains("--info-scope requires --minINFO"));
+    for (options, expected) in [
+        ("[input]\nminimum_info = nan", "must be finite"),
+        ("[input]\nminimum_info = -0.1", "must be in [0, 1]"),
+        ("[input]\nminimum_info = 0.0\n[compute]\ndevice = \"gpu\"", "--minINFO requires"),
+        ("[input]\ninfo_scope = \"per-phenotype\"", "--info-scope requires --minINFO"),
+        ("[input]\nminimum_info = 0.8\ninfo_scope = \"unknown\"", "unknown variant"),
+    ] {
+        let path = fixture.directory.write("invalid.toml", options);
+        let mut configured = arguments.clone();
+        configured.extend(["--config".to_string(), path_text(&path).to_string()]);
+        let CliDispatch::Exit { exit_code: 1, stderr, .. } = dispatch_cli(&configured) else {
+            panic!("invalid INFO configuration passed validation");
+        };
+        assert!(stderr.contains(expected), "{stderr}");
+    }
 }
 
 #[test]

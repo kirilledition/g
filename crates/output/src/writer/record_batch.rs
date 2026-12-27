@@ -119,6 +119,12 @@ pub(super) fn build_regenie_step2_record_batch(
     };
     let record_batch_try_new_start_time = start_optional_timing(collect_stage_timings);
     let record_batch = RecordBatch::try_new(chunk_schema, columns).map_err(OutputError::runtime)?;
+    let record_batch = match &cached_writer_arrays.info_selection {
+        Some(selection) if selection.true_count() != row_count => {
+            arrow::compute::filter_record_batch(&record_batch, selection).map_err(OutputError::runtime)?
+        }
+        _ => record_batch,
+    };
     let record_batch_try_new_seconds =
         record_batch_try_new_start_time.map_or(0.0, |start_time| start_time.elapsed().as_secs_f64());
     Ok(RegenieStep2SingleRecordBatchBuildResult {

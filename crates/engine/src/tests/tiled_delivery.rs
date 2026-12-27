@@ -797,6 +797,7 @@ fn prepare_seed_output(plan: g_plan::RunPlan, format: g_plan::GpuGenotypeFormat)
         .expect("fixture prediction files are fingerprinted")
         .into();
     let output_plan = RuntimeOutputPlan {
+        info_union_fingerprint: None,
         variant_count: reader.variant_count(),
         resolved_gpu_genotype_format: format,
         bgen_source_identity: Arc::new(reader.source_identity().clone()),
@@ -834,6 +835,7 @@ fn seed_format(plan: g_plan::RunPlan, committed_chunks: &[&[usize]], format: g_p
                 .variant_metadata_slice(variant_start_index, variant_start_index + 1)
                 .expect("seeding retains actual chromosome metadata");
             crate::output_write::write_host_association_batch(
+                None,
                 &delivery.writer_sessions,
                 None,
                 variant_start_index,
@@ -978,6 +980,7 @@ fn packed8_columns_require_valid_summaries_and_fresh_trait_results() {
     let write = |statistics, active_trait, beta| {
         let metadata = reader.variant_metadata_slice(0, 1).expect("valid metadata slice");
         crate::output_write::write_host_association_batch(
+            None,
             &delivery.writer_sessions,
             Some(&[active_trait]),
             0,

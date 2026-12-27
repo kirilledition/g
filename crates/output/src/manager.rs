@@ -19,6 +19,10 @@ use crate::session::{
 };
 const COMMAND_INTERFACE: &str = "g regenie";
 
+fn missing_output_initialization(phenotype_name: &str) -> OutputError {
+    OutputError::InvalidInput(format!("Missing output initialization for phenotype '{phenotype_name}'."))
+}
+
 fn validate_output_directory_ownership(runs: &[ManagedOutputRun]) -> OutputResult<()> {
     let mut reserved_directories = BTreeMap::<PathBuf, &str>::new();
     for run in runs {
@@ -234,12 +238,9 @@ impl OutputManager {
             self.runs
                 .iter()
                 .map(|run| {
-                    let header = headers_by_phenotype.get(&run.phenotype_name).ok_or_else(|| {
-                        OutputError::InvalidInput(format!(
-                            "Missing output initialization for phenotype '{}'.",
-                            run.phenotype_name
-                        ))
-                    })?;
+                    let header = headers_by_phenotype
+                        .get(&run.phenotype_name)
+                        .ok_or_else(|| missing_output_initialization(&run.phenotype_name))?;
                     let manifest = run.existing_manifest_json.as_deref().ok_or_else(|| {
                         OutputError::InvalidInput(format!(
                             "Resume output for phenotype '{}' has no manifest.",
@@ -265,13 +266,12 @@ impl OutputManager {
         for run in &self.runs {
             std::fs::create_dir_all(&run.paths.parts_directory).map_err(OutputError::runtime)?;
         }
+        let mut info_filter_plan_hashes = Vec::with_capacity(self.runs.len());
         for (run, resumed_chunk_commits) in self.runs.iter_mut().zip(resumed_chunk_commits) {
-            let current_header = headers_by_phenotype.remove(&run.phenotype_name).ok_or_else(|| {
-                OutputError::InvalidInput(format!(
-                    "Missing output initialization for phenotype '{}'.",
-                    run.phenotype_name
-                ))
-            })?;
+            let current_header = headers_by_phenotype
+                .remove(&run.phenotype_name)
+                .ok_or_else(|| missing_output_initialization(&run.phenotype_name))?;
+            info_filter_plan_hashes.push(crate::manifest::info_filter_plan_hash(&current_header)?.map(str::to_owned));
             let committed_chunk_identifiers = initialize_output_run(
                 &run.paths.run_directory,
                 run.existing_manifest_json.as_deref(),
@@ -298,6 +298,7 @@ impl OutputManager {
             self.runs.iter().map(|run| run.paths.parts_directory.clone()).collect(),
             self.writer_thread_count,
             crate::schema::OutputMode::from_run_plan(&self.run_plan),
+            info_filter_plan_hashes,
             collect_stage_timings,
         )?;
         self.writer_sessions = Some(writer_sessions.into_iter().map(Arc::new).collect());
@@ -411,10 +412,7 @@ impl OutputManager {
         }
         for run in &self.runs {
             if !headers_by_phenotype.contains_key(&run.phenotype_name) {
-                return Err(OutputError::InvalidInput(format!(
-                    "Missing output initialization for phenotype '{}'.",
-                    run.phenotype_name
-                )));
+                return Err(missing_output_initialization(&run.phenotype_name));
             }
         }
         Ok(())

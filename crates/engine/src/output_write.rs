@@ -14,6 +14,7 @@ use g_output::{
 /// Returns an error for mismatched cached columns, inconsistent result shapes,
 /// a rejected writer submission or duplicate publication to a cache slot.
 pub(crate) fn write_host_association_batch(
+    info: Option<crate::info_filter::InfoSelection>,
     writer_sessions: &[Arc<OutputWriterSession>],
     active_trait_indices: Option<&[usize]>,
     variant_start_index: usize,
@@ -32,7 +33,14 @@ pub(crate) fn write_host_association_batch(
             (handle, None)
         }
     };
-    g_output::write_regenie2_multi_trait_chunk(writer_sessions, active_trait_indices, &chunk_handle, result)?;
+    let filtered =
+        info.map(|selection| chunk_handle.with_regenie_info(selection.scores, selection.keep)).transpose()?;
+    g_output::write_regenie2_multi_trait_chunk(
+        writer_sessions,
+        active_trait_indices,
+        filtered.as_ref().unwrap_or(&chunk_handle),
+        result,
+    )?;
     // The backend gates reuse on successful completion of the entire run.
     if let Some(columns) = output_columns {
         columns.set(chunk_handle).map_err(|_| {

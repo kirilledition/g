@@ -2,10 +2,12 @@ use super::metadata::VariantRecord;
 use super::sample_selection::SampleSelection;
 use super::{BgenError, CompressionType};
 
+mod info;
 mod matrix;
 mod probability;
 mod variant_major;
 
+pub use info::RegenieInfo;
 pub(super) use matrix::{
     ThreadScratch, VariantMajorSparseCandidateCountsMut, VariantMajorTileStatsMut, read_eight_bit_probability_pair,
     selected_sample_count_to_i32, with_worker_thread_scratch,

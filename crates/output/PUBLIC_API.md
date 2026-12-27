@@ -47,6 +47,26 @@ selects the writers for a partial batch. Before submitting any rows the
 function checks the selected sessions' output modes, all column lengths,
 and the shape against the chunk and active writer count.
 
+For runs with an INFO cutoff, `NativeChunkHandle::with_regenie_info` takes
+one posterior score and one retention flag per input variant. The caller
+decides retention in Float64. The writer stores the selected scores as
+Float32 and applies the same selection to every column after splitting
+the full trait-major batch. `NativeChunkHandle::row_count()` and the
+committed variant range describe the original input. A commit's
+`row_count` counts retained rows, including zero for a completely filtered
+chunk. An empty part retains its schema and chunk commits for resume.
+
+Filtered runs add `execution_plan.info_filter` with policy
+`bgen_posterior_float64_v1`, scope, decimal `minimum_info` and hexadecimal
+`minimum_info_bits`. Joint filtering also requires
+`CurrentRunManifestHeaderInput::info_union_fingerprint`. Generate it with
+`fingerprint_info_union` from the ordered BGEN sample indices used for INFO.
+The function hashes the number of indices followed by the indices, each
+encoded as a little-endian unsigned 64-bit integer. Each filtered part's
+`g.output.info_filter_plan_hash` footer entry must match that phenotype's
+`execution_plan_hash`. Unfiltered runs omit both additions and continue to
+require one output row per input variant.
+
 The manifest's `schema_version` remains 0. The association mode and correction
 plan determine `output_schema_version` and
 `execution_plan.output_writer.result_statistic_dtype`. Both binary modes

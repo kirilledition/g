@@ -94,7 +94,13 @@ pub(crate) fn reconcile_output_run_resume(
     output_mode: crate::schema::OutputMode,
 ) -> Result<Vec<RunManifestChunkCommit>, OutputError> {
     validate_run_manifest_compatibility(manifest_json, current_header)?;
-    resume::repair_strict_manifest_chunk_commits(parts_directory, manifest_json, planned_chunk_ranges, output_mode)
+    resume::repair_strict_manifest_chunk_commits(
+        parts_directory,
+        manifest_json,
+        planned_chunk_ranges,
+        output_mode,
+        super::info_filter_plan_hash(current_header)?,
+    )
 }
 
 pub(crate) fn initialize_output_run(

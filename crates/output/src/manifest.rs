@@ -7,10 +7,10 @@ mod validation;
 
 pub(crate) use chunks::{RunManifestChunkCommit, read_chunk_commits_from_text};
 pub(crate) use fingerprint::ManifestFileFingerprint;
-pub use fingerprint::ManifestFileFingerprintCache;
+pub use fingerprint::{ManifestFileFingerprintCache, fingerprint_info_union};
 pub(crate) use fingerprint::{build_manifest_value_sha256, manifest_file_fingerprint_to_value};
-pub(crate) use header::build_current_run_manifest_header_value_with_cache;
 pub use header::{CurrentRunManifestHeaderInput, PredictionLocoFileFingerprint};
+pub(crate) use header::{build_current_run_manifest_header_value_with_cache, info_filter_plan_hash};
 pub(crate) use run::{
     OutputRunPaths, RunManifestMetadata, initialize_output_run, inspect_output_run, reconcile_output_run_resume,
     resolve_output_run_paths,

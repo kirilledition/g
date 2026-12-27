@@ -78,6 +78,8 @@ impl PartialInputConfig {
         overlay_option!(self, override_config, covar_file);
         overlay_option!(self, override_config, covar_columns);
         overlay_option!(self, override_config, pred);
+        overlay_option!(self, override_config, minimum_info);
+        overlay_option!(self, override_config, info_scope);
     }
 }
 

@@ -17,6 +17,7 @@ pub(super) struct OutputWriterConfig {
     pub(super) parts_directory: PathBuf,
     pub(super) collect_stage_timings: bool,
     pub(super) output_mode: crate::schema::OutputMode,
+    pub(super) info_filter_plan_hash: Option<String>,
     stream_parts: bool,
 }
 
@@ -31,6 +32,10 @@ pub struct OutputWriterSession {
 }
 
 impl OutputWriterSession {
+    pub(crate) fn filters_info(&self) -> bool {
+        self.config.info_filter_plan_hash.is_some()
+    }
+
     pub(crate) fn output_mode(&self) -> crate::schema::OutputMode {
         self.config.output_mode
     }
@@ -243,6 +248,7 @@ pub(crate) fn create_output_writer_sessions(
     parts_directories: Vec<PathBuf>,
     writer_thread_count: u32,
     output_mode: crate::schema::OutputMode,
+    info_filter_plan_hashes: Vec<Option<String>>,
     collect_stage_timings: bool,
 ) -> Result<Vec<OutputWriterSession>, OutputError> {
     if run_directories.len() != parts_directories.len() {
@@ -251,6 +257,11 @@ pub(crate) fn create_output_writer_sessions(
             run_directories.len(),
             parts_directories.len()
         )));
+    }
+    if run_directories.len() != info_filter_plan_hashes.len() {
+        return Err(OutputError::InvalidInput(
+            "Each output writer needs a matching INFO filter configuration.".to_string(),
+        ));
     }
     validate_output_writer_settings(writer_thread_count, run_directories.len())?;
     if run_directories.is_empty() {
@@ -264,9 +275,16 @@ pub(crate) fn create_output_writer_sessions(
     Ok(run_directories
         .into_iter()
         .zip(parts_directories)
-        .map(|(run_directory, parts_directory)| {
-            let config =
-                OutputWriterConfig { run_directory, parts_directory, collect_stage_timings, output_mode, stream_parts };
+        .zip(info_filter_plan_hashes)
+        .map(|((run_directory, parts_directory), info_filter_plan_hash)| {
+            let config = OutputWriterConfig {
+                run_directory,
+                parts_directory,
+                collect_stage_timings,
+                output_mode,
+                info_filter_plan_hash,
+                stream_parts,
+            };
             OutputWriterSession::new_with_writer_pool(config, Arc::clone(&writer_pool))
         })
         .collect())
@@ -322,15 +340,22 @@ mod tests {
             Vec::new(),
             1,
             crate::schema::OutputMode::BinaryScore,
+            vec![None],
             false,
         )
         .err()
         .expect("directory count mismatch is rejected");
         assert!(mismatch.to_string().contains("run directory count (1)"));
 
-        let empty =
-            create_output_writer_sessions(Vec::new(), Vec::new(), 0, crate::schema::OutputMode::BinaryScore, false)
-                .expect("empty session set needs no workers");
+        let empty = create_output_writer_sessions(
+            Vec::new(),
+            Vec::new(),
+            0,
+            crate::schema::OutputMode::BinaryScore,
+            Vec::new(),
+            false,
+        )
+        .expect("empty session set needs no workers");
         assert!(empty.is_empty());
 
         let zero_workers = create_output_writer_sessions(
@@ -338,6 +363,7 @@ mod tests {
             vec![PathBuf::from("parts")],
             0,
             crate::schema::OutputMode::BinaryScore,
+            vec![None],
             false,
         )
         .err()

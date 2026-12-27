@@ -32,7 +32,7 @@ impl ConfigProvenance {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub(crate) struct InputConfigData {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bgen: Option<String>,
@@ -48,6 +48,10 @@ pub(crate) struct InputConfigData {
     pub covar_columns: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pred: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub minimum_info: Option<plan::MinimumInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub info_scope: Option<plan::InfoScope>,
 }
 
 impl InputConfigData {
@@ -59,6 +63,8 @@ impl InputConfigData {
             && self.covar_file.is_none()
             && self.covar_columns.is_empty()
             && self.pred.is_none()
+            && self.minimum_info.is_none()
+            && self.info_scope.is_none()
     }
 }
 

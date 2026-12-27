@@ -177,6 +177,7 @@ fn run_output_write_task(
         &config.parts_directory,
         write_batch,
         config.output_mode,
+        config.info_filter_plan_hash.as_deref(),
         config.collect_stage_timings,
     )?
     else {

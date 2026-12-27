@@ -47,6 +47,8 @@ pub(crate) struct PartialInputConfig {
     pub(crate) covar_file: Option<String>,
     pub(crate) covar_columns: Option<NameList>,
     pub(crate) pred: Option<String>,
+    pub(crate) minimum_info: Option<plan::MinimumInfo>,
+    pub(crate) info_scope: Option<plan::InfoScope>,
 }
 
 impl PartialInputConfig {
@@ -59,6 +61,8 @@ impl PartialInputConfig {
             covar_file: self.covar_file,
             covar_columns: self.covar_columns.map(NameList::into_vec).unwrap_or_default(),
             pred: self.pred,
+            minimum_info: self.minimum_info,
+            info_scope: self.info_scope.or_else(|| self.minimum_info.map(|_| plan::InfoScope::Joint)),
         }
     }
 }

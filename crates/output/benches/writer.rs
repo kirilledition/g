@@ -90,6 +90,8 @@ fn benchmark_run_plan(
         association_mode: g_plan::AssociationMode::Regenie2Binary,
         chunk_size: u32::try_from(BENCHMARK_CHUNK_ROW_COUNT).expect("benchmark row count should fit uint32"),
         input: g_plan::InputPlan {
+            minimum_info: None,
+            info_scope: g_plan::InfoScope::Joint,
             bgen_path: bgen_path.display().to_string(),
             sample_path: sample_path.display().to_string(),
             phenotype_path: phenotype_path.display().to_string(),
@@ -202,6 +204,7 @@ fn benchmark_manifest_header(bgen_path: &Path, variant_count: usize) -> CurrentR
         resolved_gpu_genotype_format: g_plan::GpuGenotypeFormat::Packed8,
         sample_mode: g_plan::MultiPhenotypeSampleMode::CompleteCase,
         phenotype_compute_group_id: Arc::from("benchmark_group"),
+        info_union_fingerprint: None,
         sample_set_fingerprint: Arc::from("benchmark_samples"),
         covariate_design_fingerprint: Arc::from("benchmark_covariates"),
         phenotype_design_fingerprint: Arc::from("benchmark_phenotype"),

@@ -12,6 +12,7 @@ mod reader;
 mod sample_selection;
 mod simd;
 
+pub use decode::RegenieInfo;
 pub use error::BgenError;
 pub(in crate::bgen) use format::CompressionType;
 pub use hardcall::HardcallMatrix;

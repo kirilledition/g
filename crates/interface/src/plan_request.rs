@@ -40,6 +40,8 @@ fn build_input_plan(config: &RegenieConfigData) -> ConfigResult<plan::InputPlan>
         prediction_list_path: require_config_path("--pred", config.input.pred.as_ref())?,
         covariate_path: config.input.covar_file.clone(),
         covariate_names: config.input.covar_columns.clone(),
+        minimum_info: config.input.minimum_info.map(plan::MinimumInfo::get),
+        info_scope: config.input.info_scope.unwrap_or_default(),
     })
 }
 

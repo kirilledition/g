@@ -7,6 +7,13 @@ dispatch frontend invoked by the installed Python console bootstrap. The CLI
 accepts `--config` and the supported REGENIE step 2 flags; native tuning is
 TOML-only.
 
+The CPU BGEN option `--minINFO` maps to `[input] minimum_info`. It accepts
+finite binary64 thresholds from zero to one inclusive. Supplying zero
+activates the posterior filter. With a cutoff, `--info-scope` or
+`[input] info_scope` selects `joint` (default) or `per-phenotype`. A
+scope without a threshold is invalid. Without either setting, the original
+dosage-based INFO output is preserved.
+
 ## Public types
 
 CLI dispatch payloads consumed by `g-runner`.

@@ -80,6 +80,12 @@ pub(crate) struct InputCli {
     pub(crate) covar_col: Vec<String>,
     #[arg(long = "pred", help_heading = "Input")]
     pub(crate) pred: Option<String>,
+    /// Filter unphased BGEN records by posterior INFO in [0, 1] on CPU.
+    #[arg(long = "minINFO", help_heading = "Input", allow_negative_numbers = true)]
+    pub(crate) minimum_info: Option<plan::MinimumInfo>,
+    /// With --minINFO, require the joint and trait cutoffs (joint, default) or only the trait cutoff (per-phenotype).
+    #[arg(long = "info-scope", help_heading = "Input")]
+    pub(crate) info_scope: Option<plan::InfoScope>,
 }
 
 #[derive(Args)]

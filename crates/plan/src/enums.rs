@@ -6,13 +6,15 @@ use serde::{Deserialize, Serialize};
 
 macro_rules! string_enum {
     (
-        $name:ident {
-            $($variant:ident => $value:literal),+ $(,)?
+        $(#[$enum_attribute:meta])* $name:ident {
+            $($(#[$variant_attribute:meta])* $variant:ident => $value:literal),+ $(,)?
         }
     ) => {
+        $(#[$enum_attribute])*
         #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
         pub enum $name {
             $(
+                $(#[$variant_attribute])*
                 #[serde(rename = $value)]
                 $variant,
             )+
@@ -55,6 +57,15 @@ string_enum!(Device {
     Cpu => "cpu",
     Gpu => "gpu",
 });
+
+string_enum!(
+    #[derive(Default)]
+    InfoScope {
+        #[default]
+        Joint => "joint",
+        PerPhenotype => "per-phenotype",
+    }
+);
 
 string_enum!(MultiPhenotypeSampleMode {
     PerPhenotype => "per-phenotype",

@@ -2,6 +2,7 @@ use std::sync::{Arc, LazyLock};
 
 use arrow::datatypes::{DataType, Field, Schema};
 
+pub(crate) const INFO_FILTER_PLAN_HASH_METADATA_KEY: &str = "g.output.info_filter_plan_hash";
 pub(crate) const CHUNK_COMMITS_METADATA_KEY: &str = "g.output.chunk_commits";
 
 /// All chunks of a Firth run use the same schema, even when none of the

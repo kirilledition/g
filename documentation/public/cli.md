@@ -89,11 +89,41 @@ requires these run-specific inputs:
 | `--covarFile` | `[input]` | Covariate table. |
 | `--covarCol` | `[input]` | Repeatable covariate column option. |
 | `--pred` | `[input]` | REGENIE Step 1 prediction list. |
+| `--minINFO` | `[input]` | Minimum posterior INFO for CPU scans, inclusive. |
+| `--info-scope` | `[input]` | G-specific choice of `joint` or `per-phenotype` for the INFO filter. |
 | `--bsize` | `[trait]` | Variants per processing block. |
 | `--out` | `[output]` | Output prefix. |
 | `--binary-fallback` | `[binary]` | `score_only` or `firth_approximate`. |
 | `--pThresh` | `[binary]` | Score-test p-value threshold for binary fallback candidates. |
 | `--firth-se` | `[binary]` | Firth-derived standard error reporting for corrected rows. |
+
+## Posterior INFO filtering on CPU
+
+For a complete configuration with `[compute] device = "cpu"`, use
+`--minINFO` to filter unphased diploid BGEN variants. For example, these
+commands apply the same threshold to different sample sets.
+
+```bash
+g regenie --config analysis.toml --minINFO 0.8 --out results/joint
+g regenie --config analysis.toml --minINFO 0.8 --info-scope per-phenotype --out results/separate
+```
+
+- `--minINFO` accepts a finite number from 0 through 1 inclusive. Omit it
+  to keep every row and report the original dosage-based INFO. Explicit
+  zero enables the posterior calculation and can still exclude negative
+  or undefined values.
+- `--info-scope joint` is the default when a threshold is supplied.
+  Each variant must pass on the union of the aligned samples and on
+  the target phenotype's own samples. This matches the two INFO checks
+  in joint REGENIE BGEN scans.
+- `--info-scope per-phenotype` tests the target samples alone. Choose this
+  for comparisons to separate single-phenotype REGENIE runs. The scope
+  setting requires a cutoff. It does not change the association sample or
+  override complete-case analysis.
+
+Use the same ordered BGEN input and reference allele convention. G uses
+the first allele as reference. See [INFO calculation](algorithm.md#matching-info-filters-on-probabilistic-genotypes)
+for limitations at the boundary.
 
 ## Supported Modes
 

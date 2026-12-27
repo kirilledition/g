@@ -77,17 +77,23 @@ pub(crate) fn repair_strict_manifest_chunk_commits(
     manifest_json: &str,
     planned_chunk_ranges: &[Range<usize>],
     output_mode: schema::OutputMode,
+    info_filter_plan_hash: Option<&str>,
 ) -> Result<Vec<manifest::RunManifestChunkCommit>, OutputError> {
     let planned_chunk_stops_by_start = build_planned_chunk_stops_by_start(planned_chunk_ranges)?;
     let mut repaired_commits = BTreeMap::new();
     for chunk_commit in manifest::read_run_manifest_chunk_commits_from_text(manifest_json)? {
-        validate_chunk_commit_geometry(&chunk_commit, &planned_chunk_stops_by_start)?;
+        validate_chunk_commit_geometry(&chunk_commit, &planned_chunk_stops_by_start, info_filter_plan_hash.is_some())?;
         repaired_commits.insert(chunk_commit.chunk_identifier, chunk_commit);
     }
-    let scanned_commits = scan_committed_chunk_commits(parts_directory, &planned_chunk_stops_by_start, output_mode)?
-        .into_iter()
-        .map(|chunk_commit| (chunk_commit.chunk_identifier, chunk_commit))
-        .collect::<BTreeMap<_, _>>();
+    let scanned_commits = scan_committed_chunk_commits(
+        parts_directory,
+        &planned_chunk_stops_by_start,
+        output_mode,
+        info_filter_plan_hash,
+    )?
+    .into_iter()
+    .map(|chunk_commit| (chunk_commit.chunk_identifier, chunk_commit))
+    .collect::<BTreeMap<_, _>>();
     for existing_commit in repaired_commits.values() {
         let chunk_file_path = parts_directory.join(&existing_commit.chunk_file_name);
         if !chunk_file_path.exists() {
@@ -135,6 +141,7 @@ fn scan_committed_chunk_commits(
     parts_directory: &Path,
     planned_chunk_stops_by_start: &BTreeMap<usize, usize>,
     output_mode: schema::OutputMode,
+    info_filter_plan_hash: Option<&str>,
 ) -> Result<Vec<manifest::RunManifestChunkCommit>, OutputError> {
     if !parts_directory.exists() {
         return Ok(Vec::new());
@@ -150,7 +157,7 @@ fn scan_committed_chunk_commits(
 
     let mut chunk_commits = BTreeMap::new();
     for part_path in part_paths {
-        let observation = inspect_parquet_part(&part_path)?;
+        let observation = inspect_parquet_part(&part_path, info_filter_plan_hash)?;
         // Parquet exposes file key-value metadata through the reconstructed
         // Arrow schema. Chunk-commit metadata is validated separately below;
         // logical compatibility is the ordered field contract.
@@ -161,7 +168,11 @@ fn scan_committed_chunk_commits(
             )));
         }
         for chunk_commit in observation.chunk_commits {
-            validate_chunk_commit_geometry(&chunk_commit, planned_chunk_stops_by_start)?;
+            validate_chunk_commit_geometry(
+                &chunk_commit,
+                planned_chunk_stops_by_start,
+                info_filter_plan_hash.is_some(),
+            )?;
             if chunk_commits.insert(chunk_commit.chunk_identifier, chunk_commit).is_some() {
                 return Err(OutputError::InvalidInput(
                     "Strict resume found duplicate commit metadata for a chunk.".to_string(),
@@ -196,6 +207,7 @@ fn build_planned_chunk_stops_by_start(
 fn validate_chunk_commit_geometry(
     chunk_commit: &manifest::RunManifestChunkCommit,
     planned_chunk_stops_by_start: &BTreeMap<usize, usize>,
+    info_filter_enabled: bool,
 ) -> Result<(), OutputError> {
     if chunk_commit.chunk_identifier != chunk_commit.variant_start_index {
         return Err(OutputError::InvalidInput(format!(
@@ -232,7 +244,10 @@ fn validate_chunk_commit_geometry(
             "Planned output chunk range {chunk_start}..{expected_chunk_stop} is reversed."
         ))
     })?;
-    if chunk_stop != expected_chunk_stop || row_count != expected_row_count {
+    // Filtering can discard every row, but a commit always covers the entire input range.
+    let valid_row_count =
+        if info_filter_enabled { row_count <= expected_row_count } else { row_count == expected_row_count };
+    if chunk_stop != expected_chunk_stop || !valid_row_count {
         return Err(OutputError::InvalidInput(format!(
             "Strict resume chunk {} geometry does not match the current BGEN chunk plan.",
             chunk_commit.chunk_identifier
@@ -241,11 +256,33 @@ fn validate_chunk_commit_geometry(
     Ok(())
 }
 
-fn inspect_parquet_part(part_path: &Path) -> Result<PartCommitObservation, OutputError> {
+fn inspect_parquet_part(
+    part_path: &Path,
+    info_filter_plan_hash: Option<&str>,
+) -> Result<PartCommitObservation, OutputError> {
     let input_file = File::open(part_path).map_err(OutputError::runtime)?;
     let parquet_arrow_reader = ParquetRecordBatchReaderBuilder::try_new(input_file).map_err(OutputError::runtime)?;
     let part_schema = parquet_arrow_reader.schema().clone();
     let file_metadata = parquet_arrow_reader.metadata().file_metadata();
+
+    // A part can be recovered even if its commit never reached the manifest.
+    // Check its filter binding before accepting a reduced or empty row count.
+    let mut plan_hash_entries = file_metadata
+        .key_value_metadata()
+        .into_iter()
+        .flatten()
+        .filter(|entry| entry.key == schema::INFO_FILTER_PLAN_HASH_METADATA_KEY);
+    let filter_matches = match (plan_hash_entries.next(), info_filter_plan_hash) {
+        (None, None) => true,
+        (Some(entry), Some(expected)) => entry.value.as_deref() == Some(expected),
+        _ => false,
+    };
+    if !filter_matches || plan_hash_entries.next().is_some() {
+        return Err(OutputError::InvalidInput(format!(
+            "Strict resume INFO filter plan hash mismatch for Parquet part {}.",
+            part_path.display()
+        )));
+    }
 
     let part_file_name = part_path
         .file_name()
@@ -318,12 +355,28 @@ mod tests {
     }
 
     fn write_empty_parquet_part(parts_directory: &Path, file_name: &str, schema: Schema) {
+        write_empty_part_with_metadata(parts_directory, file_name, schema, "[]", &[]);
+    }
+
+    fn write_empty_part_with_metadata(
+        parts_directory: &Path,
+        file_name: &str,
+        schema: Schema,
+        commits: &str,
+        hashes: &[Option<&str>],
+    ) {
         let output_file = File::create(parts_directory.join(file_name)).expect("part file creates");
         let mut writer = ArrowWriter::try_new(output_file, Arc::new(schema), None).expect("Arrow writer initializes");
         writer.append_key_value_metadata(KeyValue {
             key: crate::schema::CHUNK_COMMITS_METADATA_KEY.to_string(),
-            value: Some("[]".to_string()),
+            value: Some(commits.to_string()),
         });
+        for &hash in hashes {
+            writer.append_key_value_metadata(KeyValue {
+                key: crate::schema::INFO_FILTER_PLAN_HASH_METADATA_KEY.to_string(),
+                value: hash.map(str::to_owned),
+            });
+        }
         writer.close().expect("empty part closes");
     }
 
@@ -361,7 +414,8 @@ mod tests {
     #[test]
     fn strict_geometry_accepts_exact_plan_and_rejects_identity_or_shape_changes() {
         let planned_stops = BTreeMap::from([(4, 7)]);
-        validate_chunk_commit_geometry(&chunk_commit(4, 4, 7, 3), &planned_stops).expect("exact geometry is valid");
+        validate_chunk_commit_geometry(&chunk_commit(4, 4, 7, 3), &planned_stops, false)
+            .expect("exact geometry is valid");
 
         let cases = [
             (chunk_commit(5, 4, 7, 3), "does not identify its variant start"),
@@ -373,9 +427,74 @@ mod tests {
             (chunk_commit(4, 4, 7, 2), "geometry does not match"),
         ];
         for (commit, expected_message) in cases {
-            let error = validate_chunk_commit_geometry(&commit, &planned_stops).expect_err("bad geometry is rejected");
+            let error =
+                validate_chunk_commit_geometry(&commit, &planned_stops, false).expect_err("bad geometry is rejected");
             assert!(error.to_string().contains(expected_message), "unexpected error: {error}");
         }
+    }
+
+    #[test]
+    fn filtered_geometry_preserves_every_input_boundary_and_bounds_retained_rows() {
+        let planned_stops = BTreeMap::from([(4, 7)]);
+        for retained_rows in 0..=3 {
+            let commit = chunk_commit(4, 4, 7, retained_rows);
+            validate_chunk_commit_geometry(&commit, &planned_stops, true).expect("valid retained count");
+            assert_eq!(validate_chunk_commit_geometry(&commit, &planned_stops, false).is_ok(), retained_rows == 3);
+        }
+        for commit in [
+            chunk_commit(4, 4, 7, -1),
+            chunk_commit(4, 4, 7, 4),
+            chunk_commit(4, 4, 6, 0),
+            chunk_commit(5, 4, 7, 0),
+            chunk_commit(5, 5, 7, 0),
+        ] {
+            validate_chunk_commit_geometry(&commit, &planned_stops, true).expect_err("invalid filtered commit");
+        }
+    }
+
+    #[test]
+    fn filtered_repair_binds_orphaned_empty_parts_to_exactly_one_matching_plan_hash() {
+        let mode = crate::schema::OutputMode::Linear;
+        let planned_range = 4..7;
+        let repair = |directory: &Path, plan_hash: Option<&str>| {
+            repair_strict_manifest_chunk_commits(
+                directory,
+                r#"{"committed_chunks": []}"#,
+                std::slice::from_ref(&planned_range),
+                mode,
+                plan_hash,
+            )
+        };
+        let empty_commit = r#"[{"chunk_identifier":4,"variant_start_index":4,"variant_stop_index":7,"row_count":0}]"#;
+        let write_part = |hashes: &[Option<&str>], commits: &str| {
+            let directory = TestDirectory::new();
+            write_empty_part_with_metadata(
+                &directory.path,
+                "part.parquet",
+                crate::schema::OutputSchema::for_mode(mode).chunk.as_ref().clone(),
+                commits,
+                hashes,
+            );
+            directory
+        };
+        let matching = write_part(&[Some("current")], empty_commit);
+        assert_eq!(
+            repair(&matching.path, Some("current")).expect("zero-row commit recovered"),
+            vec![chunk_commit(4, 4, 7, 0)],
+        );
+        let error = repair(&matching.path, None).expect_err("unfiltered resume rejects a filtered part");
+        assert!(error.to_string().contains("INFO filter plan hash"));
+        for invalid in [&[][..], &[None], &[Some("other")], &[Some("current"), Some("current")]] {
+            let directory = write_part(invalid, empty_commit);
+            let error = repair(&directory.path, Some("current")).expect_err("invalid hash rejected");
+            assert!(error.to_string().contains("INFO filter plan hash"));
+        }
+        let wrong_rows = write_part(
+            &[Some("current")],
+            r#"[{"chunk_identifier":4,"variant_start_index":4,"variant_stop_index":7,"row_count":1}]"#,
+        );
+        let error = repair(&wrong_rows.path, Some("current")).expect_err("footer must agree with actual file");
+        assert!(error.to_string().contains("row count mismatch"));
     }
 
     #[test]
@@ -388,6 +507,7 @@ mod tests {
             r#"{"committed_chunks": []}"#,
             std::slice::from_ref(&planned_range),
             crate::schema::OutputMode::BinaryScore,
+            None,
         )
         .expect("empty missing parts repair is valid");
         assert!(repaired.is_empty());
@@ -407,6 +527,7 @@ mod tests {
             manifest,
             std::slice::from_ref(&planned_range),
             crate::schema::OutputMode::BinaryScore,
+            None,
         )
         .expect_err("duplicate identifier is rejected");
         assert!(error.to_string().contains("duplicate chunk identifiers"));
@@ -432,9 +553,13 @@ mod tests {
         {
             let directory = TestDirectory::new();
             write_empty_parquet_part(&directory.path, &format!("{case_name}.parquet"), Schema::new(fields));
-            let error =
-                scan_committed_chunk_commits(&directory.path, &BTreeMap::new(), crate::schema::OutputMode::BinaryScore)
-                    .expect_err("incompatible field contract is rejected");
+            let error = scan_committed_chunk_commits(
+                &directory.path,
+                &BTreeMap::new(),
+                crate::schema::OutputMode::BinaryScore,
+                None,
+            )
+            .expect_err("incompatible field contract is rejected");
             assert!(error.to_string().contains("incompatible schema"), "unexpected error: {error}");
         }
     }
@@ -452,7 +577,7 @@ mod tests {
                 "canonical.parquet",
                 crate::schema::OutputSchema::for_mode(expected).chunk.as_ref().clone(),
             );
-            let commits = scan_committed_chunk_commits(&directory.path, &BTreeMap::new(), expected)
+            let commits = scan_committed_chunk_commits(&directory.path, &BTreeMap::new(), expected, None)
                 .expect("canonical empty part is accepted");
             assert!(commits.is_empty());
 
@@ -461,7 +586,7 @@ mod tests {
                 "incompatible.parquet",
                 crate::schema::OutputSchema::for_mode(incompatible).chunk.as_ref().clone(),
             );
-            let error = scan_committed_chunk_commits(&directory.path, &BTreeMap::new(), expected)
+            let error = scan_committed_chunk_commits(&directory.path, &BTreeMap::new(), expected, None)
                 .expect_err("one incompatible precision rejects the entire directory");
             assert!(error.to_string().contains("incompatible schema"), "unexpected error: {error}");
         }

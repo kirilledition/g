@@ -102,6 +102,11 @@ pub fn write_regenie2_multi_trait_chunk(
         let session = writer_sessions.get(trait_index(position)).ok_or_else(|| {
             OutputError::InvalidInput("Active trait index is out of bounds for writer sessions.".to_string())
         })?;
+        if session.filters_info() != chunk_handle.writer_arrays.info_selection.is_some() {
+            return Err(OutputError::InvalidInput(
+                "Chunk INFO selection does not match the writer's filter configuration.".to_string(),
+            ));
+        }
         if session.output_mode() != mode {
             return Err(OutputError::InvalidInput(format!(
                 "Association statistics for {mode:?} cannot be written to a {:?} session.",

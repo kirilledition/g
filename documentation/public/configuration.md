@@ -200,6 +200,8 @@ not TOML aliases.
 | `--covarFile PATH` | `[input] covar_file = "PATH"` |
 | `--covarCol NAME` | `[input] covar_columns = ["NAME"]` |
 | `--pred PATH` | `[input] pred = "PATH"` |
+| `--minINFO 0.8` | `[input] minimum_info = 0.8` |
+| `--info-scope per-phenotype` | `[input] info_scope = "per-phenotype"` |
 | `--qt` | `[trait] qt = true` |
 | `--bt` | `[trait] bt = true` |
 | `--bsize N` | `[trait] bsize = N` |
@@ -207,6 +209,12 @@ not TOML aliases.
 | `--binary-fallback METHOD` | `[binary] fallback_method = METHOD` |
 | `--pThresh VALUE` | `[binary] p_threshold = VALUE` |
 | `--firth-se` | `[binary] firth_se = true` |
+
+For [posterior INFO filtering](cli.md#posterior-info-filtering-on-cpu),
+set `[compute] device = "cpu"` and set `minimum_info` in `[input]`.
+The optional `info_scope` accepts `"joint"` (default with a cutoff) or
+`"per-phenotype"`. Without a cutoff omit both keys. A value of `0.0` still
+enables filtering. Each entry in `g batch` uses its own cutoff and scope.
 
 Runtime, compute, output, resume, diagnostics, and JAX settings are TOML-only.
 Important keys include:

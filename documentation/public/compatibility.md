@@ -17,6 +17,7 @@ release line exists.
 | REGENIE Step 2 binary score test | Supported with `--bt` and guarded by a full-chromosome upstream parity gate. |
 | Binary approximate Firth fallback | Supported with `--bt --binary-fallback firth_approximate` and guarded by a full-chromosome upstream parity gate. |
 | Layout 2 BGEN input | Supported with uncompressed or zlib blocks and the BGEN v1.3 Zstandard extension. |
+| BGEN posterior INFO | CPU only for unphased diploid data. Use `--minINFO` with joint or individual sample sets. Compare to REGENIE 4.1.3 with `--ref-first`. Other upstream filters such as minimum MAC remain separate. |
 | Oxford `.sample` files | Required for BGEN row identities. |
 | Embedded BGEN sample identifiers | Unsupported; pass an Oxford sample file with `--sample`. |
 | Sample identity | Fixed to non-empty, unique `(FID, IID)` pairs across aligned inputs; IID-only matching is unsupported. |

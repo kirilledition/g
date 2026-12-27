@@ -993,6 +993,50 @@ mod tests {
     }
 
     #[test]
+    fn posterior_info_separates_trait_and_union_and_skips_missing_calls() {
+        let path = temporary_bgen_path("posterior-masks");
+        let mut bytes = minimal_bgen_header_bytes(3, 3, 2 << 2);
+        // Same dosage for both observed middle calls, different uncertainty.
+        for (middle, missing) in [([0, 255], false), ([127, 1], false), ([0, 0], true)] {
+            let mut block = trusted_probability_block(&[255, 0, middle[0], middle[1], 0, 0]);
+            if missing {
+                block[9] = 0x82;
+            }
+            bytes.extend(variant_payload(&block));
+        }
+        fs::write(&path, bytes).expect("posterior BGEN fixture should be written");
+        let reader = BgenReaderCore::open(&path).expect("BGEN reader should open");
+        let all = [2, 1, 0];
+        let scores = reader.regenie_info(0..3, &[0, 2], &all).expect("nested masks should decode");
+        assert_eq!(scores.len(), 3);
+        for score in &scores {
+            assert_eq!(score.trait_info.to_bits(), 1.0_f64.to_bits());
+        }
+        assert_eq!(scores[0].union_info.to_bits(), 1.0_f64.to_bits());
+        assert!((scores[1].union_info - (1.0 - 508.0 / 765.0)).abs() < 1e-15);
+        assert_eq!(scores[2].union_info.to_bits(), 1.0_f64.to_bits());
+
+        let middle = reader.regenie_info(1..3, &[1], &all).expect("single-sample subset should decode");
+        assert!(middle[0].trait_info < 0.0);
+        assert!(middle[1].trait_info.is_nan());
+        assert_eq!(middle[1].union_info.to_bits(), 1.0_f64.to_bits());
+        let absent = reader.regenie_info(2..3, &[1], &[1]).expect("all-missing sample should decode");
+        assert!(absent[0].trait_info.is_nan() && absent[0].union_info.is_nan());
+        for sample in [[0], [2]] {
+            let fixed = reader.regenie_info(0..1, &sample, &sample).expect("fixed allele should decode");
+            assert_eq!(fixed[0].trait_info.to_bits(), 1.0_f64.to_bits());
+        }
+
+        assert!(reader.regenie_info(2..2, &all, &all).expect("empty range should decode").is_empty());
+        assert!(reader.regenie_info(0..4, &all, &all).is_err());
+        assert!(reader.regenie_info(0..1, &[1], &[0]).is_err());
+        assert!(reader.regenie_info(0..1, &[1, 1], &all).is_err());
+        assert!(reader.regenie_info(0..1, &[1], &[1, 1]).is_err());
+        assert!(reader.regenie_info(0..1, &[0], &[0, 3]).is_err());
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
     fn reader_reports_invalid_metadata_ranges_as_range_errors() {
         let path = temporary_bgen_path("metadata-range");
         write_single_variant_bgen(&path);

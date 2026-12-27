@@ -39,6 +39,12 @@ pub(crate) enum RunPreparationError {
     Preflight(#[from] PreflightError),
     #[error("The run plan contains no phenotype outputs.")]
     EmptyPhenotypePlan,
+    #[error("BGEN minimum INFO must be finite and in [0, 1].")]
+    InvalidMinimumInfo,
+    #[error("BGEN minimum INFO is currently supported on CPU only.")]
+    UnsupportedInfoDevice,
+    #[error("A per-phenotype INFO scope requires a minimum INFO threshold.")]
+    MissingMinimumInfo,
     #[error("Aligned input produced no phenotype groups.")]
     EmptyPhenotypeGroups,
     #[error("{field_name} must be positive.")]
@@ -159,6 +165,16 @@ impl RunEngine {
         if run_plan.phenotype_runs.is_empty() {
             return Err(RunPreparationError::EmptyPhenotypePlan);
         }
+        if let Some(minimum) = run_plan.input.minimum_info {
+            if !(0.0..=1.0).contains(&minimum) {
+                return Err(RunPreparationError::InvalidMinimumInfo);
+            }
+            if run_plan.compute.device != g_plan::Device::Cpu {
+                return Err(RunPreparationError::UnsupportedInfoDevice);
+            }
+        } else if run_plan.input.info_scope != g_plan::InfoScope::Joint {
+            return Err(RunPreparationError::MissingMinimumInfo);
+        }
         validate_jax_integer_domain(&run_plan)?;
         let run_plan = Arc::new(run_plan);
         let output_manager = OutputManager::open(Arc::clone(&run_plan), effective_config_toml)?;
@@ -216,8 +232,7 @@ impl RunEngine {
             &prediction_loco_paths,
             &mut output_manager,
             resolved_gpu_genotype_format,
-            genotype_input.reader.source_identity(),
-            genotype_input.reader.variant_count(),
+            &genotype_input,
             &planned_chunk_ranges,
         )?;
         let has_pending_work = prepared_groups.iter().any(|group| {
@@ -240,6 +255,7 @@ impl RunEngine {
 }
 
 struct PreparedAssociationGroup {
+    info_filter: Option<crate::info_filter::InfoFilter>,
     group: AlignedPhenotypeGroup,
     output: OutputDeliveryState,
 }
@@ -350,6 +366,7 @@ impl PreparedRun {
                     let request = AssociationDeliveryRequest {
                         group: prepared_group.group,
                         settings: AssociationDeliverySettings {
+                            info_filter: prepared_group.info_filter,
                             writer_sessions: prepared_group.output.writer_sessions,
                             committed_chunk_identifier_sets: prepared_group.output.committed_chunk_identifier_sets,
                             null_logistic_nonconvergence_policy: run_plan
@@ -540,14 +557,16 @@ fn prepare_output_groups(
     prediction_loco_paths: &[g_input::PredictionLocoPath],
     output_manager: &mut OutputManager,
     resolved_gpu_genotype_format: GpuGenotypeFormat,
-    bgen_source_identity: &g_genotype_contracts::BgenSourceIdentity,
-    variant_count: usize,
+    genotype_input: &PreparedGenotypeInput,
     planned_chunk_ranges: &[Range<usize>],
 ) -> Result<Vec<PreparedAssociationGroup>, RunPreparationError> {
+    let reader = &genotype_input.reader;
+    let union = crate::info_filter::joint_samples(&run_plan.input, &groups, reader.sample_count());
     let runtime_output_plan = RuntimeOutputPlan {
-        variant_count,
+        info_union_fingerprint: union.as_deref().map(g_output::fingerprint_info_union).transpose()?,
+        variant_count: reader.variant_count(),
         resolved_gpu_genotype_format,
-        bgen_source_identity: Arc::new(bgen_source_identity.clone()),
+        bgen_source_identity: Arc::new(reader.source_identity().clone()),
     };
     let mut fingerprint_cache = ManifestFileFingerprintCache::default();
     for group in &groups {
@@ -580,7 +599,10 @@ fn prepare_output_groups(
         .into_iter()
         .map(|group| {
             let output = output_manager.delivery_state_for_phenotypes(&group.phenotype_group.phenotype_names)?;
-            Ok(PreparedAssociationGroup { group, output })
+            let info_filter = run_plan.input.minimum_info.map(|minimum| {
+                crate::info_filter::InfoFilter::new(reader, minimum, &group.sample_indices, union.as_ref())
+            });
+            Ok(PreparedAssociationGroup { info_filter, group, output })
         })
         .collect()
 }

@@ -7,6 +7,7 @@ mod backend;
 mod delivery;
 mod delivery_execution;
 mod genotype_buffer;
+mod info_filter;
 mod null_logistic_policy;
 mod output_manifest;
 mod output_schedule;

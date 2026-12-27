@@ -18,6 +18,8 @@ impl RegenieCli {
                 covar_file: input.covar_file,
                 covar_columns: canonical_columns("covarCol", input.covar_col)?,
                 pred: input.pred,
+                minimum_info: input.minimum_info,
+                info_scope: input.info_scope,
             },
             trait_config: PartialTraitConfig {
                 trait_type: None,

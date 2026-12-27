@@ -21,6 +21,8 @@ pub struct CurrentRunManifestHeaderInput {
     pub sample_mode: g_plan::MultiPhenotypeSampleMode,
     pub phenotype_compute_group_id: Arc<str>,
     pub sample_set_fingerprint: Arc<str>,
+    /// Ordered BGEN sample union used for joint INFO filtering, when enabled.
+    pub info_union_fingerprint: Option<Arc<str>>,
     pub covariate_design_fingerprint: Arc<str>,
     pub phenotype_design_fingerprint: Arc<str>,
     pub prediction_alignment_fingerprint: Arc<str>,
@@ -163,6 +165,10 @@ pub(crate) fn build_current_run_manifest_header_value_with_cache(
         execution_plan["linear_kernel_config"] =
             serde_json::to_value(run_plan.compute.kernels.linear).map_err(OutputError::runtime)?;
     }
+    if let Some(minimum_info) = run_plan.input.minimum_info {
+        execution_plan["info_filter"] =
+            info_filter_value(minimum_info, run_plan.input.info_scope, input.info_union_fingerprint.as_deref())?;
+    }
     let execution_plan_hash = build_manifest_value_sha256(&execution_plan)?;
     let current_header = json!({
         "schema_version": RUN_MANIFEST_SCHEMA_VERSION,
@@ -171,6 +177,41 @@ pub(crate) fn build_current_run_manifest_header_value_with_cache(
         "execution_plan_hash": execution_plan_hash,
     });
     Ok(current_header)
+}
+
+fn info_filter_value(
+    minimum_info: f64,
+    scope: g_plan::InfoScope,
+    union_fingerprint: Option<&str>,
+) -> Result<Value, OutputError> {
+    g_plan::MinimumInfo::try_from(minimum_info)
+        .map_err(|error| OutputError::InvalidInput(format!("Minimum INFO {error}.")))?;
+    // Preserve the exact comparison boundary across JSON parsers and round trips.
+    let mut policy = json!({
+        "policy": "bgen_posterior_float64_v1",
+        "minimum_info": minimum_info.to_string(),
+        "minimum_info_bits": format!("{:016x}", minimum_info.to_bits()),
+        "scope": scope.as_str(),
+    });
+    if scope == g_plan::InfoScope::Joint {
+        let fingerprint = union_fingerprint.filter(|value| !value.trim().is_empty()).ok_or_else(|| {
+            OutputError::InvalidInput("Joint INFO filtering requires a sample union fingerprint.".to_string())
+        })?;
+        policy["union_fingerprint"] = json!(fingerprint);
+    }
+    Ok(policy)
+}
+
+pub(crate) fn info_filter_plan_hash(current_header: &Value) -> Result<Option<&str>, OutputError> {
+    if current_header.pointer("/execution_plan/info_filter").is_none() {
+        return Ok(None);
+    }
+    current_header
+        .get("execution_plan_hash")
+        .and_then(Value::as_str)
+        .filter(|hash| !hash.is_empty())
+        .map(Some)
+        .ok_or_else(|| OutputError::InvalidInput("Filtered output requires an execution plan hash.".to_string()))
 }
 
 fn bgen_source_identity_to_value(identity: &g_genotype_contracts::BgenSourceIdentity) -> Value {
@@ -231,4 +272,56 @@ fn build_optional_file_fingerprint_with_cache(
     fingerprint_cache
         .build_file_fingerprint(file_path, include_content_hash)
         .map(|fingerprint| Some(manifest_file_fingerprint_to_value(fingerprint.as_ref())))
+}
+
+#[cfg(test)]
+mod tests {
+    use g_plan::InfoScope;
+    use serde_json::json;
+
+    use super::{build_manifest_value_sha256, info_filter_plan_hash, info_filter_value};
+
+    #[test]
+    fn joint_info_policy_identifies_the_exact_threshold_scope_and_sample_union() {
+        let cutoff = 0.8_f64;
+        let joint = info_filter_value(cutoff, InfoScope::Joint, Some("first")).expect("joint policy");
+        assert_eq!(
+            joint,
+            json!({
+                "policy": "bgen_posterior_float64_v1",
+                "minimum_info": "0.8",
+                "minimum_info_bits": "3fe999999999999a",
+                "scope": "joint",
+                "union_fingerprint": "first"
+            })
+        );
+        let individual = info_filter_value(cutoff, InfoScope::PerPhenotype, Some("first")).expect("separate policy");
+        assert_eq!(individual["scope"], "per-phenotype");
+        assert_eq!(individual, info_filter_value(cutoff, InfoScope::PerPhenotype, None).expect("unused union"));
+        let joint_hash = build_manifest_value_sha256(&joint).expect("joint hash");
+        for changed in [
+            info_filter_value(cutoff, InfoScope::Joint, Some("second")).expect("different union"),
+            info_filter_value(cutoff.next_up(), InfoScope::Joint, Some("first")).expect("next threshold"),
+            individual,
+        ] {
+            assert_ne!(joint_hash, build_manifest_value_sha256(&changed).expect("changed hash"));
+        }
+    }
+
+    #[test]
+    fn info_policy_requires_valid_inputs_and_a_hash_only_when_enabled() {
+        for fingerprint in [None, Some(""), Some(" ")] {
+            info_filter_value(0.0, InfoScope::Joint, fingerprint).expect_err("missing union");
+        }
+        for cutoff in [f64::NAN, f64::INFINITY, -0.01, 1.01] {
+            info_filter_value(cutoff, InfoScope::PerPhenotype, None).expect_err("invalid threshold");
+        }
+        let mut header = json!({"execution_plan": {}, "execution_plan_hash": "hash"});
+        assert_eq!(info_filter_plan_hash(&header).expect("unfiltered"), None);
+        header["execution_plan"]["info_filter"] =
+            info_filter_value(0.0, InfoScope::Joint, Some("first")).expect("zero is an active threshold");
+        assert_eq!(info_filter_plan_hash(&header).expect("filtered"), Some("hash"));
+        header["execution_plan_hash"] = json!(null);
+        info_filter_plan_hash(&header).expect_err("absent plan hash");
+    }
 }

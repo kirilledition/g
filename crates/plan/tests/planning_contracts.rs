@@ -41,6 +41,8 @@ fn build_test_run_plan() -> RunPlan {
         association_mode: AssociationMode::Regenie2Binary,
         chunk_size: 16_384,
         input: InputPlan {
+            minimum_info: None,
+            info_scope: g_plan::InfoScope::Joint,
             bgen_path: "study.bgen".to_string(),
             sample_path: "study.sample".to_string(),
             phenotype_path: "phenotypes.tsv".to_string(),
@@ -247,6 +249,23 @@ fn run_plan_round_trip_preserves_the_complete_public_contract() {
     let decoded_plan =
         serde_json::from_value::<RunPlan>(serialized_plan).expect("serialized run plan should deserialize");
     assert_decoded_run_plan_values(&decoded_plan);
+}
+
+#[test]
+fn posterior_info_is_absent_by_default_and_preserves_explicit_zero() {
+    let mut input = build_test_run_plan().input;
+    let legacy = serde_json::to_value(&input).unwrap();
+    assert!(legacy.get("minimum_info").is_none());
+    assert!(legacy.get("info_scope").is_none());
+    assert_eq!(serde_json::from_value::<InputPlan>(legacy).unwrap(), input);
+
+    input.minimum_info = Some(0.0);
+    input.info_scope = g_plan::InfoScope::PerPhenotype;
+    let mut filtered = serde_json::to_value(&input).unwrap();
+    assert_eq!(filtered["info_scope"], "per-phenotype");
+    assert_eq!(serde_json::from_value::<InputPlan>(filtered.clone()).unwrap(), input);
+    filtered["minimum_info"] = serde_json::json!(1.01);
+    assert!(serde_json::from_value::<InputPlan>(filtered).is_err());
 }
 
 #[test]

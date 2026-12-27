@@ -11,6 +11,13 @@ by Rust domain crates.
 and validated finite numeric components. Association mode and chunk size live
 directly on `RunPlan`; they are not wrapped in a one-use analysis DTO.
 
+The optional `InputPlan.minimum_info` distinguishes no filter from an explicit
+zero. `MinimumInfo` validates finite binary64 cutoffs in `[0, 1]` when
+parsing CLI, TOML and serialized inputs. `InfoScope::Joint` requires both
+the union and the phenotype to pass, while `InfoScope::PerPhenotype`
+uses only the phenotype sample. Unfiltered plans keep their original
+serialized input fields.
+
 ## Public functions
 
 Deterministic compute-group and output-directory identifier helpers.

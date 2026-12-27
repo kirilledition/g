@@ -26,7 +26,7 @@ impl PendingPart {
             chunk_identifier: handle.chunk_identifier,
             variant_start_index: handle.chunk_identifier,
             variant_stop_index: handle.variant_stop_index()?,
-            row_count: i64::try_from(handle.row_count()).map_err(OutputError::runtime)?,
+            row_count: i64::try_from(handle.retained_row_count()).map_err(OutputError::runtime)?,
             chunk_file_name: String::new(),
         };
         self.sender.send(PartMessage::Chunk(chunk)).map_err(OutputError::runtime)?;

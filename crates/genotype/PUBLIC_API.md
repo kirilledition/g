@@ -11,7 +11,7 @@ delivery path.
 
 ## Public types
 
-`BgenReaderCore`, `BgenReadSession`, `BgenError`,
+`BgenReaderCore`, `BgenReadSession`, `RegenieInfo`, `BgenError`,
 `GenotypeError`/`GenotypeResult`, chunk and statistics contracts, the canonical
 `GenotypeBatch`/`GenotypeBatchPayload`, `OwnedGenotypeBuffer`,
 `PooledPacked8Buffer`, and the typed `Packed8Compatibility` negotiation result.
@@ -52,6 +52,17 @@ decode state is exposed. Source metadata is captured from the opened file and
 rechecked after indexing, before each session, and after delivery. The exact
 opened-file identity is also exposed to the engine for strict output-manifest
 compatibility. Callers obtain the identity directly from the reader.
+
+`BgenReaderCore::regenie_info` computes posterior INFO for an explicit
+variant range on unphased diploid Layout 2 data in reference-first order.
+The phenotype and union selections use unique zero-based BGEN sample
+indices. The former must be a subset of the latter. Pass identical selections
+for an individual scan. The optional calculation validates all source calls
+and checks source identity before and after decoding. It accumulates observed
+calls in file order using binary64 and subtracts the omitted samples' totals
+from the union totals to reproduce the joint calculation. Each `RegenieInfo`
+holds unrounded `trait_info` and `union_info`. Fixed alleles return one,
+empty observed sets return `NaN`, and negative scores remain negative.
 
 `BgenReadSession::prepared_hardcalls` is opt-in through an absolute
 `GWAS_ENGINE_HARDCALL_CACHE_DIR`. It requires full identity selection,

@@ -97,6 +97,15 @@ recognized stale temporary part files are removed before writing resumes.
 
 ## Result Schema
 
+### Rows under a posterior INFO filter
+
+For [filtered CPU runs](cli.md#posterior-info-filtering-on-cpu) a part can
+have fewer rows than its input span, including zero. Variant order and
+allele order are retained. Adjacent chunks can lose different numbers of
+variants, so join outputs by variant keys, never by ordinal row number.
+Use the manifest's `execution_plan.info_filter` to identify the INFO
+definition and selection rule. The physical `INFO` column remains `Float32`.
+
 ### Current pre-release schemas
 
 The execution plan determines **by mode** in the column table below.
@@ -120,7 +129,7 @@ parts have already lost precision. Casting them cannot recover it.
 | `ALLELE0` | `Utf8` | No | - | Reference/first allele string. |
 | `ALLELE1` | `Utf8` | No | - | Alternate/second allele string. |
 | `A1FREQ` | `Float32` | No | allele frequency | Observed allele-one frequency after sample alignment. |
-| `INFO` | `Float32` | Yes | INFO score | Observed dosage INFO score; null when expected Hardy-Weinberg variance is undefined. |
+| `INFO` | `Float32` | Yes | INFO score | Default dosage INFO, null for undefined expected variance. With `--minINFO`, posterior INFO on the phenotype samples after filtering. |
 | `N` | `Int32` | No | sample count | Number of observed genotypes used in statistics. |
 | `BETA` | by mode | No | effect size | Estimated effect for `ALLELE1`. |
 | `SE` | by mode | No | effect size standard error | Standard error for `BETA`. |

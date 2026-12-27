@@ -20,6 +20,9 @@ use crate::{
 
 const PRIMARY_PHENOTYPE: &str = "trait_alpha";
 
+#[path = "tests/info.rs"]
+mod info;
+
 #[path = "tests/paths.rs"]
 mod paths;
 
@@ -130,6 +133,8 @@ fn run_plan(
         association_mode: g_plan::AssociationMode::Regenie2Binary,
         chunk_size: 3,
         input: g_plan::InputPlan {
+            minimum_info: None,
+            info_scope: g_plan::InfoScope::Joint,
             bgen_path: inputs.bgen.display().to_string(),
             sample_path: inputs.sample.display().to_string(),
             phenotype_path: inputs.phenotype.display().to_string(),
@@ -214,6 +219,7 @@ fn header(phenotype_name: &str, inputs: &TestInputs, variant_count: usize) -> Cu
         resolved_gpu_genotype_format: g_plan::GpuGenotypeFormat::Packed8,
         sample_mode: g_plan::MultiPhenotypeSampleMode::CompleteCase,
         phenotype_compute_group_id: Arc::from("group-id"),
+        info_union_fingerprint: None,
         sample_set_fingerprint: Arc::from("sample-fingerprint"),
         covariate_design_fingerprint: Arc::from("covariate-fingerprint"),
         phenotype_design_fingerprint: Arc::from(format!("phenotype-{phenotype_name}")),
@@ -382,6 +388,7 @@ fn writer_persists_nullable_info_labels_and_pre_release_contract_versions() {
     assert_eq!(manifest["schema_version"], 0);
     assert_eq!(manifest["output_schema_version"], 2);
     let execution = &manifest["execution_plan"];
+    assert!(execution.get("info_filter").is_none());
     assert_eq!(execution["score_dtype"], "float32");
     assert_eq!(execution["output_writer"]["result_statistic_dtype"], "float64");
     assert_eq!(execution["genotype_summary_policy"], "float64_moments_until_float32_boundary_v1");

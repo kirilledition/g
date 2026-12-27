@@ -70,7 +70,10 @@ control files also include a SHA-256 content hash: sample, phenotype, covariate,
 prediction-list, and LOCO prediction files referenced by the selected
 phenotype or compute group. BGEN identity comes from the exact file opened by
 the native reader and includes device, inode, size, modification time, and
-change time. Keep the BGEN file unchanged between runs. The engine does
+change time. Keep the BGEN file unchanged between runs. A network
+mount can expose different device identifiers on different compute nodes.
+If the device identity differs, resume on the original node or start a
+new output directory. The engine does
 not hash the entire genotype file. On filesystems with coarse timestamps,
 a same-size in-place edit can escape detection if the recorded timestamps
 stay the same. Start a new run with a new input file after any such edit.
@@ -148,6 +151,16 @@ rejected instead of being reconstructed from data columns. Every part must use
 the current production Parquet schema, and its footer commits must have unique
 chunk identifiers, exact row counts, and ranges matching the current BGEN
 chunk plan.
+
+For a CPU run with `--minINFO`, the execution plan records the posterior
+calculation policy, exact binary64 cutoff and scope. Joint mode also binds
+the ordered sample union, including groups already completed on resume.
+Changing the filter or its joint union requires a fresh output directory.
+Filtered parts carry the filter plan hash in the footer. Each chunk
+retains its original half-open BGEN range. Its `row_count` counts emitted
+rows and can be zero. A fully filtered chunk is committed once. The sum of
+retained counts must match the physical part. For an unfiltered run each
+count must still equal the input span.
 
 Part writes use hidden temporary files. Compatible resume removes recognized
 stale temporary part files, including visible temporary files from older

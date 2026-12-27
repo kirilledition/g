@@ -611,6 +611,7 @@ fn scheduler_bounds_transfers_and_drains_all_stages_under_sustained_backpressure
     pipeline.prepare_chromosome(22).expect("chromosome is prepared");
     let mut materialization_gate_release = StageGateRelease::new(sender);
     let settings = crate::delivery::AssociationDeliverySettings {
+        info_filter: None,
         writer_sessions: Vec::new(),
         committed_chunk_identifier_sets: Vec::new(),
         null_logistic_nonconvergence_policy: g_plan::NullLogisticNonconvergencePolicy::Fail,
@@ -1085,6 +1086,8 @@ fn valid_run_plan() -> g_plan::RunPlan {
         association_mode: g_plan::AssociationMode::Regenie2Binary,
         chunk_size: 16_384,
         input: g_plan::InputPlan {
+            minimum_info: None,
+            info_scope: g_plan::InfoScope::Joint,
             bgen_path: "input.bgen".to_string(),
             sample_path: "input.sample".to_string(),
             phenotype_path: "phenotype.tsv".to_string(),
@@ -1222,6 +1225,8 @@ impl RunPreparationFixture {
         let mut run_plan = valid_run_plan();
         run_plan.chunk_size = 2;
         run_plan.input = g_plan::InputPlan {
+            minimum_info: None,
+            info_scope: g_plan::InfoScope::Joint,
             bgen_path: self.path_text("input.bgen"),
             sample_path: self.path_text("input.sample"),
             phenotype_path: self.path_text("phenotypes.tsv"),
@@ -1454,6 +1459,7 @@ fn runtime_output_preparation_reuses_identity_fingerprints_and_validates_subsets
     ]
     .into();
     let runtime_plan = RuntimeOutputPlan {
+        info_union_fingerprint: None,
         variant_count: 418_943,
         resolved_gpu_genotype_format: g_plan::GpuGenotypeFormat::Packed8,
         bgen_source_identity: Arc::new(BgenSourceIdentity {

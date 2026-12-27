@@ -1,6 +1,6 @@
 use std::sync::{Arc, OnceLock};
 
-use arrow::array::{ArrayRef, Float32Array, Int32Array, Int64Array, StringArray};
+use arrow::array::{ArrayRef, BooleanArray, Float32Array, Int32Array, Int64Array, StringArray};
 use arrow::buffer::{BooleanBuffer, Buffer, NullBuffer, ScalarBuffer};
 
 use crate::error::OutputError;
@@ -11,6 +11,7 @@ pub(crate) struct NativeChunkWriterArrays {
     pub(crate) metadata: NativeVariantMetadataHandle,
     pub(crate) allele_one_frequency: ArrayRef,
     pub(crate) info_score: ArrayRef,
+    pub(crate) info_selection: Option<BooleanArray>,
     pub(crate) observation_count: ArrayRef,
 }
 
@@ -115,6 +116,7 @@ impl NativeChunkWriterArrays {
             metadata,
             allele_one_frequency: Arc::new(Float32Array::from(statistics.allele_one_frequency)),
             info_score,
+            info_selection: None,
             observation_count: Arc::new(Int32Array::from(statistics.observation_count)),
         })
     }
@@ -171,9 +173,54 @@ impl NativeChunkHandle {
         })
     }
 
+    /// Attach posterior INFO scores and the decisions made at full precision.
+    ///
+    /// Each entry corresponds to one input variant. The writer applies the same
+    /// selection to all output columns after slicing each trait's statistics.
+    /// The original handle remains available to other phenotype groups.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for mismatched lengths, repeated filtering or retained
+    /// scores that cannot be stored as finite Float32 values.
+    pub fn with_regenie_info(&self, scores: Vec<f64>, keep: Vec<bool>) -> Result<Self, OutputError> {
+        validate_row_count("posterior INFO", scores.len(), self.row_count())?;
+        validate_row_count("INFO selection", keep.len(), self.row_count())?;
+        let arrays = &self.writer_arrays;
+        if arrays.info_selection.is_some() {
+            return Err(OutputError::InvalidInput("Chunk already has an INFO selection.".to_string()));
+        }
+        let mut values = Vec::with_capacity(scores.len());
+        for (score, selected) in scores.into_iter().zip(&keep) {
+            // INFO is Float32 in the output schema. Never use this rounded
+            // value to decide whether a variant passes the cutoff.
+            #[allow(clippy::cast_possible_truncation)]
+            let stored = score as f32;
+            if *selected && !stored.is_finite() {
+                return Err(OutputError::InvalidInput("Retained posterior INFO must be finite.".to_string()));
+            }
+            values.push(stored);
+        }
+        Ok(Self {
+            chunk_identifier: self.chunk_identifier,
+            writer_arrays: Arc::new(NativeChunkWriterArrays {
+                metadata: arrays.metadata.clone(),
+                allele_one_frequency: Arc::clone(&arrays.allele_one_frequency),
+                info_score: Arc::new(Float32Array::from(values)),
+                info_selection: Some(BooleanArray::from(keep)),
+                observation_count: Arc::clone(&arrays.observation_count),
+            }),
+        })
+    }
+
+    /// Number of input rows, including variants excluded by the INFO filter.
     #[must_use]
     pub fn row_count(&self) -> usize {
         self.writer_arrays.metadata.row_count()
+    }
+
+    pub(crate) fn retained_row_count(&self) -> usize {
+        self.writer_arrays.info_selection.as_ref().map_or_else(|| self.row_count(), BooleanArray::true_count)
     }
 
     /// Verify a cached chunk against the current delivery's source and range.

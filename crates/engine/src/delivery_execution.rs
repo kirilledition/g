@@ -555,7 +555,13 @@ fn write_completed_batch<BackendError, InterruptionError>(
         ActiveTraitSelection::Indices(indices) => Some(indices.as_slice()),
     };
     let variant_count = metadata.row_count();
+    let info = settings
+        .info_filter
+        .as_ref()
+        .map(|filter| filter.select(variant_start_index..variant_start_index + variant_count))
+        .transpose()?;
     write_host_association_batch(
+        info,
         &settings.writer_sessions,
         active_trait_indices,
         variant_start_index,

@@ -12,6 +12,12 @@ use super::{ConfigError, ConfigResult};
 /// Returns an error when required inputs are missing or options conflict semantically.
 pub(crate) fn validate_config(config: &RegenieConfigData) -> ConfigResult<()> {
     validate_required_input_config(config)?;
+    if config.input.info_scope.is_some() && config.input.minimum_info.is_none() {
+        return Err(ConfigError::new("--info-scope requires --minINFO."));
+    }
+    if config.input.minimum_info.is_some() && config.g_compute.device != plan::Device::Cpu {
+        return Err(ConfigError::new("--minINFO requires compute.device = \"cpu\"."));
+    }
     validate_quantitative_binary_config(config)?;
     validate_binary_config(config)
 }
