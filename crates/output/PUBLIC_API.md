@@ -46,7 +46,8 @@ The manifest's `schema_version` remains 0. The association mode determines
 plan hash covers both `float64` dtype fields, the genotype summary policy
 `float64_moments_v1` and the LOCO policy
 `scaled_prediction_full_null_variance_v1`. QT also fingerprints
-`linear_reduction_policy` and `linear_variance_policy`. Approximate Firth
+`linear_reduction_policy`, `linear_variance_policy` and `linear_tail_policy`.
+Approximate Firth
 fingerprints `approximate_firth_sparse_dispatch_policy` for sparse eligibility
 after allele orientation. BT score-only plans remain unchanged.
 

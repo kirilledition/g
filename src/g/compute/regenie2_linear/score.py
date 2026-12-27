@@ -96,6 +96,15 @@ def resolve_genotype_variance_boundary(
     return jax.lax.cond(jnp.any(uncertain), recompute, lambda: residual_sum_squares)
 
 
+def project_score_rows(score_rows: jax.Array, variant_rows: jax.Array) -> jax.Array:
+    """Multiply score rows by transposed variant rows in a consistent reduction order."""
+    # For short tails the matrix kernel can change its reduction order with
+    # the panel height. Give each row the same contraction shape instead.
+    if variant_rows.shape[0] < 8:
+        return jax.lax.map(lambda row: variant_rows @ row, score_rows)
+    return score_rows @ variant_rows.T
+
+
 def compute_regenie2_linear_chunk_trait_major_variant_major_core(
     *,
     chromosome_state: regenie2_linear_state.Regenie2MultiLinearChromosomeState,
@@ -129,11 +138,13 @@ def compute_regenie2_linear_chunk_trait_major_variant_major_core(
         shifted_sum_squares,
     )
     covariate_count = chromosome_state.adjusted_residual_projection_coordinate_matrix.shape[1]
-    stacked_projection_product = chromosome_state.score_left_hand_matrix @ normalized_genotype_matrix_by_variant.T
+    stacked_projection_product = project_score_rows(
+        chromosome_state.score_left_hand_matrix, normalized_genotype_matrix_by_variant
+    )
     covariate_projection_coordinates = stacked_projection_product[:covariate_count, :]
     raw_covariance_with_phenotype = stacked_projection_product[covariate_count:, :]
-    covariance_with_phenotype = raw_covariance_with_phenotype - (
-        chromosome_state.adjusted_residual_projection_coordinate_matrix @ covariate_projection_coordinates
+    covariance_with_phenotype = raw_covariance_with_phenotype - project_score_rows(
+        chromosome_state.adjusted_residual_projection_coordinate_matrix, covariate_projection_coordinates.T
     )
 
     projection_sum_squares = jnp.einsum(
@@ -185,7 +196,7 @@ def compute_regenie2_linear_chunk_trait_major_variant_major_core(
     )
     log10_p_value = jnp.where(
         valid_statistic_mask,
-        pvalue.chi_squared_to_log10_p_value(chi_squared),
+        pvalue.chi_squared_to_log10_p_value_with_order(chi_squared, series_order=8),
         jnp.nan,
     )
     return association_result.AssociationResult(

@@ -165,6 +165,12 @@ Numerical policy:
   When cancellation threatens accuracy or the variance decision, the QT kernel
   recomputes that row from explicit residuals using the original centred
   design. Both paths apply the same absolute and relative cutoffs.
+- In blocks of one to seven markers, the genotype projection and the
+  subsequent correction evaluate one row at a time. This limits variation
+  in reduction order with panel size, including the final partial block.
+- The quantitative test evaluates a two-sided normal tail in log space.
+  Its asymptotic expansion uses order eight to retain precision for large
+  statistics. The binary test keeps its existing order of three.
 - A variant is invalid when residualized genotype variance is too close to zero under `[compute].linear_minimum_variance` and `[compute].linear_relative_variance_tolerance`.
 - A phenotype/chromosome state is invalid when the adjusted residual variance is not positive.
 

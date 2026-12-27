@@ -209,6 +209,7 @@ The execution plan hash also covers the following entries in
 | --- | --- | --- | --- |
 | Quantitative | `linear_reduction_policy` | `independent_trait_reductions_v1` | Each trait uses the same reduction order across panel sizes. |
 | Quantitative | `linear_variance_policy` | `explicit_residual_near_cutoff_v1` | The variance calculation uses explicit residuals near the cutoff. |
+| Quantitative | `linear_tail_policy` | `uniform_chisq_logtaileval_v1` | Blocks of one to seven markers use fixed row contractions and the log normal tail uses order eight. |
 | Binary with approximate Firth | `approximate_firth_sparse_dispatch_policy` | `revalidate_after_orientation_v1` | Sparse eligibility is checked again after allele orientation. |
 
 Start a fresh run when an applicable entry is missing or differs, even if the

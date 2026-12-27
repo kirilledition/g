@@ -99,6 +99,7 @@ pub(crate) fn build_current_run_manifest_header_value_with_cache(
             jax_policy["linear_residual_resolution"] = json!("relative_float64_dimension_epsilon_v1");
             jax_policy["linear_reduction_policy"] = json!("independent_trait_reductions_v1");
             jax_policy["linear_variance_policy"] = json!("explicit_residual_near_cutoff_v1");
+            jax_policy["linear_tail_policy"] = json!("uniform_chisq_logtaileval_v1");
         }
         g_plan::AssociationMode::Regenie2Binary => {
             jax_policy["binary_null_logistic_policy"] = json!("float64_centered_loco_safeguarded_newton_v1");

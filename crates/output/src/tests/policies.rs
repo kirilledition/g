@@ -90,8 +90,8 @@ fn linear_resume_rejects_legacy_projection_policy() {
 }
 
 #[test]
-fn linear_resume_requires_per_trait_reductions_and_current_variance_policy() {
-    for policy_name in ["linear_reduction_policy", "linear_variance_policy"] {
+fn linear_resume_requires_reduction_variance_and_tail_policies() {
+    for policy_name in ["linear_reduction_policy", "linear_variance_policy", "linear_tail_policy"] {
         assert_legacy_policy_rejected_before_mutation(
             g_plan::AssociationMode::Regenie2Linear,
             g_plan::BinaryFallbackMethod::ScoreOnly,
