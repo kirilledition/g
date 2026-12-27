@@ -103,9 +103,13 @@ def prepare_scalar_firth_candidate_batch(
     carrier_sample_mask = (
         raw_genotype_matrix_by_variant > kernel_config.approximate_firth.sparse_carrier_dosage_threshold
     )
+    # The native MAC screen can admit frequent nonzero minor dosages after a flip.
+    # Check imputed zeros before projection and require a nonempty carrier set.
     flat_sparse_candidate_mask = (
         jnp.take(jnp.asarray(sparse_candidate_mask, dtype=jnp.bool_), selected_rows.flat_variant_indices, axis=0)
         & selected_rows.flat_active_mask
+        & (jnp.count_nonzero(raw_genotype_matrix_by_variant, axis=1) <= raw_genotype_matrix_by_variant.shape[1] // 2)
+        & jnp.any(carrier_sample_mask, axis=1)
     )
     lanes = regenie2_binary_candidate_planning.FirthCandidateLaneInputs(
         flat_trait_indices=selected_rows.flat_trait_indices,

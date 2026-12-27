@@ -56,6 +56,14 @@ per trait and variant. A smaller variant block can help when migrating a
 memory-constrained run. Measure peak memory and warm time on the actual
 build. Estimates from the previous quantitative precision may differ.
 
+For each distinct sample group with `N` participants and `k` covariate columns
+including the intercept, the variance check retains a centred design, column
+norms and the triangular QR factor. Together they require
+`8 × k × (N + k + 1)` bytes, about 22.9 MiB for 250,000 people and 12 columns.
+The group and chromosome states share these arrays. The admission check
+includes them in the 64 MiB combined state limit. An affected tile may
+therefore carry fewer groups. The check does not remove participants.
+
 Binary preparation stores its final conditioned design
 in `float32` and pays the QR cost during group preparation.
 Its chromosome-level null fit uses `float64` safeguarded Newton arithmetic;

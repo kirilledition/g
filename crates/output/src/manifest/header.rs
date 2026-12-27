@@ -97,6 +97,8 @@ pub(crate) fn build_current_run_manifest_header_value_with_cache(
             jax_policy["linear_loco_policy"] = json!("scaled_prediction_full_null_variance_v1");
             jax_policy["linear_projection_policy"] = json!("centered_scaled_float64_qr_explicit_residual_v1");
             jax_policy["linear_residual_resolution"] = json!("relative_float64_dimension_epsilon_v1");
+            jax_policy["linear_reduction_policy"] = json!("independent_trait_reductions_v1");
+            jax_policy["linear_variance_policy"] = json!("explicit_residual_near_cutoff_v1");
         }
         g_plan::AssociationMode::Regenie2Binary => {
             jax_policy["binary_null_logistic_policy"] = json!("float64_centered_loco_safeguarded_newton_v1");
@@ -106,6 +108,7 @@ pub(crate) fn build_current_run_manifest_header_value_with_cache(
     }
     if approximate_firth_pseudo_inner_policy.is_some() {
         jax_policy["null_firth_initial_convergence_policy"] = json!("finite_initial_state_converged_score_v1");
+        jax_policy["approximate_firth_sparse_dispatch_policy"] = json!("revalidate_after_orientation_v1");
     }
     let output_schema = crate::schema::OutputSchema::for_mode(run_plan.association_mode);
     let output_writer = json!({

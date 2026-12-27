@@ -216,6 +216,8 @@ def test_capacity_reduces_width_preserving_full_sample_count(tmp_path: Path) -> 
     plan = preflight.plan_capacity(job, sample_count=400_000, variant_count=100_000)
     assert 1 <= plan.chunk_variants < 16384
     assert plan.bytes_per_variant_estimate == 400_000 * 8 * 10
+    expected_design_bytes = 8 * 2 * (400_000 + 2 + 1)
+    assert plan.fixed_memory_estimate_bytes == preflight.GIBIBYTE + 400_000 * 8 * 30 + expected_design_bytes
     assert plan.estimated_chunk_working_set_bytes <= plan.working_memory_budget_bytes
 
 

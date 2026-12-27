@@ -956,3 +956,48 @@ def test_linear_packed8_path_matches_explicit_decode() -> None:
 
     assert_linear_statistics_match_reference(packed_result, reference)
     assert_linear_statistics_match_reference(decoded_result, reference)
+
+
+def test_linear_panel_width_preserves_single_trait_bits() -> None:
+    """Hold a trait and its 3,840 participants fixed while varying panel width and order."""
+    sample_count = 3840
+    random = np.random.default_rng(4502202601)
+    covariates = np.column_stack([np.ones(sample_count), random.normal(size=(sample_count, 3))])
+    phenotypes = random.normal(size=(8, sample_count))
+    predictions = random.normal(size=(8, sample_count))
+    genotypes = random.integers(0, 3, size=(400, sample_count)).astype(np.float64)
+
+    def evaluate(order: list[int]) -> list[npt.NDArray[np.uint64]]:
+        target = order.index(0)
+        group = regenie2_linear_state.build_multi_linear_state(jnp.asarray(covariates), jnp.asarray(phenotypes[order]))
+        chromosome = regenie2_linear_state.build_multi_linear_chromosome_state(group, jnp.asarray(predictions[order]))
+        assert chromosome.centered_covariate_matrix is group.centered_covariate_matrix
+        assert chromosome.covariate_column_norms is group.covariate_column_norms
+        assert chromosome.triangular_factor is group.triangular_factor
+        assert chromosome.score_left_hand_matrix.shape == (covariates.shape[1] + len(order), sample_count)
+        statistics = regenie2_linear_score.compute_regenie2_linear_chunk_trait_major_variant_major_donating_inputs(
+            chromosome_state=chromosome,
+            genotype_matrix_by_variant=jnp.asarray(genotypes),
+            native_genotype_mean=jnp.asarray(genotypes.mean(axis=1)),
+            genotype_imputed_dosage_square_sum=jnp.asarray(np.sum(genotypes**2, axis=1)),
+            linear_minimum_variance=1.0e-8,
+            linear_relative_variance_tolerance=1.0e-7,
+        )
+        target_arrays = [
+            group.phenotype_residual_matrix[target],
+            group.phenotype_residual_scales[target],
+            chromosome.adjusted_residual_sum_squares[target],
+            chromosome.adjusted_residual_projection_coordinate_matrix[target],
+            chromosome.score_left_hand_matrix[covariates.shape[1] + target],
+            statistics.beta[target],
+            statistics.standard_error[target],
+            statistics.chi_squared[target],
+            statistics.log10_p_value[target],
+        ]
+        assert all(array.dtype == jnp.float64 for array in target_arrays)
+        return [np.asarray(array).view(np.uint64) for array in target_arrays]
+
+    single = evaluate([0])
+    for order in ([0, 1], [1, 0], [1, 0, 2], [3, 2, 1, 0], [7, 6, 5, 4, 0, 3, 2, 1]):
+        for observed, expected in zip(evaluate(order), single, strict=True):
+            np.testing.assert_array_equal(observed, expected, strict=True, err_msg=str(order))

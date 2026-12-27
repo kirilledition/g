@@ -158,6 +158,13 @@ Numerical policy:
   shifted dosages. Reconstructing them from rounded raw moments can lose rare
   allele contributions in large cohorts. Unshifted variants can reuse native
   sums of squares.
+- Trait preparation evaluates each response separately with the shared QR
+  basis. This keeps reductions independent of other responses in the group.
+  Genotype products still use the stacked score matrix.
+- The usual genotype sum of squares subtracts the squared projection norm.
+  When cancellation threatens accuracy or the variance decision, the QT kernel
+  recomputes that row from explicit residuals using the original centred
+  design. Both paths apply the same absolute and relative cutoffs.
 - A variant is invalid when residualized genotype variance is too close to zero under `[compute].linear_minimum_variance` and `[compute].linear_relative_variance_tolerance`.
 - A phenotype/chromosome state is invalid when the adjusted residual variance is not positive.
 
@@ -257,6 +264,14 @@ The determinant term is the Jeffreys-prior penalty used by Firth’s bias-reduct
 3. try scalar pseudo-Firth and sparse-carrier paths when applicable;
 4. fall back through configured Newton, warm-start, line-search, and step-halving attempts;
 5. report the penalized likelihood-ratio statistic for successful corrected rows.
+
+The native sparse screen considers variants with observed minor allele
+count below 50. For selected variants, the solver checks the imputed
+dosages in minor-allele orientation before covariate projection. At least
+half must be exactly zero, and at least one dosage must exceed the carrier
+threshold (default 0.0001). Otherwise the solver uses the full sample.
+This distinction matters for probabilistic genotypes. A dosage of 1.8
+becomes 0.2 after allele reversal and still counts as nonzero.
 
 The covariate-only Firth solver accepts a valid initial fit whose modified
 score already satisfies the convergence tolerance. This includes balanced,

@@ -19,6 +19,9 @@ class Regenie2MultiLinearState:
         phenotype_residual_scales: Null-model residual scales in the original phenotype units.
         degrees_of_freedom: Null-model residual degrees of freedom.
         has_leading_intercept: Whether a constant dosage shift lies in the leading covariate's span.
+        centered_covariate_matrix: Original design after optional centering.
+        covariate_column_norms: Norms used to scale the design before QR.
+        triangular_factor: Upper triangular factor of the normalized design.
 
     """
 
@@ -27,6 +30,9 @@ class Regenie2MultiLinearState:
     phenotype_residual_scales: jax.Array
     degrees_of_freedom: jax.Array
     has_leading_intercept: jax.Array
+    centered_covariate_matrix: jax.Array
+    covariate_column_norms: jax.Array
+    triangular_factor: jax.Array
 
 
 @jax.tree_util.register_dataclass
@@ -41,6 +47,9 @@ class Regenie2MultiLinearChromosomeState:
             rescaled LOCO prediction, before projecting that difference onto the covariate complement.
         degrees_of_freedom: Null-model residual degrees of freedom.
         has_leading_intercept: Whether a constant dosage shift lies in the leading covariate's span.
+        centered_covariate_matrix: Original design after optional centering.
+        covariate_column_norms: Norms used to scale the design before QR.
+        triangular_factor: Upper triangular factor of the normalized design.
 
     """
 
@@ -49,6 +58,9 @@ class Regenie2MultiLinearChromosomeState:
     adjusted_residual_sum_squares: jax.Array
     degrees_of_freedom: jax.Array
     has_leading_intercept: jax.Array
+    centered_covariate_matrix: jax.Array
+    covariate_column_norms: jax.Array
+    triangular_factor: jax.Array
 
 
 @jax.tree_util.register_dataclass
@@ -64,6 +76,35 @@ class PreparedLinearState:
 
     state: Regenie2MultiLinearState
     has_full_column_rank: jax.Array
+
+
+@jax.tree_util.register_dataclass
+@dataclass(frozen=True)
+class LinearTraitResiduals:
+    """Residual vector and standard deviation for one quantitative trait."""
+
+    values: jax.Array
+    scale: jax.Array
+
+
+@jax.tree_util.register_dataclass
+@dataclass(frozen=True)
+class AdjustedLinearTrait:
+    """One chromosome's full null norm and projected response for scoring."""
+
+    sum_squares: jax.Array
+    projected_values: jax.Array
+    coordinates: jax.Array
+
+
+@jax.tree_util.register_dataclass
+@dataclass(frozen=True)
+class PreparedLinearChromosome:
+    """New chromosome-specific arrays, excluding the group's shared design."""
+
+    adjusted_residual_projection_coordinate_matrix: jax.Array
+    score_left_hand_matrix: jax.Array
+    adjusted_residual_sum_squares: jax.Array
 
 
 def require_linear_precision() -> None:
@@ -113,6 +154,17 @@ def project_residuals_at_float64_resolution(
     relative_resolution = max(orthonormal_covariate_transpose.shape) * jnp.finfo(jnp.float64).eps
     resolved_residual_mask = residual_norms > relative_resolution * source_norms
     return jnp.where(resolved_residual_mask[:, None], residuals, 0.0)
+
+
+def pad_single_trait(values: jax.Array) -> jax.Array:
+    """Keep a real loop for one trait without changing any participant axis.
+
+    XLA can replace a one-iteration map with a differently ordered reduction.
+    The dummy trait is processed independently and discarded before scoring.
+    """
+    if values.shape[0] == 1:
+        return jnp.concatenate([values, jnp.zeros_like(values)], axis=0)
+    return values
 
 
 def build_multi_linear_state(
@@ -176,29 +228,39 @@ def prepare_multi_linear_state(
     rank_tolerance = max(sample_count, covariate_parameter_count) * jnp.finfo(jnp.float64).eps * singular_values[0]
     has_full_column_rank = jnp.all(jnp.isfinite(singular_values) & (singular_values > rank_tolerance))
     whitened_covariate_transpose = orthonormal_covariate_matrix.T
-    # Evaluate the first residual using the original design columns. A
-    # projection using only Q inherits small design perturbations from QR.
-    # Remove any component left in the covariate span in a second pass.
-    phenotype_offsets = jnp.where(has_leading_intercept, jnp.mean(phenotype_matrix_compute, axis=1), 0.0)
-    centered_phenotypes = phenotype_matrix_compute - phenotype_offsets[:, None]
-    scaled_coefficients = jax.lax.linalg.triangular_solve(
-        triangular_factor, whitened_covariate_transpose @ centered_phenotypes.T, left_side=True
-    )
-    coefficients = scaled_coefficients.T / covariate_column_norms[None, :]
-    initial_residuals = centered_phenotypes - coefficients @ centered_covariate_matrix.T
-    phenotype_residual_matrix = project_residuals_at_float64_resolution(
-        initial_residuals, whitened_covariate_transpose, phenotype_matrix_compute
-    )
-
     degrees_of_freedom = jnp.asarray(sample_count - covariate_parameter_count, dtype=jnp.float64)
-    phenotype_residual_scales = jnp.sqrt(stable_row_sum_squares(phenotype_residual_matrix) / degrees_of_freedom)
+
+    def prepare_trait(phenotype: jax.Array) -> LinearTraitResiduals:
+        """Fit one trait against the shared design with a fixed reduction shape."""
+        phenotype_offset = jnp.where(has_leading_intercept, jnp.mean(phenotype), 0.0)
+        centered_phenotype = phenotype - phenotype_offset
+        scaled_coefficients = jax.lax.linalg.triangular_solve(
+            triangular_factor, whitened_covariate_transpose @ centered_phenotype[:, None], left_side=True
+        )
+        # Evaluate the fit using the original columns, then remove any
+        # component left in the covariate span by rounding the coefficients.
+        coefficients = scaled_coefficients.T / covariate_column_norms[None, :]
+        initial_residuals = centered_phenotype[None, :] - coefficients @ centered_covariate_matrix.T
+        residuals = project_residuals_at_float64_resolution(
+            initial_residuals, whitened_covariate_transpose, phenotype[None, :]
+        )
+        scale = jnp.sqrt(stable_row_sum_squares(residuals)[0] / degrees_of_freedom)
+        return LinearTraitResiduals(values=residuals[0], scale=scale)
+
+    # Vectorizing these reductions can change their summation order with the
+    # panel width. Keep the shared factorization outside the trait loop.
+    trait_count = phenotype_matrix_compute.shape[0]
+    traits = jax.lax.map(prepare_trait, pad_single_trait(phenotype_matrix_compute))
     return PreparedLinearState(
         state=Regenie2MultiLinearState(
             whitened_covariate_transpose=whitened_covariate_transpose,
-            phenotype_residual_matrix=phenotype_residual_matrix,
-            phenotype_residual_scales=phenotype_residual_scales,
+            phenotype_residual_matrix=traits.values[:trait_count],
+            phenotype_residual_scales=traits.scale[:trait_count],
             degrees_of_freedom=degrees_of_freedom,
             has_leading_intercept=has_leading_intercept,
+            centered_covariate_matrix=centered_covariate_matrix,
+            covariate_column_norms=covariate_column_norms,
+            triangular_factor=triangular_factor,
         ),
         has_full_column_rank=has_full_column_rank,
     )
@@ -215,46 +277,54 @@ def build_multi_linear_chromosome_state(
     # Dispatch multiplication separately so both backends round the LOCO
     # offset to binary64 before subtraction, regardless of FMA contraction.
     phenotype_offsets = state.phenotype_residual_scales[:, None] * loco_prediction_matrix_compute
-    return prepare_linear_chromosome_state(state, phenotype_offsets)
+    prepared = prepare_linear_chromosome_state(state, phenotype_offsets)
+    # Reuse the design buffers directly. Returning them through the compiled
+    # chromosome function would copy the full matrix for every chromosome.
+    return Regenie2MultiLinearChromosomeState(
+        adjusted_residual_projection_coordinate_matrix=prepared.adjusted_residual_projection_coordinate_matrix,
+        score_left_hand_matrix=prepared.score_left_hand_matrix,
+        adjusted_residual_sum_squares=prepared.adjusted_residual_sum_squares,
+        degrees_of_freedom=state.degrees_of_freedom,
+        has_leading_intercept=state.has_leading_intercept,
+        centered_covariate_matrix=state.centered_covariate_matrix,
+        covariate_column_norms=state.covariate_column_norms,
+        triangular_factor=state.triangular_factor,
+    )
 
 
 @jax.jit
 def prepare_linear_chromosome_state(
     state: Regenie2MultiLinearState,
     phenotype_offsets: jax.Array,
-) -> Regenie2MultiLinearChromosomeState:
+) -> PreparedLinearChromosome:
     """Project the adjusted response with LOCO offsets in phenotype units."""
     require_linear_precision()
-    degrees_of_freedom = state.degrees_of_freedom
-    phenotype_residual_scales = state.phenotype_residual_scales
-    adjusted_residual_matrix = state.phenotype_residual_matrix - phenotype_offsets
-    # The QT null variance includes covariate components of the LOCO offset.
-    # Only the dot product with the residualized genotype projects them out.
-    adjusted_residual_sum_squares = stable_row_sum_squares(adjusted_residual_matrix)
-    # An exact LOCO fit may leave QR/subtraction roundoff on the original
-    # trait scale. Reuse the group's float64 projection resolution.
+    adjusted_values = state.phenotype_residual_matrix - phenotype_offsets
     relative_resolution = max(state.whitened_covariate_transpose.shape) * jnp.finfo(jnp.float64).eps
-    squared_resolution = degrees_of_freedom * jnp.square(relative_resolution * phenotype_residual_scales)
-    resolved = adjusted_residual_sum_squares > squared_resolution
-    adjusted_residual_sum_squares = jnp.where(resolved, adjusted_residual_sum_squares, 0.0)
-    adjusted_residual_matrix = jnp.where(resolved[:, None], adjusted_residual_matrix, 0.0)
-    projected_adjusted_residual_matrix = project_residuals_at_float64_resolution(
-        adjusted_residual_matrix, state.whitened_covariate_transpose, adjusted_residual_matrix
-    )
-    adjusted_residual_projection_coordinate_matrix = (
-        projected_adjusted_residual_matrix @ state.whitened_covariate_transpose.T
-    )
-    score_left_hand_matrix = jnp.concatenate(
-        [
-            state.whitened_covariate_transpose,
-            projected_adjusted_residual_matrix,
-        ],
-        axis=0,
-    )
-    return Regenie2MultiLinearChromosomeState(
-        adjusted_residual_projection_coordinate_matrix=adjusted_residual_projection_coordinate_matrix,
-        score_left_hand_matrix=score_left_hand_matrix,
-        adjusted_residual_sum_squares=adjusted_residual_sum_squares,
-        degrees_of_freedom=state.degrees_of_freedom,
-        has_leading_intercept=state.has_leading_intercept,
+    squared_resolution = state.degrees_of_freedom * jnp.square(relative_resolution * state.phenotype_residual_scales)
+
+    def prepare_trait(inputs: tuple[jax.Array, jax.Array]) -> AdjustedLinearTrait:
+        """Use the full adjusted norm for variance and project only the score."""
+        values, resolution = inputs
+        sum_squares = stable_row_sum_squares(values[None, :])[0]
+        # An exact LOCO fit may leave roundoff on the original trait scale.
+        resolved = sum_squares > resolution
+        adjusted = jnp.where(resolved, values[None, :], 0.0)
+        projected = project_residuals_at_float64_resolution(adjusted, state.whitened_covariate_transpose, adjusted)
+        coordinates = projected @ state.whitened_covariate_transpose.T
+        return AdjustedLinearTrait(
+            sum_squares=jnp.where(resolved, sum_squares, 0.0),
+            projected_values=projected[0],
+            coordinates=coordinates[0],
+        )
+
+    # Match the single-trait reduction order before stacking the scoring rows.
+    trait_count = adjusted_values.shape[0]
+    traits = jax.lax.map(prepare_trait, (pad_single_trait(adjusted_values), pad_single_trait(squared_resolution)))
+    return PreparedLinearChromosome(
+        adjusted_residual_projection_coordinate_matrix=traits.coordinates[:trait_count],
+        score_left_hand_matrix=jnp.concatenate(
+            [state.whitened_covariate_transpose, traits.projected_values[:trait_count]], axis=0
+        ),
+        adjusted_residual_sum_squares=traits.sum_squares[:trait_count],
     )

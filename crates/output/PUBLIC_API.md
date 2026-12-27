@@ -45,10 +45,14 @@ The manifest's `schema_version` remains 0. The association mode determines
 `execution_plan.output_writer.result_statistic_dtype`. For QT the execution
 plan hash covers both `float64` dtype fields, the genotype summary policy
 `float64_moments_v1` and the LOCO policy
-`scaled_prediction_full_null_variance_v1`. Strict resume validates the
-manifest and the ordered fields of every existing part before modifying
-the run. A QT run with legacy Float32 statistics requires a fresh output
-directory. BT retains its existing schema and precision policy.
+`scaled_prediction_full_null_variance_v1`. QT also fingerprints
+`linear_reduction_policy` and `linear_variance_policy`. Approximate Firth
+fingerprints `approximate_firth_sparse_dispatch_policy` for sparse eligibility
+after allele orientation. BT score-only plans remain unchanged.
+
+Strict resume validates the manifest and the ordered fields of every
+existing part before modifying the run. An incompatible numerical policy
+requires a fresh output directory even when the physical schema matches.
 
 `ManifestFileFingerprintCache::register_indexed_prediction_file_fingerprint`
 accepts a path, metadata, and exact SHA-256 captured by one verified indexing

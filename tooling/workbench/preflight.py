@@ -264,6 +264,9 @@ def plan_capacity(job: manifest.JobManifest, sample_count: int, variant_count: i
     phenotype_count = len(job.analysis.phenotype_columns)
     covariate_count = len(job.analysis.covariate_columns) + 1
     fixed_memory = GIBIBYTE + sample_count * 8 * (covariate_count * (3 + phenotype_count) + phenotype_count * 6 + 16)
+    if job.analysis.trait_type == manifest.TraitType.QUANTITATIVE:
+        # Bound one independent design, column scales and QR factor per mask.
+        fixed_memory += 8 * phenotype_count * covariate_count * (sample_count + covariate_count + 1)
     bytes_per_value = 8 if job.analysis.trait_type == manifest.TraitType.QUANTITATIVE else 4
     bytes_per_variant = sample_count * bytes_per_value * (8 + 2 * phenotype_count)
     firth_batch_size = None

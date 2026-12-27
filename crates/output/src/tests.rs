@@ -939,6 +939,10 @@ fn strict_resume_rejects_legacy_linear_and_approximate_firth_policies_before_mut
                 "execution_plan.linear_kernel_config"
             }
             g_plan::AssociationMode::Regenie2Binary => {
+                let policies = &legacy_manifest["execution_plan"]["jax_policy"];
+                assert_eq!(policies["approximate_firth_sparse_dispatch_policy"], "revalidate_after_orientation_v1");
+                assert!(policies.get("linear_reduction_policy").is_none());
+                assert!(policies.get("linear_variance_policy").is_none());
                 legacy_manifest["execution_plan"]["jax_policy"]
                     .as_object_mut()
                     .expect("JAX policy is an object")

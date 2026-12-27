@@ -222,18 +222,22 @@ def build_reordered_multi_trait_fixture() -> FirthPipelineFixture:
     )
 
 
-def build_sparse_capacity_fixture(carrier_count: int) -> FirthPipelineFixture:
-    """Build a single sparse candidate at the compact storage boundary."""
-    sample_count = 72
+def build_sparse_capacity_fixture(carrier_count: int, *, sample_count: int = 144) -> FirthPipelineFixture:
+    """Submit the same permissive sparse flag for both full and carrier-only likelihoods."""
+    # With 144 participants, even 71 carriers leave half the sample at zero and the MAC below 50.
+    assert sample_count in (72, 144)
     carrier_start_index = sample_count - carrier_count
     sample_indices = np.arange(sample_count, dtype=np.float64)
     phenotype_vector = np.zeros(sample_count, dtype=np.float64)
-    phenotype_vector[:carrier_start_index] = 1.0
+    # Balance the 72 additional noncarriers to preserve the original case excess.
+    additional = sample_count - 72
+    phenotype_vector[:additional:2] = 1.0
+    phenotype_vector[additional:carrier_start_index] = 1.0
     phenotype_vector[carrier_start_index:] = (np.arange(sample_count - carrier_start_index, dtype=np.int64) % 2).astype(
         np.float64
     )
     genotype_vector = np.zeros(sample_count, dtype=np.float64)
-    genotype_vector[carrier_start_index:] = 0.75
+    genotype_vector[carrier_start_index:] = 0.75 if sample_count == 72 else 0.6875
     return FirthPipelineFixture(
         covariate_matrix=np.column_stack(
             [
@@ -959,10 +963,11 @@ def test_zero_candidate_pipeline_retains_score_results(*, include_untestable_var
     np.testing.assert_array_equal(observed.association.correction_code, score_result.correction_code)
 
 
-@pytest.mark.parametrize("expected_carrier_count", [64, 65], ids=["compact-only", "dense-only"])
-def test_sparse_lane_at_compact_capacity_boundary(expected_carrier_count: int) -> None:
-    """Retain carrier-only statistics when either stream is empty."""
-    fixture = build_sparse_capacity_fixture(expected_carrier_count)
+@pytest.mark.parametrize("sample_count", [72, 144], ids=["full-sample", "carrier-only"])
+@pytest.mark.parametrize("expected_carrier_count", [64, 65])
+def test_sparse_lane_at_compact_capacity_boundary(expected_carrier_count: int, sample_count: int) -> None:
+    """Require the full likelihood above half density and carrier-only statistics below it."""
+    fixture = build_sparse_capacity_fixture(expected_carrier_count, sample_count=sample_count)
     kernel_config = build_binary_kernel_config(candidate_capacity=1, batch_size=1)
     prepared = prepare_firth_pipeline(fixture=fixture, kernel_config=kernel_config)
     observed = run_production_firth_pipeline(
@@ -989,6 +994,9 @@ def test_sparse_lane_at_compact_capacity_boundary(expected_carrier_count: int) -
     )
 
     assert carrier_count == expected_carrier_count
+    sparse = sample_count == 144
+    assert (2 * np.count_nonzero(fixture.genotype_matrix_by_variant) <= sample_count) == sparse
+    assert fixture.genotype_matrix_by_variant.sum() < 50
     assert int(np.asarray(observed.firth_candidate_count)) == 1
     assert observed.firth_candidate_capacity == 1
     assert abs(sparse_reference.beta - dense_reference.beta) > 1.0e-3
@@ -996,7 +1004,9 @@ def test_sparse_lane_at_compact_capacity_boundary(expected_carrier_count: int) -
         np.asarray(observed.association.correction_code),
         np.asarray([[types.BinaryCorrectionCode.FIRTH_SUCCESS.value]], dtype=np.uint8),
     )
-    assert_firth_association_matches_references(observed.association, [[sparse_reference]])
+    assert_firth_association_matches_references(
+        observed.association, [[sparse_reference if sparse else dense_reference]]
+    )
 
 
 @pytest.mark.parametrize(
@@ -1380,3 +1390,31 @@ def test_host_materialization_rejects_production_fixed_capacity_overflow(
             active_trait_indices=None,
             logical_variant_count=2,
         )
+
+
+def test_sparse_candidate_screen_rechecks_oriented_nonzeros_and_carriers() -> None:
+    """Keep the half boundary, tiny nonzero dosages, empty carriers and padding distinct."""
+    prepared = build_prepared_firth_pipeline()
+    dosages = np.zeros((6, 8), dtype=np.float32)
+    dosages[:, :4] = 0.75
+    # A fifth exact nonzero disqualifies the variant, even below the carrier threshold.
+    dosages[1, 4] = 0.00005
+    dosages[:2] = 2.0 - dosages[:2]
+    dosages[2, :4] = 0.00005
+    selected = regenie2_binary_firth_prepare.SelectedMultiFirthCandidateRows(
+        candidate_count=jnp.asarray(5),
+        flat_active_mask=jnp.asarray([True, True, True, True, True, False]),
+        flat_trait_indices=jnp.zeros(6, dtype=jnp.int32),
+        flat_variant_indices=jnp.arange(6),
+        genotype_matrix_by_variant=jnp.asarray(dosages),
+    )
+    candidates = regenie2_binary_firth_prepare.prepare_scalar_firth_candidate_batch(
+        chromosome_state=prepared.chromosome_state,
+        selected_rows=selected,
+        sparse_candidate_mask=jnp.asarray([True, True, True, False, True, True]),
+        order_candidates=False,
+        kernel_config=prepared.kernel_config.chunk_config,
+        native_genotype_mean=jnp.asarray(dosages.mean(axis=1)),
+    )
+    np.testing.assert_array_equal(candidates.genotype_flip_mask, [True, True, False, False, False, False])
+    np.testing.assert_array_equal(candidates.sparse_correction_mask, [True, False, False, False, True, False])

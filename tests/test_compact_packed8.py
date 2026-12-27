@@ -160,13 +160,9 @@ def test_compact_linear_score_preserves_order_and_logical_statuses() -> None:
     expanded = transport.device_genotype_batch_from_decoded(decoded(slots), reservation=None)
 
     backend = tests.test_jax_backend.build_linear_backend()
-    state = linear_state.Regenie2MultiLinearChromosomeState(
-        jnp.zeros((1, 3), dtype=jnp.float64),
-        matrix,
-        jnp.ones(1, dtype=jnp.float64),
-        jnp.asarray(SAMPLE_COUNT - 3, dtype=jnp.float64),
-        has_leading_intercept=jnp.ones((), dtype=jnp.bool_),
-    )
+    design = jnp.column_stack((jnp.ones(SAMPLE_COUNT, dtype=jnp.float64), matrix[1:3].T))
+    group = linear_state.build_multi_linear_state(design, matrix[3:])
+    state = linear_state.build_multi_linear_chromosome_state(group, jnp.zeros_like(matrix[3:]))
     with (
         jax.disable_jit(),
         unittest.mock.patch.object(compressed_genotype, "decode_packed8_deflate_batch", return_value=physical),

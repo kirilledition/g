@@ -47,6 +47,55 @@ compute_multi_linear_chunk_packed8_donating_inputs = jax.jit(
 )
 
 
+def resolve_genotype_variance_boundary(
+    chromosome_state: regenie2_linear_state.Regenie2MultiLinearChromosomeState,
+    normalized_dosages: jax.Array,
+    projection_coordinates: jax.Array,
+    genotype_sum_squares: jax.Array,
+    projection_sum_squares: jax.Array,
+    minimum_variance: float,
+    relative_variance_tolerance: float,
+) -> jax.Array:
+    """Refine norms vulnerable to cancellation or a reversal of the variance decision."""
+    residual_sum_squares = jnp.maximum(genotype_sum_squares - projection_sum_squares, 0.0)
+    floor = jnp.maximum(minimum_variance, relative_variance_tolerance * genotype_sum_squares)
+    # Squaring an N-term projection roughly doubles the dot-product roundoff.
+    # This scale selects arithmetic only. The final exclusive floors are unchanged.
+    sample_count = normalized_dosages.shape[1]
+    epsilon = jnp.finfo(jnp.float64).eps
+    resolution = 2 * sample_count * epsilon * (genotype_sum_squares + projection_sum_squares)
+    # Above the floor a stable decision can still hide an inaccurate coefficient.
+    # Refine if the estimated cancellation risks half the significant bits.
+    near_floor = jnp.abs(residual_sum_squares - floor) <= resolution
+    inaccurate = (residual_sum_squares > floor) & (resolution > jnp.sqrt(epsilon) * residual_sum_squares)
+    uncertain = near_floor | inaccurate
+
+    def recompute() -> jax.Array:
+        # Compact only the indices. Process one selected row at a time so a
+        # borderline variant never allocates another full dosage matrix.
+        selected = jnp.nonzero(uncertain, size=uncertain.size)[0]
+
+        def refine_row(position: jax.Array, norms: jax.Array) -> jax.Array:
+            variant = selected[position]
+            scaled_coefficients = jax.lax.linalg.triangular_solve(
+                chromosome_state.triangular_factor, projection_coordinates[:, variant, None], left_side=True
+            )
+            coefficients = scaled_coefficients[:, 0] / chromosome_state.covariate_column_norms
+
+            # Reconstruct from the design itself. Even an exact projection
+            # onto a rounded QR basis can straddle the original decision.
+            def subtract_column(column: jax.Array, residuals: jax.Array) -> jax.Array:
+                return residuals - chromosome_state.centered_covariate_matrix[:, column] * coefficients[column]
+
+            residuals = jax.lax.fori_loop(0, coefficients.size, subtract_column, normalized_dosages[variant])
+            direct = regenie2_linear_state.stable_row_sum_squares(residuals[None, :])[0]
+            return norms.at[variant].set(direct)
+
+        return jax.lax.fori_loop(0, jnp.count_nonzero(uncertain), refine_row, residual_sum_squares)
+
+    return jax.lax.cond(jnp.any(uncertain), recompute, lambda: residual_sum_squares)
+
+
 def compute_regenie2_linear_chunk_trait_major_variant_major_core(
     *,
     chromosome_state: regenie2_linear_state.Regenie2MultiLinearChromosomeState,
@@ -92,7 +141,15 @@ def compute_regenie2_linear_chunk_trait_major_variant_major_core(
         covariate_projection_coordinates,
         covariate_projection_coordinates,
     )
-    genotype_residual_sum_squares = jnp.maximum(genotype_sum_squares_compute - projection_sum_squares, 0.0)
+    genotype_residual_sum_squares = resolve_genotype_variance_boundary(
+        chromosome_state,
+        normalized_genotype_matrix_by_variant,
+        covariate_projection_coordinates,
+        genotype_sum_squares_compute,
+        projection_sum_squares,
+        linear_minimum_variance,
+        linear_relative_variance_tolerance,
+    )
     positive_genotype_residual_mask = linalg.compute_positive_residual_variance_mask(
         genotype_residual_sum_squares,
         genotype_sum_squares_compute,
@@ -110,7 +167,10 @@ def compute_regenie2_linear_chunk_trait_major_variant_major_core(
         covariance_with_phenotype * genotype_residual_sum_squares_inverse[None, :],
         jnp.nan,
     )
-    null_mean_squared_error = chromosome_state.adjusted_residual_sum_squares / chromosome_state.degrees_of_freedom
+    # XLA may divide a single SSE directly but multiply a panel by the
+    # reciprocal of its shared degrees of freedom. Use one rounding order.
+    inverse_degrees_of_freedom = jnp.reciprocal(chromosome_state.degrees_of_freedom)
+    null_mean_squared_error = chromosome_state.adjusted_residual_sum_squares * inverse_degrees_of_freedom
     positive_null_mean_squared_error_mask = null_mean_squared_error > 0.0
     standard_error = jnp.where(
         positive_genotype_residual_mask[None, :] & positive_null_mean_squared_error_mask[:, None],

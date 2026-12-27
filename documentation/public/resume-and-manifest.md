@@ -202,8 +202,21 @@ independent of the output schema version. Version 0 quantitative output,
 incompatible plans and old part schemas require a fresh run in another
 directory. Leave completed files in the original directory unchanged.
 
-Binary output continues to use schema 0. Its recorded inputs, numerical
-policies and Parquet columns must still match for resume.
+The execution plan hash also covers the following entries in
+`execution_plan.jax_policy`. Each applies only to its analysis mode.
+
+| Analysis | Key | Required value | Computation |
+| --- | --- | --- | --- |
+| Quantitative | `linear_reduction_policy` | `independent_trait_reductions_v1` | Each trait uses the same reduction order across panel sizes. |
+| Quantitative | `linear_variance_policy` | `explicit_residual_near_cutoff_v1` | The variance calculation uses explicit residuals near the cutoff. |
+| Binary with approximate Firth | `approximate_firth_sparse_dispatch_policy` | `revalidate_after_orientation_v1` | Sparse eligibility is checked again after allele orientation. |
+
+Start a fresh run when an applicable entry is missing or differs, even if the
+Parquet schema matches. This also applies to quantitative runs that already
+used binary64 columns but preceded these numerical policies.
+
+Binary output continues to use schema 0. Score-only runs retain their previous
+execution plan and can resume if the existing compatibility checks pass.
 
 Approximate-Firth manifests also identify the null solver's initial-convergence
 policy. Runs created before valid initial convergence was accepted require a

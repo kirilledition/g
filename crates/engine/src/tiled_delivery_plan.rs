@@ -85,17 +85,19 @@ fn retained_group_bytes(group: &TiledGroupGeometry) -> Option<usize> {
         let sample_rows = trait_rows.checked_add(group.covariates)?.checked_add(1)?;
         return sample_rows.checked_mul(group.samples)?.checked_mul(8)?.checked_add(group.traits.checked_mul(24)?);
     }
-    // Group basis and residuals plus chromosome score rows are all f64.
-    // Each state also retains a degrees-of-freedom scalar.
-    let sample_array_bytes = group.covariates.checked_add(group.traits)?.checked_mul(group.samples)?.checked_mul(16)?;
-    let projection_bytes = group.traits.checked_mul(group.covariates)?.checked_mul(8)?;
-    let trait_summary_bytes = group.traits.checked_mul(8)?;
-    let selection_bytes = group.samples.checked_mul(4)?;
-    sample_array_bytes
-        .checked_add(projection_bytes)?
-        .checked_add(trait_summary_bytes)?
-        .checked_add(16)?
-        .checked_add(selection_bytes)
+    // Keep Q, the centered design and residuals, plus the stacked chromosome
+    // rows. Count the shared design, column norms and triangular factor once.
+    let sample_rows = group.covariates.checked_mul(3)?.checked_add(group.traits.checked_mul(2)?)?;
+    let sample_values = sample_rows.checked_mul(group.samples)?;
+    let design_values = group.covariates.checked_mul(group.covariates.checked_add(1)?)?;
+    // One projection per trait and covariate, a scale and a null sum per
+    // trait, two degrees-of-freedom scalars and one word for intercept flags.
+    let summaries = group.traits.checked_mul(group.covariates.checked_add(2)?)?.checked_add(3)?;
+    sample_values
+        .checked_add(design_values)?
+        .checked_add(summaries)?
+        .checked_mul(8)?
+        .checked_add(group.samples.checked_mul(4)?)
 }
 
 /// Return the ascending union of pending chunks, deduplicating exact ranges.
@@ -173,12 +175,23 @@ mod tests {
     }
 
     #[test]
-    fn state_budget_accepts_exact_ceiling_and_rejects_next_sample() {
-        // Each one-trait, one-covariate group retains 36 * samples + 32 bytes.
-        let mut groups = [geometry(233_016); 8];
-        assert!(within_retained_memory_limits(1, 233_016, &groups));
+    fn state_budget_accepts_last_fitting_sample_and_rejects_next_sample() {
+        // Each one-trait, one-covariate group retains 44 * samples + 64 bytes.
+        // A total of 1,525,189 samples leaves 36 bytes in the 64 MiB budget.
+        let mut groups = [geometry(190_648); 8];
+        groups[7].samples += 5;
+        assert!(within_retained_memory_limits(1, 190_653, &groups));
         groups[7].samples += 1;
-        assert!(!within_retained_memory_limits(1, 233_017, &groups));
+        assert!(!within_retained_memory_limits(1, 190_654, &groups));
+    }
+
+    #[test]
+    fn quantitative_group_includes_shared_design_and_factorization() {
+        let group = TiledGroupGeometry { samples: 100, covariates: 3, traits: 2, binary: false };
+        // 1300 sample values, 12 design values, 13 summaries, 100 indices.
+        assert_eq!(super::retained_group_bytes(&group), Some(11_000));
+        let excessive = TiledGroupGeometry { samples: 1, covariates: usize::MAX / 16, ..group };
+        assert_eq!(super::retained_group_bytes(&excessive), None);
     }
 
     #[test]

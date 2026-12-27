@@ -76,6 +76,9 @@ fn linear_reordered_resume_preserves_four_columns_beyond_float32_precision() {
         assert_eq!(execution["output_writer"]["result_statistic_dtype"], "float64");
         assert_eq!(execution["genotype_summary_policy"], "float64_moments_v1");
         assert_eq!(execution["jax_policy"]["linear_loco_policy"], "scaled_prediction_full_null_variance_v1");
+        assert_eq!(execution["jax_policy"]["linear_reduction_policy"], "independent_trait_reductions_v1");
+        assert_eq!(execution["jax_policy"]["linear_variance_policy"], "explicit_residual_near_cutoff_v1");
+        assert!(execution["jax_policy"].get("approximate_firth_sparse_dispatch_policy").is_none());
         let part = only_parquet_part(&run_directory.join("parts"));
         let batch = ParquetRecordBatchReaderBuilder::try_new(File::open(part).unwrap())
             .unwrap()

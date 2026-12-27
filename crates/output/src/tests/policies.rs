@@ -42,6 +42,7 @@ fn assert_legacy_policy_rejected_before_mutation(
             crate::manifest::build_manifest_value_sha256(&legacy_manifest["execution_plan"])
                 .expect("legacy execution plan hashes"),
         );
+        assert_ne!(legacy_manifest["execution_plan_hash"], compatible_manifest["execution_plan_hash"]);
         let legacy_manifest_bytes = serde_json::to_vec_pretty(&legacy_manifest).expect("legacy manifest serializes");
         std::fs::write(&manifest_path, &legacy_manifest_bytes).expect("legacy manifest is written");
         let mut resume_plan = run_plan(&directory, &inputs, &phenotype_names, true, 1);
@@ -86,6 +87,28 @@ fn linear_resume_rejects_legacy_projection_policy() {
             policy_name,
         );
     }
+}
+
+#[test]
+fn linear_resume_requires_per_trait_reductions_and_current_variance_policy() {
+    for policy_name in ["linear_reduction_policy", "linear_variance_policy"] {
+        assert_legacy_policy_rejected_before_mutation(
+            g_plan::AssociationMode::Regenie2Linear,
+            g_plan::BinaryFallbackMethod::ScoreOnly,
+            "/execution_plan/jax_policy",
+            policy_name,
+        );
+    }
+}
+
+#[test]
+fn approximate_firth_resume_requires_oriented_sparse_dispatch_policy() {
+    assert_legacy_policy_rejected_before_mutation(
+        g_plan::AssociationMode::Regenie2Binary,
+        g_plan::BinaryFallbackMethod::FirthApproximate,
+        "/execution_plan/jax_policy",
+        "approximate_firth_sparse_dispatch_policy",
+    );
 }
 
 #[test]
