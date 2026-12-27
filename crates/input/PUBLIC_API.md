@@ -61,8 +61,15 @@ directly into its final trait-major matrix when the engine reaches it. The
 final allocation transfers to the backend. Only repeated noncontiguous
 chromosome blocks retain a counted matrix for clone fallback until the final
 use. Every aligned group carries required sample-set, covariate-design,
-phenotype-design, and prediction-alignment fingerprints; the phenotype digest
-covers names, trait-major shape, and the exact float32 values used by compute.
+phenotype-design, and prediction-alignment fingerprints. Each design digest
+covers the names, dtype, shape and exact little-endian values used by compute.
+
+Quantitative phenotype, covariate and LOCO tokens are parsed directly as
+binary64. Binary traits retain binary32 rounding, overflow checks, phenotype
+recoding and design fingerprints. The shared aligned buffers store both modes
+as `Vec<f64>`. For binary traits the conversion from binary32 to f64 is exact.
+Backends must preserve binary64 for quantitative traits and restore binary32
+operands for binary traits.
 Do not restore eager all-chromosome, raw-value, or per-trait aligned caches.
 Return stable layouts without cross-crate JSON.
 

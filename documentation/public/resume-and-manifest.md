@@ -45,8 +45,9 @@ Pre-release manifest schema version `0` stores immutable compatibility state onc
 `execution_plan`, with its SHA-256 digest in `execution_plan_hash`. Top-level
 fields are limited to manifest/output schema versions and mutable lifecycle
 metadata such as status, committed chunks, command, runtime, and interruption
-state. The pre-release Parquet output schema is version `0`; it makes `INFO` nullable when
-its expected-variance denominator is undefined.
+state. The pre-release Parquet output schema is version `1` for quantitative
+traits and `0` for binary traits. Both allow a null `INFO` when its
+expected-variance denominator is undefined.
 
 Initialization publishes the running status, command and runtime metadata
 together after validating the execution plan. The effective configuration is
@@ -192,9 +193,17 @@ projection, and safeguarded binary null fitting. Runs created before these
 policies were recorded require fresh output directories in both quantitative
 and binary modes; their results cannot be mixed with current parts.
 
-Quantitative manifests include the linear kernel settings. Older pre-release
-quantitative manifests without those settings cannot be resumed; start a new
-output directory so that every part uses the same numerical policy.
+Quantitative output schema 1 requires binary64 association statistics in
+the execution plan and all existing parts. The plan records
+`score_dtype` and `result_statistic_dtype` as `float64`, the genotype
+summary policy as `float64_moments_v1` and the linear LOCO policy as
+`scaled_prediction_full_null_variance_v1`. The manifest format version is
+independent of the output schema version. Version 0 quantitative output,
+incompatible plans and old part schemas require a fresh run in another
+directory. Leave completed files in the original directory unchanged.
+
+Binary output continues to use schema 0. Its recorded inputs, numerical
+policies and Parquet columns must still match for resume.
 
 Approximate-Firth manifests also identify the null solver's initial-convergence
 policy. Runs created before valid initial convergence was accepted require a

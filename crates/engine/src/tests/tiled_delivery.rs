@@ -24,7 +24,7 @@ struct SharedGroup {
 
 struct SharedChromosome {
     group_identifier: usize,
-    prediction_marker: u32,
+    prediction_marker: u64,
 }
 
 struct SharedSource {
@@ -100,7 +100,24 @@ impl Drop for SharedMaterializationGuard<'_> {
     }
 }
 
+fn shared_statistic_columns<Value: From<f32> + Clone>(
+    trait_count: usize,
+    variant_count: usize,
+) -> g_output::StatisticColumns<Value> {
+    let value_count = trait_count * variant_count;
+    g_output::StatisticColumns {
+        trait_count,
+        variant_count,
+        beta: vec![Value::from(1.0); value_count],
+        standard_error: vec![Value::from(1.0); value_count],
+        chi_squared: vec![Value::from(2.0); value_count],
+        log10_p_value: vec![Value::from(3.0); value_count],
+        correction_code: None,
+    }
+}
+
 struct SharedBackend {
+    association_mode: g_plan::AssociationMode,
     failure: SharedFailure,
     supported: bool,
     allow_dosage: bool,
@@ -115,6 +132,7 @@ struct SharedBackend {
 impl SharedBackend {
     fn new(failure: SharedFailure) -> Self {
         Self {
+            association_mode: g_plan::AssociationMode::Regenie2Linear,
             failure,
             supported: true,
             allow_dosage: false,
@@ -372,20 +390,19 @@ impl AssociationBackend for SharedBackend {
             std::fs::rename(replacement_path, path).expect("source identity changes after first consumer");
         }
         let trait_count = active_trait_indices.map_or(result.trait_count, <[usize]>::len);
-        let value_count = trait_count * logical_variant_count;
+        let association = match self.association_mode {
+            g_plan::AssociationMode::Regenie2Linear => {
+                Regenie2StatisticBatch::Linear(shared_statistic_columns(trait_count, logical_variant_count))
+            }
+            g_plan::AssociationMode::Regenie2Binary => {
+                Regenie2StatisticBatch::Binary(shared_statistic_columns(trait_count, logical_variant_count))
+            }
+        };
         let mut statistics = build_output_statistics(logical_variant_count);
         statistics.observation_count =
             vec![i32::try_from(result.sample_count).expect("fixture sample count fits i32"); logical_variant_count];
         Ok(MaterializedAssociationBatch {
-            association: Regenie2StatisticBatch {
-                trait_count,
-                variant_count: logical_variant_count,
-                beta: vec![1.0; value_count],
-                standard_error: vec![1.0; value_count],
-                chi_squared: vec![2.0; value_count],
-                log10_p_value: vec![3.0; value_count],
-                correction_code: None,
-            },
+            association,
             genotype_statistics: MaterializedGenotypeStatistics::Ready(statistics),
         })
     }
@@ -616,7 +633,7 @@ fn second_selection_failure_joins_pending_materialization_before_source_release(
     assert_eq!(event_count(&events, "release_source:"), 1, "{events:?}");
     let waiting = event_position(&events, "first_materialization_waiting");
     let rejected_selection = event_position(&events, "second_selection_with_pending_first");
-    let abort_release = event_position(&events, &format!("release_chromosome:0:{}", 1_f32.to_bits()));
+    let abort_release = event_position(&events, &format!("release_chromosome:0:{}", 1_f64.to_bits()));
     let finished = event_position(&events, "first_materialization_finished");
     let source_release = event_position(&events, "release_source:0");
     assert!(waiting < rejected_selection && rejected_selection < abort_release, "{events:?}");
@@ -815,7 +832,7 @@ fn seed_format(plan: g_plan::RunPlan, committed_chunks: &[&[usize]], format: g_p
                 variant_start_index,
                 NativeVariantMetadataHandle::try_new(&metadata).expect("fixture metadata is valid"),
                 CompletedGenotypeStatistics::Fresh { statistics: build_output_statistics(1), output_columns: None },
-                Regenie2StatisticBatch {
+                Regenie2StatisticBatch::Linear(g_output::StatisticColumns {
                     trait_count: 1,
                     variant_count: 1,
                     beta: vec![1.0],
@@ -823,7 +840,7 @@ fn seed_format(plan: g_plan::RunPlan, committed_chunks: &[&[usize]], format: g_p
                     chi_squared: vec![2.0],
                     log10_p_value: vec![3.0],
                     correction_code: None,
-                },
+                }),
             )
             .expect("seeded chunk is accepted by the real writer");
         }
@@ -845,8 +862,8 @@ fn asymmetric_resume_preserves_skipped_chromosome_state_and_reentry() {
     assert_eq!(event_count(&events, "transfer:"), 1, "{events:?}");
     assert_eq!(event_count(&events, "compute:"), 5, "{events:?}");
     assert!(events.contains(&"transfer:1:1".to_string()), "{events:?}");
-    let chromosome_one = 1_f32.to_bits();
-    let chromosome_two = 2_f32.to_bits();
+    let chromosome_one = 1_f64.to_bits();
+    let chromosome_two = 2_f64.to_bits();
     assert_eq!(
         event_count(&events, &format!("chromosome:0:{chromosome_one}")),
         1,
@@ -959,7 +976,7 @@ fn packed8_columns_require_valid_summaries_and_fresh_trait_results() {
             0,
             NativeVariantMetadataHandle::try_new(&metadata).expect("valid metadata"),
             statistics,
-            Regenie2StatisticBatch {
+            Regenie2StatisticBatch::Linear(g_output::StatisticColumns {
                 trait_count: 1,
                 variant_count: 1,
                 beta,
@@ -967,7 +984,7 @@ fn packed8_columns_require_valid_summaries_and_fresh_trait_results() {
                 chi_squared: vec![2.0],
                 log10_p_value: vec![3.0],
                 correction_code: None,
-            },
+            }),
         )
     };
     assert!(fresh(1).is_err());
@@ -1179,7 +1196,7 @@ fn three_distinct_masks_share_linear_input_and_stream_binary_input() {
         let mut plan = three_trait_run_plan(&fixture);
         plan.association_mode = mode;
         plan.correction.method = correction;
-        let backend = Arc::new(SharedBackend::new(SharedFailure::None));
+        let backend = Arc::new(SharedBackend { association_mode: mode, ..SharedBackend::new(SharedFailure::None) });
         let artifacts = execute_shared(plan, &backend, None).expect("three distinct selections complete");
         assert_eq!(artifacts.len(), 3);
         let events = backend.events();

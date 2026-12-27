@@ -173,8 +173,12 @@ fn run_output_write_task(
     stage_timings: &Mutex<OutputStageTimingAccumulator>,
     worker_commits: &Mutex<Vec<manifest::RunManifestChunkCommit>>,
 ) -> Result<(), OutputError> {
-    let Some(write_result) =
-        write_regenie_step2_chunk_job(&config.parts_directory, write_batch, config.collect_stage_timings)?
+    let Some(write_result) = write_regenie_step2_chunk_job(
+        &config.parts_directory,
+        write_batch,
+        config.association_mode,
+        config.collect_stage_timings,
+    )?
     else {
         return Ok(());
     };

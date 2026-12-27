@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use numpy::ndarray::{Array2, ArrayView, ArrayView1, ArrayView2, ArrayView3, Ix1, Ix2};
+use numpy::ndarray::{Array, ArrayView, ArrayView1, ArrayView2, ArrayView3, IntoDimension, Ix1, Ix2};
 use numpy::{
     Element, IntoPyArray, PyArray, PyArray1, PyArray2, PyArray3, PyArrayDescrMethods, PyArrayMethods, PyUntypedArray,
     PyUntypedArrayMethods, dtype,
@@ -14,7 +14,28 @@ use g_engine as native_engine;
 use g_genotype as native_genotype;
 use g_output as native_output;
 
-use super::{BatchStatistics, PyJaxBackendError};
+use super::{BackendKind, BatchStatistics, PyJaxBackendError};
+
+/// Retain the quantitative input allocation and restore the binary kernels' original input type.
+pub(super) fn numeric_input(
+    py: Python<'_>,
+    kind: BackendKind,
+    shape: impl IntoDimension,
+    values: Vec<f64>,
+) -> Result<Bound<'_, PyUntypedArray>, PyJaxBackendError> {
+    let dimensions = shape.into_dimension();
+    let array = match kind {
+        BackendKind::Linear => {
+            Array::from_shape_vec(dimensions, values).map(|array| array.into_pyarray(py).as_untyped().clone())
+        }
+        BackendKind::BinaryScore | BackendKind::BinaryFirth => {
+            #[expect(clippy::cast_possible_truncation, reason = "Binary association uses float32 input arrays.")]
+            let binary_values = values.into_iter().map(|value| value as f32).collect();
+            Array::from_shape_vec(dimensions, binary_values).map(|array| array.into_pyarray(py).as_untyped().clone())
+        }
+    };
+    array.map_err(|error| PyJaxBackendError::InvalidInput(format!("Invalid backend input shape: {error}")))
+}
 
 #[pyclass(frozen)]
 struct Packed8ArrayOwner {
@@ -128,19 +149,16 @@ pub(super) fn into_python_genotype_batch(
     genotypes: native_genotype::OwnedGenotypeBuffer,
     variant_count: usize,
     sample_count: usize,
-) -> PyResult<Py<PyAny>> {
+    kind: BackendKind,
+) -> Result<Py<PyAny>, PyJaxBackendError> {
     match genotypes {
         native_genotype::OwnedGenotypeBuffer::Dosage(values) => {
-            Ok(Array2::from_shape_vec((variant_count, sample_count), values)
-                .expect("engine-validated dosage matrix shape")
-                .into_pyarray(py)
-                .into_any()
-                .unbind())
+            Ok(numeric_input(py, kind, (variant_count, sample_count), values)?.into_any().unbind())
         }
         native_genotype::OwnedGenotypeBuffer::Packed8(values) => {
-            let owner = Bound::new(py, Packed8ArrayOwner { values })?;
+            let owner = Bound::new(py, Packed8ArrayOwner { values }).map_err(PyJaxBackendError::Python)?;
             let array_view = ArrayView3::from_shape((variant_count, sample_count, 2), &owner.get().values[..])
-                .map_err(|error| PyValueError::new_err(format!("Invalid packed8 genotype shape: {error}")))?;
+                .map_err(|error| PyJaxBackendError::InvalidInput(format!("Invalid packed8 genotype shape: {error}")))?;
             let values = unsafe {
                 // The frozen private owner never mutates or reallocates its buffer. The ndarray
                 // receives an owned reference to that owner as its base, so the pooled allocation
@@ -158,9 +176,10 @@ pub(super) fn parse_host_materialized_batch(
     payload: &Bound<'_, PyAny>,
     output_statistics: BatchStatistics,
     logical_variant_count: usize,
+    kind: BackendKind,
 ) -> PyResult<native_engine::MaterializedAssociationBatch> {
     let association_payload = payload.getattr("association")?;
-    let association = parse_host_association_batch(py, &association_payload, logical_variant_count)?;
+    let association = parse_host_association_batch(py, &association_payload, logical_variant_count, kind)?;
     let raw_statistics_payload = payload.getattr("raw_packed8_statistics")?;
     let genotype_statistics = match (output_statistics, raw_statistics_payload.is_none()) {
         (BatchStatistics::Decoded(statistics), true) => {
@@ -229,7 +248,29 @@ fn parse_host_association_batch(
     py: Python<'_>,
     payload: &Bound<'_, PyAny>,
     logical_variant_count: usize,
+    kind: BackendKind,
 ) -> PyResult<native_output::Regenie2StatisticBatch> {
+    // Use the requested mode, never the returned dtype, to select the writer's precision.
+    match kind {
+        BackendKind::Linear => {
+            let columns = parse_statistic_columns::<f64>(py, payload, logical_variant_count)?;
+            if columns.correction_code.is_some() {
+                return Err(PyValueError::new_err("Linear association must not include binary correction codes."));
+            }
+            Ok(native_output::Regenie2StatisticBatch::Linear(columns))
+        }
+        BackendKind::BinaryScore | BackendKind::BinaryFirth => {
+            parse_statistic_columns::<f32>(py, payload, logical_variant_count)
+                .map(native_output::Regenie2StatisticBatch::Binary)
+        }
+    }
+}
+
+fn parse_statistic_columns<Value: Element + Copy>(
+    py: Python<'_>,
+    payload: &Bound<'_, PyAny>,
+    logical_variant_count: usize,
+) -> PyResult<native_output::StatisticColumns<Value>> {
     let beta_object = payload.getattr("beta")?;
     let standard_error_object = payload.getattr("standard_error")?;
     let chi_squared_object = payload.getattr("chi_squared")?;
@@ -246,13 +287,16 @@ fn parse_host_association_batch(
             return Err(PyValueError::new_err(format!("{label} dtype must match beta dtype.")));
         }
     }
-    if !observed_dtype.is_equiv_to(&dtype::<f32>(py)) {
-        return Err(PyValueError::new_err("Host association statistics must use float32 dtype."));
+    if !observed_dtype.is_equiv_to(&dtype::<Value>(py)) {
+        return Err(PyValueError::new_err(format!(
+            "Host association statistics must use {} dtype.",
+            dtype::<Value>(py)
+        )));
     }
-    let beta = beta.cast::<PyArray<f32, Ix2>>()?.readonly();
-    let standard_error = standard_error.cast::<PyArray<f32, Ix2>>()?.readonly();
-    let chi_squared = chi_squared.cast::<PyArray<f32, Ix2>>()?.readonly();
-    let log10_p_value = log10_p_value.cast::<PyArray<f32, Ix2>>()?.readonly();
+    let beta = beta.cast::<PyArray<Value, Ix2>>()?.readonly();
+    let standard_error = standard_error.cast::<PyArray<Value, Ix2>>()?.readonly();
+    let chi_squared = chi_squared.cast::<PyArray<Value, Ix2>>()?.readonly();
+    let log10_p_value = log10_p_value.cast::<PyArray<Value, Ix2>>()?.readonly();
     let expected_shape = beta.shape();
     for (label, observed_shape) in [
         ("standard_error", standard_error.shape()),
@@ -282,7 +326,7 @@ fn parse_host_association_batch(
             logical_variant_count,
         )?)
     };
-    Ok(native_output::Regenie2StatisticBatch {
+    Ok(native_output::StatisticColumns {
         trait_count,
         variant_count: logical_variant_count,
         beta: copy_array_values(&beta.as_array()),
@@ -327,9 +371,103 @@ fn parse_correction_codes(
 
 #[cfg(test)]
 mod tests {
-    use numpy::ndarray::{Array2, ShapeBuilder, s};
+    use std::path::PathBuf;
 
-    use super::copy_array_values;
+    use numpy::ndarray::{Array2, ShapeBuilder, s};
+    use numpy::{PyArray1, PyArray2, PyArrayMethods};
+    use pyo3::prelude::*;
+
+    use super::{BackendKind, copy_array_values, native_output, numeric_input, parse_host_association_batch};
+
+    fn with_numpy(test: impl FnOnce(Python<'_>) -> PyResult<()>) -> PyResult<()> {
+        Python::initialize();
+        Python::attach(|py| {
+            // A cargo test embeds the base interpreter even when uv installed
+            // the project's NumPy in its virtual environment.
+            if py.import("importlib.util")?.call_method1("find_spec", ("numpy",))?.is_none() {
+                let environment = std::env::var_os("UV_PROJECT_ENVIRONMENT")
+                    .map_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".venv"), PathBuf::from);
+                let version = py.version_info();
+                let packages = if cfg!(windows) {
+                    environment.join("Lib/site-packages")
+                } else {
+                    environment.join(format!("lib/python{}.{}/site-packages", version.major, version.minor))
+                };
+                py.import("sys")?.getattr("path")?.call_method1("append", (packages.as_os_str(),))?;
+            }
+            py.import("numpy")?;
+            test(py)
+        })
+    }
+
+    fn association<'py>(py: Python<'py>, values: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+        let payload = py.import("types")?.getattr("SimpleNamespace")?.call0()?;
+        for column in ["beta", "standard_error", "chi_squared", "log10_p_value"] {
+            payload.setattr(column, values)?;
+        }
+        payload.setattr("correction_code", py.None())?;
+        Ok(payload)
+    }
+
+    #[test]
+    fn numeric_inputs_and_results_preserve_mode_specific_precision_and_ownership() -> PyResult<()> {
+        with_numpy(|py| {
+            let exact = 1.0_f64.next_up();
+            let matrix = numeric_input(py, BackendKind::Linear, (3, 2), vec![exact, 4.0, 2.0, 5.0, 3.0, 6.0])
+                .expect("valid input shape");
+            let transposed = matrix.getattr("T")?;
+            let payload = association(py, &transposed)?;
+            let batch = parse_host_association_batch(py, &payload, 3, BackendKind::Linear)?;
+            matrix.call_method1("fill", (0,))?;
+            let native_output::Regenie2StatisticBatch::Linear(columns) = batch else {
+                panic!("quantitative output must be float64");
+            };
+            for column in [columns.beta, columns.standard_error, columns.chi_squared, columns.log10_p_value] {
+                assert_eq!(column, [exact, 2.0, 3.0, 4.0, 5.0, 6.0]);
+            }
+            let mean = numeric_input(py, BackendKind::Linear, 1, vec![exact]).expect("one mean");
+            assert_eq!(mean.cast::<PyArray1<f64>>()?.readonly().as_slice()?, &[exact]);
+            assert!(numeric_input(py, BackendKind::Linear, 2, vec![exact]).is_err());
+            for kind in [BackendKind::BinaryScore, BackendKind::BinaryFirth] {
+                let binary_input = numeric_input(py, kind, (1, 1), vec![exact]).expect("binary input");
+                let binary = association(py, binary_input.as_any())?;
+                let codes = PyArray2::<u8>::from_vec2(py, &[vec![1]])?;
+                binary.setattr("correction_code", codes)?;
+                let result = parse_host_association_batch(py, &binary, 1, kind)?;
+                let native_output::Regenie2StatisticBatch::Binary(columns) = result else {
+                    panic!("binary output must be float32");
+                };
+                assert_eq!(columns.beta, [1.0_f32]);
+                assert_eq!(columns.correction_code, Some(vec![1]));
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn host_statistics_reject_precision_and_shape_mismatches() -> PyResult<()> {
+        with_numpy(|py| {
+            let quantitative = numeric_input(py, BackendKind::Linear, (1, 2), vec![1.0, 2.0]).expect("QT input");
+            let binary = numeric_input(py, BackendKind::BinaryScore, (1, 2), vec![1.0, 2.0]).expect("BT input");
+            let payload = association(py, binary.as_any())?;
+            let parse_linear = || parse_host_association_batch(py, &payload, 2, BackendKind::Linear);
+            assert!(parse_linear().unwrap_err().to_string().contains("float64"));
+            payload.setattr("beta", &quantitative)?;
+            assert!(parse_linear().unwrap_err().to_string().contains("standard_error dtype"));
+            let payload = association(py, quantitative.as_any())?;
+            let parse = |kind, count| parse_host_association_batch(py, &payload, count, kind);
+            for kind in [BackendKind::BinaryScore, BackendKind::BinaryFirth] {
+                assert!(parse(kind, 2).unwrap_err().to_string().contains("float32"));
+            }
+            assert!(parse(BackendKind::Linear, 1).unwrap_err().to_string().contains("logical variant count"));
+            payload.setattr("chi_squared", quantitative.getattr("T")?)?;
+            assert!(parse(BackendKind::Linear, 2).unwrap_err().to_string().contains("chi_squared shape"));
+            payload.setattr("chi_squared", &quantitative)?;
+            payload.setattr("correction_code", PyArray2::<u8>::from_vec2(py, &[vec![1, 1]])?)?;
+            assert!(parse(BackendKind::Linear, 2).unwrap_err().to_string().contains("correction codes"));
+            Ok(())
+        })
+    }
 
     #[test]
     fn contiguous_statistics_keep_trait_major_order() {

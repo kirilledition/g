@@ -46,13 +46,17 @@ native-summary path; raw moments alone cannot safely reconstruct that variance.
 Unshifted variants continue to use the supplied native sums of squares.
 
 Covariate preparation uses `float64` conditioning and QR once per aligned
-sample group. Quantitative preparation keeps its covariate basis and phenotype
-residuals in `float64` until chromosome residual projection; genotype chunks
-and score operands remain `float32`. Compared with storing those shared arrays
-in `float32`, persistent storage grows by approximately
-`4 × samples × (covariate parameters + phenotypes)` bytes: about 60 MB for
-500,000 samples, 20 parameters, and 10 phenotypes. Setup also needs temporary
-conditioning arrays. Binary preparation stores its final conditioned design
+sample group. Quantitative analysis uses `float64` for the basis, residuals,
+decoded dosages, moments, score operands and four association statistics.
+One dense dosage matrix needs `8 × samples × variants in the block` bytes.
+For 100,000 selected samples and 1,024 variants this is about 781 MiB, before
+temporary arrays. Raw packed bytes and integer probability sums retain
+their original widths. The four uncompressed QT result fields take 32 bytes
+per trait and variant. A smaller variant block can help when migrating a
+memory-constrained run. Measure peak memory and warm time on the actual
+build. Estimates from the previous quantitative precision may differ.
+
+Binary preparation stores its final conditioned design
 in `float32` and pays the QR cost during group preparation.
 Its chromosome-level null fit uses `float64` safeguarded Newton arithmetic;
 per-variant score computation remains `float32`.
@@ -98,7 +102,7 @@ Use cold-process timing for batch-job wall-clock expectations. Use warm-cache
 or hot same-process timing only when that is the workflow being measured.
 
 Fresh GPU compilation can choose different vendor matrix kernels, changing low
-float32 bits as well as runtime even with identical source and inputs. Record
+floating-point bits as well as runtime even with identical source and inputs. Record
 software versions, device details, and compilation-cache provenance when
 comparing results. The [profiling review](../development/performance-review-2026-09-24.md)
 includes controlled replay that separates this variation from a decoding change.
@@ -323,7 +327,7 @@ per CUDA context. The driver can keep free pages across synchronizations
 and larger batches may need more space. Closing the genotype cache
 does not close this pool.
 
-A batch needs approximately `variants × (2 × selected_samples + 29)` bytes
+A batch needs approximately `variants × (2 × selected_samples + 37)` bytes
 including padding. Before promotion, host memory also holds a copy of the
 used compressed bytes and metadata. Promotion releases these copies.
 When the budget fills, later batches run normally. Leaving the context releases all retained

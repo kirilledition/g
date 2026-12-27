@@ -32,7 +32,7 @@ pub(crate) fn write_host_association_batch(
             (handle, None)
         }
     };
-    g_output::write_regenie2_multi_trait_chunk_f32(writer_sessions, active_trait_indices, &chunk_handle, result)?;
+    g_output::write_regenie2_multi_trait_chunk(writer_sessions, active_trait_indices, &chunk_handle, result)?;
     // The backend gates reuse on successful completion of the entire run.
     if let Some(columns) = output_columns {
         columns.set(chunk_handle).map_err(|_| {

@@ -8,7 +8,7 @@ use std::arch::x86 as arch;
 use std::arch::x86_64 as arch;
 use std::mem::MaybeUninit;
 
-use super::{DosageSummary, EIGHT_BIT_PROBABILITY_SCALE_RECIPROCAL, EightBitRawIntegerSummary};
+use super::{BINARY_EIGHT_BIT_RECIPROCAL, DosageSummary, EightBitRawIntegerSummary};
 
 const VECTOR_BYTES: usize = size_of::<arch::__m256i>();
 pub(super) const SAMPLES_PER_VECTOR: usize = VECTOR_BYTES / 2;
@@ -136,23 +136,35 @@ fn sum_counts(counts: arch::__m256i) -> i32 {
 
 #[inline]
 #[target_feature(enable = "avx2")]
-fn write_dosages(raw: arch::__m256i, output: &mut [MaybeUninit<f32>; SAMPLES_PER_VECTOR]) {
+fn write_dosages<const LINEAR: bool>(raw: arch::__m256i, output: &mut [MaybeUninit<f64>; SAMPLES_PER_VECTOR]) {
     let lower = arch::_mm256_cvtepu16_epi32(arch::_mm256_castsi256_si128(raw));
     let upper = arch::_mm256_cvtepu16_epi32(arch::_mm256_extracti128_si256::<1>(raw));
-    let scale = arch::_mm256_set1_ps(EIGHT_BIT_PROBABILITY_SCALE_RECIPROCAL);
-    let (first, second) = output.split_at_mut(8);
-    // SAFETY: the two disjoint halves each have eight writable f32 slots.
-    // storeu supports unaligned addresses and initializes every slot.
-    unsafe {
-        arch::_mm256_storeu_ps(first.as_mut_ptr().cast(), arch::_mm256_mul_ps(arch::_mm256_cvtepi32_ps(lower), scale));
-        arch::_mm256_storeu_ps(second.as_mut_ptr().cast(), arch::_mm256_mul_ps(arch::_mm256_cvtepi32_ps(upper), scale));
+    let groups = [
+        arch::_mm256_castsi256_si128(lower),
+        arch::_mm256_extracti128_si256::<1>(lower),
+        arch::_mm256_castsi256_si128(upper),
+        arch::_mm256_extracti128_si256::<1>(upper),
+    ];
+    let (slots, []) = output.as_chunks_mut::<4>() else {
+        unreachable!("AVX2 outputs cover four groups of four dosages");
+    };
+    for (integers, destination) in groups.into_iter().zip(slots) {
+        let dosages = if LINEAR {
+            arch::_mm256_div_pd(arch::_mm256_cvtepi32_pd(integers), arch::_mm256_set1_pd(255.0))
+        } else {
+            let scale = arch::_mm_set1_ps(BINARY_EIGHT_BIT_RECIPROCAL);
+            arch::_mm256_cvtps_pd(arch::_mm_mul_ps(arch::_mm_cvtepi32_ps(integers), scale))
+        };
+        // SAFETY: each destination contains exactly four disjoint writable
+        // f64 slots. Unaligned stores initialize all sixteen slots in order.
+        unsafe { arch::_mm256_storeu_pd(destination.as_mut_ptr().cast(), dosages) };
     }
 }
 
 #[target_feature(enable = "avx2")]
-pub(super) fn decode_dosages(
+pub(super) fn decode_dosages<const LINEAR: bool>(
     probabilities: &[u8],
-    output: &mut [MaybeUninit<f32>],
+    output: &mut [MaybeUninit<f64>],
     collect_counts: bool,
 ) -> Option<DosageSummary> {
     let mut summary = EightBitRawIntegerSummary::new(collect_counts);
@@ -168,13 +180,13 @@ pub(super) fn decode_dosages(
                 return None;
             }
             let raw = accumulators.record(pairs, collect_counts);
-            write_dosages(raw, target);
+            write_dosages::<LINEAR>(raw, target);
         }
         accumulators.flush(&mut summary);
     }
     summary.selected_observation_count =
         i32::try_from(blocks.len() * SAMPLES_PER_VECTOR).expect("sample count should fit i32");
-    super::decode_scalar_pairs(tail, output_tail, &mut summary).then(|| summary.into_decode_summary())
+    super::decode_scalar_pairs::<LINEAR>(tail, output_tail, &mut summary).then(|| summary.into_decode_summary())
 }
 
 #[target_feature(enable = "avx2")]

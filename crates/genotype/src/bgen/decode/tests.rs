@@ -9,7 +9,7 @@ use super::*;
 
 #[derive(Debug)]
 struct DecodedTile {
-    output_values: Vec<f32>,
+    output_values: Vec<f64>,
     dosage_sum: Vec<f64>,
     dosage_square_sum: Vec<f64>,
     observation_count: Vec<i32>,
@@ -84,11 +84,11 @@ fn probability_bit_count_offset(sample_count: usize) -> usize {
     4 + 2 + 1 + 1 + sample_count + 1
 }
 
-fn dosage_output_with_sentinels(value_count: usize) -> Vec<MaybeUninit<f32>> {
-    vec![MaybeUninit::new(f32::NAN); value_count]
+fn dosage_output_with_sentinels(value_count: usize) -> Vec<MaybeUninit<f64>> {
+    vec![MaybeUninit::new(f64::NAN); value_count]
 }
 
-fn initialized_f32_values(values: Vec<MaybeUninit<f32>>) -> Vec<f32> {
+fn initialized_f64_values(values: Vec<MaybeUninit<f64>>) -> Vec<f64> {
     values
         .into_iter()
         .map(|value| {
@@ -105,6 +105,20 @@ fn decode_blocks(
     sample_indices: &[usize],
     collect_sparse_candidate_counts: bool,
 ) -> Result<DecodedTile, VariantDecodeFailure> {
+    decode_blocks_with_precision::<true>(
+        probability_blocks,
+        sample_count,
+        sample_indices,
+        collect_sparse_candidate_counts,
+    )
+}
+
+fn decode_blocks_with_precision<const LINEAR: bool>(
+    probability_blocks: &[Vec<u8>],
+    sample_count: usize,
+    sample_indices: &[usize],
+    collect_sparse_candidate_counts: bool,
+) -> Result<DecodedTile, VariantDecodeFailure> {
     let encoded_probability_blocks = probability_blocks
         .iter()
         .map(|probability_block| EncodedProbabilityBlock {
@@ -112,7 +126,7 @@ fn decode_blocks(
             declared_uncompressed_block_length: probability_block.len(),
         })
         .collect::<Vec<_>>();
-    decode_encoded_blocks(
+    decode_encoded_blocks::<LINEAR>(
         &encoded_probability_blocks,
         CompressionType::None,
         sample_count,
@@ -121,7 +135,7 @@ fn decode_blocks(
     )
 }
 
-fn decode_encoded_blocks(
+fn decode_encoded_blocks<const LINEAR: bool>(
     probability_blocks: &[EncodedProbabilityBlock<'_>],
     compression_type: CompressionType,
     sample_count: usize,
@@ -163,7 +177,7 @@ fn decode_encoded_blocks(
             observation_count: &mut observation_count,
             sparse_candidate_counts,
         };
-        decode_variant_major_dosage_tile(
+        decode_variant_major_dosage_tile::<LINEAR>(
             VariantMajorTileDecodeRequest {
                 mmap: &mmap,
                 compression_type,
@@ -179,7 +193,7 @@ fn decode_encoded_blocks(
     }
 
     Ok(DecodedTile {
-        output_values: initialized_f32_values(output_values),
+        output_values: initialized_f64_values(output_values),
         dosage_sum,
         dosage_square_sum,
         observation_count,
@@ -221,14 +235,14 @@ fn compressed_decode_error_message(
     declared_uncompressed_block_length: usize,
 ) -> String {
     let encoded_probability_block = EncodedProbabilityBlock { probability_payload, declared_uncompressed_block_length };
-    match decode_encoded_blocks(&[encoded_probability_block], compression_type, 3, &[0, 1, 2], false) {
+    match decode_encoded_blocks::<true>(&[encoded_probability_block], compression_type, 3, &[0, 1, 2], false) {
         Ok(_) => panic!("invalid compressed probability block should fail"),
         Err(failure) => failure.source.to_string(),
     }
 }
 
 fn assert_three_sample_hard_call_decode(decoded: &DecodedTile) {
-    let expected_output_values = [0.0_f32, 1.0, 2.0];
+    let expected_output_values = [0.0_f64, 1.0, 2.0];
     assert_eq!(decoded.output_values.len(), expected_output_values.len());
     for (observed_value, expected_value) in decoded.output_values.iter().zip(expected_output_values) {
         assert!((observed_value - expected_value).abs() < 1.0e-6);
@@ -321,10 +335,11 @@ fn compressed_variant_major_decode_accepts_valid_zlib_and_zstandard_payloads() {
             probability_payload,
             declared_uncompressed_block_length: probability_block.len(),
         };
-        let decoded = decode_encoded_blocks(&[encoded_probability_block], compression_type, 3, &[0, 1, 2], false)
-            .unwrap_or_else(|failure| {
-                panic!("{compression_type:?} probability block should decode: {}", failure.source)
-            });
+        let decoded =
+            decode_encoded_blocks::<true>(&[encoded_probability_block], compression_type, 3, &[0, 1, 2], false)
+                .unwrap_or_else(|failure| {
+                    panic!("{compression_type:?} probability block should decode: {}", failure.source)
+                });
         assert_three_sample_hard_call_decode(&decoded);
     }
 }
@@ -456,9 +471,9 @@ fn variant_major_eight_bit_decode_preserves_selection_order_and_imputes_missing_
     let fractional_missing_block = probability_block(3, &[2, 0x82, 2], 0, 8, &[128, 0, 0, 0, 64, 64]);
     let fractional_missing = decode_blocks(&[fractional_missing_block], 3, &[2, 1, 0], false)
         .unwrap_or_else(|_| panic!("fractional missing variant-major decode should succeed"));
-    let first_selected_dosage = 318.0_f32 / 255.0;
-    let third_selected_dosage = 254.0_f32 / 255.0;
-    let imputed_dosage = 286.0_f32 / 255.0;
+    let first_selected_dosage = 318.0_f64 / 255.0;
+    let third_selected_dosage = 254.0_f64 / 255.0;
+    let imputed_dosage = 286.0_f64 / 255.0;
     for (observed_value, expected_value) in
         fractional_missing.output_values.iter().zip([first_selected_dosage, imputed_dosage, third_selected_dosage])
     {
@@ -536,8 +551,11 @@ fn assert_eight_bit_decode_matches_legacy_lookup(
         let lookup_index = usize::from(u16::from_le_bytes(probability_pair));
         let expected_dosage =
             if ploidy[sample_index] == 0x82 { expected_missing_dosage } else { dosage_lookup[lookup_index] };
+        // Binary testing converts the native buffer to binary32 at transfer.
+        #[allow(clippy::cast_possible_truncation)]
+        let observed = decoded.output_values[variant_index * sample_indices.len() + selected_index] as f32;
         assert_eq!(
-            decoded.output_values[variant_index * sample_indices.len() + selected_index].to_bits(),
+            observed.to_bits(),
             expected_dosage.to_bits(),
             "variant {variant_index}, selected position {selected_index}, file position {sample_index}, pair {probability_pair:?}"
         );
@@ -587,9 +605,13 @@ fn exhaustive_eight_bit_decode_matches_legacy_lookup_across_selection_and_missin
         (0..sample_count).rev().collect::<Vec<_>>(),
     ] {
         for collect_sparse_candidate_counts in [false, true] {
-            let decoded =
-                decode_blocks(&probability_blocks, sample_count, &sample_indices, collect_sparse_candidate_counts)
-                    .unwrap_or_else(|_| panic!("every valid eight-bit probability pair should decode"));
+            let decoded = decode_blocks_with_precision::<false>(
+                &probability_blocks,
+                sample_count,
+                &sample_indices,
+                collect_sparse_candidate_counts,
+            )
+            .unwrap_or_else(|_| panic!("every valid eight-bit probability pair should decode"));
             for (variant_index, ploidy) in [&present_ploidy, &missing_ploidy].into_iter().enumerate() {
                 assert_eight_bit_decode_matches_legacy_lookup(
                     &decoded,
@@ -616,7 +638,7 @@ fn eight_bit_indexed_decode_preserves_sparse_count_boundaries_and_excludes_missi
     let probability_blocks =
         [&present_ploidy, &missing_ploidy].map(|ploidy| probability_block(7, ploidy, 0, 8, &probabilities));
     let sample_indices = [6, 4, 2, 0, 5, 3, 1];
-    let decoded = decode_blocks(&probability_blocks, 7, &sample_indices, true)
+    let decoded = decode_blocks_with_precision::<false>(&probability_blocks, 7, &sample_indices, true)
         .unwrap_or_else(|_| panic!("sparse boundary fixture should decode"));
     let dosage_lookup = legacy_unphased_eight_bit_dosage_lookup();
     for (variant_index, ploidy) in [&present_ploidy, &missing_ploidy].into_iter().enumerate() {
@@ -648,13 +670,12 @@ fn eight_bit_missing_imputation_rounds_integer_mean_once_and_handles_all_missing
         probability_block(3, &[2, 0x82, 2], 0, 8, &[200, 0, 0, 0, 200, 0]),
         probability_block(3, &[0x82; 3], 0, 8, &[0; 6]),
     ];
-    let decoded = decode_blocks(&probability_blocks, 3, &[2, 1, 0], true)
+    let decoded = decode_blocks_with_precision::<false>(&probability_blocks, 3, &[2, 1, 0], true)
         .unwrap_or_else(|_| panic!("fractional and all-missing variants should decode"));
     let expected_values = [observed_dosage, expected_missing_dosage, observed_dosage, 0.0, 0.0, 0.0];
-    assert_eq!(
-        decoded.output_values.iter().map(|value| value.to_bits()).collect::<Vec<_>>(),
-        expected_values.map(f32::to_bits)
-    );
+    #[allow(clippy::cast_possible_truncation)]
+    let observed_bits = decoded.output_values.iter().map(|value| (*value as f32).to_bits()).collect::<Vec<_>>();
+    assert_eq!(observed_bits, expected_values.map(f32::to_bits));
     assert_eq!(decoded.dosage_sum, vec![220.0 / 255.0, 0.0]);
     assert_eq!(decoded.dosage_square_sum, vec![24_200.0 / 65_025.0, 0.0]);
     assert_eq!(decoded.observation_count, vec![2, 0]);
@@ -688,12 +709,7 @@ fn large_eight_bit_cohorts_preserve_fractional_moments_and_missing_imputation() 
             assert!((decoded.dosage_sum[variant_index] - expected_sum).abs() < 1.0e-9);
             assert!((decoded.dosage_square_sum[variant_index] - expected_square_sum).abs() < 1.0e-9);
         }
-        assert!(
-            decoded
-                .output_values
-                .iter()
-                .all(|dosage| (f64::from(*dosage) - expected_dosage).abs() < f64::from(f32::EPSILON))
-        );
+        assert!(decoded.output_values.iter().all(|dosage| (*dosage - expected_dosage).abs() < f64::EPSILON));
         let statistics = crate::preprocess::build_chunk_stats_from_summaries(
             decoded.dosage_sum,
             decoded.dosage_square_sum,
@@ -708,12 +724,14 @@ fn large_eight_bit_cohorts_preserve_fractional_moments_and_missing_imputation() 
         )
         .expect("accurate fractional moments should build statistics");
         for mean in statistics.compute.genotype_mean {
-            assert!((f64::from(mean) - expected_dosage).abs() < 2.0e-8);
+            assert!((mean - expected_dosage).abs() < f64::EPSILON);
         }
         let square_sums = statistics.compute.imputed_dosage_square_sum.expect("linear moments should be retained");
         assert_eq!(square_sums[0].to_bits(), square_sums[1].to_bits());
         let expected_square_sum = f64::from(sample_count) * expected_dosage.powi(2);
-        assert!((f64::from(square_sums[0]) / expected_square_sum - 1.0).abs() < 6.0e-8);
+        for total in square_sums {
+            assert!((total / expected_square_sum - 1.0).abs() < 2.0 * f64::EPSILON);
+        }
     }
 }
 
@@ -753,6 +771,51 @@ fn large_eight_bit_decode_preserves_rare_variant_info_and_allele_bounds() {
 }
 
 #[test]
+fn linear_decode_keeps_the_smallest_nonzero_unphased_and_phased_dosages() {
+    for bits in [8, 12, 16, 24, 32] {
+        let maximum = u32::MAX >> (32 - bits);
+        for phased in [0, 1] {
+            let second = if phased == 0 { 1 } else { maximum };
+            let block = probability_block(3, &[2, 0x82, 2], phased, bits, &[maximum - 1, second, 0, 0, 0, 1]);
+            let decoded = decode_blocks(&[block], 3, &[0, 1, 2], false)
+                .unwrap_or_else(|_| panic!("valid rare probabilities should decode"));
+            let scale = f64::from(maximum);
+            let expected = [1.0 / scale, 1.0, (2.0 * scale - 1.0) / scale];
+            assert_eq!(decoded.output_values, expected, "bit width {bits}, phase {phased}");
+            assert_eq!(decoded.observation_count, [2]);
+        }
+    }
+}
+
+#[test]
+fn binary_generic_decode_retains_probability_order_and_imputation() {
+    let indices = (0..100).collect::<Vec<_>>();
+    let mut ploidy = [2; 100];
+    ploidy[99] = 0x82;
+    for bits in [12, 16, 24, 32] {
+        let maximum = u32::MAX >> (32 - bits);
+        let first = maximum - maximum / 5;
+        let mut probabilities = [first, 1].repeat(99);
+        probabilities.extend_from_slice(&[0, 0]);
+        for phased in [0, 1] {
+            let block = probability_block(100, &ploidy, phased, bits, &probabilities);
+            let decoded = decode_blocks_with_precision::<false>(&[block], 100, &indices, true)
+                .unwrap_or_else(|_| panic!("valid binary BGEN fixture should decode"));
+            let scale = f64::from(maximum);
+            let scaled_first = f64::from(first) / scale;
+            let expected =
+                if phased == 0 { 2.0 - (2.0 * scaled_first + 1.0 / scale) } else { 2.0 - (scaled_first + 1.0 / scale) };
+            let sum = (0..99).fold(0.0, |accumulated, _| accumulated + expected);
+            let squares = (0..99).fold(0.0, |accumulated, _| accumulated + expected * expected);
+            assert_eq!(decoded.dosage_sum[0].to_bits(), sum.to_bits());
+            assert_eq!(decoded.dosage_square_sum[0].to_bits(), squares.to_bits());
+            assert!(decoded.output_values[..99].iter().all(|value| value.to_bits() == expected.to_bits()));
+            assert_eq!(decoded.output_values[99].to_bits(), (sum / 99.0).to_bits());
+        }
+    }
+}
+
+#[test]
 fn generic_decode_preserves_precise_moments_across_probability_widths_and_phasing() {
     for probability_bit_count in 1..=32 {
         // Exercise large cohorts on both a common dense width and the widest
@@ -780,10 +843,11 @@ fn generic_decode_preserves_precise_moments_across_probability_widths_and_phasin
             let expected_sum = f64::from(sample_count - 2) * expected_dosage + 2.0;
             let expected_square_sum = f64::from(sample_count - 2) * expected_dosage.powi(2) + 4.0;
             let expected_mean = expected_sum / f64::from(sample_count - 1);
-            assert!((decoded.dosage_sum[0] / expected_sum - 1.0).abs() < 2.0e-11);
-            assert!((decoded.dosage_square_sum[0] / expected_square_sum - 1.0).abs() < 2.0e-11);
+            assert!((decoded.dosage_sum[0] / expected_sum - 1.0).abs() < 4.0 * f64::EPSILON);
+            assert!((decoded.dosage_square_sum[0] / expected_square_sum - 1.0).abs() < 4.0 * f64::EPSILON);
             let imputed_value = *decoded.output_values.last().expect("reversed missing call should be last");
-            assert!((f64::from(imputed_value) - expected_mean).abs() < f64::from(f32::EPSILON));
+            assert!((imputed_value - expected_mean).abs() < 4.0 * f64::EPSILON);
+            assert_eq!(decoded.output_values[1].to_bits(), expected_dosage.to_bits());
             assert!(decoded.output_values.iter().all(|dosage| (0.0..=2.0).contains(dosage)));
         }
     }
@@ -809,7 +873,7 @@ fn variant_major_tile_collects_statistics_and_rejects_shape_mismatches() {
         [test_variant_record_at(0, second_offset), test_variant_record_at(second_offset, second_block.len())];
     let sample_selection = build_sample_selection(2, &[0, 1]).expect("identity selection should build");
     let mut thread_scratch = ThreadScratch::default();
-    let mut output_values = vec![MaybeUninit::<f32>::uninit(); 3];
+    let mut output_values = vec![MaybeUninit::<f64>::uninit(); 3];
     let mut dosage_sum = vec![0.0_f64; 2];
     let mut dosage_square_sum = vec![0.0_f64; 2];
     let mut observation_count = vec![0_i32; 2];
@@ -819,7 +883,7 @@ fn variant_major_tile_collects_statistics_and_rejects_shape_mismatches() {
         observation_count: &mut observation_count,
         sparse_candidate_counts: None,
     };
-    let shape_failure = decode_variant_major_dosage_tile(
+    let shape_failure = decode_variant_major_dosage_tile::<true>(
         VariantMajorTileDecodeRequest {
             mmap: &mmap,
             compression_type: CompressionType::None,

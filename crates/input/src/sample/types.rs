@@ -8,9 +8,9 @@ use crate::regenie::{
 pub struct AlignedPhenotypeGroup {
     pub phenotype_group: g_plan::PhenotypeComputeGroup,
     pub sample_indices: Vec<usize>,
-    pub phenotype_values: Vec<f32>,
+    pub phenotype_values: Vec<f64>,
     pub covariate_names: Vec<String>,
-    pub covariate_values: Vec<f32>,
+    pub covariate_values: Vec<f64>,
     pub(super) prediction_source: PredictionSource,
 }
 
@@ -75,9 +75,9 @@ pub struct PhenotypeGroupLoadRequest<'input> {
 pub(super) struct AlignedPhenotypeGroupDraft {
     pub phenotype_indices: Vec<usize>,
     pub sample_array_indices: Vec<usize>,
-    pub phenotype_values: Vec<f32>,
+    pub phenotype_values: Vec<f64>,
     pub covariate_names: Vec<String>,
-    pub covariate_values: Vec<f32>,
+    pub covariate_values: Vec<f64>,
 }
 
 #[derive(Debug)]

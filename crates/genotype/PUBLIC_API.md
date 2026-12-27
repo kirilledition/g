@@ -25,6 +25,20 @@ Backend capability and group preparation belong to `g-engine`. Shared
 output-facing metadata and columns are owned by `g-genotype-contracts` and are
 not re-exported here.
 
+`OwnedGenotypeBuffer::Dosage` stores variant-major `f64` values.
+`ChunkComputeStatistics` retains genotype means and optional imputed
+dosage square sums in `f64`. With `retain_imputed_dosage_square_sum` enabled,
+linear tests decode probabilities to binary64 before imputation. The
+unphased eight-bit path accumulates exact integer moments. Other widths
+and phased inputs form the unscaled dosage numerator before division
+and accumulate both moments with compensated binary64 summation.
+For binary tests the policy omits the square sums, preserves the
+existing unphased eight-bit binary32 reciprocal multiplication
+and supplies the observed mean for binary32 conversion at transfer.
+Sparse candidate decisions retain their existing thresholds. Packed
+genotype pairs remain bytes. Output frequency and INFO retain binary32
+storage and refer to observed calls.
+
 ## Public functions
 
 `BgenReaderCore` opens and indexes a BGEN, reads metadata, plans

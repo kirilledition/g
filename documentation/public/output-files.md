@@ -66,10 +66,9 @@ Chunk grouping and Parquet compression are internal policies, not public
 configuration keys.
 
 Current parts use Parquet format version 2.0. Integer and string columns use
-the format's delta fallbacks where applicable, and all `Float32` result columns
-use `BYTE_STREAM_SPLIT` before Zstandard compression. These are physical
-encodings only: the logical schema below remains pre-release output schema
-version `0`.
+the format's delta fallbacks where applicable. Floating-point result columns
+use `BYTE_STREAM_SPLIT` before Zstandard compression. Check the logical
+schema in each run manifest before loading or combining output parts.
 Supported Python readers are PyArrow `>=24.0.0` and Polars `>=1.41.2`, matching
 the project's dependency floors. Older readers must support Parquet 2.0 and
 `BYTE_STREAM_SPLIT` or be upgraded before consuming current parts.
@@ -98,7 +97,11 @@ recognized stale temporary part files are removed before writing resumes.
 
 ## Result Schema
 
-### Current Pre-Release Schema Contract (v0)
+### Current pre-release schemas
+
+Quantitative (QT) output uses version 1. Binary (BT) score and approximate
+Firth output use version 0. In the table, **by mode** means `Float64` for QT
+and `Float32` for BT. This includes invalid statistics stored as NaN.
 
 | Column | Parquet type | Nullable | Unit | Meaning |
 | --- | --- | --- | --- | --- |
@@ -110,10 +113,10 @@ recognized stale temporary part files are removed before writing resumes.
 | `A1FREQ` | `Float32` | No | allele frequency | Observed allele-one frequency after sample alignment. |
 | `INFO` | `Float32` | Yes | INFO score | Observed dosage INFO score; null when expected Hardy-Weinberg variance is undefined. |
 | `N` | `Int32` | No | sample count | Number of observed genotypes used in statistics. |
-| `BETA` | `Float32` | No | effect size | Estimated effect for `ALLELE1`. |
-| `SE` | `Float32` | No | effect size standard error | Standard error for `BETA`. |
-| `CHISQ` | `Float32` | No | chi-squared statistic | Score statistic or equivalent Step 2 metric. |
-| `LOG10P` | `Float32` | No | -log10(p) | Association significance. |
+| `BETA` | by mode | No | effect size | Estimated effect for `ALLELE1`. |
+| `SE` | by mode | No | effect size standard error | Standard error for `BETA`. |
+| `CHISQ` | by mode | No | chi-squared statistic | Score statistic or equivalent Step 2 metric. |
+| `LOG10P` | by mode | No | -log10(p) | Association significance. |
 | `CORRECTION_METHOD` | `Utf8` | No | - | Diagnostic correction method label. |
 | `CORRECTION_STATUS` | `Utf8` | No | - | Diagnostic correction status label. |
 
@@ -135,26 +138,27 @@ are reserved for future support and are not emitted by current runs.
 
 Current schema properties:
 
-- `output_schema_version`: `0`
+- The `output_schema_version` is `1` for QT and `0` for BT.
 - Column order is part of the contract for stable downstream parsing.
 - Invalid association statistics are stored as `NaN`. Undefined `INFO` values
   use Arrow nulls because the genotype has no valid expected-variance denominator.
-- `A1FREQ`, `INFO`, `BETA`, `SE`, `CHISQ`, and `LOG10P` are persisted as
-  `Float32`.
+- `A1FREQ` and `INFO` remain `Float32` for both modes.
 
 Compatibility policy:
 
 - New columns may only be appended and must be documented.
-- Before the first release, the contract version remains `0`; incompatible
-  pre-release output is rejected through strict manifest and Parquet-schema
-  validation rather than implying a stable numbered migration path.
+- To migrate a quantitative run from version 0, rerun it in a new output
+  directory. Widening old columns cannot recover the lost input precision
+  or update the LOCO adjustment. Existing parts remain readable with their
+  original schema.
 - After the first release, changing an existing column name, type,
   nullability, order, or semantics requires an output schema version bump.
 - Additional correction labels or diagnostic meanings require a documented
   schema policy change before release.
 
-Public result statistics are written as `float32`, even when an internal kernel
-uses wider precision.
+Consumers should check both the manifest and the physical types of all
+four association fields. Keep QT values in binary64 through comparisons,
+including on a final short block or a resumed run.
 
 ## Telemetry And Logs
 

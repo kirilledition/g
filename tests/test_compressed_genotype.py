@@ -14,7 +14,7 @@ import numpy.typing as npt
 import pytest
 
 import tests.numerical
-from g.compute.common import compressed_genotype
+from g.compute.common import compressed_genotype, genotype
 
 type Packed8ForeignOutputs = tuple[
     jax.Array,
@@ -139,6 +139,16 @@ def install_fake_packed8_ffi(
     monkeypatch.setattr(jax.ffi, "ffi_call", fake_ffi_call)
 
 
+def test_compiled_linear_dosage_preserves_every_packed8_numerator() -> None:
+    """Match direct binary64 division for every valid dosage after JIT compilation."""
+    numerators = np.arange(511, dtype=np.int32)
+    complement = 510 - numerators
+    pairs = np.stack((complement // 2, complement % 2), axis=-1).astype(np.uint8)
+    decoded = jax.jit(genotype.decode_packed8_linear_dosage)(jnp.asarray(pairs[None]))
+    expected = numerators[None].astype(np.float64) / 255
+    np.testing.assert_array_equal(np.asarray(decoded), expected, strict=True)
+
+
 @pytest.mark.parametrize(
     ("retain_square_sum", "collect_sparse_mask"),
     [(False, False), (False, True), (True, False), (True, True)],
@@ -171,11 +181,13 @@ def test_decode_packed8_deflate_batch_derives_optional_outputs(
         )
 
     expected_outputs = build_foreign_outputs()
-    expected_genotype_mean = (np.asarray(expected_outputs[1], dtype=np.float64) / (255.0 * 100)).astype(np.float32)
+    expected_genotype_mean = np.asarray(expected_outputs[1], dtype=np.float64) / 255 / 100
+    if not retain_square_sum:
+        expected_genotype_mean = expected_genotype_mean.astype(np.float32)
     assert observed.packed_probability_pairs_by_variant.shape == (4, 100, 2)
     assert observed.packed_probability_pairs_by_variant.dtype == jnp.uint8
     assert observed.genotype_mean.shape == (4,)
-    assert observed.genotype_mean.dtype == jnp.float32
+    assert observed.genotype_mean.dtype == expected_genotype_mean.dtype
     np.testing.assert_array_equal(
         np.asarray(observed.packed_probability_pairs_by_variant),
         np.asarray(expected_outputs[0]),
@@ -204,10 +216,10 @@ def test_decode_packed8_deflate_batch_derives_optional_outputs(
 
     if retain_square_sum:
         assert observed.imputed_dosage_square_sum is not None
-        assert observed.imputed_dosage_square_sum.dtype == jnp.float32
+        assert observed.imputed_dosage_square_sum.dtype == jnp.float64
         tests.numerical.assert_absolute_difference_less_than(
             observed.imputed_dosage_square_sum,
-            np.asarray([1.0, 2.0, 32_512.0 / 65_025.0, 0.0], dtype=np.float32),
+            np.asarray([1.0, 2.0, 32_512.0 / 65_025.0, 0.0], dtype=np.float64),
             1.0e-7,
         )
     else:
@@ -225,7 +237,7 @@ def test_decode_packed8_deflate_batch_derives_optional_outputs(
 
 
 @pytest.mark.parametrize("disable_jit", [False, True])
-def test_large_packed8_cohort_moments_narrow_only_after_float64_arithmetic(
+def test_large_packed8_cohort_moments_preserve_float64_arithmetic(
     monkeypatch: pytest.MonkeyPatch,
     *,
     disable_jit: bool,
@@ -278,14 +290,17 @@ def test_large_packed8_cohort_moments_narrow_only_after_float64_arithmetic(
 
     # Independent mathematical dosages: one heterozygote in either allele
     # orientation, all dosage-two calls, and repeated dosage 110/255.
-    expected_mean = np.asarray([1.0 / sample_count, 2.0 - 1.0 / sample_count, 2.0, 110.0 / 255.0], dtype=np.float32)
-    expected_square_sum = np.asarray(
-        [1.0, 4.0 * (sample_count - 1) + 1.0, 4.0 * sample_count, sample_count * (110.0 / 255.0) ** 2],
-        dtype=np.float32,
+    expected_mean = np.asarray(
+        [1.0 / sample_count, 2.0 - 1.0 / sample_count, 2.0, sample_count * 110.0 / 255.0 / sample_count],
+        dtype=np.float64,
     )
-    assert observed.genotype_mean.dtype == jnp.float32
+    expected_square_sum = np.asarray(
+        [1.0, 4.0 * (sample_count - 1) + 1.0, 4.0 * sample_count, sample_count * 110**2 / 255**2],
+        dtype=np.float64,
+    )
+    assert observed.genotype_mean.dtype == jnp.float64
     assert observed.imputed_dosage_square_sum is not None
-    assert observed.imputed_dosage_square_sum.dtype == jnp.float32
+    assert observed.imputed_dosage_square_sum.dtype == jnp.float64
     np.testing.assert_array_equal(np.asarray(observed.genotype_mean), expected_mean)
     np.testing.assert_array_equal(np.asarray(observed.imputed_dosage_square_sum), expected_square_sum)
 

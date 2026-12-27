@@ -3,6 +3,7 @@ compile_error!("g requires a 64-bit target.");
 
 mod api;
 mod error;
+mod numeric;
 mod regenie;
 mod sample;
 #[cfg(test)]

@@ -5,7 +5,7 @@ use super::{
     PRIMARY_PHENOTYPE, TestDirectory, header, initialize_manager, metadata_store, planned_run_directories, run_plan,
     single_chunk_plan, test_chunk, test_inputs,
 };
-use crate::{OutputManager, write_regenie2_multi_trait_chunk_f32};
+use crate::{OutputManager, Regenie2StatisticBatch, write_regenie2_multi_trait_chunk};
 
 #[test]
 fn output_directory_resolution_preserves_links_before_parent_components() {
@@ -221,8 +221,13 @@ fn missing_parent_components_cannot_hide_populated_output_from_fresh_planning() 
     let delivery =
         manager.delivery_state_for_phenotypes(&[PRIMARY_PHENOTYPE.to_string()]).expect("initial delivery is available");
     let chunk = test_chunk(&metadata_store(1), 0..1, 1);
-    write_regenie2_multi_trait_chunk_f32(&delivery.writer_sessions, None, &chunk.handle, chunk.statistics)
-        .expect("initial chunk writes");
+    write_regenie2_multi_trait_chunk(
+        &delivery.writer_sessions,
+        None,
+        &chunk.handle,
+        Regenie2StatisticBatch::Binary(chunk.statistics),
+    )
+    .expect("initial chunk writes");
     drop(delivery);
     let completed = manager.finish().expect("initial output completes");
     let run_directory = &completed[0].run_directory;

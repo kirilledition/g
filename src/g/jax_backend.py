@@ -6,6 +6,7 @@ import functools
 import typing
 
 import jax
+import numpy as np
 
 from g import types
 from g.backend import contracts, transport
@@ -13,7 +14,6 @@ from g.compute.common import compressed_genotype
 from g.compute.regenie2_linear import state as regenie2_linear_state
 
 if typing.TYPE_CHECKING:
-    import numpy as np
     import numpy.typing as npt
 
     from g.compute.regenie2_binary import state as regenie2_binary_state
@@ -101,20 +101,23 @@ class LinearJaxBackend(transport.BackendTransport):
         from g.compute.regenie2_linear import score as regenie2_linear_score
 
         super().__init__()
+        regenie2_linear_state.require_linear_precision()
         self.minimum_variance = minimum_variance
         self.relative_variance_tolerance = relative_variance_tolerance
         self._linear_score = regenie2_linear_score
 
     def prepare_group(
         self,
-        phenotype_matrix: npt.NDArray[np.float32],
-        covariate_matrix: npt.NDArray[np.float32],
+        phenotype_matrix: npt.NDArray[np.float64],
+        covariate_matrix: npt.NDArray[np.float64],
         source_sample_count: int | None,
         selected_sample_count: int | None,
         selection_start: int | None,
         selected_sample_indices: npt.NDArray[np.uint32] | None,
     ) -> contracts.DeviceGroupState[regenie2_linear_state.Regenie2MultiLinearState]:
         """Prepare reusable device state for one aligned phenotype group."""
+        if phenotype_matrix.dtype != np.float64 or covariate_matrix.dtype != np.float64:
+            raise ValueError("Quantitative phenotypes and covariates require float64 inputs.")
         association_state = regenie2_linear_state.build_multi_linear_state(
             covariate_matrix=jax.device_put(covariate_matrix),
             phenotype_matrix=jax.device_put(phenotype_matrix),
@@ -134,9 +137,11 @@ class LinearJaxBackend(transport.BackendTransport):
     def prepare_chromosome(
         self,
         group_state: contracts.DeviceGroupState[regenie2_linear_state.Regenie2MultiLinearState],
-        prediction_matrix: npt.NDArray[np.float32],
+        prediction_matrix: npt.NDArray[np.float64],
     ) -> regenie2_linear_state.Regenie2MultiLinearChromosomeState:
         """Prepare reusable device state for one chromosome."""
+        if prediction_matrix.dtype != np.float64:
+            raise ValueError("Quantitative predictions require float64 inputs.")
         chromosome_state = regenie2_linear_state.build_multi_linear_chromosome_state(
             state=group_state.association_state,
             loco_prediction_matrix=jax.device_put(prediction_matrix),

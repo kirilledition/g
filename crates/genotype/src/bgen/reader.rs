@@ -481,7 +481,7 @@ mod tests {
             panic!("dosage decode should return a decoded payload");
         };
         let OwnedGenotypeBuffer::Dosage(values) = genotypes else {
-            panic!("dosage decode should return f32 values");
+            panic!("dosage decode should return f64 values");
         };
         assert_eq!(values, vec![2.0, 0.0, 1.0]);
         session.finish().expect("fixture source should remain stable during decoding");
@@ -911,7 +911,7 @@ mod tests {
             panic!("dosage decode should return a decoded payload");
         };
         let OwnedGenotypeBuffer::Dosage(empty_values) = empty_genotypes else {
-            panic!("dosage decode should return f32 values");
+            panic!("dosage decode should return f64 values");
         };
         assert!(empty_values.is_empty());
         assert_eq!(empty_statistics.output.observation_count, vec![0]);
@@ -925,7 +925,7 @@ mod tests {
             panic!("dosage decode should return a decoded payload");
         };
         let OwnedGenotypeBuffer::Dosage(output_values) = genotypes else {
-            panic!("dosage decode should return f32 values");
+            panic!("dosage decode should return f64 values");
         };
         assert_eq!(output_values, vec![2.0, 1.0]);
         assert_eq!(statistics.output.observation_count, vec![2]);
@@ -937,6 +937,58 @@ mod tests {
         empty_session.finish().expect("empty delivery session source should remain stable");
         selected_session.finish().expect("selected delivery session source should remain stable");
 
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn read_session_retains_double_dosages_and_imputed_moments_in_both_orientations() {
+        let path = temporary_bgen_path("dosage-precision");
+        let mut bytes = minimal_bgen_header_bytes(2, 3, 2 << 2);
+        // Swapping the stored and implicit homozygote probabilities flips
+        // the observed genotype mean just across one. Sample 1 is missing.
+        for pairs in [[200, 0, 0, 0, 55, 1], [55, 0, 0, 0, 199, 1]] {
+            let mut block = trusted_probability_block(&pairs);
+            block[9] = 0x82;
+            bytes.extend(variant_payload(&block));
+        }
+        fs::write(&path, bytes).expect("fractional BGEN fixture should be written");
+        let reader = BgenReaderCore::open(&path).expect("BGEN reader should open");
+        let session = reader.read_session(&[2, 1, 0]).expect("reordered selection should build");
+
+        for linear in [false, true] {
+            let policy = ChunkStatisticsPolicy {
+                retain_imputed_dosage_square_sum: linear,
+                collect_sparse_candidate_mask: !linear,
+            };
+            let batch = session.decode_variant_major_batch(0, 2, 3, false, policy).expect("dosages should decode");
+            let GenotypeBatchPayload::Decoded { genotypes: OwnedGenotypeBuffer::Dosage(values), statistics } =
+                batch.payload
+            else {
+                panic!("a native dosage batch was requested");
+            };
+            assert_eq!(statistics.output.observation_count, [2, 2]);
+            assert_eq!(values.len(), 9);
+            assert_eq!(values[6..], [0.0; 3]);
+            assert_eq!(statistics.compute.genotype_mean.len(), 3);
+            assert_eq!(statistics.compute.genotype_mean[2].to_bits(), 0);
+            assert_eq!(statistics.compute.imputed_dosage_square_sum.is_some(), linear);
+            for (index, [first, last]) in [[399_u16, 110], [111, 400]].into_iter().enumerate() {
+                let mean = f64::from(first + last) / 255.0 / 2.0;
+                assert_eq!(statistics.compute.genotype_mean[index].to_bits(), mean.to_bits());
+                assert_eq!(values[3 * index + 1].to_bits(), mean.to_bits());
+                for (position, raw) in [(0, first), (2, last)] {
+                    let expected =
+                        if linear { f64::from(raw) / 255.0 } else { f64::from(f32::from(raw) * (1.0_f32 / 255.0)) };
+                    assert_eq!(values[3 * index + position].to_bits(), expected.to_bits());
+                }
+                if let Some(sums) = &statistics.compute.imputed_dosage_square_sum {
+                    let observed = (f64::from(first).powi(2) + f64::from(last).powi(2)) / 65_025.0;
+                    assert_eq!(sums[index].to_bits(), (observed + mean * mean).to_bits());
+                    assert_eq!(sums[2].to_bits(), 0);
+                }
+            }
+        }
+        session.finish().expect("fractional source should remain stable");
         let _ = fs::remove_file(path);
     }
 

@@ -26,11 +26,7 @@ if typing.TYPE_CHECKING:
     from g.compute.regenie2_binary import state as regenie2_binary_state
     from g.compute.regenie2_linear import state as regenie2_linear_state
 
-# The adapter uses the same float32 score products as the direct linear kernel.
-# QR basis reorientation changes their accumulation: the measured beta error
-# is 5.86e-7 against an oracle on the actual quantized inputs. Keep this adapter
-# check within the existing direct-kernel beta budget, with all other bounds
-# and the independent float64 oracle unchanged.
+# Keep the original direct-kernel budget when testing the native adapter.
 BACKEND_LINEAR_BETA_ABSOLUTE_TOLERANCE = tests.test_regenie2_linear.LINEAR_BETA_ABSOLUTE_TOLERANCE
 # Keep materialization assertions aligned with the campaign's exclusive,
 # statistic-specific whole-application acceptance ceilings.
@@ -298,13 +294,13 @@ def test_prepare_compressed_transfer_preserves_index_order_and_duplicates() -> N
 @pytest.mark.parametrize("packed8", [False, True])
 def test_transfer_batch_preserves_values_and_optional_operands(*, packed8: bool) -> None:
     backend = CompressedTestBackend()
-    genotype_values: npt.NDArray[np.float32] | npt.NDArray[np.uint8]
+    genotype_values: npt.NDArray[np.float64] | npt.NDArray[np.uint8]
     if packed8:
         genotype_values = np.asarray([[[255, 0], [0, 255]]], dtype=np.uint8)
     else:
-        genotype_values = np.asarray([[0.0, 1.0]], dtype=np.float32)
-    genotype_mean = np.asarray([0.5], dtype=np.float32)
-    imputed_dosage_square_sum = np.asarray([1.0], dtype=np.float32)
+        genotype_values = np.asarray([[0.0, 1.0]], dtype=np.float64)
+    genotype_mean = np.asarray([0.5], dtype=np.float64)
+    imputed_dosage_square_sum = np.asarray([1.0], dtype=np.float64)
     sparse_candidate_mask = np.asarray([True], dtype=np.bool_)
 
     observed = backend.transfer_batch(
@@ -330,8 +326,8 @@ def test_transfer_batch_preserves_values_and_optional_operands(*, packed8: bool)
 
 def test_transfer_batch_preserves_absent_optional_operands() -> None:
     observed = CompressedTestBackend().transfer_batch(
-        genotype_values=np.asarray([[0.0, 1.0]], dtype=np.float32),
-        genotype_mean=np.asarray([0.5], dtype=np.float32),
+        genotype_values=np.asarray([[0.0, 1.0]], dtype=np.float64),
+        genotype_mean=np.asarray([0.5], dtype=np.float64),
         imputed_dosage_square_sum=None,
         sparse_candidate_mask=None,
     )
@@ -829,6 +825,41 @@ def test_materialize_batch_reorders_traits_and_truncates_padded_variants() -> No
     assert observed.firth_candidate_capacity == 4
 
 
+@pytest.mark.parametrize("logical_variant_count", [3, 4])
+@pytest.mark.parametrize("indices", [None, [2, 0]])
+def test_materialize_quantitative_statistics_preserves_double_precision(
+    logical_variant_count: int, indices: list[int] | None
+) -> None:
+    """Check low bits on each output field through full, tail and resumed batches."""
+    values = np.arange(1, 13, dtype=np.float64).reshape(3, 4) + 2.0**-32
+    values[2, 0] = -0.0
+    values[0, 1] = np.nan
+    values[1, 2] = np.inf
+    statistics = [values * scale for scale in (-1.0, 0.125, 4.0, 16.0)]
+    batch: contracts.DeviceAssociationBatch = contracts.AssociationBatch(
+        association=association_result.AssociationResult(
+            beta=jax.device_put(statistics[0]),
+            standard_error=jax.device_put(statistics[1]),
+            chi_squared=jax.device_put(statistics[2]),
+            log10_p_value=jax.device_put(statistics[3]),
+            correction_code=None,
+        ),
+        raw_packed8_statistics=build_raw_statistics(),
+        firth_candidate_count=None,
+        firth_candidate_capacity=None,
+    )
+    active = None if indices is None else np.asarray(indices, dtype=np.int32)
+    result = materialization.materialize_batch(batch, active, logical_variant_count)
+    assert result.association.correction_code is None
+    assert result.raw_packed8_statistics is not None
+    assert result.raw_packed8_statistics.statuses.shape == (logical_variant_count,)
+    for observed, original in zip(jax.tree.leaves(result.association), statistics, strict=True):
+        expected = (original if indices is None else original[indices])[:, :logical_variant_count]
+        assert observed.dtype == np.float64
+        assert np.any(expected[np.isfinite(expected)] != expected[np.isfinite(expected)].astype(np.float32))
+        np.testing.assert_array_equal(observed.view(np.uint64), expected.view(np.uint64))
+
+
 def test_materialize_batch_supports_uncorrected_full_batch() -> None:
     device_batch: contracts.DeviceAssociationBatch = contracts.AssociationBatch(
         association=build_device_association(include_correction_codes=False),
@@ -998,19 +1029,54 @@ def build_linear_backend() -> jax_backend.LinearJaxBackend:
     )
 
 
+def test_linear_backend_rejects_disabled_double_precision() -> None:
+    """Refuse to stage inputs when JAX would implicitly truncate them."""
+    with jax.enable_x64(new_val=False), pytest.raises(RuntimeError, match="64-bit mode"):
+        build_linear_backend()
+
+
+def test_linear_backend_rejects_narrowed_host_inputs() -> None:
+    """Reject binary32 host data even when other operands use the expected dtype."""
+    backend = build_linear_backend()
+    fixture = tests.test_regenie2_linear.build_linear_fixture()
+    with pytest.raises(ValueError, match="phenotypes and covariates"):
+        backend.prepare_group(
+            typing.cast("npt.NDArray[np.float64]", fixture.phenotype_matrix.astype(np.float32)),
+            fixture.covariate_matrix,
+            None,
+            None,
+            None,
+            None,
+        )
+    group = backend.prepare_group(fixture.phenotype_matrix, fixture.covariate_matrix, None, None, None, None)
+    with pytest.raises(ValueError, match="predictions"):
+        backend.prepare_chromosome(
+            group, typing.cast("npt.NDArray[np.float64]", fixture.loco_prediction_matrix.astype(np.float32))
+        )
+    values = np.asarray([[0.0, 1.0]], dtype=np.float64)
+    mean = np.asarray([0.5], dtype=np.float64)
+    moments = np.asarray([1.0], dtype=np.float64)
+    with pytest.raises(ValueError, match="dosages and moments"):
+        backend.transfer_batch(values.astype(np.float32), mean, moments, None)
+    with pytest.raises(ValueError, match="dosages and moments"):
+        backend.transfer_batch(values, mean.astype(np.float32), moments, None)
+    with pytest.raises(ValueError, match="dosages and moments"):
+        backend.transfer_batch(values, mean, typing.cast("npt.NDArray[np.float64]", moments.astype(np.float32)), None)
+
+
 def test_linear_backend_runs_decoded_batch_against_independent_oracle() -> None:
     fixture = tests.test_regenie2_linear.build_linear_fixture()
-    genotype_mean = np.asarray(np.mean(fixture.genotype_matrix_by_variant, axis=1), dtype=np.float32)
-    dosage_square_sum = np.asarray(np.sum(fixture.genotype_matrix_by_variant**2, axis=1), dtype=np.float32)
+    genotype_mean = np.asarray(np.mean(fixture.genotype_matrix_by_variant, axis=1), dtype=np.float64)
+    dosage_square_sum = np.asarray(np.sum(fixture.genotype_matrix_by_variant**2, axis=1), dtype=np.float64)
     reference = tests.test_regenie2_linear.compute_linear_reference_with_genotype_statistics(
         fixture=fixture,
-        genotype_means=np.asarray(genotype_mean, dtype=np.float64),
-        imputed_dosage_square_sum=np.asarray(dosage_square_sum, dtype=np.float64),
+        genotype_means=genotype_mean,
+        imputed_dosage_square_sum=dosage_square_sum,
     )
     backend = build_linear_backend()
     group_state = backend.prepare_group(
-        phenotype_matrix=np.asarray(fixture.phenotype_matrix, dtype=np.float32),
-        covariate_matrix=np.asarray(fixture.covariate_matrix, dtype=np.float32),
+        phenotype_matrix=np.asarray(fixture.phenotype_matrix, dtype=np.float64),
+        covariate_matrix=np.asarray(fixture.covariate_matrix, dtype=np.float64),
         source_sample_count=None,
         selected_sample_count=None,
         selection_start=None,
@@ -1018,10 +1084,10 @@ def test_linear_backend_runs_decoded_batch_against_independent_oracle() -> None:
     )
     chromosome_state = backend.prepare_chromosome(
         group_state=group_state,
-        prediction_matrix=np.asarray(fixture.loco_prediction_matrix, dtype=np.float32),
+        prediction_matrix=np.asarray(fixture.loco_prediction_matrix, dtype=np.float64),
     )
     batch = backend.transfer_batch(
-        genotype_values=np.asarray(fixture.genotype_matrix_by_variant, dtype=np.float32),
+        genotype_values=np.asarray(fixture.genotype_matrix_by_variant, dtype=np.float64),
         genotype_mean=genotype_mean,
         imputed_dosage_square_sum=dosage_square_sum,
         sparse_candidate_mask=None,
@@ -1029,6 +1095,10 @@ def test_linear_backend_runs_decoded_batch_against_independent_oracle() -> None:
 
     observed = backend.compute_batch(chromosome_state=chromosome_state, batch=batch)
 
+    assert observed.association.beta.dtype == jnp.float64
+    assert observed.association.standard_error.dtype == jnp.float64
+    assert observed.association.chi_squared.dtype == jnp.float64
+    assert observed.association.log10_p_value.dtype == jnp.float64
     tests.numerical.assert_absolute_difference_less_than(
         observed.association.beta,
         reference.beta,
@@ -1064,11 +1134,11 @@ def test_linear_backend_runs_packed8_batch_equivalent_to_decoded_probabilities()
     )
     decoded_genotypes = (
         510.0
-        - 2.0 * np.asarray(packed_probabilities[:, :, 0], dtype=np.float32)
-        - np.asarray(packed_probabilities[:, :, 1], dtype=np.float32)
+        - 2.0 * np.asarray(packed_probabilities[:, :, 0], dtype=np.float64)
+        - np.asarray(packed_probabilities[:, :, 1], dtype=np.float64)
     ) / 255.0
-    genotype_mean = np.asarray(np.mean(decoded_genotypes, axis=1), dtype=np.float32)
-    dosage_square_sum = np.asarray(np.sum(decoded_genotypes**2, axis=1), dtype=np.float32)
+    genotype_mean = np.asarray(np.mean(decoded_genotypes, axis=1), dtype=np.float64)
+    dosage_square_sum = np.asarray(np.sum(decoded_genotypes**2, axis=1), dtype=np.float64)
     decoded_fixture = tests.test_regenie2_linear.LinearFixture(
         covariate_matrix=fixture.covariate_matrix,
         phenotype_matrix=fixture.phenotype_matrix,
@@ -1077,13 +1147,13 @@ def test_linear_backend_runs_packed8_batch_equivalent_to_decoded_probabilities()
     )
     reference = tests.test_regenie2_linear.compute_linear_reference_with_genotype_statistics(
         fixture=decoded_fixture,
-        genotype_means=np.asarray(genotype_mean, dtype=np.float64),
-        imputed_dosage_square_sum=np.asarray(dosage_square_sum, dtype=np.float64),
+        genotype_means=genotype_mean,
+        imputed_dosage_square_sum=dosage_square_sum,
     )
     backend = build_linear_backend()
     group_state = backend.prepare_group(
-        phenotype_matrix=np.asarray(fixture.phenotype_matrix, dtype=np.float32),
-        covariate_matrix=np.asarray(fixture.covariate_matrix, dtype=np.float32),
+        phenotype_matrix=np.asarray(fixture.phenotype_matrix, dtype=np.float64),
+        covariate_matrix=np.asarray(fixture.covariate_matrix, dtype=np.float64),
         source_sample_count=None,
         selected_sample_count=None,
         selection_start=None,
@@ -1091,7 +1161,7 @@ def test_linear_backend_runs_packed8_batch_equivalent_to_decoded_probabilities()
     )
     chromosome_state = backend.prepare_chromosome(
         group_state=group_state,
-        prediction_matrix=np.asarray(fixture.loco_prediction_matrix, dtype=np.float32),
+        prediction_matrix=np.asarray(fixture.loco_prediction_matrix, dtype=np.float64),
     )
     batch = backend.transfer_batch(
         genotype_values=packed_probabilities,
@@ -1102,6 +1172,10 @@ def test_linear_backend_runs_packed8_batch_equivalent_to_decoded_probabilities()
 
     observed = backend.compute_batch(chromosome_state=chromosome_state, batch=batch)
 
+    assert observed.association.beta.dtype == jnp.float64
+    assert observed.association.standard_error.dtype == jnp.float64
+    assert observed.association.chi_squared.dtype == jnp.float64
+    assert observed.association.log10_p_value.dtype == jnp.float64
     tests.numerical.assert_absolute_difference_less_than(
         observed.association.beta,
         reference.beta,
@@ -1192,6 +1266,10 @@ def test_binary_score_backend_matches_independent_oracle() -> None:
 
     observed = backend.compute_batch(chromosome_state=chromosome_state, batch=batch)
 
+    assert observed.association.beta.dtype == jnp.float32
+    assert observed.association.standard_error.dtype == jnp.float32
+    assert observed.association.chi_squared.dtype == jnp.float32
+    assert observed.association.log10_p_value.dtype == jnp.float32
     tests.numerical.assert_absolute_difference_less_than(
         observed.association.beta,
         reference.beta,
@@ -1388,6 +1466,10 @@ def test_firth_backend_matches_independent_dense_and_sparse_oracles(*, packed8: 
 
     observed = run_firth_backend_fixture(fixture, packed8=packed8)
 
+    assert observed.association.beta.dtype == jnp.float32
+    assert observed.association.standard_error.dtype == jnp.float32
+    assert observed.association.chi_squared.dtype == jnp.float32
+    assert observed.association.log10_p_value.dtype == jnp.float32
     assert int(np.asarray(observed.firth_candidate_count)) == 2
     assert observed.firth_candidate_capacity == 2
     assert observed.association.correction_code is not None

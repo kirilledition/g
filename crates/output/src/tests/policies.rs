@@ -78,11 +78,25 @@ fn every_association_mode_rejects_legacy_genotype_summary_policy() {
 
 #[test]
 fn linear_resume_rejects_legacy_projection_policy() {
-    for policy_name in ["linear_projection_policy", "linear_residual_resolution"] {
+    for policy_name in ["linear_projection_policy", "linear_residual_resolution", "linear_loco_policy"] {
         assert_legacy_policy_rejected_before_mutation(
             g_plan::AssociationMode::Regenie2Linear,
             g_plan::BinaryFallbackMethod::ScoreOnly,
             "/execution_plan/jax_policy",
+            policy_name,
+        );
+    }
+}
+
+#[test]
+fn linear_resume_requires_current_compute_and_output_precision() {
+    for (policy_parent, policy_name) in
+        [("/execution_plan", "score_dtype"), ("/execution_plan/output_writer", "result_statistic_dtype")]
+    {
+        assert_legacy_policy_rejected_before_mutation(
+            g_plan::AssociationMode::Regenie2Linear,
+            g_plan::BinaryFallbackMethod::ScoreOnly,
+            policy_parent,
             policy_name,
         );
     }

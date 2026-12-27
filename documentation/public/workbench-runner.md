@@ -181,8 +181,12 @@ those checks as pending rather than claiming success at validation.
 
 The chunk estimator preserves the full cohort and reduces variant width. It
 reserves one GiB for backend/compiler state, float64 design and per-trait arrays,
-eight float32 chunk matrices plus two per selected trait, and additional Firth
-workspace. For Firth, it models all grouped candidate lanes up to the native
+eight chunk matrices plus two per selected trait, and additional Firth
+workspace. The estimate uses eight bytes per matrix entry for quantitative
+analysis and four for binary scoring. Preflight checks selected numeric
+phenotypes, covariates and LOCO predictions against the corresponding
+binary64 or binary32 range. Quantitative output uses schema 1 and requires
+a fresh output directory when migrating from schema 0. For Firth, it models all grouped candidate lanes up to the native
 per-trait capacity of 1024 (also explicitly set in generated TOML), padded to
 the solver batch width, including
 covariate-dependent gathered projection arrays and separate solver batch state. The native engine pads final or chromosome-tail chunks to this chosen width,

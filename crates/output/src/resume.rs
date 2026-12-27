@@ -76,6 +76,7 @@ pub(crate) fn repair_strict_manifest_chunk_commits(
     parts_directory: &Path,
     manifest_json: &str,
     planned_chunk_ranges: &[Range<usize>],
+    association_mode: g_plan::AssociationMode,
 ) -> Result<Vec<manifest::RunManifestChunkCommit>, OutputError> {
     let planned_chunk_stops_by_start = build_planned_chunk_stops_by_start(planned_chunk_ranges)?;
     let mut repaired_commits = BTreeMap::new();
@@ -83,10 +84,11 @@ pub(crate) fn repair_strict_manifest_chunk_commits(
         validate_chunk_commit_geometry(&chunk_commit, &planned_chunk_stops_by_start)?;
         repaired_commits.insert(chunk_commit.chunk_identifier, chunk_commit);
     }
-    let scanned_commits = scan_committed_chunk_commits(parts_directory, &planned_chunk_stops_by_start)?
-        .into_iter()
-        .map(|chunk_commit| (chunk_commit.chunk_identifier, chunk_commit))
-        .collect::<BTreeMap<_, _>>();
+    let scanned_commits =
+        scan_committed_chunk_commits(parts_directory, &planned_chunk_stops_by_start, association_mode)?
+            .into_iter()
+            .map(|chunk_commit| (chunk_commit.chunk_identifier, chunk_commit))
+            .collect::<BTreeMap<_, _>>();
     for existing_commit in repaired_commits.values() {
         let chunk_file_path = parts_directory.join(&existing_commit.chunk_file_name);
         if !chunk_file_path.exists() {
@@ -133,6 +135,7 @@ struct PartCommitObservation {
 fn scan_committed_chunk_commits(
     parts_directory: &Path,
     planned_chunk_stops_by_start: &BTreeMap<usize, usize>,
+    association_mode: g_plan::AssociationMode,
 ) -> Result<Vec<manifest::RunManifestChunkCommit>, OutputError> {
     if !parts_directory.exists() {
         return Ok(Vec::new());
@@ -152,7 +155,7 @@ fn scan_committed_chunk_commits(
         // Parquet exposes file key-value metadata through the reconstructed
         // Arrow schema. Chunk-commit metadata is validated separately below;
         // logical compatibility is the ordered field contract.
-        if observation.schema.fields() != schema::REGENIE_STEP2_CHUNK_SCHEMA.fields() {
+        if observation.schema.fields() != schema::OutputSchema::for_mode(association_mode).chunk.fields() {
             return Err(OutputError::InvalidInput(format!(
                 "Strict resume found an incompatible schema in {}.",
                 part_path.display()
@@ -385,6 +388,7 @@ mod tests {
             &missing_parts,
             r#"{"committed_chunks": []}"#,
             std::slice::from_ref(&planned_range),
+            g_plan::AssociationMode::Regenie2Binary,
         )
         .expect("empty missing parts repair is valid");
         assert!(repaired.is_empty());
@@ -399,15 +403,24 @@ mod tests {
             ]
         }"#;
         let planned_range = 0..3;
-        let error =
-            repair_strict_manifest_chunk_commits(Path::new("unused"), manifest, std::slice::from_ref(&planned_range))
-                .expect_err("duplicate identifier is rejected");
+        let error = repair_strict_manifest_chunk_commits(
+            Path::new("unused"),
+            manifest,
+            std::slice::from_ref(&planned_range),
+            g_plan::AssociationMode::Regenie2Binary,
+        )
+        .expect_err("duplicate identifier is rejected");
         assert!(error.to_string().contains("duplicate chunk identifiers"));
     }
 
     #[test]
     fn strict_scan_rejects_parquet_field_type_order_and_nullability_changes() {
-        let canonical_fields = crate::schema::REGENIE_STEP2_CHUNK_SCHEMA.fields().iter().cloned().collect::<Vec<_>>();
+        let canonical_fields = crate::schema::OutputSchema::for_mode(g_plan::AssociationMode::Regenie2Binary)
+            .chunk
+            .fields()
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>();
         let mut type_changed = canonical_fields.clone();
         type_changed[1] = Arc::new(Field::new("GENPOS", DataType::Int32, false));
         let mut order_changed = canonical_fields.clone();
@@ -420,23 +433,39 @@ mod tests {
         {
             let directory = TestDirectory::new();
             write_empty_parquet_part(&directory.path, &format!("{case_name}.parquet"), Schema::new(fields));
-            let error = scan_committed_chunk_commits(&directory.path, &BTreeMap::new())
-                .expect_err("incompatible field contract is rejected");
+            let error = scan_committed_chunk_commits(
+                &directory.path,
+                &BTreeMap::new(),
+                g_plan::AssociationMode::Regenie2Binary,
+            )
+            .expect_err("incompatible field contract is rejected");
             assert!(error.to_string().contains("incompatible schema"), "unexpected error: {error}");
         }
     }
 
     #[test]
-    fn strict_scan_accepts_canonical_fields_with_footer_metadata() {
-        let directory = TestDirectory::new();
-        write_empty_parquet_part(
-            &directory.path,
-            "canonical.parquet",
-            crate::schema::REGENIE_STEP2_CHUNK_SCHEMA.as_ref().clone(),
-        );
+    fn strict_scan_accepts_footer_metadata_but_rejects_mixed_precision_parts() {
+        use g_plan::AssociationMode::{Regenie2Binary, Regenie2Linear};
 
-        let commits =
-            scan_committed_chunk_commits(&directory.path, &BTreeMap::new()).expect("canonical empty part is accepted");
-        assert!(commits.is_empty());
+        for (expected, incompatible) in [(Regenie2Binary, Regenie2Linear), (Regenie2Linear, Regenie2Binary)] {
+            let directory = TestDirectory::new();
+            write_empty_parquet_part(
+                &directory.path,
+                "canonical.parquet",
+                crate::schema::OutputSchema::for_mode(expected).chunk.as_ref().clone(),
+            );
+            let commits = scan_committed_chunk_commits(&directory.path, &BTreeMap::new(), expected)
+                .expect("canonical empty part is accepted");
+            assert!(commits.is_empty());
+
+            write_empty_parquet_part(
+                &directory.path,
+                "incompatible.parquet",
+                crate::schema::OutputSchema::for_mode(incompatible).chunk.as_ref().clone(),
+            );
+            let error = scan_committed_chunk_commits(&directory.path, &BTreeMap::new(), expected)
+                .expect_err("one incompatible precision rejects the entire directory");
+            assert!(error.to_string().contains("incompatible schema"), "unexpected error: {error}");
+        }
     }
 }

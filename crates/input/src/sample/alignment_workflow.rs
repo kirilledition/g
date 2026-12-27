@@ -22,7 +22,7 @@ pub fn load_aligned_phenotype_groups(
         return Err("At least one phenotype is required for alignment.".to_string().into());
     }
     let mut prediction_source_loader =
-        PredictionSourceLoader::new(request.prediction_loco_paths, request.phenotype_names)?;
+        PredictionSourceLoader::new(request.prediction_loco_paths, request.phenotype_names, request.is_binary_trait)?;
     let group_drafts = {
         let sample_row_indices_by_key = build_sample_row_indices_by_key(
             request.sample_identifiers.family_identifiers.as_slice(),
@@ -41,6 +41,7 @@ pub fn load_aligned_phenotype_groups(
             request.covariate_names,
             &sample_row_indices_by_key,
             &parse_candidate_mask,
+            request.is_binary_trait,
             request.sample_identifiers.family_identifiers.len(),
         )?;
         build_aligned_phenotype_group_drafts(request, &phenotype_table, &covariate_table)?

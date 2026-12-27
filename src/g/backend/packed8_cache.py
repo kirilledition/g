@@ -39,8 +39,8 @@ class _BatchKey:
 
     @property
     def size(self) -> int:
-        """Count both probabilities, two moments, the mask, two totals and one status."""
-        return self.compute_variant_count * (2 * self.selected_sample_count + 8 + 1 + 16 + 4)
+        """Count both probabilities, two binary64 moments, the mask, two totals and one status."""
+        return self.compute_variant_count * (2 * self.selected_sample_count + 16 + 1 + 16 + 4)
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,7 +99,9 @@ class CacheEntry:
         if (
             self.decoded is None
             and sum(array.nbytes for array in arrays) == self.size
+            and decoded.genotype_mean.dtype == np.float64
             and decoded.imputed_dosage_square_sum is not None
+            and decoded.imputed_dosage_square_sum.dtype == np.float64
             and decoded.sparse_candidate_mask is not None
             and decoded.raw_packed8_statistics.selected_sample_count == self.selected_sample_count
             and all(array.device == self.device for array in arrays)
@@ -582,7 +584,11 @@ def select_operands(
     square_sum = decoded.imputed_dosage_square_sum
     return dataclasses.replace(
         decoded,
-        genotype_mean=decoded.genotype_mean.copy(),
+        genotype_mean=(
+            decoded.genotype_mean.copy()
+            if retain_imputed_dosage_square_sum
+            else decoded.genotype_mean.astype(np.float32)
+        ),
         imputed_dosage_square_sum=square_sum.copy()
         if retain_imputed_dosage_square_sum and square_sum is not None
         else None,

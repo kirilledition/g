@@ -22,6 +22,7 @@ type DeviceAssociationResult = (
 type HostAssociationResult = (
     association_result.AssociationResult[npt.NDArray[np.float32], npt.NDArray[np.uint8]]
     | association_result.AssociationResult[npt.NDArray[np.float32], None]
+    | association_result.AssociationResult[npt.NDArray[np.float64], None]
 )
 type DevicePacked8RawStatistics = compressed_genotype.Packed8RawStatistics[jax.Array, jax.Array]
 type HostPacked8RawStatistics = compressed_genotype.Packed8RawStatistics[npt.NDArray[np.uint64], npt.NDArray[np.uint32]]

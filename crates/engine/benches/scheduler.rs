@@ -86,7 +86,7 @@ impl AssociationBackend for MockBackend {
     ) -> Result<MaterializedAssociationBatch, Self::Error> {
         std::hint::black_box(&result);
         Ok(MaterializedAssociationBatch {
-            association: Regenie2StatisticBatch {
+            association: Regenie2StatisticBatch::Linear(g_output::StatisticColumns {
                 trait_count: 1,
                 variant_count: logical_variant_count,
                 beta: Vec::new(),
@@ -94,7 +94,7 @@ impl AssociationBackend for MockBackend {
                 chi_squared: Vec::new(),
                 log10_p_value: Vec::new(),
                 correction_code: None,
-            },
+            }),
             genotype_statistics: MaterializedGenotypeStatistics::Ready(result),
         })
     }

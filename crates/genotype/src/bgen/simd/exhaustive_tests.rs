@@ -38,19 +38,19 @@ fn check_probability_pair(reference: u8, heterozygous: u8, position: usize) {
     for collect_counts in [false, true] {
         let expected = numerator.map(|value| expected_summary(value, collect_counts));
         for decoder in [
-            decode_unphased_eight_bit_identity_simd_or_scalar,
-            decode_unphased_eight_bit_identity_raw_scalar_integer_stats,
+            decode_unphased_eight_bit_identity_simd_or_scalar::<true>,
+            decode_unphased_eight_bit_identity_raw_scalar_integer_stats::<true>,
         ] {
-            let mut output = Aligned([MaybeUninit::new(-1.0_f32); 32]);
+            let mut output = Aligned([MaybeUninit::new(-1.0_f64); 32]);
             let summary = decoder(probabilities, &mut output.0[DOSAGE_RANGE], collect_counts);
             assert_eq!(summary, expected, "pair [{reference}, {heterozygous}] at {position}");
             // SAFETY: the entire buffer starts initialized, including on early rejection.
             let values = unsafe { output.0.assume_init_ref() };
-            assert_eq!(values[0].to_bits(), (-1.0_f32).to_bits());
-            assert!(values[DOSAGE_RANGE.end..].iter().all(|value| value.to_bits() == (-1.0_f32).to_bits()));
+            assert_eq!(values[0].to_bits(), (-1.0_f64).to_bits());
+            assert!(values[DOSAGE_RANGE.end..].iter().all(|value| value.to_bits() == (-1.0_f64).to_bits()));
             if let Some(numerator) = numerator {
-                let mut expected_bits = [2.0_f32.to_bits(); SAMPLE_COUNT];
-                expected_bits[position] = (f32::from(numerator) * (1.0_f32 / 255.0)).to_bits();
+                let mut expected_bits = [2.0_f64.to_bits(); SAMPLE_COUNT];
+                expected_bits[position] = (f64::from(numerator) / 255.0).to_bits();
                 for (value, bits) in values[DOSAGE_RANGE].iter().zip(expected_bits) {
                     assert_eq!(value.to_bits(), bits, "pair [{reference}, {heterozygous}] at {position}");
                 }

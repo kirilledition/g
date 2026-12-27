@@ -6,7 +6,6 @@ use super::super::simd;
 use super::super::{BgenError, CompressionType};
 use super::matrix::{
     ThreadScratch, VariantMajorTileStatsMut, exact_eight_bit_probability_pairs, selected_sample_count_to_i32,
-    unphased_eight_bit_dosage,
 };
 use super::probability::{
     PackedProbabilityReader, layout_two_probability_byte_count, parse_layout_two_probability_block, read_exact_bytes,
@@ -16,9 +15,9 @@ use super::{VariantDecodeFailure, VariantMajorTileDecodeRequest};
 use crate::common::DosageSummary;
 use crate::preprocess;
 
-pub(in crate::bgen) fn decode_variant_major_dosage_tile(
+pub(in crate::bgen) fn decode_variant_major_dosage_tile<const LINEAR: bool>(
     request: VariantMajorTileDecodeRequest<'_>,
-    output_values: &mut [MaybeUninit<f32>],
+    output_values: &mut [MaybeUninit<f64>],
     tile_stats: &mut VariantMajorTileStatsMut<'_>,
     thread_scratch: &mut ThreadScratch,
 ) -> Result<(), VariantDecodeFailure> {
@@ -54,7 +53,7 @@ pub(in crate::bgen) fn decode_variant_major_dosage_tile(
     for ((tile_variant_index, variant_record), output_row) in
         variant_records.iter().enumerate().zip(output_values.chunks_exact_mut(selected_sample_count))
     {
-        let variant_decode_result = decode_variant_dosages_into_variant_major_row(
+        let variant_decode_result = decode_variant_dosages_into_variant_major_row::<LINEAR>(
             mmap,
             compression_type,
             sample_count,
@@ -96,13 +95,59 @@ pub(in crate::bgen) fn validate_variant_major_tile_stats_lengths(
     Err(BgenError::Range(format!("Variant-major tile stats shape mismatch for {variant_count} variants.")))
 }
 
-fn decode_variant_dosages_into_variant_major_row(
+// Long runs of the same fractional genotype can accumulate appreciable
+// rounding error in a linear scan. Keep the binary model's summation order.
+#[derive(Default)]
+struct DosageMoment {
+    total: f64,
+    compensation: f64,
+}
+
+impl DosageMoment {
+    #[inline]
+    fn add<const LINEAR: bool>(&mut self, term: f64) {
+        if LINEAR {
+            let corrected = term - self.compensation;
+            let updated = self.total + corrected;
+            self.compensation = (updated - self.total) - corrected;
+            self.total = updated;
+        } else {
+            self.total += term;
+        }
+    }
+}
+
+#[inline]
+fn probability_pair_dosage<const LINEAR: bool>(
+    first_probability: u32,
+    second_probability: u32,
+    phased_flag: u8,
+    probability_scale_denominator: f64,
+) -> f64 {
+    let first_weight = f64::from(2 - phased_flag);
+    if LINEAR {
+        // The unscaled numerator fits exactly in 33 bits even for the
+        // largest allowed probabilities. Scale after subtraction so
+        // very small alternate-allele dosages retain their precision.
+        let numerator = 2.0 * probability_scale_denominator
+            - first_weight * f64::from(first_probability)
+            - f64::from(second_probability);
+        numerator / probability_scale_denominator
+    } else {
+        // Preserve the arithmetic order used for binary sparse selection.
+        let first = f64::from(first_probability) / probability_scale_denominator;
+        let second = f64::from(second_probability) / probability_scale_denominator;
+        2.0 - (first_weight * first + second)
+    }
+}
+
+fn decode_variant_dosages_into_variant_major_row<const LINEAR: bool>(
     mmap: &[u8],
     compression_type: CompressionType,
     sample_count: usize,
     sample_selection: &SampleSelection,
     variant_record: &VariantRecord,
-    output_row: &mut [MaybeUninit<f32>],
+    output_row: &mut [MaybeUninit<f64>],
     collect_sparse_candidate_counts: bool,
     thread_scratch: &mut ThreadScratch,
 ) -> Result<DosageSummary, BgenError> {
@@ -130,7 +175,7 @@ fn decode_variant_dosages_into_variant_major_row(
     }
 
     if phased_flag == 0 && probability_bit_count == 8 {
-        return decode_unphased_eight_bit_dosages_into_variant_major_row(
+        return decode_unphased_eight_bit_dosages_into_variant_major_row::<LINEAR>(
             sample_ploidy_and_missingness,
             parsed_probability_block.probability_bytes,
             sample_selection,
@@ -151,8 +196,8 @@ fn decode_variant_dosages_into_variant_major_row(
     }
     let mut bit_reader = PackedProbabilityReader::new(parsed_probability_block.probability_bytes);
     selected_sample_count_to_i32(selected_sample_count)?;
-    let mut dosage_sum = 0.0_f64;
-    let mut dosage_square_sum = 0.0_f64;
+    let mut dosage_sum = DosageMoment::default();
+    let mut dosage_square_sum = DosageMoment::default();
     let mut observation_count = 0_i32;
     let mut has_missing_values = false;
     let mut sparse_candidate_counts = collect_sparse_candidate_counts.then_some((0_i32, 0_i32));
@@ -169,33 +214,29 @@ fn decode_variant_dosages_into_variant_major_row(
             is_missing,
             file_sample_index,
         )?;
-        let first_probability_scaled = f64::from(first_probability) / probability_scale_denominator;
-        let second_probability_scaled = f64::from(second_probability) / probability_scale_denominator;
-        let dosage_value_f64 = if phased_flag == 0 {
-            2.0_f64 - ((2.0 * first_probability_scaled) + second_probability_scaled)
-        } else {
-            2.0_f64 - (first_probability_scaled + second_probability_scaled)
-        };
-        // A BGEN dosage is bounded to [0, 2]; f32 is the engine's documented
-        // genotype storage contract.
-        #[allow(clippy::cast_possible_truncation)]
-        let dosage_value = dosage_value_f64 as f32;
-
         let Some(selected_index) = sample_selection.selected_index(file_sample_index) else {
             continue;
         };
 
-        let output_value = if is_missing { f32::NAN } else { dosage_value };
+        let dosage_value = probability_pair_dosage::<LINEAR>(
+            first_probability,
+            second_probability,
+            phased_flag,
+            probability_scale_denominator,
+        );
+        let output_value = if is_missing { f64::NAN } else { dosage_value };
         output_row[selected_index].write(output_value);
         if is_missing {
             has_missing_values = true;
             continue;
         }
-        dosage_sum += dosage_value_f64;
-        dosage_square_sum += dosage_value_f64 * dosage_value_f64;
+        dosage_sum.add::<LINEAR>(dosage_value);
+        dosage_square_sum.add::<LINEAR>(dosage_value * dosage_value);
         observation_count += 1;
         if let Some((zero_count, homozygous_alternate_count)) = sparse_candidate_counts.as_mut() {
-            preprocess::increment_sparse_candidate_counts(dosage_value, zero_count, homozygous_alternate_count);
+            // Sparse Firth classification is defined on binary32 dosages.
+            #[allow(clippy::cast_possible_truncation)]
+            preprocess::increment_sparse_candidate_counts(dosage_value as f32, zero_count, homozygous_alternate_count);
         }
     }
 
@@ -205,16 +246,18 @@ fn decode_variant_dosages_into_variant_major_row(
         ));
     }
 
+    let dosage_sum = dosage_sum.total;
+    let dosage_square_sum = dosage_square_sum.total;
     impute_variant_major_row_if_needed(output_row, dosage_sum, observation_count, has_missing_values);
     let (zero_count, homozygous_alternate_count) = sparse_candidate_counts.unwrap_or_default();
     Ok(DosageSummary { dosage_sum, dosage_square_sum, observation_count, zero_count, homozygous_alternate_count })
 }
 
-fn decode_unphased_eight_bit_dosages_into_variant_major_row(
+fn decode_unphased_eight_bit_dosages_into_variant_major_row<const LINEAR: bool>(
     sample_ploidy_and_missingness: &[u8],
     packed_probability_bytes: &[u8],
     sample_selection: &SampleSelection,
-    output_row: &mut [MaybeUninit<f32>],
+    output_row: &mut [MaybeUninit<f64>],
     collect_sparse_candidate_counts: bool,
 ) -> Result<DosageSummary, BgenError> {
     let selected_sample_count = output_row.len();
@@ -232,7 +275,7 @@ fn decode_unphased_eight_bit_dosages_into_variant_major_row(
     let all_samples_present = simd::all_samples_present_diploid_simd_or_scalar(sample_ploidy_and_missingness);
 
     if sample_selection.is_identity() && all_samples_present {
-        let decode_summary = simd::decode_unphased_eight_bit_identity_simd_or_scalar(
+        let decode_summary = simd::decode_unphased_eight_bit_identity_simd_or_scalar::<LINEAR>(
             &packed_probability_bytes[..expected_probability_byte_count],
             output_row,
             collect_sparse_candidate_counts,
@@ -242,7 +285,7 @@ fn decode_unphased_eight_bit_dosages_into_variant_major_row(
     }
 
     if all_samples_present {
-        return decode_all_present_unphased_eight_bit_subset(
+        return decode_all_present_unphased_eight_bit_subset::<LINEAR>(
             &packed_probability_bytes[..expected_probability_byte_count],
             sample_selection,
             output_row,
@@ -271,8 +314,8 @@ fn decode_unphased_eight_bit_dosages_into_variant_major_row(
             continue;
         };
 
-        let dosage_value = unphased_eight_bit_dosage(probability_pair);
-        let output_value = if is_missing { f32::NAN } else { dosage_value };
+        let dosage_value = simd::unphased_eight_bit_dosage::<LINEAR>(probability_pair);
+        let output_value = if is_missing { f64::NAN } else { dosage_value };
         output_row[selected_index].write(output_value);
         if is_missing {
             has_missing_values = true;
@@ -290,10 +333,10 @@ fn invalid_eight_bit_probability_pair() -> BgenError {
     BgenError::InvalidFormat("contains an 8-bit probability pair whose values sum above 255.".to_string())
 }
 
-fn decode_all_present_unphased_eight_bit_subset(
+fn decode_all_present_unphased_eight_bit_subset<const LINEAR: bool>(
     packed_probability_bytes: &[u8],
     sample_selection: &SampleSelection,
-    output_row: &mut [MaybeUninit<f32>],
+    output_row: &mut [MaybeUninit<f64>],
     collect_sparse_candidate_counts: bool,
 ) -> Result<DosageSummary, BgenError> {
     if let Some(contiguous_file_index_start) = sample_selection.contiguous_file_index_start() {
@@ -314,7 +357,7 @@ fn decode_all_present_unphased_eight_bit_subset(
         ) {
             return Err(invalid_eight_bit_probability_pair());
         }
-        return simd::decode_unphased_eight_bit_identity_simd_or_scalar(
+        return simd::decode_unphased_eight_bit_identity_simd_or_scalar::<LINEAR>(
             selected_probability_bytes,
             output_row,
             collect_sparse_candidate_counts,
@@ -336,7 +379,7 @@ fn decode_all_present_unphased_eight_bit_subset(
         let probability_pair = *probability_pairs.get(file_sample_index).ok_or_else(|| {
             BgenError::InvalidFormat("Selected sample index exceeds the 8-bit BGEN probability row.".to_string())
         })?;
-        let dosage_value = unphased_eight_bit_dosage(probability_pair);
+        let dosage_value = simd::unphased_eight_bit_dosage::<LINEAR>(probability_pair);
         output_row[selected_index].write(dosage_value);
         integer_summary.record_probability_pair(probability_pair);
     }
@@ -344,7 +387,7 @@ fn decode_all_present_unphased_eight_bit_subset(
 }
 
 fn impute_variant_major_row_if_needed(
-    output_row: &mut [MaybeUninit<f32>],
+    output_row: &mut [MaybeUninit<f64>],
     dosage_sum: f64,
     observation_count: i32,
     has_missing_values: bool,
@@ -352,13 +395,11 @@ fn impute_variant_major_row_if_needed(
     if !has_missing_values {
         return;
     }
-    // Compute the observed mean before narrowing to genotype storage.
-    #[allow(clippy::cast_possible_truncation)]
-    let imputed_dosage_value = (dosage_sum / f64::from(observation_count.max(1))) as f32;
+    let imputed_dosage_value = dosage_sum / f64::from(observation_count.max(1));
     let initialized_output_row = unsafe {
         // Every selected sample position is written exactly once before this
         // function is called. Decode failures return before reaching this point.
-        std::slice::from_raw_parts_mut(output_row.as_mut_ptr().cast::<f32>(), output_row.len())
+        std::slice::from_raw_parts_mut(output_row.as_mut_ptr().cast::<f64>(), output_row.len())
     };
     for output_value in initialized_output_row {
         if output_value.is_nan() {

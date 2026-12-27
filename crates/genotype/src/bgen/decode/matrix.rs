@@ -3,7 +3,6 @@ use std::ptr::NonNull;
 
 use super::super::BgenError;
 use super::probability::read_exact_bytes;
-use crate::common::EIGHT_BIT_PROBABILITY_SCALE_RECIPROCAL;
 
 pub(in crate::bgen) struct VariantMajorTileStatsMut<'a> {
     pub(in crate::bgen) dosage_sum: &'a mut [f64],
@@ -23,17 +22,6 @@ pub(in crate::bgen) fn selected_sample_count_to_i32(selected_sample_count: usize
             "Selected sample count {selected_sample_count} exceeds the supported i32 statistics range.",
         ))
     })
-}
-
-#[inline]
-pub(super) fn unphased_eight_bit_dosage(
-    [homozygous_reference_probability_byte, heterozygous_probability_byte]: [u8; 2],
-) -> f32 {
-    let raw_dosage =
-        510 - (2 * i16::from(homozygous_reference_probability_byte)) - i16::from(heterozygous_probability_byte);
-    // Preserve the lookup table's rounded reciprocal multiplication, shared
-    // with the identity SIMD/scalar path; division can produce different bits.
-    f32::from(raw_dosage) * EIGHT_BIT_PROBABILITY_SCALE_RECIPROCAL
 }
 
 pub(super) fn exact_eight_bit_probability_pairs(packed_probability_bytes: &[u8]) -> &[[u8; 2]] {

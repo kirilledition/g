@@ -11,7 +11,7 @@ use super::{
     PRIMARY_PHENOTYPE, TestDirectory, header, initialize_manager, metadata_store, planned_run_directories,
     read_manifest, run_plan, single_chunk_plan, test_chunk, test_inputs,
 };
-use crate::{OutputManager, resume, write_regenie2_multi_trait_chunk_f32, writer};
+use crate::{OutputManager, Regenie2StatisticBatch, resume, write_regenie2_multi_trait_chunk, writer};
 
 fn chunk_write_batch(chunk_ranges: &[Range<usize>]) -> writer::RegenieStep2ChunkWriteBatch {
     let last_range = chunk_ranges.last().expect("test batch contains chunks");
@@ -75,7 +75,7 @@ fn failed_part_publication_leaves_hidden_staging_outside_dataset_discovery() {
     let legacy_path = directory.path.join(format!("{}.tmp", batch.chunk_file_name));
     std::fs::create_dir(&final_path).expect("directory prevents atomic publication");
 
-    writer::write_regenie_step2_chunk_job(&directory.path, batch, false)
+    writer::write_regenie_step2_chunk_job(&directory.path, batch, g_plan::AssociationMode::Regenie2Binary, false)
         .err()
         .expect("publication fails after staging file closes");
 
@@ -106,7 +106,13 @@ fn resume_removes_crashed_tail_before_regrouping_chunks() {
             let part_path = parts_directory.join(&batch.chunk_file_name);
             let prefix = if hidden_staging { "." } else { "" };
             let staging_path = parts_directory.join(format!("{prefix}{}.tmp", batch.chunk_file_name));
-            writer::write_regenie_step2_chunk_job(&parts_directory, batch, false).expect("tail fixture writes");
+            writer::write_regenie_step2_chunk_job(
+                &parts_directory,
+                batch,
+                g_plan::AssociationMode::Regenie2Binary,
+                false,
+            )
+            .expect("tail fixture writes");
             std::fs::rename(&part_path, &staging_path).expect("crash leaves only unpublished tail staging");
             if !complete_staging {
                 std::fs::write(&staging_path, b"PAR1 interrupted before footer").expect("tail fixture is truncated");
@@ -130,8 +136,13 @@ fn resume_removes_crashed_tail_before_regrouping_chunks() {
             let store = metadata_store(8);
             for chunk_range in planned_ranges {
                 let chunk = test_chunk(&store, chunk_range, 1);
-                write_regenie2_multi_trait_chunk_f32(&delivery.writer_sessions, None, &chunk.handle, chunk.statistics)
-                    .expect("regrouped chunk is accepted");
+                write_regenie2_multi_trait_chunk(
+                    &delivery.writer_sessions,
+                    None,
+                    &chunk.handle,
+                    Regenie2StatisticBatch::Binary(chunk.statistics),
+                )
+                .expect("regrouped chunk is accepted");
             }
             drop(delivery);
             manager.finish().expect("regrouped output completes");
@@ -305,15 +316,20 @@ fn streamed_parts_match_ready_batches_including_interrupted_tail() {
     let store = metadata_store(11);
     for range in ranges.clone() {
         let chunk = test_chunk(&store, range, 1);
-        write_regenie2_multi_trait_chunk_f32(&delivery.writer_sessions, None, &chunk.handle, chunk.statistics)
-            .expect("stream accepts chunk");
+        write_regenie2_multi_trait_chunk(
+            &delivery.writer_sessions,
+            None,
+            &chunk.handle,
+            Regenie2StatisticBatch::Binary(chunk.statistics),
+        )
+        .expect("stream accepts chunk");
     }
     manager.finish_interrupted("SIGTERM").expect("both parts are sealed");
     let parts = run_directory.join("parts");
     for group in ranges.chunks(crate::CHUNKS_PER_PARQUET_FILE) {
         let batch = chunk_write_batch(group);
         let name = batch.chunk_file_name.clone();
-        writer::write_regenie_step2_chunk_job(&directory.path, batch, false)
+        writer::write_regenie_step2_chunk_job(&directory.path, batch, g_plan::AssociationMode::Regenie2Binary, false)
             .expect("ready batch writes")
             .expect("ready batch is sealed");
         assert_eq!(std::fs::read(parts.join(&name)).unwrap(), std::fs::read(directory.path.join(&name)).unwrap());
@@ -334,8 +350,13 @@ fn failed_stream_reports_worker_error_on_abort_and_finish() {
         let delivery = manager.delivery_state_for_phenotypes(&[PRIMARY_PHENOTYPE.to_string()]).unwrap();
         let mut chunk = test_chunk(&metadata_store(1), 0..1, 1);
         chunk.statistics.correction_code = Some(vec![255]);
-        write_regenie2_multi_trait_chunk_f32(&delivery.writer_sessions, None, &chunk.handle, chunk.statistics)
-            .expect("correction validation runs on the worker");
+        write_regenie2_multi_trait_chunk(
+            &delivery.writer_sessions,
+            None,
+            &chunk.handle,
+            Regenie2StatisticBatch::Binary(chunk.statistics),
+        )
+        .expect("correction validation runs on the worker");
         let result = if abort { manager.abort() } else { manager.finish().map(|_| ()) };
         assert!(result.unwrap_err().to_string().contains("correction code: 255"));
         assert_eq!(read_manifest(&run_directory)["status"], "running");

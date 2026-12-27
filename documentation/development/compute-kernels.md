@@ -152,7 +152,9 @@ Examples:
 - null logistic nonconvergence policy;
 - Firth iteration, tolerance, and line-search limits.
 
-Score arithmetic uses `float32`. Approximate-Firth outer components, reductions,
+Linear score arithmetic uses `float64`. The runtime matmul precision
+setting for single-precision operands does not narrow binary64 arrays.
+Binary scores use `float32`. Approximate-Firth outer components, reductions,
 solver state, convergence, likelihood, corrected statistics, and Newton
 fallback use `float64`; only the inner pseudo-logistic elementwise proposal
 uses `float32` before widening its products for `float64` reductions. JAX x64

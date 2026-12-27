@@ -17,7 +17,8 @@ const HEADER: &str = "FID_IID family-a_person-a family-b_person-b\n";
 
 fn source_for_paths(paths: &[PredictionLocoPath]) -> PredictionSource {
     let phenotype_names = paths.iter().map(|path| path.phenotype_name.to_string()).collect::<Vec<_>>();
-    let mut loader = PredictionSourceLoader::new(paths, &phenotype_names).expect("prediction catalog should load");
+    let mut loader =
+        PredictionSourceLoader::new(paths, &phenotype_names, false).expect("prediction catalog should load");
     loader
         .load(
             &(0..paths.len()).collect::<Vec<_>>(),
@@ -65,6 +66,7 @@ fn indexed_fingerprints_hash_exact_file_bytes_and_preserve_deferred_reads() {
             &indexed.file_index,
             "1",
             &LocoSampleAlignment::Identity,
+            false,
             &mut predictions,
         )
         .expect("fingerprinting must preserve deferred row offsets");
@@ -72,12 +74,13 @@ fn indexed_fingerprints_hash_exact_file_bytes_and_preserve_deferred_reads() {
             &indexed.file_index,
             "2",
             &LocoSampleAlignment::Identity,
+            false,
             &mut predictions,
         )
         .expect("out-of-order chromosome rows should remain addressable");
         assert_eq!(
             predictions.iter().map(|value| value.to_bits()).collect::<Vec<_>>(),
-            [0, 1.0_f32.to_bits(), 2.0_f32.to_bits(), 3.0_f32.to_bits()]
+            [0, 1.0_f64.to_bits(), 2.0_f64.to_bits(), 3.0_f64.to_bits()]
         );
     }
 }
@@ -109,7 +112,7 @@ fn physical_row_order_and_blank_lines_do_not_change_alignment_fingerprints() {
             assert_eq!(matrix.sample_count, 2);
             assert_eq!(
                 matrix.prediction_values.iter().map(|value| value.to_bits()).collect::<Vec<_>>(),
-                [1.0_f32.to_bits(), 0]
+                [1.0_f64.to_bits(), 0]
             );
         }
     }
@@ -187,7 +190,7 @@ fn shared_source_aliases_keep_trait_order_and_reject_a_retargeted_alias() {
     assert_eq!(matrix.trait_count, 2);
     assert_eq!(
         matrix.prediction_values.iter().map(|value| value.to_bits()).collect::<Vec<_>>(),
-        [1.0_f32.to_bits(), 0, 1.0_f32.to_bits(), 0]
+        [1.0_f64.to_bits(), 0, 1.0_f64.to_bits(), 0]
     );
     std::fs::remove_file(&alias_path).expect("original alias should unlink");
     std::os::unix::fs::symlink(&other_path, &alias_path).expect("alias should point to a different source");

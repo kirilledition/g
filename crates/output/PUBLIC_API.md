@@ -8,18 +8,48 @@ Output run preparation, manifest compatibility, resume validation, and chunked P
 
 `OutputManager`, `OutputDeliveryState`, `CompletedOutputRun`, opaque output
 writer sessions, native chunk handles, typed manifest inputs/fingerprints,
-`ManifestFileFingerprintCache`,
-trait-major statistic batches, and `OutputError`. Strict on-disk reconciliation
-is fixed policy owned by this crate.
+`ManifestFileFingerprintCache`, `Regenie2StatisticBatch`, `StatisticColumns<T>`,
+and `OutputError`. Strict on-disk reconciliation is fixed policy owned by
+this crate.
+
+Each `Regenie2StatisticBatch` owns four trait-major vectors of identical
+shape and precision for `BETA`, `SE`, `CHISQ`, and `LOG10P`. Each vector
+contains `trait_count() * variant_count()` values.
+
+| Batch variant | Column storage | Parquet association columns | `output_schema_version` |
+| --- | --- | --- | --- |
+| `Linear` (QT) | `StatisticColumns<f64>` | Float64 | 1 |
+| `Binary` (BT) | `StatisticColumns<f32>` | Float32 | 0 |
+
+Both schemas preserve Float32 `A1FREQ` and nullable Float32 `INFO`. Linear
+batches require `correction_code: None`. Binary batches can supply one
+`u8` correction code per value. Omitted codes use the score/success labels.
 
 ## Public functions
 
 Plan and initialize output runs through `OutputManager`, select delivery state,
 write validated trait-major chunks, and complete, interrupt, or abort the owned
-run. `OutputManager::open` only inspects paths and existing manifest hints;
-filesystem mutation starts in `initialize` after the complete output plan and
+run. `OutputManager::open` only inspects paths and existing manifest hints.
+Filesystem mutation starts in `initialize` after the complete output plan and
 headers validate. Individual writer-session lifecycle methods remain
 crate-private.
+
+`write_regenie2_multi_trait_chunk` consumes a typed batch in active trait
+order. A missing index slice selects all writers in order. A supplied slice
+selects the writers for a partial batch. Before submitting any rows the
+function checks the selected sessions' association modes, all column lengths,
+and the shape against the chunk and active writer count.
+
+The manifest's `schema_version` remains 0. The association mode determines
+`output_schema_version`, `execution_plan.score_dtype` and
+`execution_plan.output_writer.result_statistic_dtype`. For QT the execution
+plan hash covers both `float64` dtype fields, the genotype summary policy
+`float64_moments_v1` and the LOCO policy
+`scaled_prediction_full_null_variance_v1`. Strict resume validates the
+manifest and the ordered fields of every existing part before modifying
+the run. A QT run with legacy Float32 statistics requires a fresh output
+directory. BT retains its existing schema and precision policy.
+
 `ManifestFileFingerprintCache::register_indexed_prediction_file_fingerprint`
 accepts a path, metadata, and exact SHA-256 captured by one verified indexing
 read. It rechecks source identity before storing the fingerprint.
@@ -46,9 +76,9 @@ fingerprints retain their ordinary metadata-based refresh behavior.
 The content snapshot moves to the indexing read; metadata validation does not
 guarantee detection of every concurrent edit on coarse-timestamp filesystems.
 Input's deferred row hashes continue to validate consumed prediction bytes.
-This reuse leaves persisted fingerprint fields and values unchanged, including
-the canonical path and SHA-256 of every original byte, so it does not change
-manifest compatibility for unchanged inputs.
+This digest reuse preserves the canonical path and SHA-256 of every original
+byte. The separate output schema and numerical policy checks still apply to
+unchanged inputs.
 Consume canonical `g-genotype-contracts` columns directly; output must not
 depend on the BGEN implementation crate or introduce adapter mirrors.
 Fresh multi-trait chunks select all writer lanes without constructing an

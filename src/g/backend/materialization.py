@@ -32,10 +32,10 @@ def select_partial_batch(
     correction_code = association.correction_code
     selected_association = dataclasses.replace(
         association,
-        beta=select_values(association.beta).astype(jnp.float32),
-        standard_error=select_values(association.standard_error).astype(jnp.float32),
-        chi_squared=select_values(association.chi_squared).astype(jnp.float32),
-        log10_p_value=select_values(association.log10_p_value).astype(jnp.float32),
+        beta=select_values(association.beta),
+        standard_error=select_values(association.standard_error),
+        chi_squared=select_values(association.chi_squared),
+        log10_p_value=select_values(association.log10_p_value),
         correction_code=None if correction_code is None else select_values(correction_code).astype(jnp.uint8),
     )
     statistics = device_result.raw_packed8_statistics

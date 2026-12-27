@@ -246,8 +246,14 @@ impl OutputManager {
                             run.phenotype_name
                         ))
                     })?;
-                    reconcile_output_run_resume(&run.paths.parts_directory, manifest, header, planned_chunk_ranges)
-                        .map(Some)
+                    reconcile_output_run_resume(
+                        &run.paths.parts_directory,
+                        manifest,
+                        header,
+                        planned_chunk_ranges,
+                        self.run_plan.association_mode,
+                    )
+                    .map(Some)
                 })
                 .collect::<OutputResult<Vec<_>>>()?
         } else {
@@ -291,6 +297,7 @@ impl OutputManager {
             self.runs.iter().map(|run| run.paths.run_directory.clone()).collect(),
             self.runs.iter().map(|run| run.paths.parts_directory.clone()).collect(),
             self.writer_thread_count,
+            self.run_plan.association_mode,
             collect_stage_timings,
         )?;
         self.writer_sessions = Some(writer_sessions.into_iter().map(Arc::new).collect());

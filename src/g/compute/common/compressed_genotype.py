@@ -376,18 +376,16 @@ def build_decoded_packed8_batch(
     retain_imputed_dosage_square_sum: bool,
 ) -> DecodedPacked8DeflateBatch:
     """Derive compute moments from exact totals and attach any sparse decisions."""
-    # Narrow only after deriving compute moments from exact integer totals.
-    # Converting a raw total to float32 first biases moments in large cohorts.
-    dosage_sums = jnp.asarray(raw_dosage_sums, dtype=jnp.float64) / genotype.EIGHT_BIT_PROBABILITY_DENOMINATOR
-    genotype_mean = jnp.asarray(dosage_sums / selected_sample_count, dtype=jnp.float32)
-
+    # Linear scores and cache entries retain both binary64 moments. Only
+    # binary scores consume a narrowed mean. Keep the raw totals for output.
+    denominator = genotype.EIGHT_BIT_PROBABILITY_DENOMINATOR
+    # Match Rust's two separate divisions, including the final rounding.
+    dosage_sums = genotype.divide_packed8_values(raw_dosage_sums, denominator)
+    genotype_mean = genotype.divide_packed8_values(dosage_sums, selected_sample_count)
     if retain_imputed_dosage_square_sum:
-        imputed_dosage_square_sum = jnp.asarray(
-            jnp.asarray(raw_dosage_square_sums, dtype=jnp.float64)
-            / (genotype.EIGHT_BIT_PROBABILITY_DENOMINATOR * genotype.EIGHT_BIT_PROBABILITY_DENOMINATOR),
-            dtype=jnp.float32,
-        )
+        imputed_dosage_square_sum = genotype.divide_packed8_values(raw_dosage_square_sums, denominator**2)
     else:
+        genotype_mean = genotype_mean.astype(jnp.float32)
         imputed_dosage_square_sum = None
 
     return DecodedPacked8DeflateBatch(

@@ -7,8 +7,7 @@ mod slab;
 
 use std::sync::{Arc, OnceLock};
 
-use numpy::ndarray::Array2;
-use numpy::{IntoPyArray, PyArray1, PyArray2, PyArrayMethods};
+use numpy::{IntoPyArray, PyArray1, PyArrayMethods, PyUntypedArray};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyModule};
 
@@ -295,14 +294,18 @@ impl native_engine::AssociationBackend for PyJaxBackend {
     fn prepare_group(&self, input: native_engine::GroupPreparationInput) -> Result<Self::GroupState, Self::Error> {
         Python::attach(|py| {
             let native_engine::GroupPreparationInput { phenotypes, covariates, genotype_transfer } = input;
-            let phenotype_matrix =
-                Array2::from_shape_vec((phenotypes.trait_count, phenotypes.sample_count), phenotypes.values)
-                    .expect("engine-validated phenotype matrix shape")
-                    .into_pyarray(py);
-            let covariate_matrix =
-                Array2::from_shape_vec((covariates.sample_count, covariates.covariate_count), covariates.values)
-                    .expect("engine-validated covariate matrix shape")
-                    .into_pyarray(py);
+            let phenotype_matrix = array_conversion::numeric_input(
+                py,
+                self.kind,
+                (phenotypes.trait_count, phenotypes.sample_count),
+                phenotypes.values,
+            )?;
+            let covariate_matrix = array_conversion::numeric_input(
+                py,
+                self.kind,
+                (covariates.sample_count, covariates.covariate_count),
+                covariates.values,
+            )?;
             prepare_python_group(py, self.backend.bind(py), &phenotype_matrix, &covariate_matrix, genotype_transfer)
                 .map(Bound::unbind)
                 .map(Arc::new)
@@ -320,12 +323,12 @@ impl native_engine::AssociationBackend for PyJaxBackend {
         predictions: native_input::ChromosomePredictionMatrix,
     ) -> Result<native_engine::PreparedChromosome<Self::ChromosomeState>, Self::Error> {
         Python::attach(|py| {
-            let prediction_matrix = Array2::from_shape_vec(
+            let prediction_matrix = array_conversion::numeric_input(
+                py,
+                self.kind,
                 (predictions.trait_count, predictions.sample_count),
                 predictions.prediction_values,
-            )
-            .expect("input-validated prediction matrix shape")
-            .into_pyarray(py);
+            )?;
             let state = self
                 .backend
                 .bind(py)
@@ -424,7 +427,7 @@ impl native_engine::AssociationBackend for PyJaxBackend {
             return Ok(JaxInput::Upload(Box::new(slab::Upload { pending, group: Arc::clone(group), input })));
         }
         Python::attach(|py| {
-            transfer_genotype_batch(py, self.backend.bind(py), group.bind(py), input, self.resident_packed8)
+            transfer_genotype_batch(py, self.backend.bind(py), group.bind(py), input, self.resident_packed8, self.kind)
                 .map(JaxInput::Device)
         })
     }
@@ -495,8 +498,14 @@ impl native_engine::AssociationBackend for PyJaxBackend {
                 .bind(py)
                 .call_method1("materialize_batch", (result, active_trait_indices, logical_variant_count))
                 .map_err(PyJaxBackendError::Python)?;
-            array_conversion::parse_host_materialized_batch(py, &materialized, output_statistics, logical_variant_count)
-                .map_err(PyJaxBackendError::Python)
+            array_conversion::parse_host_materialized_batch(
+                py,
+                &materialized,
+                output_statistics,
+                logical_variant_count,
+                self.kind,
+            )
+            .map_err(PyJaxBackendError::Python)
         })
     }
 }
@@ -504,8 +513,8 @@ impl native_engine::AssociationBackend for PyJaxBackend {
 fn prepare_python_group<'py>(
     py: Python<'py>,
     backend: &Bound<'py, PyAny>,
-    phenotype_matrix: &Bound<'py, PyArray2<f32>>,
-    covariate_matrix: &Bound<'py, PyArray2<f32>>,
+    phenotype_matrix: &Bound<'py, PyUntypedArray>,
+    covariate_matrix: &Bound<'py, PyUntypedArray>,
     genotype_transfer: native_engine::GenotypeTransferPreparation,
 ) -> PyResult<Bound<'py, PyAny>> {
     match genotype_transfer {
@@ -555,6 +564,7 @@ fn transfer_genotype_batch(
     group: &Bound<'_, PyAny>,
     input: native_genotype::GenotypeBatch,
     resident_packed8: bool,
+    kind: BackendKind,
 ) -> Result<JaxBatch, PyJaxBackendError> {
     let native_genotype::GenotypeBatch {
         variant_start_index,
@@ -572,15 +582,18 @@ fn transfer_genotype_batch(
                 sparse_candidate_mask,
             } = statistics.compute;
             let genotype_values =
-                array_conversion::into_python_genotype_batch(py, genotypes, compute_variant_count, sample_count)
-                    .map_err(PyJaxBackendError::Python)?;
+                array_conversion::into_python_genotype_batch(py, genotypes, compute_variant_count, sample_count, kind)?;
+            let genotype_mean = array_conversion::numeric_input(py, kind, compute_variant_count, genotype_mean)?;
+            let imputed_dosage_square_sum = imputed_dosage_square_sum
+                .map(|values| array_conversion::numeric_input(py, kind, compute_variant_count, values))
+                .transpose()?;
             backend
                 .call_method1(
                     "transfer_batch",
                     (
                         genotype_values,
-                        genotype_mean.into_pyarray(py),
-                        imputed_dosage_square_sum.map(|values| values.into_pyarray(py)),
+                        genotype_mean,
+                        imputed_dosage_square_sum,
                         sparse_candidate_mask.map(|values| values.into_pyarray(py)),
                     ),
                 )

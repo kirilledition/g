@@ -66,9 +66,15 @@ pub(crate) fn tile_width(
 }
 
 fn private_batch_bytes(group: &TiledGroupGeometry, variants: usize) -> Option<usize> {
-    // Two uint8 probabilities per sample, up to 32 bytes for per-variant
-    // statistics and masks, then 32 bytes per trait for association fields.
-    group.samples.checked_mul(2)?.checked_add(32)?.checked_add(group.traits.checked_mul(32)?)?.checked_mul(variants)
+    // Two packed bytes per sample. QT owns two u64 totals, the u32 status
+    // and two f64 moments per variant. Keep the binary statistics allowance.
+    let statistics_bytes = if group.binary { 32 } else { 36 };
+    group
+        .samples
+        .checked_mul(2)?
+        .checked_add(statistics_bytes)?
+        .checked_add(group.traits.checked_mul(32)?)?
+        .checked_mul(variants)
 }
 
 fn retained_group_bytes(group: &TiledGroupGeometry) -> Option<usize> {
@@ -79,14 +85,16 @@ fn retained_group_bytes(group: &TiledGroupGeometry) -> Option<usize> {
         let sample_rows = trait_rows.checked_add(group.covariates)?.checked_add(1)?;
         return sample_rows.checked_mul(group.samples)?.checked_mul(8)?.checked_add(group.traits.checked_mul(24)?);
     }
-    let sample_array_bytes = group.covariates.checked_add(group.traits)?.checked_mul(group.samples)?.checked_mul(12)?;
-    let projection_bytes = group.traits.checked_mul(group.covariates)?.checked_mul(4)?;
-    let trait_summary_bytes = group.traits.checked_mul(4)?;
+    // Group basis and residuals plus chromosome score rows are all f64.
+    // Each state also retains a degrees-of-freedom scalar.
+    let sample_array_bytes = group.covariates.checked_add(group.traits)?.checked_mul(group.samples)?.checked_mul(16)?;
+    let projection_bytes = group.traits.checked_mul(group.covariates)?.checked_mul(8)?;
+    let trait_summary_bytes = group.traits.checked_mul(8)?;
     let selection_bytes = group.samples.checked_mul(4)?;
     sample_array_bytes
         .checked_add(projection_bytes)?
         .checked_add(trait_summary_bytes)?
-        .checked_add(8)?
+        .checked_add(16)?
         .checked_add(selection_bytes)
 }
 
@@ -166,11 +174,20 @@ mod tests {
 
     #[test]
     fn state_budget_accepts_exact_ceiling_and_rejects_next_sample() {
-        // Each one-trait, one-covariate group retains 28 * samples + 16 bytes.
-        let groups = [geometry(1_198_372); 2];
-        assert!(within_retained_memory_limits(1, 1_198_372, &groups));
-        let larger_groups = [geometry(1_198_372), geometry(1_198_373)];
-        assert!(!within_retained_memory_limits(1, 1_198_373, &larger_groups));
+        // Each one-trait, one-covariate group retains 36 * samples + 32 bytes.
+        let mut groups = [geometry(233_016); 8];
+        assert!(within_retained_memory_limits(1, 233_016, &groups));
+        groups[7].samples += 1;
+        assert!(!within_retained_memory_limits(1, 233_017, &groups));
+    }
+
+    #[test]
+    fn quantitative_private_batches_include_both_double_precision_moments() {
+        // Each batch uses (2 * 3038 + 36 + 32) * 16384 bytes, exactly 96 MiB.
+        let mut groups = [geometry(3_038); 8];
+        assert!(within_retained_memory_limits(16_384, 3_038, &groups));
+        groups[7].samples += 1;
+        assert!(!within_retained_memory_limits(16_384, 3_039, &groups));
     }
 
     #[test]

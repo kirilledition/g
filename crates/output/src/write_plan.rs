@@ -4,21 +4,54 @@ use std::sync::Arc;
 
 use arrow::array::{ArrayRef, PrimitiveArray};
 use arrow::buffer::ScalarBuffer;
-use arrow::datatypes::{ArrowNativeType, ArrowPrimitiveType, Float32Type, UInt8Type};
+use arrow::datatypes::{ArrowNativeType, ArrowPrimitiveType, Float32Type, Float64Type, UInt8Type};
 
 use crate::chunk::NativeChunkHandle;
 use crate::error::{OutputError, OutputResult};
 use crate::session::OutputWriterSession;
 
+/// One precision and trait-major shape for all four association columns.
 #[derive(Debug, PartialEq)]
-pub struct Regenie2StatisticBatch {
+pub struct StatisticColumns<T> {
     pub trait_count: usize,
     pub variant_count: usize,
-    pub beta: Vec<f32>,
-    pub standard_error: Vec<f32>,
-    pub chi_squared: Vec<f32>,
-    pub log10_p_value: Vec<f32>,
+    pub beta: Vec<T>,
+    pub standard_error: Vec<T>,
+    pub chi_squared: Vec<T>,
+    pub log10_p_value: Vec<T>,
     pub correction_code: Option<Vec<u8>>,
+}
+
+/// Native results for the active traits, owned until the last writer releases them.
+#[derive(Debug, PartialEq)]
+pub enum Regenie2StatisticBatch {
+    Linear(StatisticColumns<f64>),
+    Binary(StatisticColumns<f32>),
+}
+
+impl Regenie2StatisticBatch {
+    #[must_use]
+    pub fn trait_count(&self) -> usize {
+        match self {
+            Self::Linear(columns) => columns.trait_count,
+            Self::Binary(columns) => columns.trait_count,
+        }
+    }
+
+    #[must_use]
+    pub fn variant_count(&self) -> usize {
+        match self {
+            Self::Linear(columns) => columns.variant_count,
+            Self::Binary(columns) => columns.variant_count,
+        }
+    }
+
+    fn association_mode(&self) -> g_plan::AssociationMode {
+        match self {
+            Self::Linear(_) => g_plan::AssociationMode::Regenie2Linear,
+            Self::Binary(_) => g_plan::AssociationMode::Regenie2Binary,
+        }
+    }
 }
 
 struct Regenie2StatisticArrowArrays {
@@ -29,7 +62,7 @@ struct Regenie2StatisticArrowArrays {
     correction_code: Option<ArrayRef>,
 }
 
-/// Write one f32 REGENIE statistic row to each active trait writer.
+/// Write one typed REGENIE statistic row to each active trait writer.
 ///
 /// `None` selects every writer in identity order without allocating an index
 /// vector. A slice selects the corresponding subset for resumed output.
@@ -38,7 +71,7 @@ struct Regenie2StatisticArrowArrays {
 ///
 /// Returns an error when an active trait index is out of bounds or a writer
 /// rejects the chunk.
-pub fn write_regenie2_multi_trait_chunk_f32(
+pub fn write_regenie2_multi_trait_chunk(
     writer_sessions: &[Arc<OutputWriterSession>],
     active_trait_indices: Option<&[usize]>,
     chunk_handle: &NativeChunkHandle,
@@ -49,19 +82,44 @@ pub fn write_regenie2_multi_trait_chunk_f32(
     let expected_value_count = row_count.checked_mul(active_trait_count).ok_or_else(|| {
         OutputError::InvalidInput("Trait-major output statistic value count exceeds platform capacity.".to_string())
     })?;
-    if statistic_batch.trait_count != active_trait_count || statistic_batch.variant_count != row_count {
+    if statistic_batch.trait_count() != active_trait_count || statistic_batch.variant_count() != row_count {
         return Err(OutputError::InvalidInput(format!(
             "Materialized statistic shape ({}, {}) does not match expected ({active_trait_count}, {row_count}).",
-            statistic_batch.trait_count, statistic_batch.variant_count
+            statistic_batch.trait_count(),
+            statistic_batch.variant_count()
         )));
     }
-    validate_statistic_batch_lengths(&statistic_batch, expected_value_count)?;
-    let statistic_arrays = build_statistic_arrow_arrays(statistic_batch);
-    for active_trait_position in 0..active_trait_count {
-        let trait_index = active_trait_indices.map_or(active_trait_position, |indices| indices[active_trait_position]);
-        let writer_session = writer_sessions.get(trait_index).map(Arc::as_ref).ok_or_else(|| {
+    // Validate the entire selection before publishing any rows. This includes
+    // reordered and partial selections recovered from interrupted runs.
+    let mode = statistic_batch.association_mode();
+    let trait_index = |position| active_trait_indices.map_or(position, |indices| indices[position]);
+    for position in 0..active_trait_count {
+        let session = writer_sessions.get(trait_index(position)).ok_or_else(|| {
             OutputError::InvalidInput("Active trait index is out of bounds for writer sessions.".to_string())
         })?;
+        if session.association_mode() != mode {
+            return Err(OutputError::InvalidInput(format!(
+                "Association statistics for {} cannot be written to a {} session.",
+                mode.as_str(),
+                session.association_mode().as_str()
+            )));
+        }
+    }
+    let statistic_arrays = match statistic_batch {
+        Regenie2StatisticBatch::Linear(columns) => {
+            if columns.correction_code.is_some() {
+                return Err(OutputError::InvalidInput(
+                    "Linear statistics must not include binary correction codes.".to_string(),
+                ));
+            }
+            build_statistic_arrow_arrays::<Float64Type>(columns, expected_value_count)?
+        }
+        Regenie2StatisticBatch::Binary(columns) => {
+            build_statistic_arrow_arrays::<Float32Type>(columns, expected_value_count)?
+        }
+    };
+    for active_trait_position in 0..active_trait_count {
+        let writer_session = &writer_sessions[trait_index(active_trait_position)];
         let row_start = active_trait_position * row_count;
         writer_session.write_regenie2_native_chunk_handle_arrays(
             chunk_handle.clone(),
@@ -78,8 +136,8 @@ pub fn write_regenie2_multi_trait_chunk_f32(
     Ok(())
 }
 
-fn validate_statistic_batch_lengths(
-    statistic_batch: &Regenie2StatisticBatch,
+fn validate_statistic_batch_lengths<T>(
+    statistic_batch: &StatisticColumns<T>,
     expected_value_count: usize,
 ) -> OutputResult<()> {
     let observed_value_counts = [
@@ -104,14 +162,18 @@ fn validate_statistic_batch_lengths(
     Ok(())
 }
 
-fn build_statistic_arrow_arrays(statistic_batch: Regenie2StatisticBatch) -> Regenie2StatisticArrowArrays {
-    Regenie2StatisticArrowArrays {
-        beta: build_owned_arrow_array::<f32, Float32Type>(statistic_batch.beta),
-        standard_error: build_owned_arrow_array::<f32, Float32Type>(statistic_batch.standard_error),
-        chi_squared: build_owned_arrow_array::<f32, Float32Type>(statistic_batch.chi_squared),
-        log10_p_value: build_owned_arrow_array::<f32, Float32Type>(statistic_batch.log10_p_value),
+fn build_statistic_arrow_arrays<ArrowType: ArrowPrimitiveType>(
+    statistic_batch: StatisticColumns<ArrowType::Native>,
+    expected_value_count: usize,
+) -> OutputResult<Regenie2StatisticArrowArrays> {
+    validate_statistic_batch_lengths(&statistic_batch, expected_value_count)?;
+    Ok(Regenie2StatisticArrowArrays {
+        beta: build_owned_arrow_array::<ArrowType::Native, ArrowType>(statistic_batch.beta),
+        standard_error: build_owned_arrow_array::<ArrowType::Native, ArrowType>(statistic_batch.standard_error),
+        chi_squared: build_owned_arrow_array::<ArrowType::Native, ArrowType>(statistic_batch.chi_squared),
+        log10_p_value: build_owned_arrow_array::<ArrowType::Native, ArrowType>(statistic_batch.log10_p_value),
         correction_code: statistic_batch.correction_code.map(build_owned_arrow_array::<u8, UInt8Type>),
-    }
+    })
 }
 
 fn build_owned_arrow_array<T, ArrowType>(values: Vec<T>) -> ArrayRef
@@ -124,10 +186,10 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{Regenie2StatisticBatch, validate_statistic_batch_lengths};
+    use super::{StatisticColumns, validate_statistic_batch_lengths};
 
-    fn statistic_batch(value_count: usize) -> Regenie2StatisticBatch {
-        Regenie2StatisticBatch {
+    fn statistic_batch(value_count: usize) -> StatisticColumns<f32> {
+        StatisticColumns {
             trait_count: 1,
             variant_count: value_count,
             beta: vec![0.1; value_count],

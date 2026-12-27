@@ -233,13 +233,22 @@ class BackendTransport:
 
     def transfer_batch(
         self,
-        genotype_values: npt.NDArray[np.float32] | npt.NDArray[np.uint8],
-        genotype_mean: npt.NDArray[np.float32],
-        imputed_dosage_square_sum: npt.NDArray[np.float32] | None,
+        genotype_values: npt.NDArray[np.float32] | npt.NDArray[np.float64] | npt.NDArray[np.uint8],
+        genotype_mean: npt.NDArray[np.float32] | npt.NDArray[np.float64],
+        imputed_dosage_square_sum: npt.NDArray[np.float64] | None,
         sparse_candidate_mask: npt.NDArray[np.bool_] | None,
     ) -> contracts.DeviceGenotypeBatch:
         """Initiate asynchronous host-to-device transfer for one batch."""
         packed8 = genotype_values.dtype == np.dtype(np.uint8)
+        if self.retain_compressed_imputed_dosage_square_sum:
+            if not jax.config.x64_enabled:
+                raise RuntimeError("Quantitative genotype transfer requires JAX x64.")
+            if (
+                (not packed8 and genotype_values.dtype != np.float64)
+                or genotype_mean.dtype != np.float64
+                or (imputed_dosage_square_sum is not None and imputed_dosage_square_sum.dtype != np.float64)
+            ):
+                raise ValueError("Quantitative dosages and moments require float64 inputs.")
         device_genotype_values = (
             jax.device_put(genotype_values, may_alias=False) if packed8 else jax.device_put(genotype_values)
         )

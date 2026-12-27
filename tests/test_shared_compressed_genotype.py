@@ -21,8 +21,8 @@ class SelectedReference:
     sums: npt.NDArray[np.uint64]
     square_sums: npt.NDArray[np.uint64]
     statuses: npt.NDArray[np.uint32]
-    means: npt.NDArray[np.float32]
-    floating_square_sums: npt.NDArray[np.float32]
+    means: npt.NDArray[np.float64]
+    floating_square_sums: npt.NDArray[np.float64]
     sparse: npt.NDArray[np.bool_]
 
 
@@ -67,8 +67,8 @@ def select_reference(
         sums=sums,
         square_sums=square_sums,
         statuses=selected_statuses,
-        means=(sums.astype(np.float64) / 255 / count).astype(np.float32),
-        floating_square_sums=(square_sums.astype(np.float64) / (255 * 255)).astype(np.float32),
+        means=sums.astype(np.float64) / 255 / count,
+        floating_square_sums=square_sums.astype(np.float64) / (255 * 255),
         sparse=sparse,
     )
 
@@ -120,7 +120,8 @@ def test_shared_selection_preserves_native_statuses_statistics_and_source(
     np.testing.assert_array_equal(np.asarray(observed.raw_packed8_statistics.dosage_sums), expected.sums)
     np.testing.assert_array_equal(np.asarray(observed.raw_packed8_statistics.dosage_square_sums), expected.square_sums)
     np.testing.assert_array_equal(np.asarray(observed.raw_packed8_statistics.statuses), expected.statuses)
-    np.testing.assert_array_equal(np.asarray(observed.genotype_mean).view(np.uint32), expected.means.view(np.uint32))
+    expected_mean = expected.means if retain_square_sum else expected.means.astype(np.float32)
+    np.testing.assert_array_equal(np.asarray(observed.genotype_mean), expected_mean, strict=True)
     assert observed.raw_packed8_statistics.selected_sample_count == selected_count
     assert observed.raw_packed8_statistics.dosage_sums.dtype == jnp.uint64
     assert observed.raw_packed8_statistics.dosage_square_sums.dtype == jnp.uint64
@@ -128,8 +129,9 @@ def test_shared_selection_preserves_native_statuses_statistics_and_source(
     if retain_square_sum:
         assert observed.imputed_dosage_square_sum is not None
         np.testing.assert_array_equal(
-            np.asarray(observed.imputed_dosage_square_sum).view(np.uint32),
-            expected.floating_square_sums.view(np.uint32),
+            np.asarray(observed.imputed_dosage_square_sum),
+            expected.floating_square_sums,
+            strict=True,
         )
     else:
         assert observed.imputed_dosage_square_sum is None
@@ -143,7 +145,7 @@ def test_shared_selection_preserves_native_statuses_statistics_and_source(
 
 
 def test_shared_selection_large_cohort_preserves_rare_and_fractional_moments() -> None:
-    """Accumulate large integer moments before a single final float32 narrowing."""
+    """Accumulate large integer moments before the final conversion to float64."""
     sample_count = 500_000
     source = np.full((3, sample_count, 2), [255, 0], dtype=np.uint8)
     source[0, 0] = [0, 255]
@@ -162,12 +164,12 @@ def test_shared_selection_large_cohort_preserves_rare_and_fractional_moments() -
     )
     np.testing.assert_array_equal(
         np.asarray(observed.genotype_mean),
-        np.asarray([1 / sample_count, 2 - 1 / sample_count, 110 / 255], dtype=np.float32),
+        np.asarray([1 / sample_count, 2 - 1 / sample_count, sample_count * 110 / 255 / sample_count], dtype=np.float64),
     )
     assert observed.imputed_dosage_square_sum is not None
     np.testing.assert_array_equal(
         np.asarray(observed.imputed_dosage_square_sum),
-        np.asarray([1, 4 * (sample_count - 1) + 1, sample_count * (110 / 255) ** 2], dtype=np.float32),
+        np.asarray([1, 4 * (sample_count - 1) + 1, sample_count * 110**2 / 255**2], dtype=np.float64),
     )
 
 

@@ -206,14 +206,16 @@ def test_loco_missing_selected_sample_fails(tmp_path: Path) -> None:
     path = tmp_path / "pred.loco"
     path.write_text("FID_IID other_person\n22 0\n")
     with pytest.raises(ValueError, match="missing selected"):
-        preflight.validate_loco(path, {preflight.profile.SampleIdentifier("family", "person")})
+        preflight.validate_loco(
+            path, {preflight.profile.SampleIdentifier("family", "person")}, manifest.TraitType.QUANTITATIVE
+        )
 
 
 def test_capacity_reduces_width_preserving_full_sample_count(tmp_path: Path) -> None:
     job = manifest.parse_manifest(job_payload(tmp_path))
     plan = preflight.plan_capacity(job, sample_count=400_000, variant_count=100_000)
     assert 1 <= plan.chunk_variants < 16384
-    assert plan.bytes_per_variant_estimate == 400_000 * 4 * 10
+    assert plan.bytes_per_variant_estimate == 400_000 * 8 * 10
     assert plan.estimated_chunk_working_set_bytes <= plan.working_memory_budget_bytes
 
 
@@ -389,7 +391,7 @@ def test_dry_run_preflight_module_imports_no_jax() -> None:
 def test_tsv_preserves_empty_values_and_literal_na_identifiers(tmp_path: Path) -> None:
     path = tmp_path / "phenotypes.tsv"
     path.write_text("FID\tIID\ttrait\nNA\t-9\t\nfamily\tperson\t3.5\n")
-    values = preflight.read_selected_table(path, ("trait",), binary=False)
+    values = preflight.read_selected_table(path, ("trait",), manifest.TraitType.QUANTITATIVE, phenotype=True)
     assert values[preflight.profile.SampleIdentifier("NA", "-9")] == (None,)
     assert values[preflight.profile.SampleIdentifier("family", "person")] == (3.5,)
 
@@ -398,18 +400,18 @@ def test_preflight_rejects_space_delimited_phenotype_table(tmp_path: Path) -> No
     path = tmp_path / "phenotypes.tsv"
     path.write_text("FID IID trait\nfamily person 1\n")
     with pytest.raises(ValueError, match="Tab-separated"):
-        preflight.read_selected_table(path, ("trait",), binary=False)
+        preflight.read_selected_table(path, ("trait",), manifest.TraitType.QUANTITATIVE, phenotype=True)
 
 
 def test_loco_accepts_genome_wide_x_rows_and_rejects_duplicate_alias(tmp_path: Path) -> None:
     path = tmp_path / "pred.loco"
     path.write_text("FID_IID family_person\nchr22 0.1\nchrX 0.2\n")
     selected = {preflight.profile.SampleIdentifier("family", "person")}
-    assert preflight.validate_loco(path, selected) == ("22", "23")
+    assert preflight.validate_loco(path, selected, manifest.TraitType.QUANTITATIVE) == ("22", "23")
     with path.open("a") as target:
         target.write("23 0.3\n")
     with pytest.raises(ValueError, match="duplicate chromosome"):
-        preflight.validate_loco(path, selected)
+        preflight.validate_loco(path, selected, manifest.TraitType.QUANTITATIVE)
 
 
 def test_preflight_rejects_insufficient_disk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -653,3 +655,28 @@ def test_binary_threshold_matches_native_open_interval(tmp_path: Path, threshold
     analysis["binary"] = {"fallback_method": "firth_approximate", "p_threshold": threshold}
     with pytest.raises(ValueError, match="p_threshold"):
         manifest.parse_manifest(payload)
+
+
+def test_quantitative_table_preserves_precision_and_binary_covariates_retain_float32(tmp_path: Path) -> None:
+    path = tmp_path / "input.tsv"
+    path.write_text("FID\tIID\tvalue\nfamily\tperson\t1.0000000001\n")
+    identifier = preflight.profile.SampleIdentifier("family", "person")
+    for is_phenotype in (False, True):
+        quantitative = preflight.read_selected_table(
+            path, ("value",), manifest.TraitType.QUANTITATIVE, phenotype=is_phenotype
+        )
+        assert quantitative[identifier] == (1.0000000001,)
+    binary = preflight.read_selected_table(path, ("value",), manifest.TraitType.BINARY, phenotype=False)
+    assert binary[identifier] == (1.0,)
+
+
+def test_loco_range_depends_on_trait_type(tmp_path: Path) -> None:
+    path = tmp_path / "input.loco"
+    path.write_text("FID_IID family_person\n22 1e100\n")
+    selected = {preflight.profile.SampleIdentifier("family", "person")}
+    assert preflight.validate_loco(path, selected, manifest.TraitType.QUANTITATIVE) == ("22",)
+    with pytest.raises(ValueError, match="float32"):
+        preflight.validate_loco(path, selected, manifest.TraitType.BINARY)
+    path.write_text("FID_IID family_person\n22 1e400\n")
+    with pytest.raises(ValueError, match="float64"):
+        preflight.validate_loco(path, selected, manifest.TraitType.QUANTITATIVE)

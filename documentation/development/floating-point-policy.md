@@ -10,9 +10,14 @@ stability.
 
 ## Contract
 
-1. Phenotypes, covariates, LOCO predictions, dosages, and genotype summary
-   buffers are stored as `f32` on the Rust host.
-2. JAX score-test arithmetic and public result statistics use `float32`.
+1. Rust preserves quantitative phenotypes, covariates, LOCO predictions,
+   decoded dosages and compute moments in `f64`. Packed probabilities
+   and exact integer totals can remain encoded until conversion. Binary
+   input retains its binary32 semantics.
+2. Linear association kernels require JAX x64. Their score operands and four
+   association fields use `float64`, including the owned NumPy and Arrow
+   arrays. Binary score operands and public statistics use `float32`.
+   Genotype frequency and INFO are `float32` for both modes.
 3. Null Firth, approximate-Firth outer components, convergence checks,
    likelihood, information, corrected statistics, and fallback Newton-Raphson
    use JAX `float64`.
@@ -28,7 +33,8 @@ stability.
 
 ## Configuration Values
 
-Rust configuration thresholds are finite validated `f64` newtypes:
+Rust configures finite validated thresholds. Linear variance thresholds
+retain the previous `PositiveF32` values when used in binary64 arithmetic.
 
 - positive tolerances and variance floors are greater than zero;
 - probabilities are in `(0, 1)` and probability floors in `(0, 0.5)`;
@@ -41,12 +47,12 @@ array dtype at the point of use.
 
 ## Review Checklist
 
-- New host arrays remain `f32` unless a measured host-side algorithm requires
-  wider storage.
+- Keep QT inputs and all four association fields in binary64. Verify the
+  dtype before and after materialization on full and partial blocks.
 - New Firth state and objective operands are explicitly converted to
   `jnp.float64`; the documented inner proposal is the only elementwise
   `float32` exception.
 - New convergence constants derive from the operand dtype.
 - No configuration or manifest field reintroduces `firth_dtype`.
-- Output narrowing occurs once during materialization. Inner-proposal products
-  widen before every `float64` reduction.
+- Reject a mixed or wrong result dtype in the binding. Inner-proposal
+  products widen before every `float64` reduction.

@@ -207,10 +207,11 @@ manage manifests/resume, select cleanup policy, or own telemetry lifecycle.
 - First SIGINT/SIGTERM preserves resumable output; a second SIGTERM uses the
   operating system default action.
 - Unsupported REGENIE options are rejected, not silently adapted.
-- Rust host scientific buffers, association scores, and persisted public
-  statistics are `f32`. Approximate-Firth state, reductions, objective
-  components, and validation are `f64`; its inner pseudo-logistic elementwise
-  proposal is `f32`.
+- QT inputs and association results retain `f64` precision through
+  `Regenie2StatisticBatch::Linear` and Arrow output. Binary scores travel
+  through `Regenie2StatisticBatch::Binary` as `f32`. Approximate-Firth state,
+  reductions, objective components and validation use `f64`. The inner
+  pseudo-logistic elementwise proposal uses `f32`.
 - Production exports are limited to `g._core.cli`.
 
 Detailed contracts:

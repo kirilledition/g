@@ -16,6 +16,7 @@ pub(super) struct OutputWriterConfig {
     pub(super) run_directory: PathBuf,
     pub(super) parts_directory: PathBuf,
     pub(super) collect_stage_timings: bool,
+    pub(super) association_mode: g_plan::AssociationMode,
     stream_parts: bool,
 }
 
@@ -30,6 +31,10 @@ pub struct OutputWriterSession {
 }
 
 impl OutputWriterSession {
+    pub(crate) fn association_mode(&self) -> g_plan::AssociationMode {
+        self.config.association_mode
+    }
+
     fn new_with_writer_pool(config: OutputWriterConfig, writer_pool: Arc<OutputWriterPool>) -> Self {
         let worker_error = Arc::new(Mutex::new(None));
         let worker_commits = Arc::new(Mutex::new(Vec::new()));
@@ -237,6 +242,7 @@ pub(crate) fn create_output_writer_sessions(
     run_directories: Vec<PathBuf>,
     parts_directories: Vec<PathBuf>,
     writer_thread_count: u32,
+    association_mode: g_plan::AssociationMode,
     collect_stage_timings: bool,
 ) -> Result<Vec<OutputWriterSession>, OutputError> {
     if run_directories.len() != parts_directories.len() {
@@ -259,7 +265,13 @@ pub(crate) fn create_output_writer_sessions(
         .into_iter()
         .zip(parts_directories)
         .map(|(run_directory, parts_directory)| {
-            let config = OutputWriterConfig { run_directory, parts_directory, collect_stage_timings, stream_parts };
+            let config = OutputWriterConfig {
+                run_directory,
+                parts_directory,
+                collect_stage_timings,
+                association_mode,
+                stream_parts,
+            };
             OutputWriterSession::new_with_writer_pool(config, Arc::clone(&writer_pool))
         })
         .collect())
@@ -310,19 +322,31 @@ mod tests {
 
     #[test]
     fn session_creation_validates_directory_geometry_and_writer_count() {
-        let mismatch = create_output_writer_sessions(vec![PathBuf::from("run")], Vec::new(), 1, false)
-            .err()
-            .expect("directory count mismatch is rejected");
+        let mismatch = create_output_writer_sessions(
+            vec![PathBuf::from("run")],
+            Vec::new(),
+            1,
+            g_plan::AssociationMode::Regenie2Binary,
+            false,
+        )
+        .err()
+        .expect("directory count mismatch is rejected");
         assert!(mismatch.to_string().contains("run directory count (1)"));
 
-        let empty = create_output_writer_sessions(Vec::new(), Vec::new(), 0, false)
-            .expect("empty session set needs no workers");
+        let empty =
+            create_output_writer_sessions(Vec::new(), Vec::new(), 0, g_plan::AssociationMode::Regenie2Binary, false)
+                .expect("empty session set needs no workers");
         assert!(empty.is_empty());
 
-        let zero_workers =
-            create_output_writer_sessions(vec![PathBuf::from("run")], vec![PathBuf::from("parts")], 0, false)
-                .err()
-                .expect("nonempty session set needs workers");
+        let zero_workers = create_output_writer_sessions(
+            vec![PathBuf::from("run")],
+            vec![PathBuf::from("parts")],
+            0,
+            g_plan::AssociationMode::Regenie2Binary,
+            false,
+        )
+        .err()
+        .expect("nonempty session set needs workers");
         assert!(zero_workers.to_string().contains("Writer thread count must be at least 1"));
     }
 

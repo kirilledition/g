@@ -96,26 +96,28 @@ This sample set is part of the scientific analysis. Changing it changes `N`, cov
 
 ## Quantitative Step 2
 
-For `--qt`, the intended model for one variant is:
+For `--qt`, REGENIE Step 1 supplies predictions in standardised residual
+units. Each phenotype uses its own ordered sample and covariate basis. The
+residual degrees of freedom equal the number of participants minus the rank of
+the covariate design, including the intercept.[^quantitative]
+
+For each phenotype and chromosome, convert the LOCO prediction to the units of
+the phenotype before subtracting it.
 
 ```text
-Trait = Covariates × covariate effects
-      + LOCO
-      + Genotype × β
-      + error
-```
-
-`g` avoids refitting this full model for every variant. Instead, it removes covariate effects once, then reuses the result across BGEN chunks.[^quantitative]
-
-For each phenotype and chromosome:
-
-```text
-AdjustedTrait = Trait - LOCO
+PhenotypeResidual = Residualize(Trait)
+Scale = sqrt(sum(PhenotypeResidual²) / residualDegreesOfFreedom)
+AdjustedTrait = PhenotypeResidual - Scale × LOCO
+ResidualVariance = sum(AdjustedTrait²) / residualDegreesOfFreedom
 TraitResidual = Residualize(AdjustedTrait)
-ResidualVariance = sum(TraitResidual²) / residualDegreesOfFreedom
 ```
 
-For each variant:
+The numerator uses the projected response because the residual genotype is
+orthogonal to the covariates. The null variance uses the **full** adjusted
+response. Replacing the latter with its projection can change standard errors
+when the prediction has a component in the covariate space.
+
+For each variant, reuse the chromosome state.
 
 ```text
 GenotypeResidual = Residualize(Genotype)
@@ -139,11 +141,18 @@ Numerical policy:
   arithmetic. Large sample counts or a change in a covariate's units should
   not by themselves make a full-rank design invalid.
 - Quantitative preparation uses a `float64` QR basis for the covariate span.
-  Phenotype and LOCO residuals are projected explicitly before their norms are
-  reduced, avoiding subtraction of large, nearly equal sums of squares.
-  Residuals below the scale-dependent `float64` projection resolution are
-  treated as zero variance, so roundoff from a trait in the covariate span
-  cannot become an association signal.
+  An initial triangular solve evaluates the fitted values in the original
+  covariate columns after centering. A second projection removes remaining
+  components in the covariate space. The reductions for the phenotype scale
+  and null variance sum the high and low parts of the squared residuals
+  separately. The prediction is scaled before the subtraction in a separate
+  operation. A phenotype in the covariate span or an exact match between
+  standardised residuals and LOCO can leave rounding noise. Values at or
+  below the scale-dependent resolution are treated as zero variance.
+  Phenotypes, covariates, prediction text and quantitative dosage inputs
+  are read at binary64 precision. Quantitative scores and their persisted
+  association statistics retain this precision through the output boundary.
+  Very large inputs can still magnify rounding differences between devices.
 - If allele-one mean dosage is greater than `1`, `g` may shift or flip the internal genotype representation to reduce cancellation. The public `BETA` is restored to `ALLELE1` orientation.
 - Quantitative tests calculate shifted genotype sums of squares directly from
   shifted dosages. Reconstructing them from rounded raw moments can lose rare
@@ -312,7 +321,9 @@ Missing genotype dosages are represented as `NaN` during decode. Before the stat
 Native dosage moments remain in `float64` through accumulation, imputation,
 and summary-statistic calculation. Packed probability records retain exact
 integer moments until this conversion, including GPU-produced summaries.
-Only the final compute and output columns are converted to `float32`.
+QT uses `float64` dosages, imputed means and second moments. Binary
+scoring receives `float32` arrays. Output `A1FREQ` and `INFO` use
+`float32` in both modes.
 
 | Field | Meaning |
 | --- | --- |
@@ -342,10 +353,10 @@ Multiple phenotypes are requested with repeated `--phenoCol` options.
 | `--pThresh` | Changes which score-test rows become Firth candidates. |
 | `--firth-se` | Changes reported `SE` for successful Firth rows only. |
 
-Association scores and persisted public statistics use fixed `float32`
-precision. Approximate-Firth follows the mixed inner-proposal and `float64`
-validation policy above before corrected results are converted to public output
-precision.
+QT uses `float64` for `BETA`, `SE`, `CHISQ` and `LOG10P`. Binary scores
+and persisted binary statistics use `float32`. Approximate Firth follows
+the mixed inner-proposal and `float64` validation policy above before
+merging corrected rows into binary output.
 
 Runtime options such as `--bsize`, `[compute] cpu_threads`, `[compute] device`,
 resume, and `[diagnostics] telemetry` should not intentionally change scientific

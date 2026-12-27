@@ -6,8 +6,8 @@ use serde_json::{Value, json};
 use crate::error::OutputError;
 
 use super::{
-    ManifestFileFingerprintCache, OUTPUT_SCHEMA_VERSION, RESUME_POLICY, RUN_MANIFEST_SCHEMA_VERSION,
-    build_manifest_value_sha256, manifest_file_fingerprint_to_value,
+    ManifestFileFingerprintCache, RESUME_POLICY, RUN_MANIFEST_SCHEMA_VERSION, build_manifest_value_sha256,
+    manifest_file_fingerprint_to_value,
 };
 
 pub struct CurrentRunManifestHeaderInput {
@@ -94,6 +94,7 @@ pub(crate) fn build_current_run_manifest_header_value_with_cache(
     });
     match run_plan.association_mode {
         g_plan::AssociationMode::Regenie2Linear => {
+            jax_policy["linear_loco_policy"] = json!("scaled_prediction_full_null_variance_v1");
             jax_policy["linear_projection_policy"] = json!("centered_scaled_float64_qr_explicit_residual_v1");
             jax_policy["linear_residual_resolution"] = json!("relative_float64_dimension_epsilon_v1");
         }
@@ -106,6 +107,7 @@ pub(crate) fn build_current_run_manifest_header_value_with_cache(
     if approximate_firth_pseudo_inner_policy.is_some() {
         jax_policy["null_firth_initial_convergence_policy"] = json!("finite_initial_state_converged_score_v1");
     }
+    let output_schema = crate::schema::OutputSchema::for_mode(run_plan.association_mode);
     let output_writer = json!({
         "writer_thread_count": run_plan.output.writer_thread_count,
         "writer_queue_depth": crate::WRITER_QUEUE_DEPTH,
@@ -115,7 +117,7 @@ pub(crate) fn build_current_run_manifest_header_value_with_cache(
         "parquet_write_batch_size": crate::writer::REGENIE_STEP2_PARQUET_WRITE_BATCH_SIZE,
         "parquet_max_row_group_size": crate::writer::REGENIE_STEP2_PARQUET_MAX_ROW_GROUP_SIZE,
         "parquet_float_column_encoding": crate::writer::REGENIE_STEP2_PARQUET_FLOAT_ENCODING.to_string(),
-        "result_statistic_dtype": "float32",
+        "result_statistic_dtype": output_schema.statistic_dtype,
     });
     let sample_count = i64::try_from(input.sample_count)
         .map_err(|_| OutputError::InvalidInput("Sample count does not fit manifest int64.".to_string()))?;
@@ -137,8 +139,8 @@ pub(crate) fn build_current_run_manifest_header_value_with_cache(
         "binary_correction_plan": binary_correction_plan,
         "binary_kernel_config": binary_kernel_config,
         "jax_policy": jax_policy,
-        "score_dtype": "float32",
-        "genotype_summary_policy": "float64_moments_until_float32_boundary_v1",
+        "score_dtype": output_schema.statistic_dtype,
+        "genotype_summary_policy": output_schema.genotype_summary_policy,
         "multi_phenotype_sample_mode": input.sample_mode.as_str(),
         "phenotype_compute_group_id": input.phenotype_compute_group_id.as_ref(),
         "sample_set_fingerprint": input.sample_set_fingerprint.as_ref(),
@@ -155,7 +157,7 @@ pub(crate) fn build_current_run_manifest_header_value_with_cache(
     let execution_plan_hash = build_manifest_value_sha256(&execution_plan)?;
     let current_header = json!({
         "schema_version": RUN_MANIFEST_SCHEMA_VERSION,
-        "output_schema_version": OUTPUT_SCHEMA_VERSION,
+        "output_schema_version": output_schema.version,
         "execution_plan": execution_plan,
         "execution_plan_hash": execution_plan_hash,
     });

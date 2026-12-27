@@ -258,11 +258,11 @@ impl AssociationBackend for TestBackend {
         }
         let trait_count = active_trait_indices.map_or(1, <[usize]>::len);
         let value_count = trait_count * logical_variant_count;
-        let start_value = f32::from(
+        let start_value = f64::from(
             u16::try_from(result.variant_start_index).expect("test variant start index fits into float fixture range"),
         );
         Ok(MaterializedAssociationBatch {
-            association: Regenie2StatisticBatch {
+            association: Regenie2StatisticBatch::Linear(g_output::StatisticColumns {
                 trait_count,
                 variant_count: logical_variant_count,
                 beta: vec![start_value; value_count],
@@ -270,7 +270,7 @@ impl AssociationBackend for TestBackend {
                 chi_squared: vec![2.0; value_count],
                 log10_p_value: vec![3.0; value_count],
                 correction_code: None,
-            },
+            }),
             genotype_statistics: MaterializedGenotypeStatistics::Ready(result.statistics),
         })
     }
@@ -396,8 +396,12 @@ fn scheduler_preserves_batch_order_context_and_chromosome_lifecycle() {
     assert_eq!(completed_batches.len(), 2);
     assert_eq!(completed_batches[0].context.variant_start_index, 0);
     assert_eq!(completed_batches[1].context.variant_start_index, 2);
-    assert!((completed_batches[0].result.beta[0] - 0.0).abs() < f32::EPSILON);
-    assert!((completed_batches[1].result.beta[0] - 2.0).abs() < f32::EPSILON);
+    for (batch, expected) in completed_batches.iter().zip([0.0_f64, 2.0]) {
+        let Regenie2StatisticBatch::Linear(result) = &batch.result else {
+            panic!("scheduler should retain the linear batch precision");
+        };
+        assert_eq!(result.beta[0].to_bits(), expected.to_bits());
+    }
     let CompletedGenotypeStatistics::Fresh { statistics, output_columns: None } = &completed_batches[0].statistics
     else {
         panic!("host decoding must produce fresh statistics without a cache slot");
@@ -872,7 +876,7 @@ fn preflight_accepts_full_rank_finite_quantitative_and_binary_inputs() {
 #[test]
 fn preflight_accepts_shifted_and_scaled_covariates_for_both_trait_modes() {
     for covariate_values in [
-        [1_000_000.0_f32, 1_000_001.0, 1_000_002.0, 1_000_003.0],
+        [1_000_000.0_f64, 1_000_001.0, 1_000_002.0, 1_000_003.0],
         [1.0e-12, 2.0e-12, 3.0e-12, 4.0e-12],
         [1.0e12, 2.0e12, 3.0e12, 4.0e12],
     ] {
@@ -888,7 +892,7 @@ fn preflight_accepts_shifted_and_scaled_covariates_for_both_trait_modes() {
 
 #[test]
 fn preflight_rejects_dependent_covariates_after_conditioning() {
-    for dependent_column in [[0.0_f32; 5], [1.0; 5], [0.0, 2.0, 4.0, 6.0, 8.0], [1.0, 3.0, 5.0, 7.0, 9.0]] {
+    for dependent_column in [[0.0_f64; 5], [1.0; 5], [0.0, 2.0, 4.0, 6.0, 8.0], [1.0, 3.0, 5.0, 7.0, 9.0]] {
         let covariates = [0.0, 1.0, 2.0, 3.0, 4.0]
             .into_iter()
             .zip(dependent_column)
@@ -955,8 +959,8 @@ fn preflight_rejects_shape_finiteness_rank_and_binary_contract_violations() {
         validate_multi_trait_preflight_values(usize::MAX, 2, &[], 2, 0, &[], false),
         validate_multi_trait_preflight_values(1, 2, &[0.0], 2, 0, &[], false),
         validate_multi_trait_preflight_values(1, 2, &[0.0, 1.0], 2, 1, &[1.0], false),
-        validate_multi_trait_preflight_values(1, 2, &[0.0, f32::NAN], 2, 0, &[], false),
-        validate_multi_trait_preflight_values(1, 2, &[0.0, 1.0], 2, 1, &[1.0, f32::INFINITY], false),
+        validate_multi_trait_preflight_values(1, 2, &[0.0, f64::NAN], 2, 0, &[], false),
+        validate_multi_trait_preflight_values(1, 2, &[0.0, 1.0], 2, 1, &[1.0, f64::INFINITY], false),
         validate_multi_trait_preflight_values(1, 3, &[0.0, 1.0, 2.0], 3, 2, &[1.0; 6], false),
         validate_multi_trait_preflight_values(1, 2, &[0.0, 0.5], 2, 0, &[], true),
         validate_multi_trait_preflight_values(1, 2, &[1.0, 1.0], 2, 0, &[], true),
@@ -1864,4 +1868,21 @@ fn coordinated_resume_initializes_backend_only_for_pending_phenotypes() {
     )
     .expect("fully committed phenotypes finish without a backend");
     assert_eq!(resumed_backend.transfer_count.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn quantitative_preflight_retains_rank_when_design_values_share_a_binary32_rounding_bin() {
+    let covariates =
+        [1.0, 1.000_000_01, 1.000_000_02, 1.000_000_03].into_iter().flat_map(|value| [1.0, value]).collect::<Vec<_>>();
+    validate_multi_trait_preflight_values(1, 4, &[0.0, 1.0, 0.0, 1.0], 4, 2, &covariates, false)
+        .expect("the unrounded second column is independent of the intercept");
+}
+
+#[test]
+fn quantitative_preflight_rejects_overflow_before_singular_value_decomposition() {
+    let covariates = [1.0, 1.0e308, 1.0, 1.0e308, 1.0, 0.0];
+    assert_eq!(
+        validate_multi_trait_preflight_values(1, 3, &[0.0, 1.0, 2.0], 3, 2, &covariates, false),
+        Err(PreflightError::NonFiniteArray { label: "Covariate normalization".to_string() })
+    );
 }

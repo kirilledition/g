@@ -119,6 +119,9 @@ def test_compact_decoder_shapes() -> None:
 
     geometry = jax.eval_shape(lambda: decode(COMPACT_ROWS, sparse=False))
     assert geometry.packed_probability_pairs_by_variant.shape == (COMPACT_ROWS, SAMPLE_COUNT, 2)
+    assert geometry.genotype_mean.dtype == jnp.float64
+    assert geometry.imputed_dosage_square_sum is not None
+    assert geometry.imputed_dosage_square_sum.dtype == jnp.float64
     assert geometry.raw_packed8_statistics.dosage_sums.shape == (COMPACT_ROWS,)
     assert geometry.raw_packed8_statistics.dosage_square_sums.shape == (COMPACT_ROWS,)
     assert geometry.raw_packed8_statistics.statuses.shape == (LOGICAL_ROWS,)
@@ -152,16 +155,17 @@ def test_compact_linear_score_preserves_order_and_logical_statuses() -> None:
             retain_imputed_dosage_square_sum=True,
         )
 
-    matrix = jnp.asarray(random.normal(size=(4, SAMPLE_COUNT)) * 0.01, dtype=jnp.float32)
+    matrix = jnp.asarray(random.normal(size=(4, SAMPLE_COUNT)) * 0.01, dtype=jnp.float64)
     physical = decoded(np.arange(COMPACT_ROWS, dtype=np.uint32))
     expanded = transport.device_genotype_batch_from_decoded(decoded(slots), reservation=None)
 
     backend = tests.test_jax_backend.build_linear_backend()
     state = linear_state.Regenie2MultiLinearChromosomeState(
-        jnp.zeros((1, 3), dtype=jnp.float32),
+        jnp.zeros((1, 3), dtype=jnp.float64),
         matrix,
-        jnp.ones(1, dtype=jnp.float32),
-        jnp.asarray(SAMPLE_COUNT - 3, dtype=jnp.float32),
+        jnp.ones(1, dtype=jnp.float64),
+        jnp.asarray(SAMPLE_COUNT - 3, dtype=jnp.float64),
+        has_leading_intercept=jnp.ones((), dtype=jnp.bool_),
     )
     with (
         jax.disable_jit(),
@@ -183,6 +187,7 @@ def test_compact_linear_score_preserves_order_and_logical_statuses() -> None:
     )
     for expected, actual in zip(jax.tree.leaves(reference), jax.tree.leaves(observed), strict=True):
         if np.issubdtype(expected.dtype, np.floating):
+            assert actual.dtype == jnp.float64
             np.testing.assert_allclose(actual, expected, rtol=0, atol=tolerance, strict=True)
         else:
             np.testing.assert_array_equal(actual, expected, strict=True)

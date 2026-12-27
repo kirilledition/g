@@ -1,5 +1,4 @@
 use std::path::Path;
-use std::sync::Arc;
 
 use crate::error::{OutputError, OutputResult};
 use crate::schema;
@@ -11,18 +10,18 @@ use super::types::{RegenieStep2ChunkWriteBatch, RegenieStep2ChunkWriteResult, Re
 pub(crate) fn write_regenie_step2_chunk_job(
     parts_directory: &Path,
     job: RegenieStep2ChunkWriteBatch,
+    association_mode: g_plan::AssociationMode,
     collect_stage_timings: bool,
 ) -> OutputResult<Option<RegenieStep2ChunkWriteResult>> {
     let total_start_time = start_optional_timing(collect_stage_timings);
     // Arrow dataset discovery skips hidden files, including incomplete writes
     // left behind when a process stops before the atomic rename.
     let temporary_chunk_file_path = parts_directory.join(format!(".{}.tmp", job.chunk_file_name));
-    let chunk_schema = Arc::clone(&schema::REGENIE_STEP2_CHUNK_SCHEMA);
-    let parquet_record_batch_schema = Arc::clone(&schema::REGENIE_STEP2_PARQUET_RECORD_BATCH_FLOAT32_SCHEMA);
+    let output_schema = schema::OutputSchema::for_mode(association_mode);
     let Some(stream_write_result) = streams::write_regenie_step2_chunks_to_parquet_file(
         job,
-        &chunk_schema,
-        &parquet_record_batch_schema,
+        &output_schema.chunk,
+        &output_schema.parquet_record_batch,
         &temporary_chunk_file_path,
         collect_stage_timings,
     )?

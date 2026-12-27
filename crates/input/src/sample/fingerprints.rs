@@ -36,10 +36,21 @@ pub(super) fn build_phenotype_compute_group(
         request.sample_identifiers.family_identifiers.as_slice(),
         request.sample_identifiers.individual_identifiers.as_slice(),
     )?;
-    let covariate_design_fingerprint =
-        fingerprint_covariate_design(&draft.covariate_names, draft.sample_array_indices.len(), &draft.covariate_values);
-    let phenotype_design_fingerprint =
-        fingerprint_phenotype_design(&phenotype_names, draft.sample_array_indices.len(), &draft.phenotype_values);
+    let sample_count = draft.sample_array_indices.len();
+    let covariate_design_fingerprint = fingerprint_design(
+        "covariate-design-v1",
+        &draft.covariate_names,
+        &[sample_count, draft.covariate_names.len()],
+        &draft.covariate_values,
+        request.is_binary_trait,
+    );
+    let phenotype_design_fingerprint = fingerprint_design(
+        "phenotype-design-v1",
+        &phenotype_names,
+        &[phenotype_names.len(), sample_count],
+        &draft.phenotype_values,
+        request.is_binary_trait,
+    );
     let prediction_alignment_fingerprint =
         fingerprint_prediction_alignment(prediction_alignment_source_digest, &sample_set_fingerprint, &phenotype_names);
     Ok(g_plan::PhenotypeComputeGroup {
@@ -67,29 +78,32 @@ fn fingerprint_sample_set(
     Ok(hex::encode(fingerprint_hash.finalize()))
 }
 
-fn fingerprint_covariate_design(covariate_names: &[String], sample_count: usize, covariate_values: &[f32]) -> String {
+fn fingerprint_design(
+    domain: &str,
+    names: &[String],
+    shape: &[usize],
+    values: &[f64],
+    is_binary_trait: bool,
+) -> String {
     let mut fingerprint_hash = Sha256::new();
-    update_fingerprint(&mut fingerprint_hash, "covariate-design-v1");
-    update_string_sequence_fingerprint(&mut fingerprint_hash, covariate_names);
-    update_f32_array_fingerprint(
-        &mut fingerprint_hash,
-        "float32",
-        &[sample_count, covariate_names.len()],
-        covariate_values,
-    );
-    hex::encode(fingerprint_hash.finalize())
-}
-
-fn fingerprint_phenotype_design(phenotype_names: &[String], sample_count: usize, phenotype_values: &[f32]) -> String {
-    let mut fingerprint_hash = Sha256::new();
-    update_fingerprint(&mut fingerprint_hash, "phenotype-design-v1");
-    update_string_sequence_fingerprint(&mut fingerprint_hash, phenotype_names);
-    update_f32_array_fingerprint(
-        &mut fingerprint_hash,
-        "float32",
-        &[phenotype_names.len(), sample_count],
-        phenotype_values,
-    );
+    update_fingerprint(&mut fingerprint_hash, domain);
+    update_string_sequence_fingerprint(&mut fingerprint_hash, names);
+    update_fingerprint(&mut fingerprint_hash, if is_binary_trait { "float32" } else { "float64" });
+    update_fingerprint(&mut fingerprint_hash, &python_shape_repr(shape));
+    if is_binary_trait {
+        // Binary design entries are widened f32 tokens or exact 0/1 indicators.
+        // Serialize the original bytes so existing binary manifests remain valid.
+        for value in values {
+            #[expect(clippy::cast_possible_truncation, reason = "lossless inverse of binary32 input widening")]
+            let original = *value as f32;
+            debug_assert_eq!(f64::from(original).to_bits(), value.to_bits());
+            fingerprint_hash.update(original.to_le_bytes());
+        }
+    } else {
+        for value in values {
+            fingerprint_hash.update(value.to_le_bytes());
+        }
+    }
     hex::encode(fingerprint_hash.finalize())
 }
 
@@ -120,14 +134,6 @@ fn update_usize_as_i64_array_fingerprint(
         fingerprint_hash.update(schema_value.to_le_bytes());
     }
     Ok(())
-}
-
-fn update_f32_array_fingerprint(fingerprint_hash: &mut Sha256, dtype_name: &str, shape: &[usize], values: &[f32]) {
-    update_fingerprint(fingerprint_hash, dtype_name);
-    update_fingerprint(fingerprint_hash, &python_shape_repr(shape));
-    for value in values {
-        fingerprint_hash.update(value.to_le_bytes());
-    }
 }
 
 fn update_string_sequence_fingerprint(fingerprint_hash: &mut Sha256, values: &[String]) {

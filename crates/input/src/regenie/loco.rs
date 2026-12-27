@@ -183,7 +183,8 @@ pub(super) fn read_loco_chromosome_predictions_into(
     loco_file_index: &LocoFileIndex,
     chromosome: &str,
     sample_alignment: &LocoSampleAlignment,
-    prediction_values: &mut Vec<f32>,
+    is_binary_trait: bool,
+    prediction_values: &mut Vec<f64>,
 ) -> Result<(), PredictionError> {
     let row_index = loco_file_index
         .chromosome_rows
@@ -251,7 +252,7 @@ pub(super) fn read_loco_chromosome_predictions_into(
     match sample_alignment {
         LocoSampleAlignment::Identity => {
             for value in prediction_fields {
-                prediction_values.push(parse_prediction_value(value, row_index.line_number)?);
+                prediction_values.push(parse_prediction_value(value, row_index.line_number, is_binary_trait)?);
             }
         }
         LocoSampleAlignment::Indices(alignment_indices) => {
@@ -259,20 +260,20 @@ pub(super) fn read_loco_chromosome_predictions_into(
             // writes NA for samples excluded from a phenotype's analysis.
             let source_prediction_fields = prediction_fields.collect::<Vec<_>>();
             for sample_index in alignment_indices {
-                prediction_values
-                    .push(parse_prediction_value(source_prediction_fields[*sample_index], row_index.line_number)?);
+                prediction_values.push(parse_prediction_value(
+                    source_prediction_fields[*sample_index],
+                    row_index.line_number,
+                    is_binary_trait,
+                )?);
             }
         }
     }
     Ok(())
 }
 
-fn parse_prediction_value(value: &str, line_number: usize) -> Result<f32, PredictionError> {
-    let prediction_value = value.parse::<f32>().map_err(|source| PredictionError::InvalidPredictionValue {
-        line_number,
-        value: value.to_string(),
-        source,
-    })?;
+fn parse_prediction_value(value: &str, line_number: usize, is_binary_trait: bool) -> Result<f64, PredictionError> {
+    let prediction_value = crate::numeric::parse_trait_number(value, is_binary_trait)
+        .map_err(|source| PredictionError::InvalidPredictionValue { line_number, value: value.to_string(), source })?;
     if !prediction_value.is_finite() {
         return Err(PredictionError::NonFinitePredictionValue { line_number, value: value.to_string() });
     }

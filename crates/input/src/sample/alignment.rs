@@ -129,7 +129,7 @@ fn collect_complete_trait_sample_array_indices(
     }));
 }
 
-fn push_covariate_row(covariate_values: &mut Vec<f32>, covariate_table: &CovariateTable, sample_array_index: usize) {
+fn push_covariate_row(covariate_values: &mut Vec<f64>, covariate_table: &CovariateTable, sample_array_index: usize) {
     covariate_values.push(1.0);
     if covariate_table.selected_covariate_count == 0 {
         return;

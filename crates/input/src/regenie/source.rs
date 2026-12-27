@@ -15,6 +15,7 @@ use super::{PredictionLocoPath, normalize_chromosome};
 
 #[derive(Debug)]
 pub(crate) struct PredictionSource {
+    is_binary_trait: bool,
     trait_sources: Vec<PredictionTraitSource>,
     trait_count: usize,
     sample_count: usize,
@@ -37,6 +38,7 @@ struct PlannedChromosome {
 
 pub(crate) struct PredictionSourceLoader<'paths> {
     prediction_loco_paths: &'paths [PredictionLocoPath],
+    is_binary_trait: bool,
     file_index_cache: LocoFileIndexCache,
 }
 
@@ -44,13 +46,14 @@ pub(crate) struct PredictionSourceLoader<'paths> {
 pub struct ChromosomePredictionMatrix {
     pub trait_count: usize,
     pub sample_count: usize,
-    pub prediction_values: Vec<f32>,
+    pub prediction_values: Vec<f64>,
 }
 
 impl<'paths> PredictionSourceLoader<'paths> {
     pub(crate) fn new(
         prediction_loco_paths: &'paths [PredictionLocoPath],
         phenotype_names: &[String],
+        is_binary_trait: bool,
     ) -> Result<Self, PredictionError> {
         if prediction_loco_paths.len() != phenotype_names.len() {
             return Err(PredictionError::PredictionCatalogLengthMismatch {
@@ -69,7 +72,7 @@ impl<'paths> PredictionSourceLoader<'paths> {
                 });
             }
         }
-        Ok(Self { prediction_loco_paths, file_index_cache: LocoFileIndexCache::default() })
+        Ok(Self { prediction_loco_paths, is_binary_trait, file_index_cache: LocoFileIndexCache::default() })
     }
 
     pub(crate) fn load(
@@ -108,6 +111,7 @@ impl<'paths> PredictionSourceLoader<'paths> {
             });
         }
         Ok(PredictionSource {
+            is_binary_trait: self.is_binary_trait,
             trait_sources,
             trait_count,
             sample_count,
@@ -209,6 +213,7 @@ impl PredictionSource {
                 &trait_source.file_index,
                 chromosome,
                 &trait_source.sample_alignment,
+                self.is_binary_trait,
                 &mut prediction_values,
             )?;
         }

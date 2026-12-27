@@ -5,7 +5,7 @@ use std::sync::{Arc, OnceLock};
 /// Owned trait-major values with shape `traits x samples`.
 #[derive(Debug, PartialEq)]
 pub struct TraitMajorMatrix {
-    pub values: Vec<f32>,
+    pub values: Vec<f64>,
     pub trait_count: usize,
     pub sample_count: usize,
 }
@@ -13,7 +13,7 @@ pub struct TraitMajorMatrix {
 /// Owned sample-major covariate values with shape `samples x covariates`.
 #[derive(Debug, PartialEq)]
 pub struct SampleMajorCovariateMatrix {
-    pub values: Vec<f32>,
+    pub values: Vec<f64>,
     pub sample_count: usize,
     pub covariate_count: usize,
 }

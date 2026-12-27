@@ -27,6 +27,24 @@ class RegenieGenotypeFlipResult:
     flip_mask: jax.Array
 
 
+def divide_packed8_values(values: jax.Array, scale: int) -> jax.Array:
+    """Divide packed8 integers or moments with the same rounding as native binary64 division."""
+    if not jax.config.x64_enabled:
+        raise RuntimeError("Packed8 statistics require JAX x64.")
+    # XLA can replace division by a scalar constant with multiplication by
+    # a rounded reciprocal. Preserve each vector division, including the
+    # intermediate rounding of the sum before dividing by the sample count.
+    values, divisor = jax.lax.optimization_barrier((values, jnp.full_like(values, scale, dtype=jnp.float64)))
+    return values.astype(jnp.float64) / divisor
+
+
+def decode_packed8_linear_dosage(packed_probability_pairs_by_variant: jax.Array) -> jax.Array:
+    """Decode both packed8 bytes to quantitative dosages without a float32 intermediate."""
+    pairs = jnp.asarray(packed_probability_pairs_by_variant, dtype=jnp.int32)
+    numerator = PACKED8_DIPLOID_NUMERATOR - 2 * pairs[:, :, 0] - pairs[:, :, 1]
+    return divide_packed8_values(numerator, EIGHT_BIT_PROBABILITY_DENOMINATOR)
+
+
 def decode_packed8_probability_pairs_to_variant_major_dosage(
     packed_probability_pairs_by_variant: jax.Array,
 ) -> jax.Array:

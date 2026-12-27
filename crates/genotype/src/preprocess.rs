@@ -37,10 +37,10 @@ pub(crate) fn build_empty_chunk_stats(
             },
         },
         compute: ChunkComputeStatistics {
-            genotype_mean: vec![0.0_f32; selected_variant_count],
+            genotype_mean: vec![0.0_f64; selected_variant_count],
             imputed_dosage_square_sum: statistics_policy
                 .retain_imputed_dosage_square_sum
-                .then(|| vec![0.0_f32; selected_variant_count]),
+                .then(|| vec![0.0_f64; selected_variant_count]),
             sparse_candidate_mask: statistics_policy
                 .collect_sparse_candidate_mask
                 .then(|| vec![false; selected_variant_count]),
@@ -48,8 +48,8 @@ pub(crate) fn build_empty_chunk_stats(
     }
 }
 
-// This consumes one decode's statistics buffers and retains f64 moments
-// until the completed output and compute columns are narrowed to f32.
+// Reuse the binary64 buffers for the compute columns. Only output-facing
+// allele frequencies and INFO are rounded to binary32 here.
 #[allow(clippy::needless_pass_by_value)]
 pub(crate) fn build_chunk_stats_from_summaries(
     mut dosage_sum: Vec<f64>,
@@ -142,14 +142,8 @@ pub(crate) fn build_chunk_stats_from_summaries(
         dosage_sum[variant_index] = dosage_mean;
     }
 
-    // Means and imputed square sums are bounded by diploid dosage and the
-    // validated i32 sample count; only the completed compute columns use f32.
-    #[allow(clippy::cast_possible_truncation)]
-    let genotype_mean = dosage_sum.into_iter().map(|value| value as f32).collect();
-    #[allow(clippy::cast_possible_truncation)]
-    let imputed_dosage_square_sum = statistics_policy
-        .retain_imputed_dosage_square_sum
-        .then(|| dosage_square_sum.into_iter().map(|value| value as f32).collect());
+    let genotype_mean = dosage_sum;
+    let imputed_dosage_square_sum = statistics_policy.retain_imputed_dosage_square_sum.then_some(dosage_square_sum);
 
     Ok(ChunkStats {
         output: ChunkOutputStatistics { allele_one_frequency, observation_count, info_score },

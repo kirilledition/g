@@ -1,6 +1,6 @@
 use std::mem::MaybeUninit;
 
-use crate::common::{DosageSummary, EIGHT_BIT_PROBABILITY_SCALE_RECIPROCAL};
+use crate::common::{BINARY_EIGHT_BIT_RECIPROCAL, DosageSummary};
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod avx2;
@@ -67,9 +67,9 @@ impl EightBitRawIntegerSummary {
     }
 }
 
-pub(super) fn decode_unphased_eight_bit_identity_simd_or_scalar(
+pub(super) fn decode_unphased_eight_bit_identity_simd_or_scalar<const LINEAR: bool>(
     packed_probability_bytes: &[u8],
-    output_values: &mut [MaybeUninit<f32>],
+    output_values: &mut [MaybeUninit<f64>],
     collect_sparse_candidate_counts: bool,
 ) -> Option<DosageSummary> {
     assert_eq!(packed_probability_bytes.len(), output_values.len() * 2);
@@ -79,12 +79,12 @@ pub(super) fn decode_unphased_eight_bit_identity_simd_or_scalar(
         if bgen_avx2_enabled() {
             // SAFETY: AVX2 support was checked above.
             return unsafe {
-                avx2::decode_dosages(packed_probability_bytes, output_values, collect_sparse_candidate_counts)
+                avx2::decode_dosages::<LINEAR>(packed_probability_bytes, output_values, collect_sparse_candidate_counts)
             };
         }
     }
 
-    decode_unphased_eight_bit_identity_raw_scalar_integer_stats(
+    decode_unphased_eight_bit_identity_raw_scalar_integer_stats::<LINEAR>(
         packed_probability_bytes,
         output_values,
         collect_sparse_candidate_counts,
@@ -166,13 +166,13 @@ fn all_unphased_eight_bit_probability_pairs_valid_scalar(packed_probability_byte
         .all(|probability_pair| u8::try_from(u16::from(probability_pair[0]) + u16::from(probability_pair[1])).is_ok())
 }
 
-fn decode_unphased_eight_bit_identity_raw_scalar_integer_stats(
+fn decode_unphased_eight_bit_identity_raw_scalar_integer_stats<const LINEAR: bool>(
     packed_probability_bytes: &[u8],
-    output_values: &mut [MaybeUninit<f32>],
+    output_values: &mut [MaybeUninit<f64>],
     collect_sparse_candidate_counts: bool,
 ) -> Option<DosageSummary> {
     let mut raw_integer_summary = EightBitRawIntegerSummary::new(collect_sparse_candidate_counts);
-    if !decode_scalar_pairs(packed_probability_bytes, output_values, &mut raw_integer_summary) {
+    if !decode_scalar_pairs::<LINEAR>(packed_probability_bytes, output_values, &mut raw_integer_summary) {
         return None;
     }
     Some(raw_integer_summary.into_decode_summary())
@@ -200,9 +200,9 @@ fn copy_scalar_pairs(
     }
 }
 
-fn decode_scalar_pairs(
+fn decode_scalar_pairs<const LINEAR: bool>(
     packed_probability_bytes: &[u8],
-    output_values: &mut [MaybeUninit<f32>],
+    output_values: &mut [MaybeUninit<f64>],
     raw_integer_summary: &mut EightBitRawIntegerSummary,
 ) -> bool {
     let (probability_pairs, _) = packed_probability_bytes.as_chunks::<2>();
@@ -216,7 +216,7 @@ fn decode_scalar_pairs(
         }
         let raw_dosage_integer =
             raw_dosage_integer(homozygous_reference_probability_byte, heterozygous_probability_byte);
-        output_value.write(raw_dosage_value(raw_dosage_integer));
+        output_value.write(raw_dosage_value::<LINEAR>(raw_dosage_integer));
         raw_integer_summary.record_raw_dosage_integer(raw_dosage_integer);
     }
     true
@@ -226,10 +226,21 @@ fn raw_dosage_integer(homozygous_reference_probability_byte: u8, heterozygous_pr
     510_i32 - (2_i32 * i32::from(homozygous_reference_probability_byte)) - i32::from(heterozygous_probability_byte)
 }
 
-// The raw dosage is bounded to 0..=510 before conversion to the f32 output domain.
-#[allow(clippy::cast_precision_loss)]
-fn raw_dosage_value(raw_dosage_integer: i32) -> f32 {
-    raw_dosage_integer as f32 * EIGHT_BIT_PROBABILITY_SCALE_RECIPROCAL
+#[inline]
+pub(super) fn unphased_eight_bit_dosage<const LINEAR: bool>([reference, heterozygous]: [u8; 2]) -> f64 {
+    raw_dosage_value::<LINEAR>(raw_dosage_integer(reference, heterozygous))
+}
+
+// The raw dosage is bounded to 0..=510 before exact conversion.
+#[inline]
+fn raw_dosage_value<const LINEAR: bool>(raw_dosage_integer: i32) -> f64 {
+    if LINEAR {
+        f64::from(raw_dosage_integer) / 255.0
+    } else {
+        #[allow(clippy::cast_precision_loss)]
+        let dosage = raw_dosage_integer as f32 * BINARY_EIGHT_BIT_RECIPROCAL;
+        f64::from(dosage)
+    }
 }
 
 #[cfg(test)]
@@ -239,17 +250,17 @@ mod tests {
     // Cover every scalar tail and leftover vector count through two
     // complete groups of four packed8 vectors.
     const TRUSTED_IDENTITY_SAMPLE_COUNTS: std::ops::RangeInclusive<usize> = 0..=129;
-    const DOSAGE_VALUE_TOLERANCE: f32 = 2.0 * f32::EPSILON;
+    const DOSAGE_VALUE_TOLERANCE: f64 = 2.0 * f64::EPSILON;
     const SUMMARY_TOLERANCE_PER_SAMPLE: f64 = 1.0e-12;
 
     #[derive(Debug)]
     struct ScalarDecode {
         summary: Option<DosageSummary>,
-        output_values: Vec<f32>,
+        output_values: Vec<f64>,
     }
 
-    fn dosage_output_with_sentinels(value_count: usize) -> Vec<MaybeUninit<f32>> {
-        vec![MaybeUninit::new(f32::NAN); value_count]
+    fn dosage_output_with_sentinels(value_count: usize) -> Vec<MaybeUninit<f64>> {
+        vec![MaybeUninit::new(f64::NAN); value_count]
     }
 
     fn probability_output_with_sentinels(expected_values: &[u8]) -> Vec<MaybeUninit<u8>> {
@@ -364,7 +375,7 @@ mod tests {
         }
     }
 
-    fn expected_output_values(probabilities: &[u8]) -> Vec<f32> {
+    fn expected_output_values(probabilities: &[u8]) -> Vec<f64> {
         probabilities
             .as_chunks::<2>()
             .0
@@ -373,14 +384,14 @@ mod tests {
                 let raw_dosage_integer = 510_u16
                     - 2 * u16::from(*homozygous_reference_probability_byte)
                     - u16::from(*heterozygous_probability_byte);
-                f32::from(raw_dosage_integer) / 255.0
+                f64::from(raw_dosage_integer) / 255.0
             })
             .collect()
     }
 
     fn scalar_decode(probabilities: &[u8], collect_sparse_candidate_counts: bool) -> ScalarDecode {
         let mut output_values = dosage_output_with_sentinels(probabilities.len() / 2);
-        let summary = decode_unphased_eight_bit_identity_raw_scalar_integer_stats(
+        let summary = decode_unphased_eight_bit_identity_raw_scalar_integer_stats::<true>(
             probabilities,
             &mut output_values,
             collect_sparse_candidate_counts,
@@ -424,7 +435,11 @@ mod tests {
                 let mut dosages = dosage_output_with_sentinels(sample_count);
                 let mut copied = probability_output_with_sentinels(&probabilities);
                 assert_eq!(
-                    decode_unphased_eight_bit_identity_simd_or_scalar(&probabilities, &mut dosages, collect_counts),
+                    decode_unphased_eight_bit_identity_simd_or_scalar::<true>(
+                        &probabilities,
+                        &mut dosages,
+                        collect_counts
+                    ),
                     Some(expected)
                 );
                 assert_eq!(
@@ -449,7 +464,7 @@ mod tests {
         let mut wrapper_output = dosage_output_with_sentinels(sample_count);
 
         let wrapper_summary =
-            decode_unphased_eight_bit_identity_simd_or_scalar(&probabilities, &mut wrapper_output, true)
+            decode_unphased_eight_bit_identity_simd_or_scalar::<true>(&probabilities, &mut wrapper_output, true)
                 .expect("valid probability pairs should decode");
         let wrapper_output = initialized_values(wrapper_output);
 
@@ -457,10 +472,14 @@ mod tests {
         assert_eq!(Some(wrapper_summary), scalar.summary);
 
         let invalid_probabilities = [255, 1];
-        let mut invalid_output = [MaybeUninit::<f32>::uninit()];
+        let mut invalid_output = [MaybeUninit::<f64>::uninit()];
         assert!(
-            decode_unphased_eight_bit_identity_simd_or_scalar(&invalid_probabilities, &mut invalid_output, false)
-                .is_none()
+            decode_unphased_eight_bit_identity_simd_or_scalar::<true>(
+                &invalid_probabilities,
+                &mut invalid_output,
+                false
+            )
+            .is_none()
         );
     }
 
@@ -544,7 +563,7 @@ mod tests {
 
                 // SAFETY: the runtime feature check above proves AVX2 support,
                 // and the output has one element per probability pair.
-                let avx2_summary = unsafe { avx2::decode_dosages(&probabilities, &mut avx2_output, true) }
+                let avx2_summary = unsafe { avx2::decode_dosages::<true>(&probabilities, &mut avx2_output, true) }
                     .expect("valid AVX2 probability pairs should decode");
                 let avx2_output = initialized_values(avx2_output);
                 let scalar_summary = scalar.summary.expect("valid scalar probability pairs should decode");
@@ -637,7 +656,7 @@ mod tests {
 
                 // SAFETY: the runtime feature check above proves AVX2 support,
                 // and the output has one element per probability pair.
-                let avx2_summary = unsafe { avx2::decode_dosages(&probabilities, &mut avx2_output, false) }
+                let avx2_summary = unsafe { avx2::decode_dosages::<true>(&probabilities, &mut avx2_output, false) }
                     .expect("valid AVX2 probability pairs should decode");
                 let avx2_output = initialized_values(avx2_output);
 
@@ -663,7 +682,7 @@ mod tests {
 
         // SAFETY: the runtime feature check above proves AVX2 support, and the
         // output has one element per probability pair.
-        let avx2_summary = unsafe { avx2::decode_dosages(&probabilities, &mut avx2_output, true) }
+        let avx2_summary = unsafe { avx2::decode_dosages::<true>(&probabilities, &mut avx2_output, true) }
             .expect("valid AVX2 probability pairs should decode");
         let avx2_output = initialized_values(avx2_output);
 

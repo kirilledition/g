@@ -14,7 +14,7 @@ import tests.test_regenie2_binary_pipeline
 from g.backend import contracts, packed8_cache, transport
 from g.compute.common import compressed_genotype
 
-BATCH_BYTES = 4 * (2 * 5 + 29)
+BATCH_BYTES = 4 * (2 * 5 + 37)
 
 
 class DecodeRequest:
@@ -48,9 +48,11 @@ class DecodeRequest:
             packed_probability_pairs_by_variant=jax.device_put(
                 np.full((count, selected, 2), len(self.calls), np.uint8)
             ),
-            genotype_mean=jax.device_put(np.ones(count, np.float32)),
+            genotype_mean=jax.device_put(
+                np.ones(count, np.float64 if retain_imputed_dosage_square_sum else np.float32)
+            ),
             imputed_dosage_square_sum=(
-                jax.device_put(np.ones(count, np.float32)) if retain_imputed_dosage_square_sum else None
+                jax.device_put(np.ones(count, np.float64)) if retain_imputed_dosage_square_sum else None
             ),
             sparse_candidate_mask=jax.device_put(np.ones(count, np.bool_)) if collect_sparse_candidate_mask else None,
             raw_packed8_statistics=compressed_genotype.Packed8RawStatistics(
@@ -714,14 +716,14 @@ def test_repeated_linear_scores_preserve_cached_moments(batch: DecodeRequest, wi
     """Repeated full and padded scores must agree with donation of private copies."""
     backend = tests.test_jax_backend.build_linear_backend()
     group = backend.prepare_group(
-        phenotype_matrix=np.asarray([[0, 2, 1, 4, 3]], dtype=np.float32),
-        covariate_matrix=np.ones((5, 1), dtype=np.float32),
+        phenotype_matrix=np.asarray([[0, 2, 1, 4, 3]], dtype=np.float64),
+        covariate_matrix=np.ones((5, 1), dtype=np.float64),
         source_sample_count=batch.selection.source_sample_count,
         selected_sample_count=batch.selection.selected_sample_count,
         selection_start=batch.selection.selection_start,
         selected_sample_indices=None,
     )
-    chromosome = backend.prepare_chromosome(group, np.zeros((1, 5), dtype=np.float32))
+    chromosome = backend.prepare_chromosome(group, np.zeros((1, 5), dtype=np.float64))
     batch.generation = 5
     batch.compute_variant_count = width
     batch.dosage_sum = 5 * 255
@@ -731,7 +733,7 @@ def test_repeated_linear_scores_preserve_cached_moments(batch: DecodeRequest, wi
     decoded = dataclasses.replace(
         batch.decode(retain_imputed_dosage_square_sum=True, collect_sparse_candidate_mask=True),
         packed_probability_pairs_by_variant=jax.device_put(packed),
-        imputed_dosage_square_sum=jax.device_put(np.full(width, 9, dtype=np.float32)),
+        imputed_dosage_square_sum=jax.device_put(np.full(width, 9, dtype=np.float64)),
     )
     assert decoded.imputed_dosage_square_sum is not None
     with packed8_cache.resident_packed8(maximum_bytes=BATCH_BYTES):
@@ -755,6 +757,36 @@ def test_repeated_linear_scores_preserve_cached_moments(batch: DecodeRequest, wi
             assert not decoded.imputed_dosage_square_sum.is_deleted()
 
 
+def test_quantitative_cache_preserves_low_bits_across_binary_reads(batch: DecodeRequest) -> None:
+    """A binary read may narrow its private mean without modifying cached quantitative moments."""
+    batch.generation = 27
+    backend = tests.test_jax_backend.build_linear_backend()
+    binary = tests.test_jax_backend.build_binary_score_backend()
+    group = contracts.DeviceGroupState(association_state=object(), compressed_transfer_selection=batch.selection)
+    means = np.full(4, 1.0 + 2.0**-29, dtype=np.float64)
+    squares = np.full(4, 7.0 + 2.0**-26, dtype=np.float64)
+    decoded = dataclasses.replace(
+        batch.decode(retain_imputed_dosage_square_sum=True, collect_sparse_candidate_mask=True),
+        genotype_mean=jax.device_put(means),
+        imputed_dosage_square_sum=jax.device_put(squares),
+    )
+    with packed8_cache.resident_packed8(maximum_bytes=BATCH_BYTES) as cache:
+        entry = batch.prepare()
+        assert entry is not None
+        entry.fill(jax.block_until_ready(decoded), backend.packed8_validation)
+        backend.packed8_validation.complete = True
+        narrow = binary.reuse_compressed_batch(group, 27, 0, 3, 4, batch.slab.size)
+        assert narrow is not None
+        np.testing.assert_array_equal(narrow.genotype_mean, means.astype(np.float32), strict=True)
+        narrow.genotype_mean.delete()
+        wide = backend.reuse_compressed_batch(group, 27, 0, 3, 4, batch.slab.size)
+        assert wide is not None and wide.borrows_cached_moments
+        assert wide.imputed_dosage_square_sum is not None
+        np.testing.assert_array_equal(wide.genotype_mean, means, strict=True)
+        np.testing.assert_array_equal(wide.imputed_dosage_square_sum, squares, strict=True)
+        assert cache.resident_bytes == sum(array.nbytes for array in jax.tree.leaves(decoded))
+
+
 def test_binary_hits_can_donate_private_means_after_linear_reuse(batch: DecodeRequest) -> None:
     """Binary scores and Firth must keep their private mean even after a linear hit."""
     linear = tests.test_jax_backend.build_linear_backend()
@@ -771,6 +803,8 @@ def test_binary_hits_can_donate_private_means_after_linear_reuse(batch: DecodeRe
             binary = backend.reuse_compressed_batch(group, 5, 0, 3, 4, 16)
             assert binary is not None and not binary.borrows_cached_moments
             assert binary.genotype_mean is not borrowed.genotype_mean
+            assert binary.genotype_mean.dtype == np.float32
+            assert borrowed.genotype_mean.dtype == np.float64
             assert binary.imputed_dosage_square_sum is None
             assert (binary.sparse_candidate_mask is not None) == backend.collect_compressed_sparse_candidate_mask
             binary.genotype_mean.delete()

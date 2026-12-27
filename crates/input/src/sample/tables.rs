@@ -3,6 +3,7 @@ use std::io::Read;
 use std::path::Path;
 
 use crate::error::InputError;
+use crate::numeric::parse_trait_number;
 
 use super::SampleAlignmentResult;
 use super::keys::{ObservedTableSampleKeys, SampleRowIndicesByKey, duplicate_table_sample_key_error};
@@ -35,7 +36,7 @@ struct StreamingTabularReader<R: Read> {
 }
 
 pub(super) struct MultiPhenotypeTable {
-    pub(super) phenotype_values: Vec<f32>,
+    pub(super) phenotype_values: Vec<f64>,
     pub(super) phenotype_masks: Vec<bool>,
     pub(super) phenotype_count: usize,
     pub(super) sample_count: usize,
@@ -43,7 +44,7 @@ pub(super) struct MultiPhenotypeTable {
 
 pub(super) struct CovariateTable {
     pub(super) selected_covariate_names: Vec<String>,
-    pub(super) covariate_values: Vec<f32>,
+    pub(super) covariate_values: Vec<f64>,
     pub(super) covariate_mask: Vec<bool>,
     pub(super) selected_covariate_count: usize,
 }
@@ -114,6 +115,7 @@ pub(super) fn load_covariate_table(
     covariate_names: Option<&[String]>,
     sample_row_indices_by_key: &SampleRowIndicesByKey<'_>,
     parse_candidate_mask: &[bool],
+    is_binary_trait: bool,
     sample_count: usize,
 ) -> SampleAlignmentResult<CovariateTable> {
     if let Some(covariate_path) = covariate_path {
@@ -122,6 +124,7 @@ pub(super) fn load_covariate_table(
             covariate_names,
             sample_row_indices_by_key,
             parse_candidate_mask,
+            is_binary_trait,
             sample_count,
         );
     }
@@ -375,6 +378,7 @@ fn read_covariate_table(
     requested_covariate_names: Option<&[String]>,
     sample_row_indices_by_key: &SampleRowIndicesByKey<'_>,
     parse_candidate_mask: &[bool],
+    is_binary_trait: bool,
     sample_count: usize,
 ) -> SampleAlignmentResult<CovariateTable> {
     let mut reader = open_tabular_reader(covariate_path, "covariate table", b'\t')?;
@@ -434,7 +438,7 @@ fn read_covariate_table(
                 break;
             }
             let value_index = sample_array_index * selected_covariate_count + covariate_index;
-            covariate_values[value_index] = parse_covariate_value(covariate_value, covariate_name)?;
+            covariate_values[value_index] = parse_covariate_value(covariate_value, covariate_name, is_binary_trait)?;
         }
         if !row_has_missing_covariates {
             covariate_mask[sample_array_index] = true;
@@ -456,8 +460,8 @@ fn parse_phenotype_value(
     phenotype_value: &str,
     phenotype_name: &str,
     is_binary_trait: bool,
-) -> SampleAlignmentResult<f32> {
-    let parsed_value = phenotype_value.parse::<f32>().map_err(|error| {
+) -> SampleAlignmentResult<f64> {
+    let parsed_value = parse_trait_number(phenotype_value, is_binary_trait).map_err(|error| {
         format!("Failed to parse phenotype column '{phenotype_name}' value '{phenotype_value}': {error}.")
     })?;
     if !parsed_value.is_finite() {
@@ -471,18 +475,21 @@ fn parse_phenotype_value(
     }
     // Binary phenotype coding is discrete: approximate comparisons would
     // incorrectly admit values other than the specified 1 and 2 tokens.
-    if parsed_value.to_bits() == 1.0_f32.to_bits() {
+    if parsed_value.to_bits() == 1.0_f64.to_bits() {
         return Ok(0.0);
     }
-    if parsed_value.to_bits() == 2.0_f32.to_bits() {
+    if parsed_value.to_bits() == 2.0_f64.to_bits() {
         return Ok(1.0);
     }
     Err(format!("Binary phenotype must contain only values 1 and 2, found value {parsed_value}.").into())
 }
 
-fn parse_covariate_value(covariate_value: &str, covariate_name: &str) -> SampleAlignmentResult<f32> {
-    let parsed_value = covariate_value
-        .parse::<f32>()
+fn parse_covariate_value(
+    covariate_value: &str,
+    covariate_name: &str,
+    is_binary_trait: bool,
+) -> SampleAlignmentResult<f64> {
+    let parsed_value = parse_trait_number(covariate_value, is_binary_trait)
         .map_err(|error| format!("Failed to parse covariate value '{covariate_value}': {error}."))?;
     if !parsed_value.is_finite() {
         return Err(InputError::NonFiniteCovariateValue {
@@ -517,7 +524,7 @@ mod tests {
                 Err(InputError::NonFinitePhenotypeValue { .. })
             ));
             assert!(matches!(
-                parse_covariate_value(nonfinite_value, "age"),
+                parse_covariate_value(nonfinite_value, "age", false),
                 Err(InputError::NonFiniteCovariateValue { .. })
             ));
         }

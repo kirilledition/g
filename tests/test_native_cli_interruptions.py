@@ -48,10 +48,10 @@ class CallbackScenario:
 
 @dataclass(frozen=True)
 class StubAssociation:
-    beta: npt.NDArray[np.float32]
-    standard_error: npt.NDArray[np.float32]
-    chi_squared: npt.NDArray[np.float32]
-    log10_p_value: npt.NDArray[np.float32]
+    beta: npt.NDArray[np.float64]
+    standard_error: npt.NDArray[np.float64]
+    chi_squared: npt.NDArray[np.float64]
+    log10_p_value: npt.NDArray[np.float64]
     correction_code: None
 
 
@@ -81,8 +81,8 @@ class StubLinearBackend:
 
     def prepare_group(
         self,
-        phenotypes: npt.NDArray[np.float32],
-        covariates: npt.NDArray[np.float32],
+        phenotypes: npt.NDArray[np.float64],
+        covariates: npt.NDArray[np.float64],
         source_sample_count: None,
         selected_sample_count: None,
         selection_start: None,
@@ -90,31 +90,31 @@ class StubLinearBackend:
     ) -> None:
         self.checkpoint(CallbackStage.PREPARE_GROUP)
 
-    def prepare_chromosome(self, group: None, predictions: npt.NDArray[np.float32]) -> None:
+    def prepare_chromosome(self, group: None, predictions: npt.NDArray[np.float64]) -> None:
         self.checkpoint(CallbackStage.PREPARE_CHROMOSOME)
 
     def transfer_batch(
         self,
-        genotype_values: npt.NDArray[np.float32],
-        genotype_mean: npt.NDArray[np.float32],
-        imputed_dosage_square_sum: npt.NDArray[np.float32] | None,
+        genotype_values: npt.NDArray[np.float64],
+        genotype_mean: npt.NDArray[np.float64],
+        imputed_dosage_square_sum: npt.NDArray[np.float64] | None,
         sparse_candidate_mask: npt.NDArray[np.bool_] | None,
-    ) -> npt.NDArray[np.float32]:
+    ) -> npt.NDArray[np.float64]:
         self.checkpoint(CallbackStage.TRANSFER_BATCH)
         return genotype_values
 
-    def compute_batch(self, chromosome: None, genotype_values: npt.NDArray[np.float32]) -> npt.NDArray[np.float32]:
+    def compute_batch(self, chromosome: None, genotype_values: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
         self.checkpoint(CallbackStage.COMPUTE_BATCH)
         return genotype_values
 
     def materialize_batch(
         self,
-        result: npt.NDArray[np.float32],
+        result: npt.NDArray[np.float64],
         active_trait_indices: npt.NDArray[np.int32] | None,
         logical_variant_count: int,
     ) -> StubMaterializedBatch:
         self.checkpoint(CallbackStage.MATERIALIZE_BATCH)
-        statistics = np.full((1, logical_variant_count), 0.25, dtype=np.float32)
+        statistics = np.full((1, logical_variant_count), 0.25, dtype=np.float64)
         return StubMaterializedBatch(
             association=StubAssociation(
                 beta=statistics,

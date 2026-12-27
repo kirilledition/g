@@ -10,7 +10,7 @@ use g_genotype_contracts::{
 };
 use g_output::{
     CurrentRunManifestHeaderInput, NativeChunkHandle, NativeVariantMetadataHandle, OutputManager, OutputWriterSession,
-    Regenie2StatisticBatch, write_regenie2_multi_trait_chunk_f32,
+    Regenie2StatisticBatch, StatisticColumns, write_regenie2_multi_trait_chunk,
 };
 
 const BENCHMARK_CHUNK_ROW_COUNT: usize = 16_384;
@@ -324,7 +324,7 @@ fn benchmark_statistic_batch(
             correction_values.push(benchmark_correction_code(variant_index));
         }
     }
-    Regenie2StatisticBatch {
+    Regenie2StatisticBatch::Binary(StatisticColumns {
         trait_count: 1,
         variant_count: row_count,
         beta,
@@ -332,7 +332,7 @@ fn benchmark_statistic_batch(
         chi_squared,
         log10_p_value,
         correction_code,
-    }
+    })
 }
 
 fn benchmark_correction_code(variant_index: usize) -> u8 {
@@ -411,7 +411,7 @@ fn submit_benchmark_run(prepared_run: PreparedBenchmarkRun, chunk_interval: Opti
     let PreparedBenchmarkRun { output_manager, writer_sessions, chunks, benchmark_root } = prepared_run;
     let chunk_count = chunks.len();
     for (chunk_index, benchmark_chunk) in chunks.into_iter().enumerate() {
-        write_regenie2_multi_trait_chunk_f32(
+        write_regenie2_multi_trait_chunk(
             &writer_sessions,
             None,
             &benchmark_chunk.chunk_handle,

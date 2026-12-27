@@ -2,17 +2,12 @@
 
 from __future__ import annotations
 
-import typing
-
 import jax
 import jax.numpy as jnp
 
 from g.compute.common import genotype, linalg, pvalue
 from g.compute.common import result as association_result
-
-if typing.TYPE_CHECKING:
-    from g.compute.regenie2_linear import state as regenie2_linear_state
-
+from g.compute.regenie2_linear import state as regenie2_linear_state
 
 type Regenie2MultiLinearChunkResult = association_result.AssociationResult[jax.Array, None]
 
@@ -29,9 +24,8 @@ def compute_multi_linear_chunk_packed8_core(
     linear_relative_variance_tolerance: float,
 ) -> Regenie2MultiLinearChunkResult:
     """Decode packed8 probabilities and compute multi-trait quantitative statistics."""
-    genotype_matrix_by_variant = genotype.decode_packed8_probability_pairs_to_variant_major_dosage(
-        packed_probability_pairs_by_variant
-    )
+    regenie2_linear_state.require_linear_precision()
+    genotype_matrix_by_variant = genotype.decode_packed8_linear_dosage(packed_probability_pairs_by_variant)
     return compute_regenie2_linear_chunk_trait_major_variant_major_core(
         chromosome_state=chromosome_state,
         genotype_matrix_by_variant=genotype_matrix_by_variant,
@@ -63,11 +57,15 @@ def compute_regenie2_linear_chunk_trait_major_variant_major_core(
     linear_relative_variance_tolerance: float,
 ) -> Regenie2MultiLinearChunkResult:
     """Compute linear score-test statistics for trait-major residuals and variant-major genotypes."""
-    genotype_matrix_by_variant_compute = jnp.asarray(genotype_matrix_by_variant, dtype=jnp.float32)
-    genotype_mean = jnp.asarray(native_genotype_mean, dtype=jnp.float32)
-    genotype_offset = jnp.where(genotype_mean > 1.0, genotype.ALLELE_COUNT_MULTIPLIER, 0.0)
+    regenie2_linear_state.require_linear_precision()
+    genotype_matrix_by_variant_compute = jnp.asarray(genotype_matrix_by_variant, dtype=jnp.float64)
+    genotype_mean = jnp.asarray(native_genotype_mean, dtype=jnp.float64)
+    # A constant shift leaves residualized dosage unchanged only when
+    # the design absorbs that constant. Native alignment adds an intercept.
+    shift_dosage = chromosome_state.has_leading_intercept & (genotype_mean > 1.0)
+    genotype_offset = jnp.where(shift_dosage, genotype.ALLELE_COUNT_MULTIPLIER, 0.0)
     normalized_genotype_matrix_by_variant = genotype_matrix_by_variant_compute - genotype_offset[:, None]
-    # Reconstructing shifted squares from float32 native moments subtracts
+    # Reconstructing shifted squares from rounded native moments subtracts
     # quantities proportional to the cohort size and can erase rare alleles.
     # Reduce the shifted dosages directly; raw native squares remain safe to
     # reuse when no allele shift is needed.
@@ -78,7 +76,7 @@ def compute_regenie2_linear_chunk_trait_major_variant_major_core(
     )
     genotype_sum_squares_compute = jnp.where(
         genotype_offset == 0.0,
-        jnp.asarray(genotype_imputed_dosage_square_sum, dtype=jnp.float32),
+        jnp.asarray(genotype_imputed_dosage_square_sum, dtype=jnp.float64),
         shifted_sum_squares,
     )
     covariate_count = chromosome_state.adjusted_residual_projection_coordinate_matrix.shape[1]

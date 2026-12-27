@@ -19,6 +19,13 @@ payloads remain owned by their domain crates and are referenced directly rather
 than mirrored or re-exported. Run preparation/execution state, upstream error
 types, and scheduler reports remain internal implementation details.
 
+The backend receives aligned phenotype, covariate and chromosome prediction
+matrices as binary64 buffers. Quantitative preflight and computation preserve
+this precision. For binary traits the input values were parsed as binary32
+before lossless widening and the backend restores binary32. Materialisation
+uses the output crate's mode-specific statistic batch. Linear results require
+binary64 columns and binary results retain binary32 columns.
+
 `RunHooks` associates the backend error type and can recover a typed host
 interruption from it. The engine performs this classification before choosing
 graceful output flushing or ordinary failure abort; it never identifies signals
@@ -84,26 +91,23 @@ batch lifecycle without cloning; compressed batches materialize exact integer
 summaries, which the genotype crate validates and converts on the
 materialization worker before any writer sees the batch.
 
-Linear GPU backends can additionally advertise immutable shared-source batches.
-This is a stable capability promise: source preparation or selection returning
-`None` after admission is a typed delivery failure, not a fallback after output
-may have been accepted. The engine pairs at most two compressed packed8 groups,
-walks the ordered union of pending chunk ranges, and shares source decode only
-when both groups need the same range. Each group keeps its own sample selection,
-statistics, chromosome transitions, LOCO use counts, progress, and writer lanes.
-Each active group submits one private selection before either pipeline is
-drained. Both pipelines drain before source release and the next chunk, with an
-interruption check between drains that preserves already accepted output.
-At most two existing pipelines are resident; output writer-pool bounds do not
-change. On failure, pipelines abort and join before the source release hook,
-then group release hooks run.
+Eligible GPU backends can advertise immutable shared-source batches. Source
+preparation or selection returning `None` after admission is a typed delivery
+failure. Linear tiles admit two to eight packed8 groups and share a decode when
+multiple groups need the same range. Binary score requires eight groups with
+identical pending ranges. Each group keeps its own sample selection, statistics,
+chromosome transitions, LOCO use counts, progress and writer lanes. The engine
+drains the pipelines before releasing the shared source. On failure the engine
+aborts and joins the pipelines before releasing the source and group states.
 
-Admission uses checked arithmetic and bounds retained full-source pairs plus
-statuses to 128 MiB and combined linear group/chromosome/selection array payloads
-to 64 MiB. These are retained-array limits, not total GPU-memory limits. The two
-private selected input/result sets can overlap in addition to the source and
-state payloads; compiled workspaces, preparation temporaries, and allocator
-reservation remain separate.
+Admission uses checked arithmetic. Full-source pairs and statuses have a
+128 MiB limit. Combined group, chromosome and selection arrays have a 64 MiB
+limit. Linear group and chromosome arrays use binary64, with uint32 selection
+indices. Estimated private batches have a separate 768 MiB limit per tile.
+Each quantitative variant contributes two packed bytes per selected sample,
+36 bytes for exact totals, status and binary64 moments, and 32 bytes per trait
+for the four association statistics. Compiler workspaces, preparation
+temporaries and allocator reservations require additional memory.
 Unsupported modes, singleton groups, disjoint pending plans, incompatible input,
 and oversized geometries retain ordinary delivery. Fully committed resumes
 still initialize no backend or source state.

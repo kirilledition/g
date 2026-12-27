@@ -91,9 +91,10 @@ pub(crate) fn reconcile_output_run_resume(
     manifest_json: &str,
     current_header: &Value,
     planned_chunk_ranges: &[Range<usize>],
+    association_mode: g_plan::AssociationMode,
 ) -> Result<Vec<RunManifestChunkCommit>, OutputError> {
     validate_run_manifest_compatibility(manifest_json, current_header)?;
-    resume::repair_strict_manifest_chunk_commits(parts_directory, manifest_json, planned_chunk_ranges)
+    resume::repair_strict_manifest_chunk_commits(parts_directory, manifest_json, planned_chunk_ranges, association_mode)
 }
 
 pub(crate) fn initialize_output_run(

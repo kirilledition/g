@@ -4,13 +4,42 @@ use arrow::datatypes::{DataType, Field, Schema};
 
 pub(crate) const CHUNK_COMMITS_METADATA_KEY: &str = "g.output.chunk_commits";
 
-pub(crate) static REGENIE_STEP2_CHUNK_SCHEMA: LazyLock<Arc<Schema>> =
-    LazyLock::new(|| Arc::new(build_regenie_step2_chunk_schema()));
-pub(crate) static REGENIE_STEP2_PARQUET_RECORD_BATCH_FLOAT32_SCHEMA: LazyLock<Arc<Schema>> =
-    LazyLock::new(|| Arc::new(build_regenie_step2_parquet_record_batch_schema(&REGENIE_STEP2_CHUNK_SCHEMA)));
+/// Association precision is chosen once by the run plan. The same contract
+/// governs the hashed manifest, resume inspection and asynchronous writers.
+pub(crate) struct OutputSchema {
+    pub(crate) version: i64,
+    pub(crate) statistic_dtype: &'static str,
+    pub(crate) genotype_summary_policy: &'static str,
+    pub(crate) chunk: Arc<Schema>,
+    pub(crate) parquet_record_batch: Arc<Schema>,
+}
 
-fn build_regenie_step2_chunk_schema() -> Schema {
-    let statistic_data_type = DataType::Float32;
+impl OutputSchema {
+    fn new(
+        version: i64,
+        arrow_data_type: DataType,
+        statistic_dtype: &'static str,
+        genotype_summary_policy: &'static str,
+    ) -> Self {
+        let chunk = Arc::new(build_regenie_step2_chunk_schema(arrow_data_type));
+        let parquet_record_batch = Arc::new(build_regenie_step2_parquet_record_batch_schema(&chunk));
+        Self { version, statistic_dtype, genotype_summary_policy, chunk, parquet_record_batch }
+    }
+
+    pub(crate) fn for_mode(association_mode: g_plan::AssociationMode) -> &'static Self {
+        static LINEAR: LazyLock<OutputSchema> =
+            LazyLock::new(|| OutputSchema::new(1, DataType::Float64, "float64", "float64_moments_v1"));
+        static BINARY: LazyLock<OutputSchema> = LazyLock::new(|| {
+            OutputSchema::new(0, DataType::Float32, "float32", "float64_moments_until_float32_boundary_v1")
+        });
+        match association_mode {
+            g_plan::AssociationMode::Regenie2Linear => &LINEAR,
+            g_plan::AssociationMode::Regenie2Binary => &BINARY,
+        }
+    }
+}
+
+fn build_regenie_step2_chunk_schema(statistic_data_type: DataType) -> Schema {
     Schema::new(vec![
         Field::new("CHROM", DataType::Utf8, false),
         Field::new("GENPOS", DataType::Int64, false),
@@ -50,49 +79,57 @@ fn build_regenie_step2_parquet_record_batch_schema(chunk_schema: &Schema) -> Sch
 mod tests {
     use arrow::datatypes::DataType;
 
-    use super::{REGENIE_STEP2_CHUNK_SCHEMA, REGENIE_STEP2_PARQUET_RECORD_BATCH_FLOAT32_SCHEMA};
+    use super::OutputSchema;
 
     #[test]
     fn result_schema_has_stable_columns_and_nullable_info() {
-        let expected_columns = [
-            ("CHROM", DataType::Utf8, false),
-            ("GENPOS", DataType::Int64, false),
-            ("ID", DataType::Utf8, false),
-            ("ALLELE0", DataType::Utf8, false),
-            ("ALLELE1", DataType::Utf8, false),
-            ("A1FREQ", DataType::Float32, false),
-            ("INFO", DataType::Float32, true),
-            ("N", DataType::Int32, false),
-            ("BETA", DataType::Float32, false),
-            ("SE", DataType::Float32, false),
-            ("CHISQ", DataType::Float32, false),
-            ("LOG10P", DataType::Float32, false),
-            ("CORRECTION_METHOD", DataType::Utf8, false),
-            ("CORRECTION_STATUS", DataType::Utf8, false),
-        ];
+        for (mode, statistic_type) in [
+            (g_plan::AssociationMode::Regenie2Binary, DataType::Float32),
+            (g_plan::AssociationMode::Regenie2Linear, DataType::Float64),
+        ] {
+            let schema = OutputSchema::for_mode(mode);
+            let expected_columns = [
+                ("CHROM", DataType::Utf8, false),
+                ("GENPOS", DataType::Int64, false),
+                ("ID", DataType::Utf8, false),
+                ("ALLELE0", DataType::Utf8, false),
+                ("ALLELE1", DataType::Utf8, false),
+                ("A1FREQ", DataType::Float32, false),
+                ("INFO", DataType::Float32, true),
+                ("N", DataType::Int32, false),
+                ("BETA", statistic_type.clone(), false),
+                ("SE", statistic_type.clone(), false),
+                ("CHISQ", statistic_type.clone(), false),
+                ("LOG10P", statistic_type.clone(), false),
+                ("CORRECTION_METHOD", DataType::Utf8, false),
+                ("CORRECTION_STATUS", DataType::Utf8, false),
+            ];
 
-        assert_eq!(REGENIE_STEP2_CHUNK_SCHEMA.fields().len(), expected_columns.len());
-        for (field, (name, data_type, nullable)) in REGENIE_STEP2_CHUNK_SCHEMA.fields().iter().zip(expected_columns) {
-            assert_eq!(field.name(), name);
-            assert_eq!(field.data_type(), &data_type);
-            assert_eq!(field.is_nullable(), nullable);
+            assert_eq!(schema.chunk.fields().len(), expected_columns.len());
+            for (field, (name, data_type, nullable)) in schema.chunk.fields().iter().zip(expected_columns) {
+                assert_eq!(field.name(), name);
+                assert_eq!(field.data_type(), &data_type);
+                assert_eq!(field.is_nullable(), nullable);
+            }
         }
     }
 
     #[test]
     fn parquet_staging_uses_uint8_dictionaries_only_for_correction_labels() {
-        for (public_field, staging_field) in
-            REGENIE_STEP2_CHUNK_SCHEMA.fields().iter().zip(REGENIE_STEP2_PARQUET_RECORD_BATCH_FLOAT32_SCHEMA.fields())
-        {
-            let expected_data_type = match public_field.name().as_str() {
-                "CORRECTION_METHOD" | "CORRECTION_STATUS" => {
-                    DataType::Dictionary(Box::new(DataType::UInt8), Box::new(DataType::Utf8))
-                }
-                _ => public_field.data_type().clone(),
-            };
-            assert_eq!(staging_field.name(), public_field.name());
-            assert_eq!(staging_field.data_type(), &expected_data_type);
-            assert_eq!(staging_field.is_nullable(), public_field.is_nullable());
+        for mode in [g_plan::AssociationMode::Regenie2Binary, g_plan::AssociationMode::Regenie2Linear] {
+            let schema = OutputSchema::for_mode(mode);
+            for (public_field, staging_field) in schema.chunk.fields().iter().zip(schema.parquet_record_batch.fields())
+            {
+                let expected_data_type = match public_field.name().as_str() {
+                    "CORRECTION_METHOD" | "CORRECTION_STATUS" => {
+                        DataType::Dictionary(Box::new(DataType::UInt8), Box::new(DataType::Utf8))
+                    }
+                    _ => public_field.data_type().clone(),
+                };
+                assert_eq!(staging_field.name(), public_field.name());
+                assert_eq!(staging_field.data_type(), &expected_data_type);
+                assert_eq!(staging_field.is_nullable(), public_field.is_nullable());
+            }
         }
     }
 }

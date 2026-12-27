@@ -13,7 +13,7 @@ use crate::bgen::CompressedPacked8Batch;
 // blocking the bounded scheduler.
 const SESSION_BUFFER_POOL_CAPACITY: usize = 3;
 
-pub(crate) const EIGHT_BIT_PROBABILITY_SCALE_RECIPROCAL: f32 = 1.0_f32 / 255.0_f32;
+pub(crate) const BINARY_EIGHT_BIT_RECIPROCAL: f32 = 1.0_f32 / 255.0_f32;
 
 pub(crate) struct SessionBufferPool<Buffer> {
     available_buffers: Mutex<Vec<Buffer>>,
@@ -132,16 +132,17 @@ pub struct ChunkStats {
 
 #[derive(Debug, PartialEq)]
 pub struct ChunkComputeStatistics {
-    pub genotype_mean: Vec<f32>,
-    pub imputed_dosage_square_sum: Option<Vec<f32>>,
+    pub genotype_mean: Vec<f64>,
+    pub imputed_dosage_square_sum: Option<Vec<f64>>,
     pub sparse_candidate_mask: Option<Vec<bool>>,
 }
 
 /// Owned variant-major genotype values transferred into association compute.
 #[derive(Debug, PartialEq)]
 pub enum OwnedGenotypeBuffer {
-    /// Dosage values with shape `variants x samples`.
-    Dosage(Vec<f32>),
+    /// Dosage values with shape `variants x samples`. Binary-trait inputs retain
+    /// the original binary32 rounding contract before transfer to the backend.
+    Dosage(Vec<f64>),
     /// BGEN probability pairs with shape `variants x samples x 2`.
     Packed8(PooledPacked8Buffer),
 }
@@ -179,6 +180,8 @@ pub struct Packed8RawStatistics {
 /// Per-run policy for statistics retained after genotype decoding.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ChunkStatisticsPolicy {
+    /// Linear testing requires binary64 dosages and mean-imputed second moments.
+    /// Binary testing omits the second moments and preserves legacy rounding.
     pub retain_imputed_dosage_square_sum: bool,
     pub collect_sparse_candidate_mask: bool,
 }

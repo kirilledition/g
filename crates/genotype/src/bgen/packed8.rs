@@ -235,15 +235,15 @@ mod tests {
         }
     }
 
-    fn dosage_output_with_sentinels(value_count: usize) -> Vec<MaybeUninit<f32>> {
-        vec![MaybeUninit::new(f32::NAN); value_count]
+    fn dosage_output_with_sentinels(value_count: usize) -> Vec<MaybeUninit<f64>> {
+        vec![MaybeUninit::new(f64::NAN); value_count]
     }
 
     fn probability_output_with_sentinels(value_count: usize) -> Vec<MaybeUninit<u8>> {
         vec![MaybeUninit::new(0xA5); value_count]
     }
 
-    fn initialized_f32_values(values: Vec<MaybeUninit<f32>>) -> Vec<f32> {
+    fn initialized_f64_values(values: Vec<MaybeUninit<f64>>) -> Vec<f64> {
         values
             .into_iter()
             .map(|value| {
@@ -298,7 +298,7 @@ mod tests {
             }),
         };
         expect_decode_success(
-            decode_variant_major_dosage_tile(
+            decode_variant_major_dosage_tile::<true>(
                 VariantMajorTileDecodeRequest {
                     mmap: &mmap,
                     compression_type: CompressionType::None,
@@ -313,7 +313,7 @@ mod tests {
             ),
             "trusted variant-major tile should decode",
         );
-        let output = initialized_f32_values(output);
+        let output = initialized_f64_values(output);
 
         assert_eq!(observation_count, vec![2, 2]);
         assert_eq!(output, vec![0.0, 1.0, 0.0, 2.0]);
@@ -345,7 +345,7 @@ mod tests {
             }),
         };
         expect_decode_success(
-            decode_variant_major_dosage_tile(
+            decode_variant_major_dosage_tile::<true>(
                 VariantMajorTileDecodeRequest {
                     mmap: &block,
                     compression_type: CompressionType::None,
@@ -360,7 +360,7 @@ mod tests {
             ),
             "trusted identity decode should succeed",
         );
-        let identity_output = initialized_f32_values(identity_output);
+        let identity_output = initialized_f64_values(identity_output);
         assert_eq!(observation_count, vec![4]);
         for (observed_value, expected_value) in identity_output.iter().zip([2.0, 0.0, 1.0, 254.0 / 255.0]) {
             assert!((observed_value - expected_value).abs() < 1.0e-6);
@@ -384,7 +384,7 @@ mod tests {
             }),
         };
         expect_decode_success(
-            decode_variant_major_dosage_tile(
+            decode_variant_major_dosage_tile::<true>(
                 VariantMajorTileDecodeRequest {
                     mmap: &block,
                     compression_type: CompressionType::None,
@@ -399,7 +399,7 @@ mod tests {
             ),
             "trusted non-contiguous decode should succeed",
         );
-        let noncontiguous_output = initialized_f32_values(noncontiguous_output);
+        let noncontiguous_output = initialized_f64_values(noncontiguous_output);
         assert_eq!(observation_count, vec![2]);
         for (observed_value, expected_value) in noncontiguous_output.iter().zip([254.0 / 255.0, 2.0]) {
             assert!((observed_value - expected_value).abs() < 1.0e-6);

@@ -16,13 +16,17 @@ class Regenie2MultiLinearState:
     Attributes:
         whitened_covariate_transpose: Float64 orthonormal covariate basis transpose.
         phenotype_residual_matrix: Float64 trait-major residuals after covariate projection.
+        phenotype_residual_scales: Null-model residual scales in the original phenotype units.
         degrees_of_freedom: Null-model residual degrees of freedom.
+        has_leading_intercept: Whether a constant dosage shift lies in the leading covariate's span.
 
     """
 
     whitened_covariate_transpose: jax.Array
     phenotype_residual_matrix: jax.Array
+    phenotype_residual_scales: jax.Array
     degrees_of_freedom: jax.Array
+    has_leading_intercept: jax.Array
 
 
 @jax.tree_util.register_dataclass
@@ -33,8 +37,10 @@ class Regenie2MultiLinearChromosomeState:
     Attributes:
         adjusted_residual_projection_coordinate_matrix: Per-trait projection onto whitened covariates.
         score_left_hand_matrix: Stacked left-hand matrix multiplied by genotype chunks.
-        adjusted_residual_sum_squares: Per-trait sums of squares after removing covariate projections.
+        adjusted_residual_sum_squares: Per-trait sums of squares of the covariate residual minus the
+            rescaled LOCO prediction, before projecting that difference onto the covariate complement.
         degrees_of_freedom: Null-model residual degrees of freedom.
+        has_leading_intercept: Whether a constant dosage shift lies in the leading covariate's span.
 
     """
 
@@ -42,6 +48,7 @@ class Regenie2MultiLinearChromosomeState:
     score_left_hand_matrix: jax.Array
     adjusted_residual_sum_squares: jax.Array
     degrees_of_freedom: jax.Array
+    has_leading_intercept: jax.Array
 
 
 @jax.tree_util.register_dataclass
@@ -59,15 +66,40 @@ class PreparedLinearState:
     has_full_column_rank: jax.Array
 
 
+def require_linear_precision() -> None:
+    """Reject silent narrowing at the boundary of each quantitative JAX trace."""
+    if not jax.config.x64_enabled:
+        raise RuntimeError("Quantitative association requires JAX 64-bit mode (JAX_ENABLE_X64=true).")
+
+
+def stable_row_sum_squares(values: jax.Array) -> jax.Array:
+    """Accumulate each squared row using a common high-part grid.
+
+    Adding a positive anchor at least twice as large as the row sum rounds
+    all squares onto integer multiples of its ulp. The high parts then sum
+    exactly in any reduction order. The low parts capture the discarded
+    roundoff, which matters when the phenotype scale multiplies large LOCO
+    predictions. Both operations are linear in the number of samples.
+    """
+    squares = jax.lax.optimization_barrier(jnp.square(values))
+    anchor = (2 * values.shape[1]) * jnp.max(squares, axis=1, keepdims=True)
+    anchor = jnp.where(anchor <= jnp.finfo(jnp.float64).max / 2, anchor, 0.0)
+    high = jax.lax.optimization_barrier(anchor + squares) - anchor
+    low = squares - high
+    return jnp.sum(high, axis=1) + jnp.sum(low, axis=1)
+
+
 def project_residuals_at_float64_resolution(
     values: jax.Array,
     orthonormal_covariate_transpose: jax.Array,
+    source_values: jax.Array,
 ) -> jax.Array:
     """Remove covariate components and discard unresolved projection roundoff.
 
     Args:
-        values: Float64 trait-major source values.
+        values: Float64 trait-major values with any preliminary fit removed.
         orthonormal_covariate_transpose: Float64 orthonormal covariate basis transpose.
+        source_values: Original trait-major values defining the resolution of the projection.
 
     Returns:
         Explicit residuals, with rows zeroed when their norm is no larger than
@@ -76,7 +108,7 @@ def project_residuals_at_float64_resolution(
     """
     projection_coordinates = values @ orthonormal_covariate_transpose.T
     residuals = values - projection_coordinates @ orthonormal_covariate_transpose
-    source_norms = jnp.linalg.norm(values, axis=1)
+    source_norms = jnp.linalg.norm(source_values, axis=1)
     residual_norms = jnp.linalg.norm(residuals, axis=1)
     relative_resolution = max(orthonormal_covariate_transpose.shape) * jnp.finfo(jnp.float64).eps
     resolved_residual_mask = residual_norms > relative_resolution * source_norms
@@ -93,6 +125,7 @@ def build_multi_linear_state(
         ValueError: If the design is rank deficient or leaves no residual degrees of freedom.
 
     """
+    require_linear_precision()
     covariate_matrix_compute = jnp.asarray(covariate_matrix, dtype=jnp.float64)
     phenotype_matrix_compute = jnp.asarray(phenotype_matrix, dtype=jnp.float64)
     sample_count = covariate_matrix_compute.shape[0]
@@ -112,6 +145,9 @@ def prepare_multi_linear_state(
     phenotype_matrix_compute: jax.Array,
 ) -> PreparedLinearState:
     """Compile float64 conditioning, rank evaluation, and residual preparation."""
+    require_linear_precision()
+    covariate_matrix_compute = jnp.asarray(covariate_matrix_compute, dtype=jnp.float64)
+    phenotype_matrix_compute = jnp.asarray(phenotype_matrix_compute, dtype=jnp.float64)
     sample_count = covariate_matrix_compute.shape[0]
     covariate_parameter_count = covariate_matrix_compute.shape[1]
 
@@ -140,53 +176,85 @@ def prepare_multi_linear_state(
     rank_tolerance = max(sample_count, covariate_parameter_count) * jnp.finfo(jnp.float64).eps * singular_values[0]
     has_full_column_rank = jnp.all(jnp.isfinite(singular_values) & (singular_values > rank_tolerance))
     whitened_covariate_transpose = orthonormal_covariate_matrix.T
+    # Evaluate the first residual using the original design columns. A
+    # projection using only Q inherits small design perturbations from QR.
+    # Remove any component left in the covariate span in a second pass.
+    phenotype_offsets = jnp.where(has_leading_intercept, jnp.mean(phenotype_matrix_compute, axis=1), 0.0)
+    centered_phenotypes = phenotype_matrix_compute - phenotype_offsets[:, None]
+    scaled_coefficients = jax.lax.linalg.triangular_solve(
+        triangular_factor, whitened_covariate_transpose @ centered_phenotypes.T, left_side=True
+    )
+    coefficients = scaled_coefficients.T / covariate_column_norms[None, :]
+    initial_residuals = centered_phenotypes - coefficients @ centered_covariate_matrix.T
     phenotype_residual_matrix = project_residuals_at_float64_resolution(
-        phenotype_matrix_compute,
-        whitened_covariate_transpose,
+        initial_residuals, whitened_covariate_transpose, phenotype_matrix_compute
     )
 
+    degrees_of_freedom = jnp.asarray(sample_count - covariate_parameter_count, dtype=jnp.float64)
+    phenotype_residual_scales = jnp.sqrt(stable_row_sum_squares(phenotype_residual_matrix) / degrees_of_freedom)
     return PreparedLinearState(
         state=Regenie2MultiLinearState(
             whitened_covariate_transpose=whitened_covariate_transpose,
             phenotype_residual_matrix=phenotype_residual_matrix,
-            degrees_of_freedom=jnp.asarray(sample_count - covariate_parameter_count, dtype=jnp.float32),
+            phenotype_residual_scales=phenotype_residual_scales,
+            degrees_of_freedom=degrees_of_freedom,
+            has_leading_intercept=has_leading_intercept,
         ),
         has_full_column_rank=has_full_column_rank,
     )
 
 
-@jax.jit
 def build_multi_linear_chromosome_state(
     state: Regenie2MultiLinearState,
     loco_prediction_matrix: jax.Array,
 ) -> Regenie2MultiLinearChromosomeState:
     """Build chromosome-specific trait-major residual state reused across chunks."""
+    require_linear_precision()
     loco_prediction_matrix_compute = jnp.asarray(loco_prediction_matrix, dtype=jnp.float64)
-    adjusted_residual_matrix = state.phenotype_residual_matrix - loco_prediction_matrix_compute
+    # REGENIE trains QT predictions on standardized covariate residuals.
+    # Dispatch multiplication separately so both backends round the LOCO
+    # offset to binary64 before subtraction, regardless of FMA contraction.
+    phenotype_offsets = state.phenotype_residual_scales[:, None] * loco_prediction_matrix_compute
+    return prepare_linear_chromosome_state(state, phenotype_offsets)
+
+
+@jax.jit
+def prepare_linear_chromosome_state(
+    state: Regenie2MultiLinearState,
+    phenotype_offsets: jax.Array,
+) -> Regenie2MultiLinearChromosomeState:
+    """Project the adjusted response with LOCO offsets in phenotype units."""
+    require_linear_precision()
+    degrees_of_freedom = state.degrees_of_freedom
+    phenotype_residual_scales = state.phenotype_residual_scales
+    adjusted_residual_matrix = state.phenotype_residual_matrix - phenotype_offsets
+    # The QT null variance includes covariate components of the LOCO offset.
+    # Only the dot product with the residualized genotype projects them out.
+    adjusted_residual_sum_squares = stable_row_sum_squares(adjusted_residual_matrix)
+    # An exact LOCO fit may leave QR/subtraction roundoff on the original
+    # trait scale. Reuse the group's float64 projection resolution.
+    relative_resolution = max(state.whitened_covariate_transpose.shape) * jnp.finfo(jnp.float64).eps
+    squared_resolution = degrees_of_freedom * jnp.square(relative_resolution * phenotype_residual_scales)
+    resolved = adjusted_residual_sum_squares > squared_resolution
+    adjusted_residual_sum_squares = jnp.where(resolved, adjusted_residual_sum_squares, 0.0)
+    adjusted_residual_matrix = jnp.where(resolved[:, None], adjusted_residual_matrix, 0.0)
     projected_adjusted_residual_matrix = project_residuals_at_float64_resolution(
-        adjusted_residual_matrix,
-        state.whitened_covariate_transpose,
+        adjusted_residual_matrix, state.whitened_covariate_transpose, adjusted_residual_matrix
     )
-    # The explicit residual norm avoids cancellation when LOCO contains large
-    # covariate components. Retain float64 until this preparation is complete.
-    adjusted_residual_sum_squares = jnp.einsum(
-        "ij,ij->i",
-        projected_adjusted_residual_matrix,
-        projected_adjusted_residual_matrix,
+    adjusted_residual_projection_coordinate_matrix = (
+        projected_adjusted_residual_matrix @ state.whitened_covariate_transpose.T
     )
-    score_covariate_transpose = jnp.asarray(state.whitened_covariate_transpose, dtype=jnp.float32)
-    score_adjusted_residual_matrix = jnp.asarray(projected_adjusted_residual_matrix, dtype=jnp.float32)
-    adjusted_residual_projection_coordinate_matrix = score_adjusted_residual_matrix @ score_covariate_transpose.T
     score_left_hand_matrix = jnp.concatenate(
         [
-            score_covariate_transpose,
-            score_adjusted_residual_matrix,
+            state.whitened_covariate_transpose,
+            projected_adjusted_residual_matrix,
         ],
         axis=0,
     )
     return Regenie2MultiLinearChromosomeState(
         adjusted_residual_projection_coordinate_matrix=adjusted_residual_projection_coordinate_matrix,
         score_left_hand_matrix=score_left_hand_matrix,
-        adjusted_residual_sum_squares=jnp.asarray(adjusted_residual_sum_squares, dtype=jnp.float32),
+        adjusted_residual_sum_squares=adjusted_residual_sum_squares,
         degrees_of_freedom=state.degrees_of_freedom,
+        has_leading_intercept=state.has_leading_intercept,
     )

@@ -177,11 +177,11 @@ impl BgenReadSession<'_> {
         let compute_output_value_count = compute_variant_count
             .checked_mul(read_shape.selected_sample_count)
             .ok_or_else(|| BgenError::Range("Integer overflow while sizing compute dosage BGEN output.".to_string()))?;
-        let mut output_values = Vec::<f32>::with_capacity(compute_output_value_count);
+        let mut output_values = Vec::<f64>::with_capacity(compute_output_value_count);
         let statistics = {
             let uninitialized_output = &mut output_values.spare_capacity_mut()[..compute_output_value_count];
             let (logical_output, compute_tail) = uninitialized_output.split_at_mut(logical_output_value_count);
-            let statistics = self.reader.read_preprocessed_variant_major_dosage_f32_with_selection(
+            let statistics = self.reader.read_preprocessed_variant_major_dosage_with_selection(
                 &self.sample_selection,
                 variant_start,
                 variant_start + read_shape.selected_variant_count,
@@ -189,7 +189,7 @@ impl BgenReadSession<'_> {
                 statistics_policy,
             )?;
             for dosage in compute_tail {
-                dosage.write(0.0_f32);
+                dosage.write(0.0_f64);
             }
             statistics
         };
@@ -249,12 +249,12 @@ impl BgenReadSession<'_> {
 }
 
 impl BgenReaderCore {
-    fn read_preprocessed_variant_major_dosage_f32_with_selection(
+    fn read_preprocessed_variant_major_dosage_with_selection(
         &self,
         sample_selection: &SampleSelection,
         variant_start: usize,
         variant_stop: usize,
-        output_values: &mut [MaybeUninit<f32>],
+        output_values: &mut [MaybeUninit<f64>],
         statistics_policy: ChunkStatisticsPolicy,
     ) -> Result<ChunkStats, BgenError> {
         validate_variant_bounds(variant_start, variant_stop, self.variant_count)?;
@@ -266,7 +266,20 @@ impl BgenReaderCore {
 
         let decode_request = VariantMajorDecodeRequest { sample_selection, variant_start, shape: read_shape };
         let mut stats_buffers = VariantMajorStatsBuffers::new(read_shape.selected_variant_count, statistics_policy);
-        self.decode_preprocessed_variant_major_dosage_tiles(decode_request, output_values, &mut stats_buffers)?;
+        // Specialize one decoder per analysis to keep the precision choice out of the sample loop.
+        if statistics_policy.retain_imputed_dosage_square_sum {
+            self.decode_preprocessed_variant_major_dosage_tiles::<true>(
+                decode_request,
+                output_values,
+                &mut stats_buffers,
+            )?;
+        } else {
+            self.decode_preprocessed_variant_major_dosage_tiles::<false>(
+                decode_request,
+                output_values,
+                &mut stats_buffers,
+            )?;
+        }
         stats_buffers.into_chunk_stats(read_shape.selected_sample_count, statistics_policy)
     }
 
@@ -296,10 +309,10 @@ impl BgenReaderCore {
         stats_buffers.into_chunk_stats(read_shape.selected_sample_count, statistics_policy)
     }
 
-    fn decode_preprocessed_variant_major_dosage_tiles(
+    fn decode_preprocessed_variant_major_dosage_tiles<const LINEAR: bool>(
         &self,
         request: VariantMajorDecodeRequest<'_>,
-        output_values: &mut [MaybeUninit<f32>],
+        output_values: &mut [MaybeUninit<f64>],
         stats_buffers: &mut VariantMajorStatsBuffers,
     ) -> Result<(), BgenError> {
         let output_tile_value_count = request.dosage_tile_value_count()?;
@@ -307,9 +320,9 @@ impl BgenReaderCore {
         let decode_tile = |thread_scratch: &mut ThreadScratch,
                            tile_index: usize,
                            variant_record_chunk: &[crate::bgen::metadata::VariantRecord],
-                           output_tile: &mut [MaybeUninit<f32>],
+                           output_tile: &mut [MaybeUninit<f64>],
                            tile_stats: &mut VariantMajorTileStatsMut<'_>| {
-            decode_variant_major_dosage_tile(
+            decode_variant_major_dosage_tile::<LINEAR>(
                 VariantMajorTileDecodeRequest {
                     mmap: &self.mmap,
                     compression_type: self.compression_type,
@@ -465,9 +478,9 @@ fn validate_output_value_count(
 }
 
 fn pad_compute_statistics(statistics: &mut ChunkStats, compute_variant_count: usize) {
-    statistics.compute.genotype_mean.resize(compute_variant_count, 0.0_f32);
+    statistics.compute.genotype_mean.resize(compute_variant_count, 0.0_f64);
     if let Some(imputed_dosage_square_sum) = statistics.compute.imputed_dosage_square_sum.as_mut() {
-        imputed_dosage_square_sum.resize(compute_variant_count, 0.0_f32);
+        imputed_dosage_square_sum.resize(compute_variant_count, 0.0_f64);
     }
     if let Some(sparse_candidate_mask) = statistics.compute.sparse_candidate_mask.as_mut() {
         sparse_candidate_mask.resize(compute_variant_count, false);

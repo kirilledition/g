@@ -84,8 +84,18 @@ def finite_float32(value: str) -> float:
     return result
 
 
+def finite_value(value: str, trait_type: manifest.TraitType) -> float:
+    """Apply the engine's numeric range for covariates, outcomes and predictions."""
+    if trait_type == manifest.TraitType.BINARY:
+        return finite_float32(value)
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValueError("Selected numeric values must be finite float64 values.")
+    return result
+
+
 def read_selected_table(
-    path: Path, columns: tuple[str, ...], *, binary: bool
+    path: Path, columns: tuple[str, ...], trait_type: manifest.TraitType, *, phenotype: bool
 ) -> dict[profile.SampleIdentifier, tuple[float | None, ...]]:
     """Read selected numeric values with the engine's missing-value conventions."""
     result: dict[profile.SampleIdentifier, tuple[float | None, ...]] = {}
@@ -117,9 +127,9 @@ def read_selected_table(
                 if value in MISSING_TOKENS:
                     values.append(None)
                     continue
-                numeric = finite_float32(value)
-                if not math.isfinite(numeric) or (binary and numeric not in {1.0, 2.0}):
-                    raise ValueError("Selected values must be finite; binary phenotypes must use 1=control and 2=case.")
+                numeric = finite_value(value, trait_type)
+                if phenotype and trait_type == manifest.TraitType.BINARY and numeric not in {1.0, 2.0}:
+                    raise ValueError("Binary phenotypes must use 1=control and 2=case.")
                 values.append(numeric)
             result[identifier] = tuple(values)
     return result
@@ -141,7 +151,9 @@ def ascii_fields(line: str) -> list[str]:
     return re.split(r"[ \t\r\n\v\f]+", line.strip(" \t\r\n\v\f"))
 
 
-def validate_loco(path: Path, selected: set[profile.SampleIdentifier]) -> tuple[str, ...]:
+def validate_loco(
+    path: Path, selected: set[profile.SampleIdentifier], trait_type: manifest.TraitType
+) -> tuple[str, ...]:
     """Validate selected LOCO membership and finite values without retaining rows."""
     expected_keys = {identifier.loco_key() for identifier in selected}
     with path.open(encoding="utf-8-sig") as source:
@@ -162,8 +174,8 @@ def validate_loco(path: Path, selected: set[profile.SampleIdentifier]) -> tuple[
             if chromosome in chromosomes:
                 raise ValueError("LOCO prediction file contains duplicate chromosome rows.")
             chromosomes.add(chromosome)
-            if any(not math.isfinite(finite_float32(fields[index])) for index in selected_indexes):
-                raise ValueError("LOCO predictions for selected samples must be finite and nonmissing.")
+            for index in selected_indexes:
+                finite_value(fields[index], trait_type)
     if not chromosomes:
         raise ValueError("LOCO prediction file has no chromosome rows.")
     return tuple(sorted(chromosomes))
@@ -175,10 +187,12 @@ def validate_alignment(
     """Check structural alignment and aggregate sample availability, without QC claims."""
     identifiers = read_sample_identifiers(paths["sample"], header.sample_count)
     phenotypes = read_selected_table(
-        paths["pheno_file"], job.analysis.phenotype_columns, binary=job.analysis.trait_type == manifest.TraitType.BINARY
+        paths["pheno_file"], job.analysis.phenotype_columns, job.analysis.trait_type, phenotype=True
     )
     covariates = (
-        read_selected_table(paths["covar_file"], job.analysis.covariate_columns, binary=False)
+        read_selected_table(
+            paths["covar_file"], job.analysis.covariate_columns, job.analysis.trait_type, phenotype=False
+        )
         if "covar_file" in paths
         else None
     )
@@ -203,7 +217,9 @@ def validate_alignment(
         ):
             raise ValueError("Each selected binary phenotype must contain both controls and cases after alignment.")
         selected_counts[phenotype] = len(selected)
-        prediction_chromosomes[phenotype] = validate_loco(paths[f"prediction:{phenotype}"], selected)
+        prediction_chromosomes[phenotype] = validate_loco(
+            paths[f"prediction:{phenotype}"], selected, job.analysis.trait_type
+        )
     return AlignmentReport(header.sample_count, selected_counts, prediction_chromosomes)
 
 
@@ -248,7 +264,8 @@ def plan_capacity(job: manifest.JobManifest, sample_count: int, variant_count: i
     phenotype_count = len(job.analysis.phenotype_columns)
     covariate_count = len(job.analysis.covariate_columns) + 1
     fixed_memory = GIBIBYTE + sample_count * 8 * (covariate_count * (3 + phenotype_count) + phenotype_count * 6 + 16)
-    bytes_per_variant = sample_count * 4 * (8 + 2 * phenotype_count)
+    bytes_per_value = 8 if job.analysis.trait_type == manifest.TraitType.QUANTITATIVE else 4
+    bytes_per_variant = sample_count * bytes_per_value * (8 + 2 * phenotype_count)
     firth_batch_size = None
     if job.analysis.fallback_method == manifest.FallbackMethod.FIRTH_APPROXIMATE:
         firth_batch_size = resources.firth_batch_size

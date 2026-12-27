@@ -71,7 +71,10 @@ def test_hardcall_operands_match_packed8(
     assert not observed.genotype_values.committed
     assert observed.genotype_values.dtype == np.uint8
     np.testing.assert_array_equal(np.asarray(observed.genotype_values), expected.pairs)
-    np.testing.assert_array_equal(np.asarray(observed.genotype_mean).view(np.uint32), expected.means.view(np.uint32))
+    expected_mean = (
+        expected.means if backend.retain_compressed_imputed_dosage_square_sum else expected.means.astype(np.float32)
+    )
+    np.testing.assert_array_equal(np.asarray(observed.genotype_mean), expected_mean, strict=True)
     statistics = observed.raw_packed8_statistics
     assert statistics is not None and statistics.selected_sample_count == sample_count
     assert statistics.dosage_sums.dtype == statistics.dosage_square_sums.dtype == np.uint64
@@ -82,8 +85,9 @@ def test_hardcall_operands_match_packed8(
     if backend.retain_compressed_imputed_dosage_square_sum:
         assert observed.imputed_dosage_square_sum is not None
         np.testing.assert_array_equal(
-            np.asarray(observed.imputed_dosage_square_sum).view(np.uint32),
-            expected.floating_square_sums.view(np.uint32),
+            np.asarray(observed.imputed_dosage_square_sum),
+            expected.floating_square_sums,
+            strict=True,
         )
     else:
         assert observed.imputed_dosage_square_sum is None
