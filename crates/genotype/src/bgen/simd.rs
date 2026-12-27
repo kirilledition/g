@@ -122,6 +122,38 @@ pub(super) fn copy_unphased_eight_bit_probability_pairs_and_summarize_simd_or_sc
     )
 }
 
+pub(super) const CALLS_PER_WORD: usize = 16;
+
+/// Encode only exact diploid calls. The caller discards the whole row on rejection.
+pub(super) fn encode_hardcalls(pairs: &[u8], destination: &mut [u32]) -> bool {
+    if !pairs.len().is_multiple_of(2) || destination.len() != pairs.len().div_ceil(2 * CALLS_PER_WORD) {
+        return false;
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if bgen_avx2_enabled() {
+        // SAFETY: AVX2 support was checked above. The tail uses the scalar encoder.
+        return unsafe { avx2::encode_hardcalls(pairs, destination) };
+    }
+    encode_hardcalls_scalar(pairs, destination)
+}
+
+fn encode_hardcalls_scalar(pairs: &[u8], destination: &mut [u32]) -> bool {
+    for (group, word) in pairs.chunks(2 * CALLS_PER_WORD).zip(destination) {
+        let mut packed = 0;
+        for (index, pair) in group.chunks_exact(2).enumerate() {
+            let code = match pair {
+                [255, 0] => 0,
+                [0, 255] => 1,
+                [0, 0] => 2,
+                _ => return false,
+            };
+            packed |= code << (index * 2);
+        }
+        *word = packed;
+    }
+    true
+}
+
 pub(super) fn all_samples_present_diploid_simd_or_scalar(sample_ploidy_and_missingness: &[u8]) -> bool {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {

@@ -2101,3 +2101,88 @@ schema against ordinary results in all three modes. It checks that the
 native bridge supplies a read-only view for each batch and that all three
 modes use the same prepared file. The ordinary workflows also run the
 project's independent REGENIE 4.1 comparisons with existing tolerances.
+
+## Alternating two-bit matrices
+
+The optional [host cache](../public/performance-guide.md#reuse-exact-genotypes-from-host-memory)
+now retains up to eight results within a total budget of 2 GiB of
+genotype words. On a single-entry cache, switching between chr10 and
+chr22 caused a file read and a full checksum verification every time.
+The two matrices together occupy 1,215,037,444 bytes and fit in the
+existing budget.
+
+Each entry requires the same verified reader generation and the same
+cache directory. A hit moves the entry to the most recent position.
+Rejections count toward the entry limit. An active batch owns a
+reference to its immutable matrix even after eviction. The reader
+still checks the source when finishing the session.
+
+### Host timing method
+
+The [paired host measurements](gpu-hardcall-host-2026-12-27.csv) compare
+release builds with baseline `ff38fd6f`. The runs used eight physical
+cores on Intel Xeon Silver 4210 hosts, eight Rayon threads and local
+memory-backed storage. Both processes ran on the same cores in turn,
+with the order balanced separately for each chromosome. The input was
+the full 2,504-sample BGEN in each case. The index was already verified.
+Timings exclude compilation, the GPU, association and output. These
+are measurements of work on the host that feeds the GPU. They cannot
+predict the change in the full GPU call time.
+
+Job 109968 on godel isolated the retention change with the original
+scalar conversion. Both versions started with prepared files. Each of
+12 rounds per build switched to chr10 and then chr22. Eight additional
+calls followed each switch on the same source. The reader timing runs
+from opening the BGEN through compatibility lookup, read session,
+matrix preparation, session completion and release of the reader.
+The narrower matrix timing covers only the preparation call within it.
+
+| Source | Reader on switch (ms) | Matrix on switch (ms) | Reader on repeat (ms) |
+| --- | ---: | ---: | ---: |
+| chr10 | 1,488.896 → 0.985 | 1,470.640 → 0.00147 | 0.938 → 0.910 |
+| chr22 | 459.701 → 0.330 | 455.110 → 0.00102 | 0.294 → 0.284 |
+
+These are separate medians. The new cache won all 24 paired switches.
+The small changes on repeats are insufficient to infer an end-to-end
+benefit for a single input. The harness compared every matrix after
+each switch to an independent copy, verified full payload SHA-256
+across builds and checked that same-source repetitions used the same
+allocation. Both source generations and the persisted files stayed
+unchanged.
+
+### Encoding exact calls with AVX2
+
+The new encoder compares 16 complete two-byte probability pairs in
+parallel. The low bit of each call records heterozygosity and the high
+bit records a homozygous alternate call. Any other pair besides the
+three canonical genotypes rejects the row. The tail and CPUs without
+AVX2 use the scalar encoder. Tests exercise all 65,536 input pairs in
+each of the 16 lanes, unaligned offsets, partial words and invalid
+buffer lengths.
+
+Job 109990 on hilbert compared the baseline and the combined build.
+Each of eight pairs per chromosome used fresh paths on both builds
+to force misses in the host cache. Both binaries temporarily exposed the
+same private directory-taking method to avoid changing environment
+variables in a multithreaded process. The clock covered the matrix
+preparation call. Conversion used a path that prevented publication.
+Build included hashing and writing the new file. Load used a renamed
+directory containing that file, forcing full verification. The harness
+checked matrix equality outside timing and verified that loads left the
+file size, inode and modification time unchanged.
+
+| Source | Phase | Baseline (ms) | Combined (ms) | Paired time saved |
+| --- | --- | ---: | ---: | ---: |
+| chr10 | Conversion | 3,536.66 | 2,261.22 | 35.46% |
+| chr10 | Build | 4,898.86 | 3,598.95 | 26.65% |
+| chr10 | Load | 1,495.79 | 1,468.44 | 2.08% |
+| chr22 | Conversion | 1,000.67 | 656.69 | 35.43% |
+| chr22 | Build | 1,361.54 | 1,010.64 | 25.30% |
+| chr22 | Load | 419.97 | 394.97 | 5.55% |
+
+Each time column shows the median of eight runs. The last column
+shows the median percentage saved within pairs. Conversion and build
+were faster in all eight pairs for each chromosome. Loading an existing
+file bypasses the encoder, so the smaller changes on load cannot be
+attributed to AVX2. All 96 measurements returned the same words as
+the reference for that chromosome.

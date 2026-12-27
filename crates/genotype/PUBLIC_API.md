@@ -44,9 +44,11 @@ compatibility. Callers obtain the identity directly from the reader.
 validated zlib packed8 input and exact complete calls throughout. It returns
 `None` for ineligible input. Opening a persisted matrix verifies the source
 and payload checksums. Only a published index generation can reuse the
-process-local result, including a rejection. The cache retains one result
-of up to 2 GiB and active batches can outlive its replacement. Callers must
-still finish the read session.
+process-local result, including a rejection. Keys pair that generation
+with the requested cache directory. The least recently used entries
+are evicted to keep at most `BGEN_INDEX_CACHE_CAPACITY` results and
+2 GiB of matrix payloads in total. Active batches can outlive eviction.
+Callers must still finish the read session.
 
 A complete compatibility scan validates every file sample and records one
 dosage-required bit per source variant. The versioned persistent cache binds

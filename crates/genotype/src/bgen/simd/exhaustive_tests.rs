@@ -102,3 +102,47 @@ fn every_ploidy_byte_is_checked_in_each_lane_and_the_scalar_tail() {
         ploidy[position] = 2;
     }
 }
+
+#[test]
+fn hardcalls_validate_every_pair_in_every_lane() {
+    let mut pairs = [0_u8; 2 * super::CALLS_PER_WORD];
+    let mut actual = [0_u32];
+    for lane in 0..super::CALLS_PER_WORD {
+        for value in 0..=u16::MAX {
+            let bytes = value.to_le_bytes();
+            pairs[2 * lane..2 * lane + 2].copy_from_slice(&bytes);
+            let accepted = super::encode_hardcalls(&pairs, &mut actual);
+            let code = match bytes {
+                [255, 0] => Some(0_u32),
+                [0, 255] => Some(1),
+                [0, 0] => Some(2),
+                _ => None,
+            };
+            assert_eq!(accepted, code.is_some(), "lane {lane}, pair {bytes:?}");
+            if let Some(code) = code {
+                let rest = 0xaaaa_aaaa_u32 & !(3 << (2 * lane));
+                assert_eq!(actual[0], rest | (code << (2 * lane)));
+            }
+        }
+        pairs[2 * lane..2 * lane + 2].fill(0);
+    }
+}
+
+#[test]
+fn hardcall_boundaries_preserve_partial_words_and_reject_bad_geometry() {
+    assert!(!super::encode_hardcalls(&[0], &mut [0]));
+    assert!(!super::encode_hardcalls(&[0, 0], &mut []));
+    assert!(!super::encode_hardcalls(&[0, 0], &mut [0, 0]));
+    for offset in 0..32 {
+        let mut input = vec![0; offset];
+        input.extend((0..65).flat_map(|index| [[255, 0], [0, 255], [0, 0]][index % 3]));
+        for count in 0_usize..=65 {
+            let pairs = &input[offset..offset + 2 * count];
+            let mut actual = vec![u32::MAX; count.div_ceil(super::CALLS_PER_WORD)];
+            let mut expected = vec![0; actual.len()];
+            assert!(super::encode_hardcalls_scalar(pairs, &mut expected));
+            assert!(super::encode_hardcalls(pairs, &mut actual));
+            assert_eq!(actual, expected);
+        }
+    }
+}

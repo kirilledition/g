@@ -397,9 +397,14 @@ for ordinary delivery. Relative paths also disable the feature.
   unphased diploid calls, the original full sample order, little-endian
   storage and a matrix of at most 2 GiB. Subsets, reordered samples,
   mixed delivery and paired group execution use their existing paths.
-- The process retains the most recent eligible source or rejection
-  after the reader publishes its verified index. This requires another
-  open at least two seconds after the first observation. On filesystems
+- The process can keep up to eight results for verified sources,
+  including rejections. Matrices share a **2 GiB** limit in host memory.
+  Switching between chromosomes can reuse both matrices while their
+  indexes and rows remain cached. The least recently used entries leave
+  first. Active transfers keep their rows alive until they finish.
+- Reuse requires the same cache directory and a verified index. The
+  reader must reopen the source at least two seconds after its first
+  observation before it can publish that index. On filesystems
   with whole-second change times, creating a persistent copy also
   requires a later open in the same process.
 - Each file uses `40 + 4 × variants × ceil(samples / 16)` bytes. It holds
@@ -409,11 +414,12 @@ for ordinary delivery. Relative paths also disable the feature.
   scan. A damaged file is ignored and the engine can rebuild it. If
   writing fails, the prepared matrix can still be used in memory.
 
-On the tested V100, [warm timings and preparation costs](../development/gpu-architecture-review-2026-12-23.md#two-bit-storage-for-repeated-scans)
+The [original V100 measurements](../development/gpu-architecture-review-2026-12-23.md#two-bit-storage-for-repeated-scans)
 suggested about 28–50 scans to recover the cost of preparing a new file,
 or 9–16 scans when loading an existing copy. These estimates assume
 a verified index and memory-backed local storage. Leave the option off
-for one-off analyses.
+for one-off analyses. See the [host preparation measurements](../development/gpu-architecture-review-2026-12-23.md#alternating-two-bit-matrices)
+for the separate cost of switching between warmed inputs.
 
 ## Runtime Knobs
 

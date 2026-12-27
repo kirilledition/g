@@ -47,6 +47,31 @@ pub(super) fn all_samples_present_diploid(flags: &[u8]) -> bool {
     super::all_samples_present_diploid_scalar(tail)
 }
 
+#[target_feature(enable = "avx2")]
+pub(super) fn encode_hardcalls(pairs: &[u8], destination: &mut [u32]) -> bool {
+    const _: () = assert!(SAMPLES_PER_VECTOR == super::CALLS_PER_WORD);
+    let (blocks, tail) = pairs.as_chunks::<VECTOR_BYTES>();
+    let (words, remainder) = destination.split_at_mut(blocks.len());
+    // Little-endian lanes hold the two probability bytes in source order.
+    let reference_pair = arch::_mm256_set1_epi16(i16::from_le_bytes([255, 0]));
+    let heterozygous_pair = arch::_mm256_set1_epi16(i16::from_le_bytes([0, 255]));
+    let alternate_pair = arch::_mm256_setzero_si256();
+    for (block, word) in blocks.iter().zip(words) {
+        let values = load_block(block);
+        let reference = arch::_mm256_cmpeq_epi16(values, reference_pair);
+        let heterozygous = arch::_mm256_cmpeq_epi16(values, heterozygous_pair);
+        let alternate = arch::_mm256_cmpeq_epi16(values, alternate_pair);
+        let valid = arch::_mm256_or_si256(reference, arch::_mm256_or_si256(heterozygous, alternate));
+        if arch::_mm256_movemask_epi8(valid) != -1 {
+            return false;
+        }
+        // The low byte of each lane supplies bit 0, the high byte bit 1.
+        let codes = arch::_mm256_blendv_epi8(heterozygous, alternate, heterozygous_pair);
+        *word = arch::_mm256_movemask_epi8(codes).cast_unsigned();
+    }
+    super::encode_hardcalls_scalar(tail, remainder)
+}
+
 #[inline]
 #[target_feature(enable = "avx2")]
 fn pair_sums(pairs: arch::__m256i) -> arch::__m256i {
