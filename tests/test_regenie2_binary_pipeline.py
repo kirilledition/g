@@ -222,15 +222,17 @@ def build_reordered_multi_trait_fixture() -> FirthPipelineFixture:
     )
 
 
-def build_sparse_capacity_fixture(carrier_count: int, *, sample_count: int = 144) -> FirthPipelineFixture:
+def build_sparse_capacity_fixture(
+    carrier_count: int, *, sample_count: int = 144, all_noncarriers_are_cases: bool = False
+) -> FirthPipelineFixture:
     """Submit the same permissive sparse flag for both full and carrier-only likelihoods."""
     # With 144 participants, even 71 carriers leave half the sample at zero and the MAC below 50.
     assert sample_count in (72, 144)
     carrier_start_index = sample_count - carrier_count
     sample_indices = np.arange(sample_count, dtype=np.float64)
     phenotype_vector = np.zeros(sample_count, dtype=np.float64)
-    # Balance the 72 additional noncarriers to preserve the original case excess.
-    additional = sample_count - 72
+    # An excess of cases among noncarriers exposes rounding in the weighted projection.
+    additional = 0 if all_noncarriers_are_cases else sample_count - 72
     phenotype_vector[:additional:2] = 1.0
     phenotype_vector[additional:carrier_start_index] = 1.0
     phenotype_vector[carrier_start_index:] = (np.arange(sample_count - carrier_start_index, dtype=np.int64) % 2).astype(
@@ -963,13 +965,27 @@ def test_zero_candidate_pipeline_retains_score_results(*, include_untestable_var
     np.testing.assert_array_equal(observed.association.correction_code, score_result.correction_code)
 
 
-@pytest.mark.parametrize("sample_count", [72, 144], ids=["full-sample", "carrier-only"])
+@pytest.mark.parametrize(
+    ("sample_count", "all_noncarriers_are_cases"),
+    [
+        pytest.param(72, False, id="full-sample"),
+        pytest.param(144, False, id="carrier-only"),
+        pytest.param(144, True, id="carrier-only-case-excess"),
+    ],
+)
 @pytest.mark.parametrize("expected_carrier_count", [64, 65])
-def test_sparse_lane_at_compact_capacity_boundary(expected_carrier_count: int, sample_count: int) -> None:
-    """Require the full likelihood above half density and carrier-only statistics below it."""
-    fixture = build_sparse_capacity_fixture(expected_carrier_count, sample_count=sample_count)
+def test_sparse_lane_at_compact_capacity_boundary(
+    expected_carrier_count: int, sample_count: int, *, all_noncarriers_are_cases: bool
+) -> None:
+    """Check the likelihood and projection precision on both sides of compact capacity."""
+    fixture = build_sparse_capacity_fixture(
+        expected_carrier_count, sample_count=sample_count, all_noncarriers_are_cases=all_noncarriers_are_cases
+    )
     kernel_config = build_binary_kernel_config(candidate_capacity=1, batch_size=1)
     prepared = prepare_firth_pipeline(fixture=fixture, kernel_config=kernel_config)
+    assert prepared.chromosome_state.square_root_weight.dtype == np.float64
+    assert prepared.chromosome_state.weighted_genotype_projection_matrix.dtype == np.float64
+    assert prepared.chromosome_state.score_state.score_right_hand_matrix.dtype == np.float32
     observed = run_production_firth_pipeline(
         prepared=prepared,
         firth_se=False,

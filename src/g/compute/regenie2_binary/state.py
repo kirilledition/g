@@ -53,9 +53,9 @@ class PreparedBinaryTraitState:
         null_logistic_coefficients: Covariate-only null logistic coefficients.
         score_residual: Raw score residual.
         loco_offset: Centered LOCO offset in the shared logistic and Firth linear predictors.
-        square_root_weight: Square root of Bernoulli variance.
+        square_root_weight: Float64 square root of Bernoulli variance for Firth.
         bernoulli_weight: Bernoulli variance.
-        weighted_genotype_projection_matrix: Cholesky-whitened weighted covariate transpose.
+        weighted_genotype_projection_matrix: Float64 Cholesky-whitened weighted covariate transpose.
         score_projection_matrix: Cholesky-whitened score projection matrix.
         null_logistic_converged: Whether null logistic IRLS converged.
 
@@ -117,8 +117,8 @@ class Regenie2MultiBinaryFirthChromosomeState:
         score_state: Minimal state consumed by the shared score kernel.
         phenotype_matrix: Binary phenotype matrix with shape ``traits x samples``.
         null_firth_offset_matrix: Per-trait null Firth predictors plus LOCO offsets.
-        square_root_weight: Per-trait square root Bernoulli variance.
-        weighted_genotype_projection_matrix: Per-trait weighted covariate projection matrix.
+        square_root_weight: Per-trait float64 square root of Bernoulli variance.
+        weighted_genotype_projection_matrix: Per-trait float64 weighted covariate projection matrix.
         full_null_deviance: Per-trait full-sample null deviance.
         null_firth_penalized_log_likelihood: Per-trait Firth null likelihood.
 
@@ -223,7 +223,6 @@ def prepare_binary_trait_state(
     )
     bernoulli_weight = jnp.asarray(bernoulli_weight_float64, dtype=jnp.float32)
     square_root_weight_float64 = jnp.sqrt(bernoulli_weight_float64)
-    square_root_weight = jnp.asarray(square_root_weight_float64, dtype=jnp.float32)
     weighted_covariate_matrix = square_root_weight_float64[:, None] * covariate_matrix.astype(jnp.float64)
     weighted_covariate_transpose = weighted_covariate_matrix.T
     weighted_covariate_crossproduct = weighted_covariate_transpose @ weighted_covariate_matrix
@@ -244,9 +243,10 @@ def prepare_binary_trait_state(
         null_logistic_coefficients=null_logistic_coefficients,
         score_residual=score_residual,
         loco_offset=loco_offset_compute,
-        square_root_weight=square_root_weight,
+        # Rounding either operand before Firth residualization can shift the likelihood ratio.
+        square_root_weight=square_root_weight_float64,
         bernoulli_weight=bernoulli_weight,
-        weighted_genotype_projection_matrix=jnp.asarray(weighted_genotype_projection_matrix_float64, dtype=jnp.float32),
+        weighted_genotype_projection_matrix=weighted_genotype_projection_matrix_float64,
         score_projection_matrix=jnp.asarray(
             weighted_genotype_projection_matrix_float64 * square_root_weight_float64[None, :],
             dtype=jnp.float32,

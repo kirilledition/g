@@ -110,6 +110,7 @@ pub(crate) fn build_current_run_manifest_header_value_with_cache(
     if approximate_firth_pseudo_inner_policy.is_some() {
         jax_policy["null_firth_initial_convergence_policy"] = json!("finite_initial_state_converged_score_v1");
         jax_policy["approximate_firth_sparse_dispatch_policy"] = json!("revalidate_after_orientation_v1");
+        jax_policy["approximate_firth_projection_policy"] = json!("weighted_residuals_float64_v1");
     }
     let output_schema = crate::schema::OutputSchema::for_mode(run_plan.association_mode);
     let output_writer = json!({

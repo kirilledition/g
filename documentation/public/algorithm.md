@@ -284,6 +284,12 @@ score already satisfies the convergence tolerance. This includes balanced,
 intercept-only cohorts with zero LOCO offsets; an already converged fit does
 not need a further decrease in penalized deviance.
 
+For the Firth correction, G keeps the square roots of the null weights and
+the weighted covariate projection matrix in `float64` through genotype
+residualization. Rounding these operands early can change the likelihood
+ratio when most noncarriers are cases. The score screen retains its original
+`float32` operands. Final binary statistics still have `float32` resolution.
+
 Approximate-Firth outer components, convergence checks, likelihood,
 information, corrected statistics, and Newton fallback use `float64`. The
 inner pseudo-logistic proposal evaluates its sigmoid, score products, and
@@ -351,6 +357,22 @@ scoring receives `float32` arrays. Output `A1FREQ` and `INFO` use
 | `N` | Observed genotype count after sample alignment. |
 | `A1FREQ` | Observed allele-one frequency: mean observed allele-one dosage divided by `2`. |
 | `INFO` | Observed dosage variance divided by expected Hardy-Weinberg dosage variance, clamped to `[0, 1]`. Missing calls are not counted in the expected denominator. |
+
+### Matching INFO filters on probabilistic genotypes
+
+G measures variation in observed dosages. On unphased diploid BGEN,
+REGENIE 4.1.3 uses one minus the mean posterior genotype variance divided
+by `2p(1-p)`, where `p` is the observed allele frequency. For example, a
+certain heterozygote and an equal mixture of the two homozygotes both
+give dosage one. Their posterior variances are zero and one respectively.
+Consequently, a dosage column alone cannot reproduce the posterior filter.
+
+For comparisons, establish a common list of eligible variants from the
+original probabilities on each target sample set, excluding missing calls.
+Apply that list to both sets of unfiltered results. Check variant identifiers,
+coordinates and alleles. Thresholding printed INFO can change borderline
+decisions through rounding. In joint REGENIE scans the union sample can
+also exclude a variant that passes the individual phenotype threshold.
 
 ## Multi-phenotype behavior
 

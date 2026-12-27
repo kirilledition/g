@@ -18,7 +18,13 @@ stability.
    association fields use `float64`, including the owned NumPy and Arrow
    arrays. Binary score operands and public statistics use `float32`.
    Genotype frequency and INFO are `float32` for both modes.
-3. Null Firth, approximate-Firth outer components, convergence checks,
+3. Retain both the square roots of the Bernoulli weights and the whitened
+   genotype projection matrix in `float64` for approximate Firth. Casting
+   rounded operands back to double precision cannot recover the weighted
+   residuals. The extra storage for these two arrays is `4 * N * T * (C + 1)`
+   bytes for N samples, T traits and C covariate columns including the
+   intercept. The score-only state does not retain these arrays.
+   Null Firth, approximate-Firth outer components, convergence checks,
    likelihood, information, corrected statistics, and fallback Newton-Raphson
    use JAX `float64`.
 4. The approximate-Firth inner pseudo-logistic proposal evaluates sigmoid,

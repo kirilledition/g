@@ -102,13 +102,15 @@ fn linear_resume_requires_reduction_variance_and_tail_policies() {
 }
 
 #[test]
-fn approximate_firth_resume_requires_oriented_sparse_dispatch_policy() {
-    assert_legacy_policy_rejected_before_mutation(
-        g_plan::AssociationMode::Regenie2Binary,
-        g_plan::BinaryFallbackMethod::FirthApproximate,
-        "/execution_plan/jax_policy",
-        "approximate_firth_sparse_dispatch_policy",
-    );
+fn approximate_firth_resume_requires_dispatch_and_projection_policies() {
+    for policy_name in ["approximate_firth_sparse_dispatch_policy", "approximate_firth_projection_policy"] {
+        assert_legacy_policy_rejected_before_mutation(
+            g_plan::AssociationMode::Regenie2Binary,
+            g_plan::BinaryFallbackMethod::FirthApproximate,
+            "/execution_plan/jax_policy",
+            policy_name,
+        );
+    }
 }
 
 #[test]

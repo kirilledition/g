@@ -211,6 +211,7 @@ The execution plan hash also covers the following entries in
 | Quantitative | `linear_variance_policy` | `explicit_residual_near_cutoff_v1` | The variance calculation uses explicit residuals near the cutoff. |
 | Quantitative | `linear_tail_policy` | `uniform_chisq_logtaileval_v1` | Blocks of one to seven markers use fixed row contractions and the log normal tail uses order eight. |
 | Binary with approximate Firth | `approximate_firth_sparse_dispatch_policy` | `revalidate_after_orientation_v1` | Sparse eligibility is checked again after allele orientation. |
+| Binary with approximate Firth | `approximate_firth_projection_policy` | `weighted_residuals_float64_v1` | The weighted genotype projection computes residuals in float64. |
 
 Start a fresh run when an applicable entry is missing or differs, even if the
 Parquet schema matches. This also applies to quantitative runs that already
@@ -218,6 +219,12 @@ used binary64 columns but preceded these numerical policies.
 
 Binary output continues to use schema 0. Score-only runs retain their previous
 execution plan and can resume if the existing compatibility checks pass.
+
+If a partial approximate-Firth run predates the float64 projection, restart
+the entire run in a new output directory. Even if every completed chunk
+used only score tests, the policy applies to the whole execution plan.
+Resume rejects the old manifest before changing any files. The projection
+policy leaves QT and binary score-only execution plan hashes unchanged.
 
 Approximate-Firth manifests also identify the null solver's initial-convergence
 policy. Runs created before valid initial convergence was accepted require a

@@ -47,9 +47,11 @@ plan hash covers both `float64` dtype fields, the genotype summary policy
 `float64_moments_v1` and the LOCO policy
 `scaled_prediction_full_null_variance_v1`. QT also fingerprints
 `linear_reduction_policy`, `linear_variance_policy` and `linear_tail_policy`.
-Approximate Firth
-fingerprints `approximate_firth_sparse_dispatch_policy` for sparse eligibility
-after allele orientation. BT score-only plans remain unchanged.
+Approximate Firth fingerprints `approximate_firth_sparse_dispatch_policy`
+for sparse eligibility after allele orientation and
+`approximate_firth_projection_policy` (`weighted_residuals_float64_v1`)
+for the weighted genotype residuals. QT and BT score-only plans omit
+both fields and retain their existing hashes.
 
 Strict resume validates the manifest and the ordered fields of every
 existing part before modifying the run. An incompatible numerical policy

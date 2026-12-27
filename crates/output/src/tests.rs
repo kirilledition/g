@@ -941,6 +941,7 @@ fn strict_resume_rejects_legacy_linear_and_approximate_firth_policies_before_mut
             g_plan::AssociationMode::Regenie2Binary => {
                 let policies = &legacy_manifest["execution_plan"]["jax_policy"];
                 assert_eq!(policies["approximate_firth_sparse_dispatch_policy"], "revalidate_after_orientation_v1");
+                assert_eq!(policies["approximate_firth_projection_policy"], "weighted_residuals_float64_v1");
                 assert!(policies.get("linear_reduction_policy").is_none());
                 assert!(policies.get("linear_variance_policy").is_none());
                 assert!(policies.get("linear_tail_policy").is_none());
