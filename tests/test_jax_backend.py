@@ -1466,10 +1466,10 @@ def test_firth_backend_matches_independent_dense_and_sparse_oracles(*, packed8: 
 
     observed = run_firth_backend_fixture(fixture, packed8=packed8)
 
-    assert observed.association.beta.dtype == jnp.float32
-    assert observed.association.standard_error.dtype == jnp.float32
-    assert observed.association.chi_squared.dtype == jnp.float32
-    assert observed.association.log10_p_value.dtype == jnp.float32
+    assert observed.association.beta.dtype == jnp.float64
+    assert observed.association.standard_error.dtype == jnp.float64
+    assert observed.association.chi_squared.dtype == jnp.float64
+    assert observed.association.log10_p_value.dtype == jnp.float64
     assert int(np.asarray(observed.firth_candidate_count)) == 2
     assert observed.firth_candidate_capacity == 2
     assert observed.association.correction_code is not None

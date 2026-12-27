@@ -4,6 +4,27 @@ use arrow::datatypes::{DataType, Field, Schema};
 
 pub(crate) const CHUNK_COMMITS_METADATA_KEY: &str = "g.output.chunk_commits";
 
+/// All chunks of a Firth run use the same schema, even when none of the
+/// markers in a chunk reaches the correction threshold.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum OutputMode {
+    Linear,
+    BinaryScore,
+    BinaryFirth,
+}
+
+impl OutputMode {
+    pub(crate) const fn from_run_plan(plan: &g_plan::RunPlan) -> Self {
+        match (plan.association_mode, plan.correction.method) {
+            (g_plan::AssociationMode::Regenie2Linear, _) => Self::Linear,
+            (g_plan::AssociationMode::Regenie2Binary, g_plan::BinaryFallbackMethod::ScoreOnly) => Self::BinaryScore,
+            (g_plan::AssociationMode::Regenie2Binary, g_plan::BinaryFallbackMethod::FirthApproximate) => {
+                Self::BinaryFirth
+            }
+        }
+    }
+}
+
 /// Association precision is chosen once by the run plan. The same contract
 /// governs the hashed manifest, resume inspection and asynchronous writers.
 pub(crate) struct OutputSchema {
@@ -26,15 +47,18 @@ impl OutputSchema {
         Self { version, statistic_dtype, genotype_summary_policy, chunk, parquet_record_batch }
     }
 
-    pub(crate) fn for_mode(association_mode: g_plan::AssociationMode) -> &'static Self {
+    pub(crate) fn for_mode(mode: OutputMode) -> &'static Self {
         static LINEAR: LazyLock<OutputSchema> =
             LazyLock::new(|| OutputSchema::new(1, DataType::Float64, "float64", "float64_moments_v1"));
-        static BINARY: LazyLock<OutputSchema> = LazyLock::new(|| {
-            OutputSchema::new(0, DataType::Float32, "float32", "float64_moments_until_float32_boundary_v1")
-        });
-        match association_mode {
-            g_plan::AssociationMode::Regenie2Linear => &LINEAR,
-            g_plan::AssociationMode::Regenie2Binary => &BINARY,
+        const BINARY_SUMMARY: &str = "float64_moments_until_float32_boundary_v1";
+        static BINARY_SCORE: LazyLock<OutputSchema> =
+            LazyLock::new(|| OutputSchema::new(0, DataType::Float32, "float32", BINARY_SUMMARY));
+        static BINARY_FIRTH: LazyLock<OutputSchema> =
+            LazyLock::new(|| OutputSchema::new(2, DataType::Float64, "float64", BINARY_SUMMARY));
+        match mode {
+            OutputMode::Linear => &LINEAR,
+            OutputMode::BinaryScore => &BINARY_SCORE,
+            OutputMode::BinaryFirth => &BINARY_FIRTH,
         }
     }
 }
@@ -79,13 +103,14 @@ fn build_regenie_step2_parquet_record_batch_schema(chunk_schema: &Schema) -> Sch
 mod tests {
     use arrow::datatypes::DataType;
 
-    use super::OutputSchema;
+    use super::{OutputMode, OutputSchema};
 
     #[test]
     fn result_schema_has_stable_columns_and_nullable_info() {
         for (mode, statistic_type) in [
-            (g_plan::AssociationMode::Regenie2Binary, DataType::Float32),
-            (g_plan::AssociationMode::Regenie2Linear, DataType::Float64),
+            (OutputMode::BinaryScore, DataType::Float32),
+            (OutputMode::BinaryFirth, DataType::Float64),
+            (OutputMode::Linear, DataType::Float64),
         ] {
             let schema = OutputSchema::for_mode(mode);
             let expected_columns = [
@@ -116,7 +141,7 @@ mod tests {
 
     #[test]
     fn parquet_staging_uses_uint8_dictionaries_only_for_correction_labels() {
-        for mode in [g_plan::AssociationMode::Regenie2Binary, g_plan::AssociationMode::Regenie2Linear] {
+        for mode in [OutputMode::Linear, OutputMode::BinaryScore, OutputMode::BinaryFirth] {
             let schema = OutputSchema::for_mode(mode);
             for (public_field, staging_field) in schema.chunk.fields().iter().zip(schema.parquet_record_batch.fields())
             {

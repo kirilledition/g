@@ -219,6 +219,13 @@ def build_multi_binary_score_result(
         valid_mask,
         firth_candidate_p_threshold,
     )
+    # Keep selection in score precision. Every Firth chunk needs double-precision
+    # scatter destinations, even when this particular chunk has no candidates.
+    if firth_candidate_p_threshold is not None:
+        beta = beta.astype(jnp.float64)
+        standard_error = standard_error.astype(jnp.float64)
+        chi_squared = chi_squared.astype(jnp.float64)
+        log10_p_value = log10_p_value.astype(jnp.float64)
     return association_result.AssociationResult(
         beta=beta,
         standard_error=standard_error,

@@ -1,8 +1,9 @@
-"""Verify QT precision across the native reader, JAX boundary, Parquet and strict resume."""
+"""Verify association precision across the native reader, JAX boundary, Parquet and strict resume."""
 
 from __future__ import annotations
 
 import dataclasses
+import enum
 import json
 import math
 import os
@@ -187,10 +188,22 @@ def test_fixture_distinguishes_float32_round_trips() -> None:
     assert np.max(np.abs(reference(model, dosage.astype(np.float32).astype(np.float64)) - expected)) > ABSOLUTE_LIMIT
 
 
-def run_native(directory: Path, *, binary: bool = False, resume: bool = False, error: str | None = None) -> None:
+class Analysis(enum.StrEnum):
+    """Use separate output directories for each association precision policy."""
+
+    LINEAR = "linear"
+    SCORE = "binary"
+    FIRTH = "firth"
+
+
+def run_native(
+    directory: Path, *, analysis: Analysis = Analysis.LINEAR, resume: bool = False, error: str | None = None
+) -> None:
     import g._core
 
     config = "resume.toml" if resume else "run.toml"
+    binary = analysis is not Analysis.LINEAR
+    fallback = ["--binary-fallback", "firth_approximate", "--pThresh", "0.625"] if analysis is Analysis.FIRTH else []
     columns = ["--phenoCol", "status"] if binary else ["--phenoCol", "target", "--phenoCol", "companion"]
     result = g._core.cli.run(
         [
@@ -198,6 +211,7 @@ def run_native(directory: Path, *, binary: bool = False, resume: bool = False, e
             "--config",
             str(directory / config),
             "--bt" if binary else "--qt",
+            *fallback,
             "--bsize",
             str(BLOCK_WIDTH),
             "--bgen",
@@ -214,7 +228,7 @@ def run_native(directory: Path, *, binary: bool = False, resume: bool = False, e
             "--pred",
             str(directory / "predictions.list"),
             "--out",
-            str(directory / ("binary" if binary else "linear")),
+            str(directory / analysis.value),
         ]
     )
     message = "".join(result.stderr_chunks)
@@ -224,24 +238,26 @@ def run_native(directory: Path, *, binary: bool = False, resume: bool = False, e
         assert result.exit_code != 0 and error in message, message
 
 
-def read_table(directory: Path, *, binary: bool = False) -> pa.Table:
+def read_table(directory: Path, *, analysis: Analysis = Analysis.LINEAR) -> pa.Table:
     """Validate manifest precision independently of physical Parquet column types."""
     manifest = json.loads((directory / "run_manifest.json").read_text(encoding="utf-8"))
     assert manifest["status"] == "completed"
     assert len(manifest["committed_chunks"]) == 3
-    assert manifest["output_schema_version"] == (0 if binary else 1)
+    assert manifest["output_schema_version"] == {Analysis.SCORE: 0, Analysis.LINEAR: 1, Analysis.FIRTH: 2}[analysis]
     plan = manifest["execution_plan"]
-    dtype = "float32" if binary else "float64"
-    assert plan["score_dtype"] == plan["output_writer"]["result_statistic_dtype"] == dtype
-    if not binary:
+    assert plan["score_dtype"] == ("float64" if analysis is Analysis.LINEAR else "float32")
+    assert plan["output_writer"]["result_statistic_dtype"] == ("float32" if analysis is Analysis.SCORE else "float64")
+    if analysis is Analysis.LINEAR:
         assert plan["genotype_summary_policy"] == "float64_moments_v1"
         assert plan["jax_policy"]["linear_loco_policy"] == "scaled_prediction_full_null_variance_v1"
+    else:
+        assert plan["genotype_summary_policy"] == "float64_moments_until_float32_boundary_v1"
     tables = []
     for part in sorted((directory / "parts").glob("*.parquet")):
         table = pq.read_table(part)
         assert table.schema.field("A1FREQ").type == table.schema.field("INFO").type == pa.float32()
         for name in STATISTICS:
-            assert table.schema.field(name).type == (pa.float32() if binary else pa.float64())
+            assert table.schema.field(name).type == (pa.float32() if analysis is Analysis.SCORE else pa.float64())
         tables.append(table)
     result = pa.concat_tables(tables)
     assert result["GENPOS"].to_pylist() == list(range(1, VARIANT_COUNT + 1))
@@ -379,8 +395,21 @@ def verify_run(directory: Path) -> None:
         incompatible_resume(directory, companion)
         assert not observer.matrices
 
-    run_native(directory, binary=True)
-    read_table(directory / "binary.g/trait_0001_status.regenie2_binary.run", binary=True)
+    run_native(directory, analysis=Analysis.SCORE)
+    score = read_table(directory / "binary.g/trait_0001_status.regenie2_binary.run", analysis=Analysis.SCORE)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(g.jax_backend.BinaryFirthJaxBackend, "materialize_batch", staticmethod(observer.record))
+        run_native(directory, analysis=Analysis.FIRTH)
+    firth = read_table(directory / "firth.g/trait_0001_status.regenie2_binary.run", analysis=Analysis.FIRTH)
+    statistics = np.column_stack([firth[name].to_numpy() for name in STATISTICS])
+    observer.check([statistics], None)
+    candidates = score["LOG10P"].to_numpy() > -math.log10(0.625)
+    np.testing.assert_array_equal(np.asarray(firth["CORRECTION_METHOD"].to_pylist()) == "firth_approximate", candidates)
+    assert candidates.any() and not candidates.all()
+    original = np.column_stack([score[name].to_numpy() for name in STATISTICS])
+    np.testing.assert_array_equal(statistics[~candidates], original[~candidates])
+    corrected = statistics[candidates & np.isfinite(statistics).all(axis=1)]
+    assert np.any(corrected != corrected.astype(np.float32).astype(np.float64), axis=0).all()
 
 
 def test_native_qt_precision_and_resume(tmp_path: Path) -> None:

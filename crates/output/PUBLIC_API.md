@@ -19,9 +19,16 @@ contains `trait_count() * variant_count()` values.
 | Batch variant | Column storage | Parquet association columns | `output_schema_version` |
 | --- | --- | --- | --- |
 | `Linear` (QT) | `StatisticColumns<f64>` | Float64 | 1 |
-| `Binary` (BT) | `StatisticColumns<f32>` | Float32 | 0 |
+| `Binary` (BT score only) | `StatisticColumns<f32>` | Float32 | 0 |
+| `BinaryFirth` (BT with approximate Firth) | `StatisticColumns<f64>` | Float64 | 2 |
 
-Both schemas preserve Float32 `A1FREQ` and nullable Float32 `INFO`. Linear
+Every chunk in an approximate-Firth run uses `BinaryFirth`, including
+chunks without selected candidates. Uncorrected rows retain the original
+Float32 score values widened exactly to Float64. A corrected row retains
+all four Float64 values. This adds 16 uncompressed bytes per result row
+compared with score-only output.
+
+All three schemas preserve Float32 `A1FREQ` and nullable Float32 `INFO`. Linear
 batches require `correction_code: None`. Binary batches can supply one
 `u8` correction code per value. Omitted codes use the score/success labels.
 
@@ -37,12 +44,14 @@ crate-private.
 `write_regenie2_multi_trait_chunk` consumes a typed batch in active trait
 order. A missing index slice selects all writers in order. A supplied slice
 selects the writers for a partial batch. Before submitting any rows the
-function checks the selected sessions' association modes, all column lengths,
+function checks the selected sessions' output modes, all column lengths,
 and the shape against the chunk and active writer count.
 
-The manifest's `schema_version` remains 0. The association mode determines
-`output_schema_version`, `execution_plan.score_dtype` and
-`execution_plan.output_writer.result_statistic_dtype`. For QT the execution
+The manifest's `schema_version` remains 0. The association mode and correction
+plan determine `output_schema_version` and
+`execution_plan.output_writer.result_statistic_dtype`. Both binary modes
+retain `execution_plan.score_dtype = "float32"` and the genotype summary policy
+`float64_moments_until_float32_boundary_v1`. For QT the execution
 plan hash covers both `float64` dtype fields, the genotype summary policy
 `float64_moments_v1` and the LOCO policy
 `scaled_prediction_full_null_variance_v1`. QT also fingerprints
@@ -56,6 +65,7 @@ both fields and retain their existing hashes.
 Strict resume validates the manifest and the ordered fields of every
 existing part before modifying the run. An incompatible numerical policy
 requires a fresh output directory even when the physical schema matches.
+Restart any older Float32 Firth run in a new output directory.
 
 `ManifestFileFingerprintCache::register_indexed_prediction_file_fingerprint`
 accepts a path, metadata, and exact SHA-256 captured by one verified indexing

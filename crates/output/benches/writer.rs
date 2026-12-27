@@ -84,6 +84,7 @@ fn benchmark_run_plan(
     phenotype_path: &Path,
     prediction_list_path: &Path,
     writer_thread_count: u32,
+    correction_pattern: CorrectionPattern,
 ) -> g_plan::RunPlan {
     g_plan::RunPlan {
         association_mode: g_plan::AssociationMode::Regenie2Binary,
@@ -105,7 +106,10 @@ fn benchmark_run_plan(
             kernels: benchmark_kernel_plan(),
         },
         correction: g_plan::CorrectionPlan {
-            method: g_plan::BinaryFallbackMethod::FirthApproximate,
+            method: match correction_pattern {
+                CorrectionPattern::ScoreOnly => g_plan::BinaryFallbackMethod::ScoreOnly,
+                CorrectionPattern::FirthSuccesses => g_plan::BinaryFallbackMethod::FirthApproximate,
+            },
             p_threshold: g_plan::Probability::try_from(0.05).expect("benchmark probability should be valid"),
             firth_se: false,
         },
@@ -303,6 +307,25 @@ fn benchmark_statistic_batch(
     row_count: usize,
     correction_pattern: CorrectionPattern,
 ) -> Regenie2StatisticBatch {
+    match correction_pattern {
+        CorrectionPattern::ScoreOnly => Regenie2StatisticBatch::Binary(benchmark_statistic_columns(
+            variant_start_index,
+            row_count,
+            correction_pattern,
+        )),
+        CorrectionPattern::FirthSuccesses => Regenie2StatisticBatch::BinaryFirth(benchmark_statistic_columns(
+            variant_start_index,
+            row_count,
+            correction_pattern,
+        )),
+    }
+}
+
+fn benchmark_statistic_columns<Statistic: From<f32>>(
+    variant_start_index: usize,
+    row_count: usize,
+    correction_pattern: CorrectionPattern,
+) -> StatisticColumns<Statistic> {
     let mut beta = Vec::with_capacity(row_count);
     let mut standard_error = Vec::with_capacity(row_count);
     let mut chi_squared = Vec::with_capacity(row_count);
@@ -316,15 +339,15 @@ fn benchmark_statistic_batch(
         let beta_value = (benchmark_unit_interval_value(variant_index, 0x42b7_1ce9_a85f_630d) - 0.5) * 0.1;
         let standard_error_value = 0.005 + 0.045 * benchmark_unit_interval_value(variant_index, 0x7e14_d3a9_5b62_c8f0);
         let chi_squared_value = (beta_value / standard_error_value).powi(2);
-        beta.push(beta_value);
-        standard_error.push(standard_error_value);
-        chi_squared.push(chi_squared_value);
-        log10_p_value.push(chi_squared_value * 0.217_147_25);
+        beta.push(Statistic::from(beta_value));
+        standard_error.push(Statistic::from(standard_error_value));
+        chi_squared.push(Statistic::from(chi_squared_value));
+        log10_p_value.push(Statistic::from(chi_squared_value * 0.217_147_25));
         if let Some(correction_values) = correction_code.as_mut() {
             correction_values.push(benchmark_correction_code(variant_index));
         }
     }
-    Regenie2StatisticBatch::Binary(StatisticColumns {
+    StatisticColumns {
         trait_count: 1,
         variant_count: row_count,
         beta,
@@ -332,7 +355,7 @@ fn benchmark_statistic_batch(
         chi_squared,
         log10_p_value,
         correction_code,
-    })
+    }
 }
 
 fn benchmark_correction_code(variant_index: usize) -> u8 {
@@ -385,6 +408,7 @@ fn prepare_benchmark_run(
         &phenotype_path,
         &prediction_list_path,
         writer_thread_count,
+        correction_pattern,
     ));
     let mut output_manager = OutputManager::open(run_plan, "# benchmark configuration\n".to_string())
         .expect("benchmark output manager should open");

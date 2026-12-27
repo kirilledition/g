@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use arrow::array::{Array, Float32Array, Int32Array, Int64Array, StringArray};
+use arrow::array::{Array, Float32Array, Float64Array, Int32Array, Int64Array, StringArray};
 use g_genotype_contracts::{
     BgenSourceIdentity, ChunkOutputStatistics, NullableFloat32Column, VariantMetadataColumns, VariantMetadataStore,
 };
@@ -68,7 +68,7 @@ struct TestInputs {
 
 struct TestChunk {
     handle: NativeChunkHandle,
-    statistics: StatisticColumns<f32>,
+    statistics: StatisticColumns<f64>,
 }
 
 fn test_inputs(directory: &TestDirectory, phenotype_names: &[&str]) -> TestInputs {
@@ -274,10 +274,10 @@ fn test_chunk(store: &Arc<VariantMetadataStore>, chunk_range: Range<usize>, trai
     )
     .expect("test chunk is valid");
     let value_count = row_count.checked_mul(trait_count).expect("test statistic size fits");
-    let beta = (0..value_count).map(|index| small_index_as_f32(index) + 0.25).collect::<Vec<_>>();
-    let standard_error = (0..value_count).map(|index| small_index_as_f32(index) + 0.5).collect::<Vec<_>>();
-    let chi_squared = (0..value_count).map(|index| small_index_as_f32(index) + 0.75).collect::<Vec<_>>();
-    let log10_p_value = (0..value_count).map(|index| small_index_as_f32(index) + 1.0).collect::<Vec<_>>();
+    let beta = (0..value_count).map(|index| f64::from(small_index_as_f32(index)) + 0.25).collect::<Vec<_>>();
+    let standard_error = (0..value_count).map(|index| f64::from(small_index_as_f32(index)) + 0.5).collect::<Vec<_>>();
+    let chi_squared = (0..value_count).map(|index| f64::from(small_index_as_f32(index)) + 0.75).collect::<Vec<_>>();
+    let log10_p_value = (0..value_count).map(|index| f64::from(small_index_as_f32(index)) + 1.0).collect::<Vec<_>>();
     let correction_code = Some((0..value_count).map(|index| u8::try_from(index % 4).expect("code fits")).collect());
     TestChunk {
         handle,
@@ -332,7 +332,7 @@ fn read_manifest(run_directory: &Path) -> Value {
     .expect("manifest is valid JSON")
 }
 
-fn read_float_column(parts_directory: &Path, column_name: &str) -> Vec<f32> {
+fn read_float_column(parts_directory: &Path, column_name: &str) -> Vec<f64> {
     let input_file = File::open(only_parquet_part(parts_directory)).expect("part opens");
     let batches = ParquetRecordBatchReaderBuilder::try_new(input_file)
         .expect("part metadata reads")
@@ -347,8 +347,8 @@ fn read_float_column(parts_directory: &Path, column_name: &str) -> Vec<f32> {
                 .column_by_name(column_name)
                 .expect("column exists")
                 .as_any()
-                .downcast_ref::<Float32Array>()
-                .expect("column is Float32")
+                .downcast_ref::<Float64Array>()
+                .expect("column is Float64")
                 .values()
                 .to_vec()
         })
@@ -367,15 +367,24 @@ fn writer_persists_nullable_info_labels_and_pre_release_contract_versions() {
         .expect("delivery state exists")
         .writer_sessions;
     let chunk = test_chunk(&metadata_store(3), 0..3, 1);
-    write_regenie2_multi_trait_chunk(&sessions, None, &chunk.handle, Regenie2StatisticBatch::Binary(chunk.statistics))
-        .expect("chunk is accepted");
+    write_regenie2_multi_trait_chunk(
+        &sessions,
+        None,
+        &chunk.handle,
+        Regenie2StatisticBatch::BinaryFirth(chunk.statistics),
+    )
+    .expect("chunk is accepted");
     drop(sessions);
     let completed = manager.finish().expect("manager finishes");
     assert_eq!(completed.len(), 1);
 
     let manifest = read_manifest(&completed[0].run_directory);
     assert_eq!(manifest["schema_version"], 0);
-    assert_eq!(manifest["output_schema_version"], 0);
+    assert_eq!(manifest["output_schema_version"], 2);
+    let execution = &manifest["execution_plan"];
+    assert_eq!(execution["score_dtype"], "float32");
+    assert_eq!(execution["output_writer"]["result_statistic_dtype"], "float64");
+    assert_eq!(execution["genotype_summary_policy"], "float64_moments_until_float32_boundary_v1");
     assert_eq!(manifest["status"], "completed");
     assert_eq!(manifest["committed_chunks"].as_array().expect("commits are a list").len(), 1);
 
@@ -439,8 +448,13 @@ fn enabled_stage_timing_records_writer_and_finish_metrics() {
         .expect("delivery state exists")
         .writer_sessions;
     let chunk = test_chunk(&metadata_store(2), 0..2, 1);
-    write_regenie2_multi_trait_chunk(&sessions, None, &chunk.handle, Regenie2StatisticBatch::Binary(chunk.statistics))
-        .expect("chunk is accepted");
+    write_regenie2_multi_trait_chunk(
+        &sessions,
+        None,
+        &chunk.handle,
+        Regenie2StatisticBatch::BinaryFirth(chunk.statistics),
+    )
+    .expect("chunk is accepted");
     drop(sessions);
     let completed = manager.finish().expect("manager finishes");
 
@@ -478,7 +492,7 @@ fn writer_groups_eight_chunks_and_flushes_tail_with_sorted_commits() {
             &sessions,
             None,
             &chunk.handle,
-            Regenie2StatisticBatch::Binary(chunk.statistics),
+            Regenie2StatisticBatch::BinaryFirth(chunk.statistics),
         )
         .expect("chunk is accepted");
     }
@@ -527,7 +541,7 @@ fn reordered_partial_traits_preserve_trait_major_values_across_resume() {
         &sessions,
         Some(&[2, 0]),
         &chunk.handle,
-        Regenie2StatisticBatch::Binary(statistics),
+        Regenie2StatisticBatch::BinaryFirth(statistics),
     )
     .expect("reordered subset writes");
     drop(sessions);
@@ -556,7 +570,7 @@ fn reordered_partial_traits_preserve_trait_major_values_across_resume() {
         &resumed_sessions,
         Some(&[1]),
         &resumed_chunk.handle,
-        Regenie2StatisticBatch::Binary(resumed_statistics),
+        Regenie2StatisticBatch::BinaryFirth(resumed_statistics),
     )
     .expect("remaining trait writes after resume");
     drop(resumed_sessions);
@@ -571,7 +585,7 @@ fn reordered_partial_traits_preserve_trait_major_values_across_resume() {
         let observed_beta = read_float_column(&output_root.join(directory_name).join("parts"), "BETA");
         assert_eq!(observed_beta.len(), expected_beta.len());
         for (observed, expected) in observed_beta.iter().zip(expected_beta) {
-            assert!((*observed - expected).abs() < f32::EPSILON);
+            assert!((*observed - expected).abs() < f64::EPSILON);
         }
     }
 }
@@ -588,8 +602,13 @@ fn interrupted_finish_flushes_pending_chunk_and_records_signal() {
         .expect("delivery state exists")
         .writer_sessions;
     let chunk = test_chunk(&metadata_store(1), 0..1, 1);
-    write_regenie2_multi_trait_chunk(&sessions, None, &chunk.handle, Regenie2StatisticBatch::Binary(chunk.statistics))
-        .expect("chunk is accepted");
+    write_regenie2_multi_trait_chunk(
+        &sessions,
+        None,
+        &chunk.handle,
+        Regenie2StatisticBatch::BinaryFirth(chunk.statistics),
+    )
+    .expect("chunk is accepted");
     let run_directory = directory.path.join("results").join("phenotype_0000_trait_alpha.regenie2_binary.run");
     drop(sessions);
     manager.finish_interrupted("SIGTERM").expect("interrupted finish succeeds");
@@ -614,8 +633,13 @@ fn parallel_interruption_finalizes_every_writer_including_the_last_partial_batch
         .expect("delivery state exists")
         .writer_sessions;
     let chunk = test_chunk(&metadata_store(1), 0..1, sessions.len());
-    write_regenie2_multi_trait_chunk(&sessions, None, &chunk.handle, Regenie2StatisticBatch::Binary(chunk.statistics))
-        .expect("chunk is accepted");
+    write_regenie2_multi_trait_chunk(
+        &sessions,
+        None,
+        &chunk.handle,
+        Regenie2StatisticBatch::BinaryFirth(chunk.statistics),
+    )
+    .expect("chunk is accepted");
     drop(sessions);
 
     manager.finish_interrupted("SIGINT").expect("interrupted finish succeeds");
@@ -675,7 +699,7 @@ fn failed_terminal_manifest_persistence_preserves_parts_for_strict_resume() {
             &sessions,
             None,
             &chunk.handle,
-            Regenie2StatisticBatch::Binary(chunk.statistics),
+            Regenie2StatisticBatch::BinaryFirth(chunk.statistics),
         )
         .expect("tail chunk is accepted");
         drop(sessions);
@@ -721,8 +745,13 @@ fn abort_discards_pending_chunks_and_closes_retained_session() {
         .writer_sessions;
     let retained_session: Arc<OutputWriterSession> = Arc::clone(&sessions[0]);
     let chunk = test_chunk(&metadata_store(1), 0..1, 1);
-    write_regenie2_multi_trait_chunk(&sessions, None, &chunk.handle, Regenie2StatisticBatch::Binary(chunk.statistics))
-        .expect("chunk is accepted");
+    write_regenie2_multi_trait_chunk(
+        &sessions,
+        None,
+        &chunk.handle,
+        Regenie2StatisticBatch::BinaryFirth(chunk.statistics),
+    )
+    .expect("chunk is accepted");
     drop(sessions);
     manager.abort().expect("abort succeeds");
 
@@ -731,7 +760,7 @@ fn abort_discards_pending_chunks_and_closes_retained_session() {
         &[retained_session],
         None,
         &second_chunk.handle,
-        Regenie2StatisticBatch::Binary(second_chunk.statistics),
+        Regenie2StatisticBatch::BinaryFirth(second_chunk.statistics),
     )
     .expect_err("closed session rejects writes");
     assert!(error.to_string().contains("already closed"));
@@ -759,7 +788,7 @@ fn abort_leaves_completed_worker_part_for_strict_resume_repair() {
             &sessions,
             None,
             &chunk.handle,
-            Regenie2StatisticBatch::Binary(chunk.statistics),
+            Regenie2StatisticBatch::BinaryFirth(chunk.statistics),
         )
         .expect("chunk is accepted");
     }
@@ -785,7 +814,7 @@ fn abort_leaves_completed_worker_part_for_strict_resume_repair() {
 }
 
 #[test]
-fn strict_resume_repairs_orphan_commit_and_rejects_each_nonzero_contract_version() {
+fn strict_resume_repairs_orphan_commit_and_rejects_incompatible_contract_versions() {
     let directory = TestDirectory::new("resume");
     let phenotype_names = [PRIMARY_PHENOTYPE];
     let inputs = test_inputs(&directory, &phenotype_names);
@@ -796,8 +825,13 @@ fn strict_resume_repairs_orphan_commit_and_rejects_each_nonzero_contract_version
         .expect("delivery state exists")
         .writer_sessions;
     let chunk = test_chunk(&metadata_store(1), 0..1, 1);
-    write_regenie2_multi_trait_chunk(&sessions, None, &chunk.handle, Regenie2StatisticBatch::Binary(chunk.statistics))
-        .expect("chunk is accepted");
+    write_regenie2_multi_trait_chunk(
+        &sessions,
+        None,
+        &chunk.handle,
+        Regenie2StatisticBatch::BinaryFirth(chunk.statistics),
+    )
+    .expect("chunk is accepted");
     drop(sessions);
     let completed = manager.finish().expect("manager finishes");
     let run_directory = &completed[0].run_directory;
@@ -821,9 +855,11 @@ fn strict_resume_repairs_orphan_commit_and_rejects_each_nonzero_contract_version
     resume_manager.finish().expect("resumed manager finishes");
 
     let compatible_manifest = read_manifest(run_directory);
-    for field_name in ["schema_version", "output_schema_version"] {
+    let config_path = run_directory.join("effective_config.toml");
+    let compatible_config = std::fs::read(&config_path).expect("current configuration is readable");
+    for (field_name, version) in [("schema_version", 1), ("output_schema_version", 0), ("output_schema_version", 1)] {
         let mut incompatible_manifest = compatible_manifest.clone();
-        incompatible_manifest[field_name] = Value::from(1);
+        incompatible_manifest[field_name] = Value::from(version);
         let incompatible_bytes = serde_json::to_vec_pretty(&incompatible_manifest).expect("manifest serializes");
         std::fs::write(&manifest_path, &incompatible_bytes).expect("incompatible manifest is written");
         let incompatible_plan = run_plan(&directory, &inputs, &phenotype_names, true, 1);
@@ -831,9 +867,11 @@ fn strict_resume_repairs_orphan_commit_and_rejects_each_nonzero_contract_version
             .expect("incompatible manager opens before validation");
         let error = incompatible_manager
             .initialize(vec![header(PRIMARY_PHENOTYPE, &inputs, 1)], &single_chunk_plan(0..1), false)
-            .expect_err("nonzero pre-release contract version must fail");
+            .expect_err("incompatible contract version must fail");
         assert!(error.to_string().contains(field_name), "unexpected error: {error}");
+        drop(incompatible_manager);
         assert_eq!(std::fs::read(&manifest_path).expect("manifest remains readable"), incompatible_bytes);
+        assert_eq!(std::fs::read(&config_path).expect("configuration remains readable"), compatible_config);
     }
 }
 

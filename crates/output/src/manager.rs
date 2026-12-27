@@ -251,7 +251,7 @@ impl OutputManager {
                         manifest,
                         header,
                         planned_chunk_ranges,
-                        self.run_plan.association_mode,
+                        crate::schema::OutputMode::from_run_plan(&self.run_plan),
                     )
                     .map(Some)
                 })
@@ -297,7 +297,7 @@ impl OutputManager {
             self.runs.iter().map(|run| run.paths.run_directory.clone()).collect(),
             self.runs.iter().map(|run| run.paths.parts_directory.clone()).collect(),
             self.writer_thread_count,
-            self.run_plan.association_mode,
+            crate::schema::OutputMode::from_run_plan(&self.run_plan),
             collect_stage_timings,
         )?;
         self.writer_sessions = Some(writer_sessions.into_iter().map(Arc::new).collect());

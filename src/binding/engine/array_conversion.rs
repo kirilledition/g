@@ -259,9 +259,14 @@ fn parse_host_association_batch(
             }
             Ok(native_output::Regenie2StatisticBatch::Linear(columns))
         }
-        BackendKind::BinaryScore | BackendKind::BinaryFirth => {
-            parse_statistic_columns::<f32>(py, payload, logical_variant_count)
-                .map(native_output::Regenie2StatisticBatch::Binary)
+        BackendKind::BinaryScore => parse_statistic_columns::<f32>(py, payload, logical_variant_count)
+            .map(native_output::Regenie2StatisticBatch::Binary),
+        BackendKind::BinaryFirth => {
+            let columns = parse_statistic_columns::<f64>(py, payload, logical_variant_count)?;
+            if columns.correction_code.is_none() {
+                return Err(PyValueError::new_err("Binary Firth association requires correction codes."));
+            }
+            Ok(native_output::Regenie2StatisticBatch::BinaryFirth(columns))
         }
     }
 }
@@ -430,16 +435,39 @@ mod tests {
             assert!(numeric_input(py, BackendKind::Linear, 2, vec![exact]).is_err());
             for kind in [BackendKind::BinaryScore, BackendKind::BinaryFirth] {
                 let binary_input = numeric_input(py, kind, (1, 1), vec![exact]).expect("binary input");
-                let binary = association(py, binary_input.as_any())?;
-                let codes = PyArray2::<u8>::from_vec2(py, &[vec![1]])?;
-                binary.setattr("correction_code", codes)?;
-                let result = parse_host_association_batch(py, &binary, 1, kind)?;
-                let native_output::Regenie2StatisticBatch::Binary(columns) = result else {
-                    panic!("binary output must be float32");
-                };
-                assert_eq!(columns.beta, [1.0_f32]);
-                assert_eq!(columns.correction_code, Some(vec![1]));
+                assert_eq!(binary_input.cast::<PyArray2<f32>>()?.readonly().as_slice()?, &[1.0_f32]);
             }
+            let scores = PyArray2::<f32>::from_vec2(py, &[vec![1.0]])?;
+            let binary = association(py, scores.as_any())?;
+            binary.setattr("correction_code", PyArray2::<u8>::from_vec2(py, &[vec![1]])?)?;
+            let result = parse_host_association_batch(py, &binary, 1, BackendKind::BinaryScore)?;
+            let native_output::Regenie2StatisticBatch::Binary(columns) = result else {
+                panic!("binary score-only output must be float32");
+            };
+            assert_eq!(columns.beta, [1.0_f32]);
+            assert_eq!(columns.correction_code, Some(vec![1]));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn firth_preserves_float64_statistics_and_owns_correction_codes() -> PyResult<()> {
+        with_numpy(|py| {
+            let exact = 1.0_f64.next_up();
+            let values = PyArray2::<f64>::from_vec2(py, &[vec![1.0, exact]])?;
+            let codes = PyArray2::<u8>::from_vec2(py, &[vec![0, 2]])?;
+            let payload = association(py, values.as_any())?;
+            payload.setattr("correction_code", &codes)?;
+            let result = parse_host_association_batch(py, &payload, 2, BackendKind::BinaryFirth)?;
+            values.call_method1("fill", (0,))?;
+            codes.call_method1("fill", (0,))?;
+            let native_output::Regenie2StatisticBatch::BinaryFirth(columns) = result else {
+                panic!("binary Firth output must be float64 with correction codes");
+            };
+            for column in [columns.beta, columns.standard_error, columns.chi_squared, columns.log10_p_value] {
+                assert_eq!(column, [1.0, exact]);
+            }
+            assert_eq!(columns.correction_code, Some(vec![0, 2]));
             Ok(())
         })
     }
@@ -450,19 +478,24 @@ mod tests {
             let quantitative = numeric_input(py, BackendKind::Linear, (1, 2), vec![1.0, 2.0]).expect("QT input");
             let binary = numeric_input(py, BackendKind::BinaryScore, (1, 2), vec![1.0, 2.0]).expect("BT input");
             let payload = association(py, binary.as_any())?;
-            let parse_linear = || parse_host_association_batch(py, &payload, 2, BackendKind::Linear);
-            assert!(parse_linear().unwrap_err().to_string().contains("float64"));
+            let parse_wide = |kind| parse_host_association_batch(py, &payload, 2, kind);
+            for kind in [BackendKind::Linear, BackendKind::BinaryFirth] {
+                assert!(parse_wide(kind).unwrap_err().to_string().contains("float64"));
+            }
             payload.setattr("beta", &quantitative)?;
-            assert!(parse_linear().unwrap_err().to_string().contains("standard_error dtype"));
+            for kind in [BackendKind::Linear, BackendKind::BinaryFirth] {
+                assert!(parse_wide(kind).unwrap_err().to_string().contains("standard_error dtype"));
+            }
             let payload = association(py, quantitative.as_any())?;
             let parse = |kind, count| parse_host_association_batch(py, &payload, count, kind);
-            for kind in [BackendKind::BinaryScore, BackendKind::BinaryFirth] {
-                assert!(parse(kind, 2).unwrap_err().to_string().contains("float32"));
-            }
+            assert!(parse(BackendKind::BinaryScore, 2).unwrap_err().to_string().contains("float32"));
+            assert!(parse(BackendKind::BinaryFirth, 2).unwrap_err().to_string().contains("correction codes"));
             assert!(parse(BackendKind::Linear, 1).unwrap_err().to_string().contains("logical variant count"));
             payload.setattr("chi_squared", quantitative.getattr("T")?)?;
             assert!(parse(BackendKind::Linear, 2).unwrap_err().to_string().contains("chi_squared shape"));
             payload.setattr("chi_squared", &quantitative)?;
+            payload.setattr("correction_code", &binary)?;
+            assert!(parse(BackendKind::BinaryFirth, 2).unwrap_err().to_string().contains("uint8"));
             payload.setattr("correction_code", PyArray2::<u8>::from_vec2(py, &[vec![1, 1]])?)?;
             assert!(parse(BackendKind::Linear, 2).unwrap_err().to_string().contains("correction codes"));
             Ok(())

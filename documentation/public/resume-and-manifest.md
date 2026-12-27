@@ -217,10 +217,12 @@ Start a fresh run when an applicable entry is missing or differs, even if the
 Parquet schema matches. This also applies to quantitative runs that already
 used binary64 columns but preceded these numerical policies.
 
-Binary output continues to use schema 0. Score-only runs retain their previous
-execution plan and can resume if the existing compatibility checks pass.
+Binary score-only runs retain schema 0 and can resume if the existing
+compatibility checks pass. An approximate-Firth plan requires output
+schema 2 with `score_dtype` set to `float32` and `result_statistic_dtype`
+set to `float64`. The binary genotype summary policy stays unchanged.
 
-If a partial approximate-Firth run predates the float64 projection, restart
+If a partial Firth run uses schema 0 or predates the float64 projection, restart
 the entire run in a new output directory. Even if every completed chunk
 used only score tests, the policy applies to the whole execution plan.
 Resume rejects the old manifest before changing any files. The projection

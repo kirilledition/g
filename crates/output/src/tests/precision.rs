@@ -1,4 +1,4 @@
-//! Round-trip the QT contract through the real writer and strict resume.
+//! Round-trip the association contracts through the real writer and strict resume.
 
 use std::fs::{self, File};
 use std::sync::Arc;
@@ -99,6 +99,75 @@ fn linear_reordered_resume_preserves_four_columns_beyond_float32_precision() {
     }
 }
 
+fn score_manager(directory: &TestDirectory, inputs: &TestInputs) -> OutputManager {
+    let names = [PRIMARY_PHENOTYPE];
+    let mut plan = run_plan(directory, inputs, &names, false, 1);
+    Arc::get_mut(&mut plan).expect("test plan has one owner").correction.method =
+        g_plan::BinaryFallbackMethod::ScoreOnly;
+    initialize_manager(plan, inputs, &names, &single_chunk_plan(0..1))
+}
+
+fn score_batch(trait_count: usize) -> Regenie2StatisticBatch {
+    Regenie2StatisticBatch::Binary(StatisticColumns {
+        trait_count,
+        variant_count: 1,
+        beta: vec![0.25; trait_count],
+        standard_error: vec![0.5; trait_count],
+        chi_squared: vec![0.75; trait_count],
+        log10_p_value: vec![1.0; trait_count],
+        correction_code: Some(vec![0; trait_count]),
+    })
+}
+
+#[test]
+fn binary_output_width_depends_on_the_plan_even_without_corrections() {
+    let names = [PRIMARY_PHENOTYPE];
+    let values = [("BETA", 0.25_f32), ("SE", 0.5), ("CHISQ", 0.75), ("LOG10P", 1.0)];
+    for correction_code in [None, Some(0), Some(2)] {
+        let directory = TestDirectory::new("binary-precision");
+        let inputs = test_inputs(&directory, &names);
+        let mut chunk = test_chunk(&metadata_store(1), 0..1, 1);
+        let increment = if correction_code == Some(2) { 2_f64.powi(-40) } else { 0.0 };
+        let (manager, statistics) = if let Some(code) = correction_code {
+            let plan = run_plan(&directory, &inputs, &names, false, 1);
+            let manager = initialize_manager(plan, &inputs, &names, &single_chunk_plan(0..1));
+            chunk.statistics.correction_code = Some(vec![code]);
+            chunk.statistics.beta[0] += increment;
+            chunk.statistics.standard_error[0] += increment;
+            chunk.statistics.chi_squared[0] += increment;
+            chunk.statistics.log10_p_value[0] += increment;
+            (manager, Regenie2StatisticBatch::BinaryFirth(chunk.statistics))
+        } else {
+            (score_manager(&directory, &inputs), score_batch(1))
+        };
+        let delivery = manager.delivery_state_for_phenotypes(&names.map(str::to_string)).unwrap();
+        write_regenie2_multi_trait_chunk(&delivery.writer_sessions, None, &chunk.handle, statistics).unwrap();
+        drop(delivery);
+        let completed = manager.finish().unwrap();
+        let part = only_parquet_part(&completed[0].parts_directory);
+        let batch = ParquetRecordBatchReaderBuilder::try_new(File::open(part).unwrap())
+            .unwrap()
+            .build()
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        for (name, expected) in values {
+            let column = batch.column_by_name(name).unwrap().as_any();
+            if correction_code.is_some() {
+                let observed = column.downcast_ref::<Float64Array>().unwrap().value(0);
+                assert_eq!(observed.to_bits(), (f64::from(expected) + increment).to_bits(), "{name}");
+            } else {
+                let observed = column.downcast_ref::<Float32Array>().unwrap().value(0);
+                assert_eq!(observed.to_bits(), expected.to_bits(), "{name}");
+            }
+        }
+        for name in ["A1FREQ", "INFO"] {
+            assert!(batch.column_by_name(name).unwrap().as_any().is::<Float32Array>());
+        }
+    }
+}
+
 #[test]
 fn mismatched_result_precision_never_publishes_a_partial_batch() {
     let directory = TestDirectory::new("mismatched-precision");
@@ -106,13 +175,21 @@ fn mismatched_result_precision_never_publishes_a_partial_batch() {
     let inputs = test_inputs(&directory, &names);
     let ranges = single_chunk_plan(0..1);
     let linear = initialize_manager(linear_plan(&directory, &inputs, &names, false), &inputs, &names, &ranges);
-    let binary = initialize_manager(run_plan(&directory, &inputs, &names, false, 1), &inputs, &names, &ranges);
+    let firth = initialize_manager(run_plan(&directory, &inputs, &names, false, 1), &inputs, &names, &ranges);
+    let score_directory = TestDirectory::new("mismatched-score");
+    let score = score_manager(&score_directory, &inputs);
     let mut sessions = linear.delivery_state_for_phenotypes(&names.map(str::to_string)).unwrap().writer_sessions;
-    sessions.extend(binary.delivery_state_for_phenotypes(&names.map(str::to_string)).unwrap().writer_sessions);
+    sessions.extend(firth.delivery_state_for_phenotypes(&names.map(str::to_string)).unwrap().writer_sessions);
+    sessions.extend(score.delivery_state_for_phenotypes(&names.map(str::to_string)).unwrap().writer_sessions);
     let chunk = test_chunk(&metadata_store(1), 0..1, 2);
-    let binary_batch = Regenie2StatisticBatch::Binary(chunk.statistics);
-    for batch in [linear_batch(&[1.0, 2.0]), binary_batch] {
-        let error = write_regenie2_multi_trait_chunk(&sessions, None, &chunk.handle, batch)
+    // Each first destination accepts this batch. The second must block both writes.
+    for (indices, batch) in [
+        ([0, 1], linear_batch(&[1.0, 2.0])),
+        ([1, 2], Regenie2StatisticBatch::BinaryFirth(chunk.statistics)),
+        ([2, 1], score_batch(2)),
+        ([0, 2], linear_batch(&[1.0, 2.0])),
+    ] {
+        let error = write_regenie2_multi_trait_chunk(&sessions, Some(&indices), &chunk.handle, batch)
             .expect_err("batch with an incompatible destination is rejected synchronously");
         assert!(error.to_string().contains("cannot be written"));
     }
@@ -125,7 +202,7 @@ fn mismatched_result_precision_never_publishes_a_partial_batch() {
             .expect_err("binary correction codes are incompatible with a linear writer");
     assert!(error.to_string().contains("binary correction codes"));
     drop(sessions);
-    for manager in [linear, binary] {
+    for manager in [linear, firth, score] {
         let completed = manager.finish().expect("sessions close");
         assert_eq!(fs::read_dir(&completed[0].parts_directory).unwrap().count(), 0);
     }

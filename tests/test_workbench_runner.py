@@ -532,7 +532,9 @@ def test_firth_capacity_models_all_trait_candidates_and_covariate_gathers(tmp_pa
     candidate_count = min(1024, plan.chunk_variants) * 8
     padded_count = ((candidate_count + plan.firth_batch_size - 1) // plan.firth_batch_size) * plan.firth_batch_size
     assert plan.padded_correction_candidate_lanes == padded_count
-    assert plan.correction_preparation_estimate_bytes == 100_000 * padded_count * 4 * (21 + 8)
+    assert plan.correction_preparation_estimate_bytes == 100_000 * padded_count * 8 * (21 + 8)
+    assert plan.fixed_memory_estimate_bytes == preflight.GIBIBYTE + 100_000 * 8 * (21 * 11 + 8 * 7 + 16)
+    assert plan.bytes_per_variant_estimate == 100_000 * 4 * (8 + 2 * 8) + 8 * 4 * 8
     assert plan.correction_solver_estimate_bytes == 100_000 * plan.firth_batch_size * 4 * 8
     assert plan.estimated_chunk_working_set_bytes <= plan.working_memory_budget_bytes
     assert plan.correction_memory_estimate_bytes == (
@@ -574,11 +576,16 @@ import time
 root = pathlib.Path(sys.argv[1])
 ignore = sys.argv[2] == "ignore"
 def interrupted(signum, frame):
-    (root / "grandchild.interrupted").write_text("SIGINT")
+    # The second cancellation can kill us as soon as the marker appears.
+    pending = root / "interrupted.tmp"
+    pending.write_text("SIGINT")
+    pending.replace(root / "grandchild.interrupted")
     if not ignore:
         raise SystemExit(0)
 signal.signal(signal.SIGINT, interrupted)
-(root / "grandchild.pid").write_text(str(os.getpid()))
+identifier = root / "grandchild.tmp"
+identifier.write_text(str(os.getpid()))
+identifier.replace(root / "grandchild.pid")
 while True:
     time.sleep(0.1)
 """

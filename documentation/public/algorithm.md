@@ -288,7 +288,7 @@ For the Firth correction, G keeps the square roots of the null weights and
 the weighted covariate projection matrix in `float64` through genotype
 residualization. Rounding these operands early can change the likelihood
 ratio when most noncarriers are cases. The score screen retains its original
-`float32` operands. Final binary statistics still have `float32` resolution.
+`float32` operands. G keeps the corrected statistics in `float64` through export.
 
 Approximate-Firth outer components, convergence checks, likelihood,
 information, corrected statistics, and Newton fallback use `float64`. The
@@ -371,7 +371,9 @@ For comparisons, establish a common list of eligible variants from the
 original probabilities on each target sample set, excluding missing calls.
 Apply that list to both sets of unfiltered results. Check variant identifiers,
 coordinates and alleles. Thresholding printed INFO can change borderline
-decisions through rounding. In joint REGENIE scans the union sample can
+decisions through rounding. At an exact cutoff even the summation order
+can matter. Use the variant keys from separate native runs when matching
+their precise selection. In joint REGENIE scans the union sample can
 also exclude a variant that passes the individual phenotype threshold.
 
 ## Multi-phenotype behavior
@@ -396,10 +398,11 @@ Multiple phenotypes are requested with repeated `--phenoCol` options.
 | `--pThresh` | Changes which score-test rows become Firth candidates. |
 | `--firth-se` | Changes reported `SE` for successful Firth rows only. |
 
-QT uses `float64` for `BETA`, `SE`, `CHISQ` and `LOG10P`. Binary scores
-and persisted binary statistics use `float32`. Approximate Firth follows
-the mixed inner-proposal and `float64` validation policy above before
-merging corrected rows into binary output.
+QT and approximate-Firth runs use `float64` for the output fields
+`BETA`, `SE`, `CHISQ` and `LOG10P`. Binary score-only runs use `float32`.
+In Firth runs G selects candidates from the original single-precision
+scores and then widens the four columns before merging corrections.
+An uncorrected row retains the precision of its original score test.
 
 Runtime options such as `--bsize`, `[compute] cpu_threads`, `[compute] device`,
 resume, and `[diagnostics] telemetry` should not intentionally change scientific

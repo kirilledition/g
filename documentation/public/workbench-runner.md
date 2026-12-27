@@ -191,7 +191,11 @@ binary64 or binary32 range. Quantitative output uses schema 1 and requires
 a fresh output directory when migrating from schema 0. For Firth, it models all grouped candidate lanes up to the native
 per-trait capacity of 1024 (also explicitly set in generated TOML), padded to
 the solver batch width, including
-covariate-dependent gathered projection arrays and separate solver batch state. The native engine pads final or chromosome-tail chunks to this chosen width,
+a double-precision projection matrix and eight double-precision vector
+allowances per padded lane. The estimate includes separate solver workspace,
+retained per-trait weights and four double-precision output columns for
+every trait and variant. Migrating Firth output to schema 2 requires a new
+output directory. The native engine pads final or chromosome-tail chunks to this chosen width,
 so the estimate uses the full width even for a short tail. Trait-by-chunk indices
 also remain within the engine's signed 32-bit index domain. It caps the estimate
 at the declared memory multiplied by

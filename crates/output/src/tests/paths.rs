@@ -225,7 +225,7 @@ fn missing_parent_components_cannot_hide_populated_output_from_fresh_planning() 
         &delivery.writer_sessions,
         None,
         &chunk.handle,
-        Regenie2StatisticBatch::Binary(chunk.statistics),
+        Regenie2StatisticBatch::BinaryFirth(chunk.statistics),
     )
     .expect("initial chunk writes");
     drop(delivery);

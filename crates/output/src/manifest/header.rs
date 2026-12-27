@@ -83,9 +83,9 @@ pub(crate) fn build_current_run_manifest_header_value_with_cache(
         "kind": input.resolved_gpu_genotype_format.association_backend_kind(),
         "genotype_format": input.resolved_gpu_genotype_format.as_str(),
     });
-    let approximate_firth_pseudo_inner_policy = (run_plan.association_mode == g_plan::AssociationMode::Regenie2Binary
-        && run_plan.correction.method == g_plan::BinaryFallbackMethod::FirthApproximate)
-        .then_some("float32_elementwise_float64_reduction");
+    let output_mode = crate::schema::OutputMode::from_run_plan(run_plan);
+    let approximate_firth_pseudo_inner_policy =
+        (output_mode == crate::schema::OutputMode::BinaryFirth).then_some("float32_elementwise_float64_reduction");
     let mut jax_policy = json!({
         "device": run_plan.compute.device.as_str(),
         "enable_x64": true,
@@ -112,7 +112,11 @@ pub(crate) fn build_current_run_manifest_header_value_with_cache(
         jax_policy["approximate_firth_sparse_dispatch_policy"] = json!("revalidate_after_orientation_v1");
         jax_policy["approximate_firth_projection_policy"] = json!("weighted_residuals_float64_v1");
     }
-    let output_schema = crate::schema::OutputSchema::for_mode(run_plan.association_mode);
+    let output_schema = crate::schema::OutputSchema::for_mode(output_mode);
+    let score_dtype = match run_plan.association_mode {
+        g_plan::AssociationMode::Regenie2Linear => "float64",
+        g_plan::AssociationMode::Regenie2Binary => "float32",
+    };
     let output_writer = json!({
         "writer_thread_count": run_plan.output.writer_thread_count,
         "writer_queue_depth": crate::WRITER_QUEUE_DEPTH,
@@ -144,7 +148,7 @@ pub(crate) fn build_current_run_manifest_header_value_with_cache(
         "binary_correction_plan": binary_correction_plan,
         "binary_kernel_config": binary_kernel_config,
         "jax_policy": jax_policy,
-        "score_dtype": output_schema.statistic_dtype,
+        "score_dtype": score_dtype,
         "genotype_summary_policy": output_schema.genotype_summary_policy,
         "multi_phenotype_sample_mode": input.sample_mode.as_str(),
         "phenotype_compute_group_id": input.phenotype_compute_group_id.as_ref(),

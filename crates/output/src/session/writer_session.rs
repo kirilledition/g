@@ -16,7 +16,7 @@ pub(super) struct OutputWriterConfig {
     pub(super) run_directory: PathBuf,
     pub(super) parts_directory: PathBuf,
     pub(super) collect_stage_timings: bool,
-    pub(super) association_mode: g_plan::AssociationMode,
+    pub(super) output_mode: crate::schema::OutputMode,
     stream_parts: bool,
 }
 
@@ -31,8 +31,8 @@ pub struct OutputWriterSession {
 }
 
 impl OutputWriterSession {
-    pub(crate) fn association_mode(&self) -> g_plan::AssociationMode {
-        self.config.association_mode
+    pub(crate) fn output_mode(&self) -> crate::schema::OutputMode {
+        self.config.output_mode
     }
 
     fn new_with_writer_pool(config: OutputWriterConfig, writer_pool: Arc<OutputWriterPool>) -> Self {
@@ -242,7 +242,7 @@ pub(crate) fn create_output_writer_sessions(
     run_directories: Vec<PathBuf>,
     parts_directories: Vec<PathBuf>,
     writer_thread_count: u32,
-    association_mode: g_plan::AssociationMode,
+    output_mode: crate::schema::OutputMode,
     collect_stage_timings: bool,
 ) -> Result<Vec<OutputWriterSession>, OutputError> {
     if run_directories.len() != parts_directories.len() {
@@ -265,13 +265,8 @@ pub(crate) fn create_output_writer_sessions(
         .into_iter()
         .zip(parts_directories)
         .map(|(run_directory, parts_directory)| {
-            let config = OutputWriterConfig {
-                run_directory,
-                parts_directory,
-                collect_stage_timings,
-                association_mode,
-                stream_parts,
-            };
+            let config =
+                OutputWriterConfig { run_directory, parts_directory, collect_stage_timings, output_mode, stream_parts };
             OutputWriterSession::new_with_writer_pool(config, Arc::clone(&writer_pool))
         })
         .collect())
@@ -326,7 +321,7 @@ mod tests {
             vec![PathBuf::from("run")],
             Vec::new(),
             1,
-            g_plan::AssociationMode::Regenie2Binary,
+            crate::schema::OutputMode::BinaryScore,
             false,
         )
         .err()
@@ -334,7 +329,7 @@ mod tests {
         assert!(mismatch.to_string().contains("run directory count (1)"));
 
         let empty =
-            create_output_writer_sessions(Vec::new(), Vec::new(), 0, g_plan::AssociationMode::Regenie2Binary, false)
+            create_output_writer_sessions(Vec::new(), Vec::new(), 0, crate::schema::OutputMode::BinaryScore, false)
                 .expect("empty session set needs no workers");
         assert!(empty.is_empty());
 
@@ -342,7 +337,7 @@ mod tests {
             vec![PathBuf::from("run")],
             vec![PathBuf::from("parts")],
             0,
-            g_plan::AssociationMode::Regenie2Binary,
+            crate::schema::OutputMode::BinaryScore,
             false,
         )
         .err()

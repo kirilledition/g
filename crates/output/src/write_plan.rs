@@ -8,6 +8,7 @@ use arrow::datatypes::{ArrowNativeType, ArrowPrimitiveType, Float32Type, Float64
 
 use crate::chunk::NativeChunkHandle;
 use crate::error::{OutputError, OutputResult};
+use crate::schema::OutputMode;
 use crate::session::OutputWriterSession;
 
 /// One precision and trait-major shape for all four association columns.
@@ -26,14 +27,17 @@ pub struct StatisticColumns<T> {
 #[derive(Debug, PartialEq)]
 pub enum Regenie2StatisticBatch {
     Linear(StatisticColumns<f64>),
+    /// Binary score-only run.
     Binary(StatisticColumns<f32>),
+    /// Binary run with approximate Firth enabled, including uncorrected rows.
+    BinaryFirth(StatisticColumns<f64>),
 }
 
 impl Regenie2StatisticBatch {
     #[must_use]
     pub fn trait_count(&self) -> usize {
         match self {
-            Self::Linear(columns) => columns.trait_count,
+            Self::Linear(columns) | Self::BinaryFirth(columns) => columns.trait_count,
             Self::Binary(columns) => columns.trait_count,
         }
     }
@@ -41,15 +45,16 @@ impl Regenie2StatisticBatch {
     #[must_use]
     pub fn variant_count(&self) -> usize {
         match self {
-            Self::Linear(columns) => columns.variant_count,
+            Self::Linear(columns) | Self::BinaryFirth(columns) => columns.variant_count,
             Self::Binary(columns) => columns.variant_count,
         }
     }
 
-    fn association_mode(&self) -> g_plan::AssociationMode {
+    fn output_mode(&self) -> OutputMode {
         match self {
-            Self::Linear(_) => g_plan::AssociationMode::Regenie2Linear,
-            Self::Binary(_) => g_plan::AssociationMode::Regenie2Binary,
+            Self::Linear(_) => OutputMode::Linear,
+            Self::Binary(_) => OutputMode::BinaryScore,
+            Self::BinaryFirth(_) => OutputMode::BinaryFirth,
         }
     }
 }
@@ -91,17 +96,16 @@ pub fn write_regenie2_multi_trait_chunk(
     }
     // Validate the entire selection before publishing any rows. This includes
     // reordered and partial selections recovered from interrupted runs.
-    let mode = statistic_batch.association_mode();
+    let mode = statistic_batch.output_mode();
     let trait_index = |position| active_trait_indices.map_or(position, |indices| indices[position]);
     for position in 0..active_trait_count {
         let session = writer_sessions.get(trait_index(position)).ok_or_else(|| {
             OutputError::InvalidInput("Active trait index is out of bounds for writer sessions.".to_string())
         })?;
-        if session.association_mode() != mode {
+        if session.output_mode() != mode {
             return Err(OutputError::InvalidInput(format!(
-                "Association statistics for {} cannot be written to a {} session.",
-                mode.as_str(),
-                session.association_mode().as_str()
+                "Association statistics for {mode:?} cannot be written to a {:?} session.",
+                session.output_mode()
             )));
         }
     }
@@ -116,6 +120,9 @@ pub fn write_regenie2_multi_trait_chunk(
         }
         Regenie2StatisticBatch::Binary(columns) => {
             build_statistic_arrow_arrays::<Float32Type>(columns, expected_value_count)?
+        }
+        Regenie2StatisticBatch::BinaryFirth(columns) => {
+            build_statistic_arrow_arrays::<Float64Type>(columns, expected_value_count)?
         }
     };
     for active_trait_position in 0..active_trait_count {

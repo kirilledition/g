@@ -99,9 +99,18 @@ recognized stale temporary part files are removed before writing resumes.
 
 ### Current pre-release schemas
 
-Quantitative (QT) output uses version 1. Binary (BT) score and approximate
-Firth output use version 0. In the table, **by mode** means `Float64` for QT
-and `Float32` for BT. This includes invalid statistics stored as NaN.
+The execution plan determines **by mode** in the column table below.
+
+| Analysis | Output schema version | Association columns |
+| --- | --- | --- |
+| Binary score only | 0 | `Float32` |
+| Quantitative | 1 | `Float64` |
+| Binary with approximate Firth | 2 | `Float64` |
+
+All chunks within a run use the same type, including invalid statistics
+stored as NaN and chunks without Firth candidates. When reading legacy
+binary parts, check the manifest before combining files. Version 0 Firth
+parts have already lost precision. Casting them cannot recover it.
 
 | Column | Parquet type | Nullable | Unit | Meaning |
 | --- | --- | --- | --- | --- |
@@ -138,7 +147,7 @@ are reserved for future support and are not emitted by current runs.
 
 Current schema properties:
 
-- The `output_schema_version` is `1` for QT and `0` for BT.
+- The manifest records the version above in `output_schema_version`.
 - Column order is part of the contract for stable downstream parsing.
 - Invalid association statistics are stored as `NaN`. Undefined `INFO` values
   use Arrow nulls because the genotype has no valid expected-variance denominator.

@@ -37,9 +37,7 @@ FIRTH_BETA_ABSOLUTE_TOLERANCE = 1.6e-3
 FIRTH_STANDARD_ERROR_ABSOLUTE_TOLERANCE = 1.2e-3
 FIRTH_CHI_SQUARED_ABSOLUTE_TOLERANCE = 9.0e-7
 FIRTH_LOG10_P_VALUE_ABSOLUTE_TOLERANCE = 3.0e-7
-# The API computes the LRT standard error before float32 result materialization;
-# recomputing from materialized beta and chi-square differs by at most one
-# observed float32 ulp (1.20e-7), so retain two ulps of headroom.
+# Keep the historical LRT standard error bound across output schema versions.
 FIRTH_SE_TRANSFORMATION_ABSOLUTE_TOLERANCE = 2.5e-7
 
 
@@ -227,7 +225,7 @@ def build_sparse_capacity_fixture(
 ) -> FirthPipelineFixture:
     """Submit the same permissive sparse flag for both full and carrier-only likelihoods."""
     # With 144 participants, even 71 carriers leave half the sample at zero and the MAC below 50.
-    assert sample_count in (72, 144)
+    assert sample_count in (72, 144, 192)
     carrier_start_index = sample_count - carrier_count
     sample_indices = np.arange(sample_count, dtype=np.float64)
     phenotype_vector = np.zeros(sample_count, dtype=np.float64)
@@ -357,7 +355,7 @@ def run_production_firth_pipeline(
     chromosome_state: regenie2_binary_state.Regenie2MultiBinaryFirthChromosomeState,
 ) -> regenie2_binary_result.CorrectedMultiBinaryScoreChunkResult:
     """Run the current public dosage API with one explicit selection threshold."""
-    return regenie2_binary_api.compute_regenie2_multi_binary_chunk_from_chromosome_state_variant_major(
+    result = regenie2_binary_api.compute_regenie2_multi_binary_chunk_from_chromosome_state_variant_major(
         chromosome_state=chromosome_state,
         genotype_matrix_by_variant=jnp.asarray(prepared.fixture.genotype_matrix_by_variant),
         correction_plan=types.BinaryCorrectionPlan(p_threshold=p_threshold, firth_se=firth_se),
@@ -365,6 +363,14 @@ def run_production_firth_pipeline(
         sparse_candidate_mask=jnp.asarray(prepared.fixture.sparse_candidate_mask),
         native_genotype_mean=jnp.asarray(prepared.fixture.native_genotype_mean, dtype=jnp.float32),
     )
+    association = result.association
+    expected_shape = (prepared.fixture.phenotype_matrix.shape[0], prepared.fixture.genotype_matrix_by_variant.shape[0])
+    for column in (association.beta, association.standard_error, association.chi_squared, association.log10_p_value):
+        assert column.shape == expected_shape
+        assert column.dtype == np.float64
+    assert association.correction_code.shape == expected_shape
+    assert association.correction_code.dtype == np.uint8
+    return result
 
 
 @pytest.fixture(scope="module")
@@ -958,6 +964,13 @@ def test_zero_candidate_pipeline_retains_score_results(*, include_untestable_var
     )
 
     assert int(np.asarray(observed.firth_candidate_count)) == 0
+    for column in (
+        score_result.beta,
+        score_result.standard_error,
+        score_result.chi_squared,
+        score_result.log10_p_value,
+    ):
+        assert column.dtype == np.float32
     np.testing.assert_array_equal(observed.association.beta, score_result.beta)
     np.testing.assert_array_equal(observed.association.standard_error, score_result.standard_error)
     np.testing.assert_array_equal(observed.association.chi_squared, score_result.chi_squared)
@@ -1023,6 +1036,38 @@ def test_sparse_lane_at_compact_capacity_boundary(
     assert_firth_association_matches_references(
         observed.association, [[sparse_reference if sparse else dense_reference]]
     )
+
+
+def test_sparse_firth_requires_double_precision_for_both_tail_statistics() -> None:
+    """Exercise a case excess where rounding either tail statistic alone exceeds its bound."""
+    sample_count = 192
+    fixture = build_sparse_capacity_fixture(66, sample_count=sample_count, all_noncarriers_are_cases=True)
+    # Shift covariates and LOCO offsets independently while keeping all noncarriers as cases.
+    offsets = 0.02 * np.sin(np.arange(sample_count, dtype=np.float64) + 0.75)
+    fixture = dataclasses.replace(
+        fixture,
+        covariate_matrix=np.roll(fixture.covariate_matrix, sample_count // 4, axis=0),
+        loco_offset_matrix=np.roll(offsets, -(sample_count // 6))[None, :],
+    )
+    kernel_config = build_binary_kernel_config(candidate_capacity=1, batch_size=1)
+    prepared = prepare_firth_pipeline(fixture=fixture, kernel_config=kernel_config)
+    reference = compute_firth_reference(prepared=prepared, trait_index=0, variant_index=0, sparse_correction=True)
+    for value, bound in (
+        (reference.chi_squared, FIRTH_CHI_SQUARED_ABSOLUTE_TOLERANCE),
+        (reference.log10_p_value, FIRTH_LOG10_P_VALUE_ABSOLUTE_TOLERANCE),
+    ):
+        assert abs(float(np.float32(value)) - value) >= bound
+
+    observed = run_production_firth_pipeline(
+        prepared=prepared,
+        firth_se=False,
+        p_threshold=1.0,
+        kernel_config=kernel_config,
+        chromosome_state=prepared.chromosome_state,
+    )
+    assert int(np.asarray(observed.firth_candidate_count)) == 1
+    assert int(observed.association.correction_code[0, 0]) == types.BinaryCorrectionCode.FIRTH_SUCCESS.value
+    assert_firth_association_matches_references(observed.association, [[reference]])
 
 
 @pytest.mark.parametrize(

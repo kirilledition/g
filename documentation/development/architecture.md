@@ -208,8 +208,10 @@ manage manifests/resume, select cleanup policy, or own telemetry lifecycle.
   operating system default action.
 - Unsupported REGENIE options are rejected, not silently adapted.
 - QT inputs and association results retain `f64` precision through
-  `Regenie2StatisticBatch::Linear` and Arrow output. Binary scores travel
-  through `Regenie2StatisticBatch::Binary` as `f32`. Approximate-Firth state,
+  `Regenie2StatisticBatch::Linear` and Arrow output. Score-only binary runs use
+  `Regenie2StatisticBatch::Binary` with `f32` columns. All approximate-Firth
+  chunks use `Regenie2StatisticBatch::BinaryFirth` with `f64` columns and the
+  same correction codes as before. Approximate-Firth state,
   reductions, objective components and validation use `f64`. The inner
   pseudo-logistic elementwise proposal uses `f32`.
 - Production exports are limited to `g._core.cli`.

@@ -248,7 +248,8 @@ def estimate_correction_memory(
         return CorrectionEstimate(0, 0, 0)
     candidate_count = min(FIRTH_CANDIDATE_CAPACITY, chunk_variants) * phenotype_count
     padded_count = ((candidate_count + firth_batch_size - 1) // firth_batch_size) * firth_batch_size
-    preparation_bytes = sample_count * padded_count * 4 * (covariate_count + 8)
+    # Budget eight double-precision vectors alongside the gathered projection matrix.
+    preparation_bytes = sample_count * padded_count * 8 * (covariate_count + 8)
     solver_bytes = sample_count * firth_batch_size * 4 * 8
     return CorrectionEstimate(preparation_bytes, solver_bytes, padded_count)
 
@@ -271,6 +272,10 @@ def plan_capacity(job: manifest.JobManifest, sample_count: int, variant_count: i
     bytes_per_variant = sample_count * bytes_per_value * (8 + 2 * phenotype_count)
     firth_batch_size = None
     if job.analysis.fallback_method == manifest.FallbackMethod.FIRTH_APPROXIMATE:
+        # Retain the projection weights alongside the per-trait design and budget
+        # all four binary64 output columns even for chunks with no corrections.
+        fixed_memory += sample_count * phenotype_count * 8
+        bytes_per_variant += phenotype_count * 4 * 8
         firth_batch_size = resources.firth_batch_size
         if firth_batch_size is None:
             maximum_batch = min(256, resources.max_chunk_variants)

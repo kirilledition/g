@@ -21,6 +21,7 @@ type DeviceAssociationResult = (
 )
 type HostAssociationResult = (
     association_result.AssociationResult[npt.NDArray[np.float32], npt.NDArray[np.uint8]]
+    | association_result.AssociationResult[npt.NDArray[np.float64], npt.NDArray[np.uint8]]
     | association_result.AssociationResult[npt.NDArray[np.float32], None]
     | association_result.AssociationResult[npt.NDArray[np.float64], None]
 )

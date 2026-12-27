@@ -3,7 +3,7 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
-use arrow::array::{Float32Array, StringArray, UInt8Array};
+use arrow::array::{Float64Array, StringArray, UInt8Array};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde_json::Value;
 
@@ -22,10 +22,10 @@ fn chunk_write_batch(chunk_ranges: &[Range<usize>]) -> writer::RegenieStep2Chunk
         pending
             .push(writer::RegenieStep2ChunkJob {
                 chunk_handle: chunk.handle,
-                beta: Arc::new(Float32Array::from(chunk.statistics.beta)),
-                se: Arc::new(Float32Array::from(chunk.statistics.standard_error)),
-                chisq: Arc::new(Float32Array::from(chunk.statistics.chi_squared)),
-                log10p: Arc::new(Float32Array::from(chunk.statistics.log10_p_value)),
+                beta: Arc::new(Float64Array::from(chunk.statistics.beta)),
+                se: Arc::new(Float64Array::from(chunk.statistics.standard_error)),
+                chisq: Arc::new(Float64Array::from(chunk.statistics.chi_squared)),
+                log10p: Arc::new(Float64Array::from(chunk.statistics.log10_p_value)),
                 correction_code: chunk
                     .statistics
                     .correction_code
@@ -75,7 +75,7 @@ fn failed_part_publication_leaves_hidden_staging_outside_dataset_discovery() {
     let legacy_path = directory.path.join(format!("{}.tmp", batch.chunk_file_name));
     std::fs::create_dir(&final_path).expect("directory prevents atomic publication");
 
-    writer::write_regenie_step2_chunk_job(&directory.path, batch, g_plan::AssociationMode::Regenie2Binary, false)
+    writer::write_regenie_step2_chunk_job(&directory.path, batch, crate::schema::OutputMode::BinaryFirth, false)
         .err()
         .expect("publication fails after staging file closes");
 
@@ -109,7 +109,7 @@ fn resume_removes_crashed_tail_before_regrouping_chunks() {
             writer::write_regenie_step2_chunk_job(
                 &parts_directory,
                 batch,
-                g_plan::AssociationMode::Regenie2Binary,
+                crate::schema::OutputMode::BinaryFirth,
                 false,
             )
             .expect("tail fixture writes");
@@ -140,7 +140,7 @@ fn resume_removes_crashed_tail_before_regrouping_chunks() {
                     &delivery.writer_sessions,
                     None,
                     &chunk.handle,
-                    Regenie2StatisticBatch::Binary(chunk.statistics),
+                    Regenie2StatisticBatch::BinaryFirth(chunk.statistics),
                 )
                 .expect("regrouped chunk is accepted");
             }
@@ -320,7 +320,7 @@ fn streamed_parts_match_ready_batches_including_interrupted_tail() {
             &delivery.writer_sessions,
             None,
             &chunk.handle,
-            Regenie2StatisticBatch::Binary(chunk.statistics),
+            Regenie2StatisticBatch::BinaryFirth(chunk.statistics),
         )
         .expect("stream accepts chunk");
     }
@@ -329,7 +329,7 @@ fn streamed_parts_match_ready_batches_including_interrupted_tail() {
     for group in ranges.chunks(crate::CHUNKS_PER_PARQUET_FILE) {
         let batch = chunk_write_batch(group);
         let name = batch.chunk_file_name.clone();
-        writer::write_regenie_step2_chunk_job(&directory.path, batch, g_plan::AssociationMode::Regenie2Binary, false)
+        writer::write_regenie_step2_chunk_job(&directory.path, batch, crate::schema::OutputMode::BinaryFirth, false)
             .expect("ready batch writes")
             .expect("ready batch is sealed");
         assert_eq!(std::fs::read(parts.join(&name)).unwrap(), std::fs::read(directory.path.join(&name)).unwrap());
@@ -354,7 +354,7 @@ fn failed_stream_reports_worker_error_on_abort_and_finish() {
             &delivery.writer_sessions,
             None,
             &chunk.handle,
-            Regenie2StatisticBatch::Binary(chunk.statistics),
+            Regenie2StatisticBatch::BinaryFirth(chunk.statistics),
         )
         .expect("correction validation runs on the worker");
         let result = if abort { manager.abort() } else { manager.finish().map(|_| ()) };

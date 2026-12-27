@@ -114,16 +114,22 @@ fn approximate_firth_resume_requires_dispatch_and_projection_policies() {
 }
 
 #[test]
-fn linear_resume_requires_current_compute_and_output_precision() {
+fn resume_requires_current_compute_and_output_precision() {
     for (policy_parent, policy_name) in
         [("/execution_plan", "score_dtype"), ("/execution_plan/output_writer", "result_statistic_dtype")]
     {
-        assert_legacy_policy_rejected_before_mutation(
-            g_plan::AssociationMode::Regenie2Linear,
-            g_plan::BinaryFallbackMethod::ScoreOnly,
-            policy_parent,
-            policy_name,
-        );
+        for (association_mode, correction_method) in [
+            (g_plan::AssociationMode::Regenie2Linear, g_plan::BinaryFallbackMethod::ScoreOnly),
+            (g_plan::AssociationMode::Regenie2Binary, g_plan::BinaryFallbackMethod::ScoreOnly),
+            (g_plan::AssociationMode::Regenie2Binary, g_plan::BinaryFallbackMethod::FirthApproximate),
+        ] {
+            assert_legacy_policy_rejected_before_mutation(
+                association_mode,
+                correction_method,
+                policy_parent,
+                policy_name,
+            );
+        }
     }
 }
 

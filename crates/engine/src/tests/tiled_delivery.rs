@@ -118,6 +118,7 @@ fn shared_statistic_columns<Value: From<f32> + Clone>(
 
 struct SharedBackend {
     association_mode: g_plan::AssociationMode,
+    correction: g_plan::BinaryFallbackMethod,
     failure: SharedFailure,
     supported: bool,
     allow_dosage: bool,
@@ -133,6 +134,7 @@ impl SharedBackend {
     fn new(failure: SharedFailure) -> Self {
         Self {
             association_mode: g_plan::AssociationMode::Regenie2Linear,
+            correction: g_plan::BinaryFallbackMethod::ScoreOnly,
             failure,
             supported: true,
             allow_dosage: false,
@@ -390,12 +392,17 @@ impl AssociationBackend for SharedBackend {
             std::fs::rename(replacement_path, path).expect("source identity changes after first consumer");
         }
         let trait_count = active_trait_indices.map_or(result.trait_count, <[usize]>::len);
-        let association = match self.association_mode {
-            g_plan::AssociationMode::Regenie2Linear => {
+        let association = match (self.association_mode, self.correction) {
+            (g_plan::AssociationMode::Regenie2Linear, _) => {
                 Regenie2StatisticBatch::Linear(shared_statistic_columns(trait_count, logical_variant_count))
             }
-            g_plan::AssociationMode::Regenie2Binary => {
+            (g_plan::AssociationMode::Regenie2Binary, g_plan::BinaryFallbackMethod::ScoreOnly) => {
                 Regenie2StatisticBatch::Binary(shared_statistic_columns(trait_count, logical_variant_count))
+            }
+            (g_plan::AssociationMode::Regenie2Binary, g_plan::BinaryFallbackMethod::FirthApproximate) => {
+                let mut columns = shared_statistic_columns(trait_count, logical_variant_count);
+                columns.correction_code = Some(vec![0; trait_count * logical_variant_count]);
+                Regenie2StatisticBatch::BinaryFirth(columns)
             }
         };
         let mut statistics = build_output_statistics(logical_variant_count);
@@ -1196,7 +1203,8 @@ fn three_distinct_masks_share_linear_input_and_stream_binary_input() {
         let mut plan = three_trait_run_plan(&fixture);
         plan.association_mode = mode;
         plan.correction.method = correction;
-        let backend = Arc::new(SharedBackend { association_mode: mode, ..SharedBackend::new(SharedFailure::None) });
+        let backend =
+            Arc::new(SharedBackend { association_mode: mode, correction, ..SharedBackend::new(SharedFailure::None) });
         let artifacts = execute_shared(plan, &backend, None).expect("three distinct selections complete");
         assert_eq!(artifacts.len(), 3);
         let events = backend.events();

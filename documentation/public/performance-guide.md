@@ -67,7 +67,9 @@ therefore carry fewer groups. The check does not remove participants.
 Binary preparation stores its final conditioned design
 in `float32` and pays the QR cost during group preparation.
 Its chromosome-level null fit uses `float64` safeguarded Newton arithmetic;
-per-variant score computation remains `float32`.
+per-variant score computation remains `float32`. Firth runs transfer four
+`float64` association fields for every row, adding 16 raw bytes per row
+compared with score-only runs. Compressed part sizes depend on the data.
 Group conditioning, QR, rank evaluation, and quantitative residual preparation
 run as compiled programs. Groups with matching sample, covariate, and phenotype
 counts can reuse those programs. A new shape still pays preparation compilation;

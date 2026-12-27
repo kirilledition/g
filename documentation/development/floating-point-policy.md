@@ -16,7 +16,7 @@ stability.
    input retains its binary32 semantics.
 2. Linear association kernels require JAX x64. Their score operands and four
    association fields use `float64`, including the owned NumPy and Arrow
-   arrays. Binary score operands and public statistics use `float32`.
+   arrays. Binary score operands and score-only output use `float32`.
    Genotype frequency and INFO are `float32` for both modes.
 3. Retain both the square roots of the Bernoulli weights and the whitened
    genotype projection matrix in `float64` for approximate Firth. Casting
@@ -31,7 +31,9 @@ stability.
    score products, and information products in `float32`, widens products
    before `float64` reductions, and only proposes coefficients for subsequent
    `float64` validation.
-5. Corrected Firth values are narrowed once when merged into float32 score results.
+5. For approximate-Firth plans, widen all four score fields after selecting
+   candidates. Keep the corrected statistics in `float64` through the merge,
+   host transfer and Parquet write. Each plan has a single output schema.
 6. `firth_dtype` does not exist. Firth width is an algorithm invariant, not a
    user option.
 7. Epsilon is derived from the active array dtype with `jnp.finfo(dtype).eps`.

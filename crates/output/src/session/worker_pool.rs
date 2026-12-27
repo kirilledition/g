@@ -176,7 +176,7 @@ fn run_output_write_task(
     let Some(write_result) = write_regenie_step2_chunk_job(
         &config.parts_directory,
         write_batch,
-        config.association_mode,
+        config.output_mode,
         config.collect_stage_timings,
     )?
     else {
