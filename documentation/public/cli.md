@@ -216,10 +216,10 @@ surface as command-line aliases.
 Logging sinks, native thread policy, and JAX runtime settings are process-global
 inside one Python process. Separate `g regenie` invocations are isolated by
 their process. `g batch` verifies these policies across every requested run
-before starting work. Once a
-JAX configuration attempt begins, a configuration update, device validation, or
-setup-diagnostic failure requires a fresh process because JAX may already be
-partially configured. Cache-directory creation occurs before that transition,
+before starting work. Once a JAX configuration attempt begins, a configuration
+update or device validation failure requires a fresh process because JAX may
+already be partially configured. After successful setup, a diagnostic failure
+leaves the configured runtime usable. Cache-directory creation occurs before that transition,
 so a directory-creation failure remains retryable. Device and the optional
 `[compute].jax_cache_dir` participate in batch compatibility; precision,
 persistent-cache thresholds, auxiliary caches, and transfer guards are fixed
@@ -248,6 +248,8 @@ For the supported compatibility surface, see [Compatibility](compatibility.md).
 | Per-entry preflight or runtime failure during `g batch` | Stop at the failing entry, preserve earlier completed outputs, and do not start later entries. |
 | Runtime failure during `g regenie` | Exit `1` and print a concise `Error: ...` line without a Python traceback. Configured logs and telemetry contain structured failure details. |
 | First SIGINT or SIGTERM during `g regenie` | Flush queued chunks for resume, print an interruption message, and exit with `128 + signal_number` such as `130` for SIGINT. |
+| Signal first observed after saving all output | Keep the paths and report a warning. A completed final entry retains exit code `0`. If batch entries remain, stop before the next one with code `130` for SIGINT or `143` for SIGTERM. |
+| Timing, telemetry close or logging close failure after saving output | Print the saved paths, report the error and exit `1`. Check the completed manifests before deciding to retry. A prior failure or interruption keeps its original exit code and message. |
 | Second SIGTERM during graceful drain | Terminate immediately with the operating system's default SIGTERM action. |
 
 Run outputs and resume metadata are documented in [Output Files](output-files.md)

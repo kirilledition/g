@@ -56,7 +56,7 @@ struct PreservedPart {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SharedSynchronizationMode {
-    ReleaseDuringAbort,
+    ReleaseWhenSecondSelectionFails,
     ReleaseWhenSecondComputeStarts,
 }
 
@@ -230,6 +230,11 @@ impl AssociationBackend for SharedBackend {
                     .map_err(|_| TestBackendError("second selection did not observe pending materialization"))?;
                 assert!(synchronization.materialization_pending.load(Ordering::SeqCst));
                 self.record("second_selection_with_pending_first".to_string());
+                if synchronization.mode == SharedSynchronizationMode::ReleaseWhenSecondSelectionFails {
+                    // The chromosome must outlive this operation, so its release
+                    // cannot be the signal that allows materialization to finish.
+                    synchronization.release_sender.try_send(()).expect("unblock the first materialization");
+                }
             }
             match self.failure {
                 SharedFailure::SelectSecondGroup => return Err(TestBackendError("select_shared_source")),
@@ -302,14 +307,6 @@ impl AssociationBackend for SharedBackend {
 
     fn release_chromosome(&self, chromosome: SharedChromosome) {
         self.record(format!("release_chromosome:{}:{}", chromosome.group_identifier, chromosome.prediction_marker));
-        if chromosome.group_identifier == 0
-            && let Some(synchronization) = self
-                .synchronization
-                .as_ref()
-                .filter(|synchronization| synchronization.mode == SharedSynchronizationMode::ReleaseDuringAbort)
-        {
-            synchronization.release_sender.try_send(()).expect("abort releases the pending first materialization");
-        }
     }
 
     fn transfer_batch(&self, group: &SharedGroup, input: GenotypeBatch) -> Result<SharedInput, Self::Error> {
@@ -415,9 +412,14 @@ impl AssociationBackend for SharedBackend {
     }
 }
 
+enum SharedInterruption {
+    AfterMaterialization(usize),
+    AfterEvent(String),
+}
+
 struct SharedHooks {
     backend: Arc<SharedBackend>,
-    interrupt_after_materialized: Option<usize>,
+    interruption: Option<SharedInterruption>,
 }
 
 impl crate::run::RunHooks for SharedHooks {
@@ -425,14 +427,14 @@ impl crate::run::RunHooks for SharedHooks {
     type Error = TestBackendError;
 
     fn check_interruption(&mut self) -> Result<(), Self::Error> {
-        if self
-            .interrupt_after_materialized
-            .is_some_and(|limit| self.backend.materialized_count.load(Ordering::SeqCst) >= limit)
-        {
-            Err(TestBackendError("interrupt"))
-        } else {
-            Ok(())
-        }
+        let interrupted = match &self.interruption {
+            Some(SharedInterruption::AfterMaterialization(limit)) => {
+                self.backend.materialized_count.load(Ordering::SeqCst) >= *limit
+            }
+            Some(SharedInterruption::AfterEvent(event)) => self.backend.events().contains(event),
+            None => false,
+        };
+        if interrupted { Err(TestBackendError("interrupt")) } else { Ok(()) }
     }
 
     fn interruption_signal_name(error: &Self::Error) -> Option<&str> {
@@ -506,9 +508,9 @@ fn shared_run_plan(fixture: &RunPreparationFixture) -> g_plan::RunPlan {
 fn execute_shared(
     plan: g_plan::RunPlan,
     backend: &Arc<SharedBackend>,
-    interrupt_after_materialized: Option<usize>,
+    interruption: Option<SharedInterruption>,
 ) -> Result<Vec<crate::PhenotypeRunArtifact>, crate::EngineRunError<TestBackendError>> {
-    let mut hooks = SharedHooks { backend: Arc::clone(backend), interrupt_after_materialized };
+    let mut hooks = SharedHooks { backend: Arc::clone(backend), interruption };
     crate::execute_coordinated_run(
         plan,
         String::new(),
@@ -628,7 +630,7 @@ fn second_selection_failure_joins_pending_materialization_before_source_release(
     let fixture = compressed_fixture(&["1"]);
     let backend = Arc::new(SharedBackend::with_synchronization(
         SharedFailure::SelectSecondGroup,
-        SharedSynchronizationMode::ReleaseDuringAbort,
+        SharedSynchronizationMode::ReleaseWhenSecondSelectionFails,
     ));
     let error = execute_shared(shared_run_plan(&fixture), &backend, None)
         .expect_err("second selection fails while the first materialization remains pending");
@@ -643,8 +645,8 @@ fn second_selection_failure_joins_pending_materialization_before_source_release(
     let abort_release = event_position(&events, &format!("release_chromosome:0:{}", 1_f64.to_bits()));
     let finished = event_position(&events, "first_materialization_finished");
     let source_release = event_position(&events, "release_source:0");
-    assert!(waiting < rejected_selection && rejected_selection < abort_release, "{events:?}");
-    assert!(abort_release < finished && finished < source_release, "{events:?}");
+    assert!(waiting < rejected_selection && rejected_selection < finished, "{events:?}");
+    assert!(finished < abort_release && abort_release < source_release, "{events:?}");
     assert_eq!(event_count(&events, "release_chromosome:"), 2, "{events:?}");
     assert_released_groups(&events, 2);
     for phenotype_name in ["trait-a", "trait-b"] {
@@ -708,7 +710,7 @@ fn interruption_between_consumers_flushes_first_output_and_releases_device_owner
         SharedFailure::None,
         SharedSynchronizationMode::ReleaseWhenSecondComputeStarts,
     ));
-    let result = execute_shared(shared_run_plan(&fixture), &backend, Some(1));
+    let result = execute_shared(shared_run_plan(&fixture), &backend, Some(SharedInterruption::AfterMaterialization(1)));
     assert!(matches!(result, Err(crate::EngineRunError::Interrupted(TestBackendError("interrupt")))));
     let events = backend.events();
     assert_eq!(event_count(&events, "select:"), 2, "{events:?}");
@@ -731,6 +733,49 @@ fn interruption_between_consumers_flushes_first_output_and_releases_device_owner
     assert_eq!(event_count(&resumed_events, "transfer:"), 1, "{resumed_events:?}");
     for phenotype_name in ["trait-a", "trait-b"] {
         assert_eq!(fixture.manifest(phenotype_name)["status"], "completed");
+    }
+}
+
+#[test]
+fn chromosome_boundary_interruption_preserves_accepted_output_and_stops_before_next_input() {
+    for group_count in [1, 2] {
+        for after_prepare in [false, true] {
+            let fixture = compressed_fixture(&["1", "2"]);
+            let mut plan = shared_run_plan(&fixture);
+            plan.phenotype_runs.truncate(group_count);
+            let backend = Arc::new(SharedBackend::new(SharedFailure::None));
+            // Interrupt after the first release or the last preparation. Neither
+            // case can be masked by a check between active groups.
+            let event = if after_prepare {
+                format!("chromosome:{}:{}", group_count - 1, 2_f64.to_bits())
+            } else {
+                format!("release_chromosome:0:{}", 1_f64.to_bits())
+            };
+            let result = execute_shared(plan, &backend, Some(SharedInterruption::AfterEvent(event)));
+            assert!(matches!(result, Err(crate::EngineRunError::Interrupted(TestBackendError("interrupt")))));
+            let events = backend.events();
+            let prepared = if after_prepare { 2 * group_count } else { group_count };
+            assert_eq!(event_count(&events, "chromosome:"), prepared, "{events:?}");
+            assert_eq!(event_count(&events, "release_chromosome:"), prepared, "{events:?}");
+            assert_eq!(event_count(&events, "source:"), usize::from(group_count == 2), "{events:?}");
+            assert_eq!(event_count(&events, "transfer:"), usize::from(group_count == 1), "{events:?}");
+            assert_eq!(event_count(&events, "compute:"), group_count, "{events:?}");
+            assert_released_groups(&events, group_count);
+            for phenotype in &["trait-a", "trait-b"][..group_count] {
+                assert_eq!(fixture.manifest(phenotype)["committed_chunks"].as_array().expect("commit array").len(), 1);
+            }
+
+            let mut resume = shared_run_plan(&fixture);
+            resume.phenotype_runs.truncate(group_count);
+            resume.output.resume = true;
+            let resumed_backend = Arc::new(SharedBackend::new(SharedFailure::None));
+            execute_shared(resume, &resumed_backend, None).expect("resume the second chromosome");
+            let resumed = resumed_backend.events();
+            assert_eq!(event_count(&resumed, "compute:"), group_count, "{resumed:?}");
+            for identifier in 0..group_count {
+                assert!(resumed.contains(&format!("compute:{identifier}:1")), "{resumed:?}");
+            }
+        }
     }
 }
 

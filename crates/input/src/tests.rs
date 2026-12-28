@@ -78,6 +78,24 @@ impl InputFixture {
         }
     }
 
+    fn load_selected_tables(
+        &self,
+        phenotype_names: &[String],
+        covariate_names: &[String],
+    ) -> Result<Vec<crate::AlignedPhenotypeGroup>, InputError> {
+        let sample_identifiers = self.sample_identifiers();
+        let prediction_loco_paths = self.prediction_loco_paths(phenotype_names);
+        load_aligned_phenotype_groups(&PhenotypeGroupLoadRequest {
+            covariate_names: Some(covariate_names),
+            ..self.request(
+                &sample_identifiers,
+                &prediction_loco_paths,
+                phenotype_names,
+                g_plan::MultiPhenotypeSampleMode::PerPhenotype,
+            )
+        })
+    }
+
     fn replace_first_loco_file(&self) {
         let replacement_path = self.directory.write(
             "replacement.loco",
@@ -701,6 +719,78 @@ fn duplicate_normalized_chromosome_x_prediction_rows_are_rejected() {
             Err(InputError::Prediction(PredictionError::DuplicateChromosome { chromosome })) if chromosome == "23"
         ));
     }
+}
+
+#[test]
+fn rejects_short_single_phenotype_selected_row() {
+    let fixture = InputFixture::new("short-phenotype");
+    fixture.directory.write("phenotypes.tsv", "FID\tIID\ttrait-a\nfamily-1\tindividual-1\n");
+
+    let error = fixture
+        .load_selected_tables(&["trait-a".to_string()], &["age".to_string()])
+        .expect_err("a missing phenotype field must fail alignment");
+    let path = fixture.phenotype_path.display();
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "Phenotype table '{path}' line 2 is missing selected column 'trait-a' at column index 2; row has 2 fields."
+        )
+    );
+}
+
+#[test]
+fn rejects_short_selected_covariate_row() {
+    let fixture = InputFixture::new("short-covariate");
+    fixture.directory.write("covariates.tsv", "FID\tIID\tage\tsex\nfamily-1\tindividual-1\t40\n");
+
+    let error = fixture
+        .load_selected_tables(&["trait-a".to_string()], &["sex".to_string()])
+        .expect_err("a missing selected covariate must fail alignment");
+    let path = fixture.covariate_path.display();
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "Covariate table '{path}' line 2 is missing selected column 'sex' at column index 3; row has 3 fields."
+        )
+    );
+}
+
+#[test]
+fn rejects_short_multi_phenotype_selected_row() {
+    let fixture = InputFixture::new("short-multi-phenotype");
+    fixture.directory.write(
+        "phenotypes.tsv",
+        "FID\tIID\ttrait-a\ttrait-b\nfamily-1\tindividual-1\t1\t10\nfamily-2\tindividual-2\t2\n",
+    );
+
+    let error = fixture
+        .load_selected_tables(&InputFixture::phenotype_names(), &["age".to_string()])
+        .expect_err("a missing second phenotype must fail alignment");
+    let path = fixture.phenotype_path.display();
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "Phenotype table '{path}' line 3 is missing selected column 'trait-b' at column index 3; row has 3 fields."
+        )
+    );
+}
+
+#[test]
+fn accepts_explicit_empty_selected_fields_as_missing_values() {
+    let fixture = InputFixture::new("empty-selected-fields");
+    fixture.directory.write(
+        "phenotypes.tsv",
+        "FID\tIID\ttrait-a\nfamily-1\tindividual-1\t\nfamily-2\tindividual-2\t2\nfamily-3\tindividual-3\t3\n",
+    );
+    fixture.directory.write("covariates.tsv", "FID\tIID\tage\nfamily-2\tindividual-2\t\nfamily-3\tindividual-3\t50\n");
+
+    let groups = fixture
+        .load_selected_tables(&["trait-a".to_string()], &["age".to_string()])
+        .expect("explicit empty fields should be treated as missing values");
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].sample_indices, [2]);
+    assert_f64_values(&groups[0].phenotype_values, &[3.0]);
+    assert_f64_values(&groups[0].covariate_values, &[1.0, 50.0]);
 }
 
 #[test]

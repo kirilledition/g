@@ -217,7 +217,8 @@ impl<BackendError> SchedulerControl<BackendError> {
 
     fn record_error(&self, error: SchedulerError<BackendError>) {
         let mut first_error = self.first_error.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if first_error.is_none() {
+        // Taking the original error must not allow a later cleanup panic to replace it.
+        if !self.is_aborted() {
             *first_error = Some(error);
         }
         self.abort();
@@ -249,6 +250,8 @@ where
     upload_worker: Option<upload::Worker<Backend::TransferredInput>>,
     compute_worker: Option<thread::JoinHandle<()>>,
     materialization_worker: Option<thread::JoinHandle<()>>,
+    #[cfg(test)]
+    pub(crate) compute_shutdown_started: Receiver<()>,
     control: Arc<SchedulerControl<Backend::Error>>,
     state: PipelineSchedulerState,
 }
@@ -269,6 +272,9 @@ where
         let (compute_sender, compute_receiver) = crossbeam_channel::bounded(TRANSFERRED_BATCH_CAPACITY);
         let (device_sender, device_receiver) = crossbeam_channel::bounded(DEVICE_RESULT_CAPACITY);
         let (event_sender, event_receiver) = crossbeam_channel::bounded(DEVICE_RESULT_CAPACITY);
+        let (materialization_finished, wait_for_materialization) = crossbeam_channel::bounded(1);
+        #[cfg(test)]
+        let (notify_compute_shutdown, compute_shutdown_started) = crossbeam_channel::bounded(1);
         let control = Arc::new(SchedulerControl::new());
 
         let materialization_backend = Arc::clone(&backend);
@@ -291,6 +297,9 @@ where
                         message: panic_message(payload.as_ref()),
                     });
                 }
+                // Discard any queued device results before allowing chromosome teardown.
+                drop(device_receiver);
+                let _ = materialization_finished.send(());
             })
             .map_err(|source| SchedulerError::WorkerSpawn {
                 worker: MATERIALIZATION_WORKER,
@@ -301,6 +310,9 @@ where
         let compute_event_sender = event_sender;
         let pipeline_backend = Arc::clone(&backend);
         let compute_worker = match thread::Builder::new().name(COMPUTE_WORKER_NAME.to_string()).spawn(move || {
+            // Keep the state outside the unwind boundary. A compute panic must be
+            // published before cleanup starts, even when release itself panics.
+            let mut chromosome = None;
             let worker_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 run_compute_worker(
                     backend.as_ref(),
@@ -308,6 +320,7 @@ where
                     &device_sender,
                     &compute_event_sender,
                     &compute_control,
+                    &mut chromosome,
                 );
             }));
             if let Err(payload) = worker_result {
@@ -315,7 +328,25 @@ where
                     worker: COMPUTE_WORKER,
                     message: panic_message(payload.as_ref()),
                 });
+            }
+
+            // On abort, a prior batch can still be inside materialize_batch.
+            // Disconnect its input first so an idle consumer can exit as well.
+            drop(device_sender);
+            #[cfg(test)]
+            let _ = notify_compute_shutdown.send(());
+            let _ = wait_for_materialization.recv();
+            let cleanup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if let Some(state) = chromosome {
+                    backend.release_chromosome(state);
+                }
                 drain_command_states(backend.as_ref(), &compute_receiver);
+            }));
+            if let Err(payload) = cleanup {
+                compute_control.record_error(SchedulerError::WorkerPanicked {
+                    worker: COMPUTE_WORKER,
+                    message: format!("chromosome release panicked: {}", panic_message(payload.as_ref())),
+                });
             }
         }) {
             Ok(worker) => worker,
@@ -335,6 +366,8 @@ where
             upload_worker: None,
             compute_worker: Some(compute_worker),
             materialization_worker: Some(materialization_worker),
+            #[cfg(test)]
+            compute_shutdown_started,
             control,
             state: PipelineSchedulerState::default(),
         })
@@ -712,10 +745,10 @@ fn run_compute_worker<Backend>(
     device_sender: &Sender<DeviceAssociationBatch<Backend::DeviceResult>>,
     event_sender: &Sender<AssociationSchedulerEvent>,
     control: &SchedulerControl<Backend::Error>,
+    chromosome: &mut Option<Backend::ChromosomeState>,
 ) where
     Backend: AssociationBackend,
 {
-    let mut chromosome = ChromosomeStateGuard { backend, state: None };
     while let Ok(command) = compute_receiver.recv() {
         if control.is_aborted() {
             release_command_state(backend, command);
@@ -723,16 +756,16 @@ fn run_compute_worker<Backend>(
         }
         let transferred_batch = match command {
             ComputeCommand::PrepareChromosome { state } => {
-                if chromosome.state.is_some() {
+                if chromosome.is_some() {
                     backend.release_chromosome(state);
                     control.record_error(SchedulerError::ChromosomeAlreadyPrepared);
                     break;
                 }
-                chromosome.state = Some(state);
+                *chromosome = Some(state);
                 continue;
             }
             ComputeCommand::ReleaseChromosome => {
-                let Some(chromosome_state) = chromosome.state.take() else {
+                let Some(chromosome_state) = chromosome.take() else {
                     control.record_error(SchedulerError::ChromosomeNotPrepared);
                     break;
                 };
@@ -756,7 +789,7 @@ fn run_compute_worker<Backend>(
                 TransferredAssociationBatch { context, input }
             }
         };
-        let Some(active_chromosome_state) = chromosome.state.as_ref() else {
+        let Some(active_chromosome_state) = chromosome.as_ref() else {
             control.record_error(SchedulerError::ChromosomeNotPrepared);
             break;
         };
@@ -778,8 +811,6 @@ fn run_compute_worker<Backend>(
             break;
         }
     }
-    drop(chromosome);
-    drain_command_states(backend, compute_receiver);
 }
 
 fn run_materialization_worker<Backend>(
@@ -868,25 +899,6 @@ fn drain_command_states<Backend>(
 {
     while let Ok(command) = receiver.try_recv() {
         release_command_state(backend, command);
-    }
-}
-
-struct ChromosomeStateGuard<'backend, Backend>
-where
-    Backend: AssociationBackend,
-{
-    backend: &'backend Backend,
-    state: Option<Backend::ChromosomeState>,
-}
-
-impl<Backend> Drop for ChromosomeStateGuard<'_, Backend>
-where
-    Backend: AssociationBackend,
-{
-    fn drop(&mut self) {
-        if let Some(state) = self.state.take() {
-            self.backend.release_chromosome(state);
-        }
     }
 }
 

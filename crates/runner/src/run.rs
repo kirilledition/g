@@ -204,6 +204,26 @@ where
     }
 }
 
+#[derive(Debug, Eq, PartialEq)]
+struct FinishedRun {
+    output: CliRunResult,
+    late_signal: Option<NativeRunInterruption>,
+}
+
+impl FinishedRun {
+    fn into_batch_output(mut self, run_number: usize, run_count: usize) -> CliRunResult {
+        if self.output.exit_code != 0 {
+            self.output.stderr_chunks.push(format!("Run {run_number} stopped.\n"));
+        } else if run_number < run_count
+            && let Some(signal) = self.late_signal
+        {
+            self.output.exit_code = signal.exit_code();
+            self.output.stderr_chunks.push(format!("Batch stopped before run {}.\n", run_number + 1));
+        }
+        self.output
+    }
+}
+
 fn run_compiled_runs<Host>(mut compiled_runs: Vec<CompiledCliRun>, host: &mut Host) -> Result<CliRunResult, Host::Error>
 where
     Host: NativeRunHost,
@@ -211,18 +231,20 @@ where
 {
     if compiled_runs.len() == 1 {
         let compiled_run = compiled_runs.pop().expect("one compiled run was checked");
-        return run_compiled_cli(compiled_run, host);
+        return run_compiled_cli(compiled_run, host).map(|finished| finished.output);
     }
     if let Err(error) = preflight_compiled_runs(&compiled_runs, host) {
         return Ok(failed_terminal_result(host, None, &error, None));
     }
     let mut output = CliRunResult::default();
+    let run_count = compiled_runs.len();
     for (run_index, compiled_run) in compiled_runs.into_iter().enumerate() {
-        let run_result = run_compiled_cli(compiled_run, host)?;
-        let run_failed = run_result.exit_code != 0;
-        output.append(run_result);
-        if run_failed {
-            output.stderr_chunks.push(format!("Run {} stopped.\n", run_index + 1));
+        let finished = run_compiled_cli(compiled_run, host).unwrap_or_else(|error| FinishedRun {
+            output: terminal_result_from_error(host, None, "", &error),
+            late_signal: None,
+        });
+        output.append(finished.into_batch_output(run_index + 1, run_count));
+        if output.exit_code != 0 {
             break;
         }
     }
@@ -289,24 +311,21 @@ where
     Ok(())
 }
 
-fn run_compiled_cli<Host>(compiled_run: CompiledCliRun, host: &mut Host) -> Result<CliRunResult, Host::Error>
+fn run_compiled_cli<Host>(compiled_run: CompiledCliRun, host: &mut Host) -> Result<FinishedRun, Host::Error>
 where
     Host: NativeRunHost,
     Host::Backend: AssociationBackend + 'static,
 {
-    let mut output = CliRunResult::default();
     let CompiledCliRun { run_plan, effective_config_toml, writer_threads_explicit } = compiled_run;
     let native_session_policy = project_native_run_session_policy(&run_plan);
     let mut native_session = match open_compatible_native_run_session(host, native_session_policy) {
         Ok(session) => session,
         Err(error) => {
-            let terminal_result = failed_terminal_result(host, None, &error, None);
-            output.append(terminal_result);
-            return Ok(output);
+            return Ok(FinishedRun { output: failed_terminal_result(host, None, &error, None), late_signal: None });
         }
     };
     let thread_name = host.current_thread_name()?;
-    let mut execution_result = (|| {
+    let execution_result = (|| {
         host.install_python_logging()?;
         configure_native_process_runtime(host, &run_plan, native_session.policy())?;
 
@@ -356,36 +375,38 @@ where
             g_engine::EngineRunError::Failure { message } => host.run_error(message),
         })
     })();
-    let timing_result = native_session.finish_timing().map_err(|error| host.run_error(error.to_string()));
-    if execution_result.is_ok()
-        && let Err(error) = timing_result
-    {
-        execution_result = Err(error);
-    }
-    if execution_result.is_ok()
-        && let Err(error) = check_interruption(host)
-    {
-        execution_result = Err(error);
-    }
-    let mut terminal_result = match execution_result {
-        Ok(artifacts) => completed_terminal_result(host, &artifacts)?,
+    // Resolve the writer's outcome before closing any diagnostic resources.
+    let mut output = match execution_result {
+        Ok(artifacts) => completed_terminal_result(&artifacts),
         Err(error) => terminal_result_from_error(host, Some(native_session.telemetry_session()), &thread_name, &error),
     };
-    let mut close_result =
-        finish_telemetry_result(native_session.telemetry_session(), &thread_name, terminal_result.exit_code);
-    let mut logging_result = match native_session.finish_logging() {
-        Ok(()) => CliRunResult { exit_code: close_result.exit_code, ..CliRunResult::default() },
-        Err(error) => runtime_close_failure_result(close_result.exit_code, "LoggingSinkError", &error.to_string()),
-    };
-    if let Err(error) = check_interruption(host) {
-        terminal_result = terminal_result_from_error(host, None, &thread_name, &error);
-        close_result = CliRunResult { exit_code: terminal_result.exit_code, ..CliRunResult::default() };
-        logging_result = CliRunResult { exit_code: terminal_result.exit_code, ..CliRunResult::default() };
+    if let Err(error) = native_session.finish_timing() {
+        output.append(runtime_close_failure_result(output.exit_code, "TimingFileError", &error.to_string()));
     }
-    output.append(terminal_result);
-    output.append(close_result);
-    output.append(logging_result);
-    Ok(output)
+    if let Err(error) = native_session.telemetry_session().finish(&thread_name) {
+        output.append(runtime_close_failure_result(output.exit_code, "TelemetryRunError", &error.to_string()));
+    }
+    if let Err(error) = native_session.finish_logging() {
+        output.append(runtime_close_failure_result(output.exit_code, "LoggingSinkError", &error.to_string()));
+    }
+    Ok(observe_final_signal(host, output))
+}
+
+fn observe_final_signal<Host: NativeRunHost>(host: &mut Host, mut output: CliRunResult) -> FinishedRun {
+    // Consume pending Python signals while the run still owns the SIGTERM scope.
+    // A signal here cannot retroactively interrupt an already completed writer.
+    let mut late_signal = None;
+    if let Err(error) = check_interruption(host)
+        && output.exit_code == 0
+    {
+        if let Some(signal) = host.interruption_kind(&error) {
+            output.stderr_chunks.push(format!("Warning: {} arrived after output completion.\n", signal.name()));
+            late_signal = Some(signal);
+        } else {
+            output.append(failed_terminal_result(host, None, &error, None));
+        }
+    }
+    FinishedRun { output, late_signal }
 }
 
 fn check_interruption<Host>(host: &mut Host) -> Result<(), Host::Error>
@@ -453,13 +474,12 @@ where
             .map_err(|error| host.run_error(error.to_string()))?;
         state.jax.require_compatible(&jax_policy).map_err(|error| host.run_error(error.to_string()))?;
     }
-    g_runtime::emit_diagnostic_event(
+    let _ = g_runtime::emit_diagnostic_event(
         "debug",
         "native_runtime_knobs_configured",
         "Configuring native runtime knobs.",
         &NativeRuntimeKnobsDiagnosticFields { threads: rayon_thread_count },
-    )
-    .map_err(|error| host.run_error(format!("Failed to serialize runtime diagnostic event: {error}")))?;
+    );
     if let Some(thread_count) = rayon_thread_count {
         let mut state = lock_runtime_state(runtime_state).map_err(|message| host.run_error(message))?;
         state.native.configure_rayon_thread_pool(thread_count).map_err(|error| host.run_error(error.to_string()))?;
@@ -489,15 +509,23 @@ where
         let mut state = lock_runtime_state(runtime_state).map_err(|message| host.run_error(message))?;
         state.jax.reserve_setup(&jax_policy).map_err(|error| host.run_error(error.to_string()))?
     };
-    let should_configure_jax = setup_session.should_configure;
-    configure_jax_runtime(host, &mut setup_session, telemetry_session, thread_name)?;
+    configure_jax_runtime(host, &mut setup_session)?;
     let gpu_validation_status = setup_session.gpu_validation_status;
     let mut state = lock_runtime_state(runtime_state).map_err(|message| host.run_error(message))?;
-    if should_configure_jax {
+    if setup_session.should_configure {
         state
             .jax
-            .complete_setup(jax_policy, gpu_validation_status)
+            .complete_setup(jax_policy.clone(), gpu_validation_status)
             .map_err(|error| host.run_error(error.to_string()))?;
+        drop(state);
+        if let Err(message) = emit_jax_runtime_setup_diagnostics(&setup_session, telemetry_session, thread_name) {
+            let _ = record_terminal_lines(
+                &[message],
+                "warn",
+                "jax_setup_diagnostic_failed",
+                "JAX setup completed with a diagnostic error.",
+            );
+        }
     } else {
         state.jax.require_compatible(&jax_policy).map_err(|error| host.run_error(error.to_string()))?;
     }
@@ -507,8 +535,6 @@ where
 fn configure_jax_runtime<Host>(
     host: &mut Host,
     setup_session: &mut JaxRuntimeSetupSession<'_>,
-    telemetry_session: &TelemetryRunSession,
-    thread_name: &str,
 ) -> Result<(), Host::Error>
 where
     Host: NativeRunHost,
@@ -521,8 +547,7 @@ where
     if setup_session.gpu_validation_status == crate::jax_runtime::JaxGpuValidationStatus::Pending {
         validate_jax_gpu_runtime(host, setup_session, nvidia_driver_files_are_visible())?;
     }
-    emit_jax_runtime_setup_diagnostics(setup_session, telemetry_session, thread_name)
-        .map_err(|message| host.run_error(message))
+    Ok(())
 }
 
 fn validate_jax_gpu_runtime<Host>(
@@ -563,17 +588,10 @@ fn lock_runtime_state(
     runtime_state.lock().map_err(|_| "Runtime state mutex was poisoned.".to_string())
 }
 
-fn completed_terminal_result<Host>(
-    host: &mut Host,
-    artifacts: &[g_engine::PhenotypeRunArtifact],
-) -> Result<CliRunResult, Host::Error>
-where
-    Host: NativeRunHost,
-{
+fn completed_terminal_result(artifacts: &[g_engine::PhenotypeRunArtifact]) -> CliRunResult {
     let stdout_lines = render_completed_lines(artifacts);
-    record_terminal_lines(&stdout_lines, "info", "native_cli_completed_line", "Native CLI completion detail.")
-        .map_err(|message| host.run_error(message))?;
-    Ok(CliRunResult::from_lines(0, stdout_lines, Vec::new()))
+    let _ = record_terminal_lines(&stdout_lines, "info", "native_cli_completed_line", "Native CLI completion detail.");
+    CliRunResult::from_lines(0, stdout_lines, Vec::new())
 }
 
 fn terminal_result_from_error<Host>(
@@ -591,16 +609,27 @@ where
     failed_terminal_result(host, telemetry_session, error, Some(thread_name))
 }
 
+impl NativeRunInterruption {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Sigterm => "SIGTERM",
+            Self::Sigint | Self::FlushedSigint => "SIGINT",
+        }
+    }
+
+    const fn exit_code(self) -> i32 {
+        match self {
+            Self::Sigterm => 143,
+            Self::Sigint | Self::FlushedSigint => 130,
+        }
+    }
+}
+
 fn interrupted_terminal_result(interruption: NativeRunInterruption) -> CliRunResult {
-    let (signal_name, exit_code, flushed_for_resume) = match interruption {
-        NativeRunInterruption::Sigterm => ("SIGTERM", 143, true),
-        NativeRunInterruption::Sigint => ("SIGINT", 130, false),
-        NativeRunInterruption::FlushedSigint => ("SIGINT", 130, true),
-    };
-    let stderr_lines = render_interrupted_lines(signal_name, flushed_for_resume);
+    let stderr_lines = render_interrupted_lines(interruption.name(), interruption != NativeRunInterruption::Sigint);
     let _ =
         record_terminal_lines(&stderr_lines, "warn", "native_cli_interrupted_line", "Native CLI interruption detail.");
-    CliRunResult::from_lines(exit_code, Vec::new(), stderr_lines)
+    CliRunResult::from_lines(interruption.exit_code(), Vec::new(), stderr_lines)
 }
 
 fn failed_terminal_result<Host>(
@@ -632,17 +661,6 @@ where
     CliRunResult::from_lines(CLI_RUNTIME_FAILURE_EXIT_CODE, Vec::new(), stderr_lines)
 }
 
-fn finish_telemetry_result(
-    telemetry_session: &TelemetryRunSession,
-    thread_name: &str,
-    current_exit_code: i32,
-) -> CliRunResult {
-    match telemetry_session.finish(thread_name) {
-        Ok(()) => CliRunResult { exit_code: current_exit_code, ..CliRunResult::default() },
-        Err(error) => runtime_close_failure_result(current_exit_code, "TelemetryRunError", &error.to_string()),
-    }
-}
-
 fn runtime_close_failure_result(current_exit_code: i32, error_type: &str, error_message: &str) -> CliRunResult {
     if current_exit_code == 0 {
         let stderr_lines = render_failed_lines(error_type, error_message);
@@ -671,9 +689,9 @@ mod tests {
 
     use super::{
         HostRunHooks, RunnerProcessRuntimeState, check_interruption, completed_terminal_result, configure_jax_runtime,
-        failed_terminal_result, interrupted_terminal_result, lock_runtime_state, preflight_compiled_runs, run_cli,
-        run_compiled_cli, run_compiled_runs, runtime_close_failure_result, terminal_result_from_error,
-        validate_jax_gpu_runtime,
+        failed_terminal_result, interrupted_terminal_result, lock_runtime_state, observe_final_signal,
+        preflight_compiled_runs, run_cli, run_compiled_cli, run_compiled_runs, runtime_close_failure_result,
+        terminal_result_from_error, validate_jax_gpu_runtime,
     };
     use crate::jax_runtime::{JaxRuntimeSetupSession, build_jax_runtime_policy};
     use crate::test_support::{
@@ -794,14 +812,10 @@ mod tests {
     #[test]
     fn terminal_results_distinguish_success_failure_and_interruptions() {
         let mut host = TestNativeRunHost::default();
-        let completion = completed_terminal_result(
-            &mut host,
-            &[g_engine::PhenotypeRunArtifact {
-                output_run_directory: "run".to_string(),
-                parquet_dataset_directory: "run/parquet".to_string(),
-            }],
-        )
-        .expect("completion output should render");
+        let completion = completed_terminal_result(&[g_engine::PhenotypeRunArtifact {
+            output_run_directory: "run".to_string(),
+            parquet_dataset_directory: "run/parquet".to_string(),
+        }]);
         assert_eq!(completion.exit_code, 0);
         assert_eq!(
             completion.stdout_chunks,
@@ -847,6 +861,68 @@ mod tests {
         );
     }
 
+    fn completed_output() -> CliRunResult {
+        completed_terminal_result(&[g_engine::PhenotypeRunArtifact {
+            output_run_directory: "saved-run".to_string(),
+            parquet_dataset_directory: "saved-run/parts".to_string(),
+        }])
+    }
+
+    #[test]
+    fn late_signal_preserves_saved_paths_and_stops_before_the_next_batch_entry() {
+        for (kind, signal, code) in [(TestErrorKind::Sigint, "SIGINT", 130), (TestErrorKind::Sigterm, "SIGTERM", 143)] {
+            for run_count in [1, 2] {
+                let mut host = TestNativeRunHost {
+                    interruption_results: [Err(TestHostError { kind, message: signal.to_string() })].into(),
+                    ..TestNativeRunHost::default()
+                };
+                let output = observe_final_signal(&mut host, completed_output()).into_batch_output(1, run_count);
+                assert_eq!(output.exit_code, if run_count == 1 { 0 } else { code });
+                assert_eq!(output.stdout_chunks, completed_output().stdout_chunks);
+                let stderr = output.stderr_chunks.concat();
+                assert!(stderr.contains(signal));
+                assert!(!stderr.contains("for resume"));
+                assert_eq!(stderr.contains("Batch stopped before run 2."), run_count == 2);
+            }
+        }
+    }
+
+    #[test]
+    fn timing_failure_and_late_signal_preserve_paths_and_the_first_error() {
+        let mut output = completed_output();
+        output.append(runtime_close_failure_result(output.exit_code, "TimingFileError", "timing failed"));
+        output.append(runtime_close_failure_result(output.exit_code, "TelemetryRunError", "telemetry failed"));
+        let mut host = TestNativeRunHost {
+            interruption_results: [Err(TestHostError::sigint("late signal"))].into(),
+            ..TestNativeRunHost::default()
+        };
+        let finished = observe_final_signal(&mut host, output);
+        assert_eq!(finished.output.exit_code, 1);
+        assert_eq!(finished.output.stdout_chunks, completed_output().stdout_chunks);
+        assert_eq!(finished.output.stderr_chunks, ["Error: timing failed\n"]);
+        assert!(finished.late_signal.is_none());
+        assert!(host.interruption_results.is_empty());
+    }
+
+    #[test]
+    fn final_signal_check_preserves_flushed_interruption_and_classifies_non_signal_errors() {
+        let mut host = TestNativeRunHost {
+            interruption_results: [
+                Err(TestHostError::sigint("late signal")),
+                Err(TestHostError::failure("handler failed")),
+            ]
+            .into(),
+            ..TestNativeRunHost::default()
+        };
+        let interrupted = interrupted_terminal_result(NativeRunInterruption::Sigterm);
+        let finished = observe_final_signal(&mut host, interrupted);
+        assert_eq!(finished.output, interrupted_terminal_result(NativeRunInterruption::Sigterm));
+        let failed = observe_final_signal(&mut host, completed_output());
+        assert_eq!(failed.output.exit_code, 1);
+        assert_eq!(failed.output.stdout_chunks, completed_output().stdout_chunks);
+        assert_eq!(failed.output.stderr_chunks, ["Error: handler failed\n"]);
+    }
+
     #[test]
     fn jax_configuration_skips_reconfiguration_and_applies_cpu_policy_once() {
         let mut run_plan =
@@ -855,18 +931,11 @@ mod tests {
         let policy = build_jax_runtime_policy(&run_plan).expect("test JAX policy should build");
         let mut host = TestNativeRunHost::default();
         let mut skipped_session = JaxRuntimeSetupSession::new(false, &policy);
-        configure_jax_runtime(
-            &mut host,
-            &mut skipped_session,
-            &g_runtime::TelemetryRunSession::default(),
-            "test-thread",
-        )
-        .expect("configured runtime should be reused");
+        configure_jax_runtime(&mut host, &mut skipped_session).expect("configured runtime should be reused");
         assert!(host.calls.is_empty());
 
         let mut setup_session = JaxRuntimeSetupSession::new(true, &policy);
-        configure_jax_runtime(&mut host, &mut setup_session, &g_runtime::TelemetryRunSession::default(), "test-thread")
-            .expect("CPU runtime should configure");
+        configure_jax_runtime(&mut host, &mut setup_session).expect("CPU runtime should configure");
         assert_eq!(host.calls, ["apply_jax_config_updates"]);
         assert_eq!(host.config_update_names.len(), 7);
     }
@@ -947,8 +1016,9 @@ mod tests {
         let mut run_plan = fixture.run_plan(g_plan::AssociationMode::Regenie2Linear);
         run_plan.compute.jax_cache_directory = Some(fixture.root_path().join("jax-cache").display().to_string());
         let mut host = TestNativeRunHost::default();
-        let output =
-            run_compiled_cli(compiled_run(run_plan), &mut host).expect("engine failure should become terminal output");
+        let output = run_compiled_cli(compiled_run(run_plan), &mut host)
+            .expect("engine failure should become terminal output")
+            .output;
 
         assert_eq!(output.exit_code, 1);
         let error_text = output.stderr_chunks.concat();
@@ -963,6 +1033,28 @@ mod tests {
         ]));
         assert_eq!(host.calls.last(), Some(&"check_interruption"));
         assert!(!host.calls.contains(&"observe_jax_devices"));
+    }
+
+    #[test]
+    fn late_interrupt_cannot_replace_an_invalid_bgen_error() {
+        if !execute_isolated_test_body(
+            "run::tests::late_interrupt_cannot_replace_an_invalid_bgen_error",
+            "G_RUNNER_LATE_INTERRUPT_TEST_CHILD",
+        ) {
+            return;
+        }
+        let fixture = TemporaryRunFixture::new();
+        let mut run_plan = fixture.run_plan(g_plan::AssociationMode::Regenie2Linear);
+        run_plan.compute.jax_cache_directory = Some(fixture.root_path().join("jax-cache").display().to_string());
+        let mut host = TestNativeRunHost {
+            interruption_results: [Err(TestHostError::sigint("late signal"))].into(),
+            ..TestNativeRunHost::default()
+        };
+        let output = run_compiled_runs(vec![compiled_run(run_plan)], &mut host).expect("terminal output");
+        assert!(host.interruption_results.is_empty());
+        assert_eq!(output.exit_code, 1);
+        assert!(output.stderr_chunks.concat().contains("Unexpected end of file while reading BGEN bytes"));
+        assert!(!output.stderr_chunks.concat().contains("Interrupted"));
     }
 
     #[test]

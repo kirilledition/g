@@ -3,12 +3,12 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use g_runtime::{StageTimingRecorder, TelemetryRunError, TelemetryRunSession};
+use g_runtime::{StageTimingRecorder, TelemetryRunSession};
 use serde::Serialize;
 
 use crate::backend::AssociationBackend;
 use crate::delivery_execution::AssociationDeliveryReport;
-use crate::progress::{RunProgressError, RunProgressReporter};
+use crate::progress::RunProgressReporter;
 use crate::run::{RunEngine, RunExecutionError, RunHooks, RunPreparationError};
 
 const ASSOCIATION_BACKEND_SELECTED_EVENT_NAME: &str = "association_backend_selected";
@@ -77,12 +77,6 @@ pub(crate) enum CoordinatedRunDetailError<BackendError, HookError> {
     Preparation(#[from] RunPreparationError),
     #[error("Native run execution failed: {0}")]
     Execution(#[from] RunExecutionError<BackendError, HookError>),
-    #[error("Native run telemetry failed: {0}")]
-    Telemetry(#[from] TelemetryRunError),
-    #[error("Native run progress reporting failed: {0}")]
-    Progress(#[from] RunProgressError),
-    #[error("Native run diagnostic serialization failed: {0}")]
-    Diagnostic(#[from] serde_json::Error),
     #[error("Phenotype count exceeds native int64 telemetry capacity.")]
     PhenotypeCountOutOfRange,
     #[error("Processed chunk count exceeds native int64 telemetry capacity.")]
@@ -114,7 +108,7 @@ pub struct PhenotypeRunArtifact {
 ///
 /// # Errors
 ///
-/// Returns a typed preparation, execution, telemetry, or diagnostic error.
+/// Returns a preparation, execution or output validation error.
 pub fn execute_coordinated_run<Backend, Hooks, InitializeBackend>(
     run_plan: g_plan::RunPlan,
     effective_config_toml: String,
@@ -187,12 +181,12 @@ where
         Arc::new(RunProgressReporter::new(telemetry_session.clone(), thread_name.to_string(), association_mode))
     });
 
-    g_runtime::emit_diagnostic_event(
+    emit_diagnostic(
         "debug",
         "runner_execution_plan_build_started",
         "Building REGENIE execution plan.",
         &EmptyDiagnosticFields {},
-    )?;
+    );
     let preparation_start_time = Instant::now();
     let prepared_run = RunEngine::open(run_plan, effective_config_toml)?.prepare(hooks.resident_scan())?;
     let resolved_gpu_genotype_format = prepared_run.resolved_gpu_genotype_format();
@@ -204,41 +198,47 @@ where
         device: device.as_str(),
     };
     if telemetry_session.is_enabled() {
-        telemetry_session.emit_current_event(
-            thread_name,
+        observe(
             EXECUTION_PLAN_PREPARED_EVENT_NAME,
-            "info",
-            &execution_plan_fields,
-        )?;
+            telemetry_session.emit_current_event(
+                thread_name,
+                EXECUTION_PLAN_PREPARED_EVENT_NAME,
+                "info",
+                &execution_plan_fields,
+            ),
+        );
     } else {
-        g_runtime::emit_diagnostic_event(
+        emit_diagnostic(
             "info",
             "runner_execution_plan_prepared",
             "Prepared REGENIE execution plan.",
             &execution_plan_fields,
-        )?;
+        );
     }
-    telemetry_session.emit_current_event(
-        thread_name,
+    observe(
         ASSOCIATION_BACKEND_SELECTED_EVENT_NAME,
-        "info",
-        &AssociationBackendSelectedTelemetryFields {
-            association_mode: association_mode.as_str(),
-            association_backend_kind: resolved_gpu_genotype_format.association_backend_kind(),
-            device: device.as_str(),
-            genotype_format: resolved_gpu_genotype_format.as_str(),
-            phenotype: single_phenotype_name.as_deref(),
-            phenotype_count: (phenotype_count > 1).then_some(phenotype_count),
-        },
-    )?;
+        telemetry_session.emit_current_event(
+            thread_name,
+            ASSOCIATION_BACKEND_SELECTED_EVENT_NAME,
+            "info",
+            &AssociationBackendSelectedTelemetryFields {
+                association_mode: association_mode.as_str(),
+                association_backend_kind: resolved_gpu_genotype_format.association_backend_kind(),
+                device: device.as_str(),
+                genotype_format: resolved_gpu_genotype_format.as_str(),
+                phenotype: single_phenotype_name.as_deref(),
+                phenotype_count: (phenotype_count > 1).then_some(phenotype_count),
+            },
+        ),
+    );
     record_stage_duration(stage_timing_recorder.as_deref_mut(), "native_run_preparation", preparation_start_time);
 
-    g_runtime::emit_diagnostic_event(
+    emit_diagnostic(
         "debug",
         "runner_execution_plan_dispatch_started",
         "Dispatching REGENIE execution plan.",
         &ExecutionPlanDispatchDiagnosticFields { phenotype_count, association_mode: association_mode.as_str() },
-    )?;
+    );
     let backend = if prepared_run.has_pending_work() {
         match initialize_backend(prepared_run.run_plan(), hooks, stage_timing_recorder.as_deref_mut()) {
             Ok(backend) => Some(backend),
@@ -252,10 +252,10 @@ where
     record_stage_duration(stage_timing_recorder, "native_run_execution", execution_start_time);
 
     if let Some(progress_reporter) = progress_reporter {
-        progress_reporter.finish()?;
+        observe("final_progress", progress_reporter.finish());
     }
 
-    record_delivery_reports::<Backend::Error, Hooks::Error>(&execution.delivery_reports)?;
+    observe("delivery_reports", record_delivery_reports::<Backend::Error, Hooks::Error>(&execution.delivery_reports));
     complete_artifacts::<Backend::Error, Hooks::Error>(
         execution.completed_outputs,
         telemetry_session,
@@ -266,18 +266,30 @@ where
     )
 }
 
+// Diagnostic sinks do not own the execution result. The output manager
+// remains responsible for reporting errors from data and manifest writes.
+fn observe(event_name: &str, result: Result<(), impl std::fmt::Display>) {
+    if let Err(error) = result {
+        tracing::warn!(target: "g.engine", event_name, error = %error, "Run diagnostic failed.");
+    }
+}
+
+fn emit_diagnostic(level: &str, event_name: &str, message: &str, fields: &impl Serialize) {
+    observe(event_name, g_runtime::emit_diagnostic_event(level, event_name, message, fields));
+}
+
 fn record_delivery_reports<BackendError, HookError>(
     delivery_reports: &[AssociationDeliveryReport],
 ) -> Result<(), CoordinatedRunDetailError<BackendError, HookError>> {
     for (group_index, report) in delivery_reports.iter().enumerate() {
         let processed_chunk_count = i64::try_from(report.processed_chunk_count)
             .map_err(|_| CoordinatedRunDetailError::ProcessedChunkCountOutOfRange)?;
-        g_runtime::emit_diagnostic_event(
+        emit_diagnostic(
             "debug",
             "native_dispatch_delivery_finished",
             "Association group delivery finished.",
             &DeliveryFinishedDiagnosticFields { group_index, processed_chunk_count },
-        )?;
+        );
         for warning in &report.warnings {
             let nonconverged_count = u64::try_from(warning.nonconverged_count)
                 .map_err(|_| CoordinatedRunDetailError::AssociationWarningCountOutOfRange)?;
@@ -315,36 +327,42 @@ fn complete_artifacts<BackendError, HookError>(
     if phenotype_count == 1 {
         let phenotype_name = single_phenotype_name.ok_or(CoordinatedRunDetailError::MissingPhenotypeOutput)?;
         let artifact = artifacts.first().ok_or(CoordinatedRunDetailError::MissingPhenotypeOutput)?;
-        telemetry_session.emit_current_event(
-            thread_name,
+        observe(
             WRITER_FINISHED_EVENT_NAME,
-            "info",
-            &PhenotypeWriterFinishedTelemetryFields {
-                association_mode: association_mode.as_str(),
-                phenotype: phenotype_name,
-                parquet_dataset_path: &artifact.parquet_dataset_directory,
-            },
-        )?;
+            telemetry_session.emit_current_event(
+                thread_name,
+                WRITER_FINISHED_EVENT_NAME,
+                "info",
+                &PhenotypeWriterFinishedTelemetryFields {
+                    association_mode: association_mode.as_str(),
+                    phenotype: phenotype_name,
+                    parquet_dataset_path: &artifact.parquet_dataset_directory,
+                },
+            ),
+        );
     } else {
         let parquet_dataset_paths =
             artifacts.iter().map(|artifact| artifact.parquet_dataset_directory.as_str()).collect::<Vec<_>>();
-        telemetry_session.emit_current_event(
-            thread_name,
+        observe(
             WRITER_FINISHED_EVENT_NAME,
-            "info",
-            &MultiPhenotypeWriterFinishedTelemetryFields {
-                association_mode: association_mode.as_str(),
-                phenotype_count,
-                parquet_dataset_paths: &parquet_dataset_paths,
-            },
-        )?;
+            telemetry_session.emit_current_event(
+                thread_name,
+                WRITER_FINISHED_EVENT_NAME,
+                "info",
+                &MultiPhenotypeWriterFinishedTelemetryFields {
+                    association_mode: association_mode.as_str(),
+                    phenotype_count,
+                    parquet_dataset_paths: &parquet_dataset_paths,
+                },
+            ),
+        );
     }
-    g_runtime::emit_diagnostic_event(
+    emit_diagnostic(
         "info",
         "runner_metadata_artifacts_completed",
         "Completed REGENIE run artifacts.",
         &ArtifactsCompletedDiagnosticFields { association_mode: association_mode.as_str(), phenotype_count },
-    )?;
+    );
     Ok(artifacts)
 }
 

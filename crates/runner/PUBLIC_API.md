@@ -31,6 +31,10 @@ compatibility with any JAX policy already configured in the process. Fresh runs
 initialize the backend before engine preparation, preserving startup failure
 behavior without newly initialized output manifests.
 
+Completed paths survive late signals and diagnostic shutdown errors. A
+signal after output completion prevents a subsequent batch entry from
+starting. Failures and flushed interruptions retain their original status.
+
 ## This crate must not expose
 
 PyO3, NumPy, JAX objects, user configuration DTOs, direct output writers, or a

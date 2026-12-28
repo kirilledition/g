@@ -44,7 +44,9 @@ enum TestFailureStage {
     Upload,
     UploadPanic,
     Compute,
+    SecondCompute,
     Materialize,
+    MaterializePanic,
     ComputePanic,
 }
 
@@ -101,6 +103,8 @@ struct TestBackend {
     compute_gate_receiver: Option<Receiver<()>>,
     gated_compute_start: Option<usize>,
     first_materialization_gate: Option<Receiver<()>>,
+    first_materialization_started: Option<Sender<()>>,
+    panic_on_release: bool,
 }
 
 impl TestBackend {
@@ -116,6 +120,8 @@ impl TestBackend {
             compute_gate_receiver: None,
             gated_compute_start: None,
             first_materialization_gate: None,
+            first_materialization_started: None,
+            panic_on_release: false,
         }
     }
 
@@ -168,6 +174,7 @@ impl AssociationBackend for TestBackend {
     fn release_chromosome(&self, chromosome: Self::ChromosomeState) {
         self.chromosome_release_count.fetch_add(1, Ordering::SeqCst);
         self.record_event(format!("release:{chromosome}"));
+        assert!(!self.panic_on_release, "intentional chromosome release panic");
     }
 
     fn transfer_batch(
@@ -211,7 +218,9 @@ impl AssociationBackend for TestBackend {
         let variant_start_index = input.variant_start_index;
         self.record_event(format!("compute:{chromosome}:{variant_start_index}"));
         assert!(self.failure_stage != TestFailureStage::ComputePanic, "intentional compute panic");
-        if self.failure_stage == TestFailureStage::Compute {
+        if self.failure_stage == TestFailureStage::Compute
+            || (self.failure_stage == TestFailureStage::SecondCompute && variant_start_index == TEST_VARIANT_COUNT)
+        {
             return Err(TestBackendError("compute"));
         }
         if self.gated_compute_start == Some(variant_start_index) {
@@ -247,9 +256,14 @@ impl AssociationBackend for TestBackend {
         if result.variant_start_index == 0
             && let Some(gate) = &self.first_materialization_gate
         {
+            if let Some(started) = &self.first_materialization_started {
+                started.send(()).expect("test observes materialization starting");
+            }
             gate.recv_timeout(TEST_SYNCHRONIZATION_TIMEOUT)
                 .expect("test releases the materialization gate before the timeout");
+            self.record_event("materialization_finished".to_string());
         }
+        assert_ne!(self.failure_stage, TestFailureStage::MaterializePanic, "intentional materialization panic");
         if self.failure_stage == TestFailureStage::Materialize {
             return Err(TestBackendError("materialize"));
         }
@@ -742,6 +756,69 @@ fn scheduler_propagates_each_backend_failure_stage() {
             error,
             SchedulerError::Backend { stage, source: TestBackendError(_) }
                 if stage == expected_stage
+        ));
+        drop(pipeline);
+        assert_eq!(backend.chromosome_release_count.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[test]
+fn scheduler_keeps_chromosome_alive_during_materialization_on_failure_and_cancellation() {
+    for failure_stage in [TestFailureStage::SecondCompute, TestFailureStage::None] {
+        let (started, materializing) = crossbeam_channel::bounded(1);
+        let (release, gate) = crossbeam_channel::bounded(1);
+        let backend = Arc::new(TestBackend {
+            first_materialization_gate: Some(gate),
+            first_materialization_started: Some(started),
+            ..TestBackend::new(failure_stage)
+        });
+        let group = ();
+        let mut pipeline = AssociationBatchPipeline::new(Arc::clone(&backend), &group).expect("scheduler starts");
+        let release_gate = StageGateRelease::new(release);
+        pipeline.prepare_chromosome(7).expect("chromosome is prepared");
+        let first = build_scheduled_batch(0, 2, 2, ActiveTraitSelection::All);
+        assert!(pipeline.try_submit(first).expect("first batch is submitted").is_none());
+        materializing.recv_timeout(TEST_SYNCHRONIZATION_TIMEOUT).expect("materialization starts");
+        if failure_stage == TestFailureStage::SecondCompute {
+            let second = build_scheduled_batch(2, 2, 2, ActiveTraitSelection::All);
+            assert!(pipeline.try_submit(second).expect("second batch is submitted").is_none());
+            let error = pipeline.receive().expect_err("compute error is visible while materialization is blocked");
+            assert!(matches!(error, SchedulerError::Backend { stage: "compute", source: TestBackendError("compute") }));
+        }
+
+        let shutdown = pipeline.compute_shutdown_started.clone();
+        std::thread::scope(|scope| {
+            let cleanup = scope.spawn(move || drop(pipeline));
+            let mut gate = release_gate;
+            shutdown.recv_timeout(TEST_SYNCHRONIZATION_TIMEOUT).expect("compute worker begins shutdown");
+            assert_eq!(backend.chromosome_release_count.load(Ordering::SeqCst), 0);
+            gate.release();
+            cleanup.join().expect("pipeline teardown succeeds");
+        });
+        assert_eq!(backend.chromosome_release_count.load(Ordering::SeqCst), 1);
+        let events = backend.events.lock().expect("test events are available");
+        let finished = events.iter().position(|event| event == "materialization_finished").expect("materialized");
+        let released = events.iter().position(|event| event == "release:7").expect("released");
+        assert!(finished < released, "{events:?}");
+    }
+}
+
+#[test]
+fn scheduler_preserves_worker_panic_when_chromosome_release_also_panics() {
+    for (failure_stage, expected_worker) in
+        [(TestFailureStage::ComputePanic, "compute"), (TestFailureStage::MaterializePanic, "materialization")]
+    {
+        let backend = Arc::new(TestBackend { panic_on_release: true, ..TestBackend::new(failure_stage) });
+        let group = ();
+        let mut pipeline = AssociationBatchPipeline::new(Arc::clone(&backend), &group).expect("scheduler starts");
+        pipeline.prepare_chromosome(7).expect("chromosome is prepared");
+        let batch = build_scheduled_batch(0, 2, 2, ActiveTraitSelection::All);
+        assert!(pipeline.try_submit(batch).expect("batch is submitted").is_none());
+        let error = pipeline.receive().expect_err("worker panic reaches receiver");
+        assert!(matches!(
+            error,
+            SchedulerError::WorkerPanicked { worker, message }
+                if worker == expected_worker && message.contains(&format!("intentional {expected_worker} panic"))
         ));
         drop(pipeline);
         assert_eq!(backend.chromosome_release_count.load(Ordering::SeqCst), 1);

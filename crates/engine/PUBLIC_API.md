@@ -91,6 +91,16 @@ batch lifecycle without cloning; compressed batches materialize exact integer
 summaries, which the genotype crate validates and converts on the
 materialization worker before any writer sees the batch.
 
+On error or cancellation, the compute worker closes the device-result
+queue and waits for materialization to finish before releasing the active
+chromosome. The scheduler reports the first worker error even if cleanup
+also fails. Normal chromosome transitions still drain submitted batches
+before handing the chromosome back to the backend.
+
+After the writer completes, the coordinator returns the saved output paths
+even if a final progress or telemetry event fails. Errors in the actual
+write or manifest commit still propagate to the runner.
+
 Eligible GPU backends can advertise immutable shared-source batches. Source
 preparation or selection returning `None` after admission is a typed delivery
 failure. Linear tiles admit two to eight packed8 groups and share a decode when

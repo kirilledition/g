@@ -183,14 +183,14 @@ Generated from Git-tracked files under `crates/` and `src/` using [`cloc`](https
 
 | Language | Files | Blank | Comment | Code |
 | --- | ---: | ---: | ---: | ---: |
-| Rust | 192 | 3,141 | 1,227 | 33,546 |
-| Python | 40 | 740 | 586 | 4,459 |
-| C++ | 2 | 119 | 6 | 1,108 |
-| Markdown | 13 | 141 | 0 | 585 |
-| CUDA | 2 | 24 | 2 | 474 |
-| TOML | 12 | 39 | 5 | 240 |
+| Rust | 208 | 3,621 | 1,712 | 40,418 |
+| Python | 41 | 905 | 814 | 5,433 |
+| C++ | 2 | 163 | 41 | 1,674 |
+| CUDA | 2 | 64 | 44 | 1,086 |
+| Markdown | 13 | 184 | 0 | 909 |
+| TOML | 12 | 39 | 5 | 241 |
 | C/C++ Header | 1 | 12 | 3 | 56 |
-| **Total** | 262 | 4,216 | 1,829 | 40,468 |
+| **Total** | 279 | 4,988 | 2,619 | 49,817 |
 
 `cloc` version: `2.10`.
 <!-- code-size-summary:end -->

@@ -176,6 +176,7 @@ where
             if current_chromosome.as_deref() != Some(chromosome.as_ref()) {
                 drain_pending_batches(&mut pipeline, &request.settings)?;
                 pipeline.release_chromosome()?;
+                check_interruption().map_err(DeliveryError::Interrupted)?;
                 let chromosome_state = prepare_chromosome_state(
                     backend.as_ref(),
                     &group_state,
@@ -185,6 +186,7 @@ where
                     &mut warnings,
                 )?;
                 pipeline.prepare_chromosome(chromosome_state)?;
+                check_interruption().map_err(DeliveryError::Interrupted)?;
                 current_chromosome = Some(chromosome);
             }
 

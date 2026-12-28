@@ -26,6 +26,15 @@ fixture.
 
 ## Correctness Oracle
 
+The parity harness records the inputs, prediction files, reference files and
+configuration before execution. It records the ordered Parquet parts and run
+metadata before loading the results. It checks these snapshots again before
+writing a qualification report. A changed file or a changed set of parts
+invalidates the comparison. This adds a second read of the BGEN file during
+qualification. Keep inputs immutable and use a dedicated output directory.
+The checks compare snapshots and cannot detect a temporary change reverted
+between reads.
+
 Use an independently generated, version-pinned upstream REGENIE output as the
 primary oracle whenever the project claims REGENIE compatibility. The current
 goldens use upstream REGENIE v4.1 and are recorded in

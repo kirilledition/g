@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import dataclasses
+import hashlib
+import json
+import types
 from pathlib import Path
 
 import numpy as np
@@ -466,6 +469,125 @@ def test_missing_prediction_member_skips_optional_run_and_fails_required_run(
         tests.test_regenie2_parity.require_or_skip_workflow_data(workflow)
 
 
+@pytest.mark.parametrize(
+    "change",
+    [
+        "none",
+        "bgen",
+        "sample_link",
+        "prediction_list",
+        "loco",
+        "reference",
+        "log",
+        "scores",
+        "config",
+        "part",
+        "extra",
+        "metadata",
+    ],
+)
+def test_qualification_rejects_changed_artifacts(
+    tmp_path: Path, tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    """An otherwise matching Firth scan must report only the verified files."""
+    import g._core
+    import tests.test_regenie2_parity as parity
+
+    monkeypatch.setattr(parity, "DATA_DIRECTORY", tmp_path)
+    monkeypatch.setenv(parity.REPORT_DIRECTORY_ENVIRONMENT_VARIABLE, str(tmp_path / "reports"))
+    monkeypatch.setattr(g._core, "__file__", __file__)
+    workflow = parity.BINARY_APPROXIMATE_FIRTH_WORKFLOW
+    inputs = parity.workflow_input_paths(workflow)
+    for name, path in inputs.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(name)
+    prediction = inputs["prediction_list"].with_name("test.loco")
+    prediction.write_text("prediction")
+    inputs["prediction_list"].write_text(f"trait {prediction.name}\n")
+    digest = tests.parity.harness.sha256_file
+    reference = tmp_path / workflow.expected_output_relative_path
+    scores = tmp_path / parity.BINARY_SCORE_ONLY_WORKFLOW.expected_output_relative_path
+    log = tmp_path / workflow.expected_log_relative_path
+    log.write_text("Number of tests with Firth correction : 0\nNumber of failed tests : (0/0)\n")
+    table = variant_frame(beta_values=[1.25, 2.5], log10p_values=[1.0, 1.0]).with_columns(
+        A1FREQ=pl.lit(0.25), CHISQ=pl.lit(1.0), N=pl.lit(100), SE=pl.lit(0.5), TEST=pl.lit("ADD")
+    )
+    for path in (reference, scores):
+        table.write_csv(path, separator=" ")
+    workflow = dataclasses.replace(
+        workflow,
+        input_sha256={name: digest(path) for name, path in inputs.items()},
+        prediction_file_sha256={prediction.relative_to(tmp_path).as_posix(): digest(prediction)},
+        expected_output_sha256=digest(reference),
+        expected_log_sha256=digest(log),
+        expected_row_count=table.height,
+        expected_correction_count=0,
+        expected_correction_failure_count=0,
+    )
+    monkeypatch.setattr(
+        parity,
+        "BINARY_SCORE_ONLY_WORKFLOW",
+        dataclasses.replace(
+            parity.BINARY_SCORE_ONLY_WORKFLOW,
+            input_sha256=workflow.input_sha256,
+            prediction_file_sha256=workflow.prediction_file_sha256,
+            expected_output_sha256=digest(scores),
+        ),
+    )
+
+    def native_run(arguments: list[str]) -> types.SimpleNamespace:
+        config = Path(arguments[-1])
+        run = config.with_suffix("") / "trait.run"
+        parts = run / "parts"
+        parts.mkdir(parents=True)
+        (run / "run_manifest.json").write_text("{}")
+        (run / "effective_config.toml").write_bytes(config.read_bytes())
+        observed = table.drop("TEST").with_columns(
+            CORRECTION_METHOD=pl.lit("score"), CORRECTION_STATUS=pl.lit("success")
+        )
+        observed.write_parquet(parts / "part0.parquet")
+        paths = {**inputs, "loco": prediction, "log": log, "config": config, "reference": reference, "scores": scores}
+        if change in paths:
+            target = paths[change]
+            original = target.read_text()
+            target.write_text(original.replace("1.25", "1.250") if target in (reference, scores) else original + "\n")
+        if change == "sample_link":
+            sample = inputs["sample"]
+            copy = sample.rename(sample.with_suffix(".copy"))
+            sample.symlink_to(copy)
+        return types.SimpleNamespace(exit_code=0)
+
+    monkeypatch.setattr(g._core.cli, "run", native_run)
+    results = parity.run_workflow(workflow, tmp_path_factory, jax_cache_directory=tmp_path / "cache")
+    run = results.output_root / "trait.run"
+    part = run / "parts/part0.parquet"
+
+    def git_output(*arguments: str) -> bytes:
+        """Simulate a late output change as report generation starts after numerical comparison."""
+        if arguments == ("status", "--short"):
+            if change == "part":
+                part.write_bytes(b"replaced")
+            elif change == "extra":
+                part.with_name("part1.parquet").write_bytes(part.read_bytes())
+            elif change == "metadata":
+                (run / "run_manifest.json").write_text('{"changed":true}')
+        return b""
+
+    monkeypatch.setattr(parity, "git_output", git_output)
+    if change == "none":
+        report = json.loads(parity.assert_and_record_workflow_qualification(workflow, results).read_text())
+        assert report["qualification"]["passed"] is True
+        expected = hashlib.sha256(b"trait.run/parts/part0.parquet\0" + bytes.fromhex(digest(part)))
+        assert report["output"]["parquet_dataset_sha256"] == expected.hexdigest()
+        assert report["output"]["parquet_files"] == [
+            {"relative_path": "trait.run/parts/part0.parquet", "sha256": digest(part)}
+        ]
+    else:
+        with pytest.raises(AssertionError, match="Artifacts changed during qualification"):
+            parity.assert_and_record_workflow_qualification(workflow, results)
+        assert not (tmp_path / "reports").exists()
+
+
 def test_failure_reporting_never_masks_original_contract_error(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -499,8 +621,8 @@ def test_failure_reporting_never_masks_original_contract_error(
         baseline_results=baseline_results,
         output_root=tmp_path / "output",
         config_path=tmp_path / "config.toml",
-        observed_input_sha256={},
-        observed_prediction_file_sha256={},
+        inputs=tests.test_regenie2_parity.WorkflowArtifacts({}, {}, {}, (), ""),
+        outputs=tests.test_regenie2_parity.OutputArtifacts({}, {}),
         reference_correction_summary=None,
     )
 

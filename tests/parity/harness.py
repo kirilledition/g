@@ -163,7 +163,11 @@ def read_direct_parquet_dataset(output_root: Path) -> pl.DataFrame:
     Raises:
         AssertionError: If the run or direct Parquet-parts contract is absent.
     """
-    parquet_paths = direct_parquet_paths(output_root)
+    return read_parquet_parts(direct_parquet_paths(output_root))
+
+
+def read_parquet_parts(parquet_paths: tuple[Path, ...]) -> pl.DataFrame:
+    """Read exactly the ordered parts selected for comparison."""
     return pl.concat((pl.read_parquet(path, glob=False) for path in parquet_paths), how="vertical")
 
 
@@ -196,13 +200,13 @@ def assert_file_sha256(file_path: Path, expected_sha256: str) -> None:
         )
 
 
-def sha256_file_set(file_paths: tuple[Path, ...], *, root: Path) -> str:
+def sha256_file_set(file_hashes: dict[Path, str], *, root: Path) -> str:
     """Hash relative names and contents for an ordered file set."""
     digest = hashlib.sha256()
-    for file_path in file_paths:
+    for file_path, file_hash in file_hashes.items():
         digest.update(file_path.relative_to(root).as_posix().encode())
         digest.update(b"\0")
-        digest.update(bytes.fromhex(sha256_file(file_path)))
+        digest.update(bytes.fromhex(file_hash))
     return digest.hexdigest()
 
 

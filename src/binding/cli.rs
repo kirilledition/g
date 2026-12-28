@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use g_runner as native_runner;
-use pyo3::exceptions::{PyException, PyKeyboardInterrupt, PyRuntimeError};
+use pyo3::exceptions::{PyException, PyKeyboardInterrupt, PyRuntimeError, PyRuntimeWarning};
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 
@@ -140,16 +140,15 @@ impl native_runner::NativeRunHost for PythonRunHost {
 
     fn failed_event(&mut self, error: &Self::Error) -> native_runner::NativeRunFailure {
         Python::attach(|py| {
-            let event_payload = || -> PyResult<native_runner::NativeRunFailure> {
-                let error = error.value(py);
-                let error_type = error.get_type().name()?.to_string_lossy().into_owned();
-                let error_message = error.str()?.to_string_lossy().into_owned();
-                Ok(native_runner::NativeRunFailure { error_type, error_message })
-            };
-            event_payload().unwrap_or_else(|event_error| native_runner::NativeRunFailure {
-                error_type: "PythonError".to_string(),
-                error_message: event_error.to_string(),
-            })
+            let error = error.value(py);
+            let error_type = error
+                .get_type()
+                .name()
+                .map_or_else(|_| "PythonError".to_owned(), |name| name.to_string_lossy().into_owned());
+            // The runner renders the original exception type when the message is empty.
+            let error_message =
+                error.str().map_or_else(|_| String::new(), |message| message.to_string_lossy().into_owned());
+            native_runner::NativeRunFailure { error_type, error_message }
         })
     }
 
@@ -165,6 +164,27 @@ impl native_runner::NativeRunHost for PythonRunHost {
         Operation: FnOnce() -> ResultValue + Send,
     {
         Python::attach(|py| py.detach(operation))
+    }
+}
+
+impl PythonRunHost {
+    fn finish_cli(self, py: Python<'_>, inner: native_runner::CliRunResult) -> NativeCliRunResult {
+        // Only successful runs checked every logical row. Unconfirmed cache
+        // entries are checked locally on reuse, including after a failed update.
+        if inner.exit_code == 0 {
+            for validation in self.pending_validations {
+                if validation.bind(py).setattr("complete", true).is_err() {
+                    // A warnings-as-errors policy must also preserve the durable result.
+                    let _ = PyErr::warn(
+                        py,
+                        &py.get_type::<PyRuntimeWarning>(),
+                        c"Run completed, but a packed8 cache validation flag could not be updated.",
+                        1,
+                    );
+                }
+            }
+        }
+        NativeCliRunResult { inner }
     }
 }
 
@@ -194,15 +214,7 @@ impl NativeCliRunResult {
 pub(crate) fn run(py: Python<'_>, arguments: Vec<String>) -> PyResult<NativeCliRunResult> {
     let mut host = PythonRunHost::default();
     let inner = native_runner::run_cli(&arguments, &mut host)?;
-    // A successful CLI has drained every scheduler and checked the raw
-    // statistics of every logical row. A failed or interrupted CLI may
-    // have decoded batches that never reached the materialization worker.
-    if inner.exit_code == 0 {
-        for validation in host.pending_validations {
-            validation.bind(py).setattr("complete", true)?;
-        }
-    }
-    Ok(NativeCliRunResult { inner })
+    Ok(host.finish_cli(py, inner))
 }
 
 pub(crate) fn register_module(module: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -216,6 +228,73 @@ mod tests {
     use g_runner::NativeRunHost;
 
     use super::*;
+
+    #[test]
+    fn cache_update_failure_keeps_artifacts_and_continues_other_validations() {
+        Python::initialize();
+        Python::attach(|py| {
+            let flag = PyModule::new(py, "validation").expect("writable flag");
+            let host = PythonRunHost { pending_validations: vec![py.None(), flag.clone().into_any().unbind()] };
+            let result = native_runner::CliRunResult {
+                exit_code: 0,
+                stdout_chunks: vec![
+                    "Success. Run saved to /result\n".into(),
+                    "Parquet dataset saved to /result/parts\n".into(),
+                ],
+                stderr_chunks: vec!["earlier warning\n".into()],
+            };
+            let expected = result.stdout_chunks.clone();
+            let completed = host.finish_cli(py, result);
+            assert_eq!(completed.exit_code(), 0);
+            assert_eq!(completed.inner.stdout_chunks, expected);
+            assert_eq!(completed.inner.stderr_chunks, ["earlier warning\n"]);
+            assert!(flag.getattr("complete").expect("updated flag").is_truthy().expect("boolean flag"));
+        });
+    }
+
+    #[test]
+    fn failed_and_interrupted_runs_leave_validation_unconfirmed() {
+        Python::initialize();
+        Python::attach(|py| {
+            for exit_code in [1, 130, 143] {
+                let flag = PyModule::new(py, "validation").expect("writable flag");
+                let host = PythonRunHost { pending_validations: vec![flag.clone().into_any().unbind()] };
+                let result = native_runner::CliRunResult { exit_code, ..native_runner::CliRunResult::default() };
+                assert_eq!(host.finish_cli(py, result).exit_code(), exit_code);
+                assert!(!flag.hasattr("complete").expect("flag lookup"));
+            }
+        });
+    }
+
+    #[test]
+    fn unprintable_python_failure_preserves_the_original_type() {
+        Python::initialize();
+        Python::attach(|py| {
+            let exception = py
+                .eval(c"type('UnprintableFailure', (RuntimeError,), {'__str__': lambda self: 1 / 0})()", None, None)
+                .expect("exception with failing __str__");
+            let failure = PythonRunHost::default().failed_event(&PyErr::from_value(exception));
+            assert_eq!(failure.error_type, "UnprintableFailure");
+            assert!(failure.error_message.is_empty());
+        });
+    }
+
+    #[test]
+    fn flushing_preserves_ordinary_signal_handler_exceptions() {
+        Python::initialize();
+        Python::attach(|py| {
+            let mut host = PythonRunHost::default();
+            let error = PyRuntimeError::new_err("signal handler failed");
+            let original = error.value(py).as_ptr();
+            let failure = host.flushed_interruption_error(error);
+            assert_eq!(failure.value(py).as_ptr(), original);
+            assert_eq!(host.interruption_kind(&failure), None);
+            let interrupt = host.flushed_interruption_error(PyKeyboardInterrupt::new_err("stop"));
+            assert_eq!(host.interruption_kind(&interrupt), Some(native_runner::NativeRunInterruption::FlushedSigint));
+            let terminate = host.flushed_interruption_error(NativeSigtermRequested::new_err("terminate"));
+            assert_eq!(host.interruption_kind(&terminate), Some(native_runner::NativeRunInterruption::Sigterm));
+        });
+    }
 
     #[test]
     fn backend_interruptions_preserve_original_python_exception() {

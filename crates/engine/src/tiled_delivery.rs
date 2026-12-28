@@ -384,6 +384,7 @@ where
         if delivery.current_chromosome.as_deref() != Some(chromosome.as_ref()) {
             let pipeline = &mut pipelines[group_index];
             pipeline.release_chromosome()?;
+            check_interruption().map_err(DeliveryError::Interrupted)?;
             let chromosome_state = prepare_chromosome_state(
                 backend,
                 &groups[group_index],
@@ -393,6 +394,7 @@ where
                 &mut delivery.report.warnings,
             )?;
             pipeline.prepare_chromosome(chromosome_state)?;
+            check_interruption().map_err(DeliveryError::Interrupted)?;
             delivery.current_chromosome = Some(Arc::clone(chromosome));
         }
     }

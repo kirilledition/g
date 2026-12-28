@@ -67,14 +67,26 @@ The native CLI owns:
 2. construction of the runtime session from resolved, plan-free policy;
 3. frontend diagnostic recording;
 4. run, writer, and artifact events;
-5. timing/profile serialization;
-6. terminal result rendering;
+5. terminal result rendering;
+6. timing/profile serialization;
 7. telemetry close and writer counters.
 
 Help, parser errors, and validation failures return before JAX/backend
 construction. Active run failures produce a concise terminal error and a typed
 `run_failed` event. Graceful SIGINT/SIGTERM produces signal metadata and the
 signal-derived exit code after resumable writer flushing.
+
+After the output manager finishes, diagnostic events and final progress
+updates are best effort. A failure to emit an event cannot invalidate
+completed output. Input, computation, writer and manifest errors still fail
+the run. A failure while closing a required diagnostic sink can change a
+successful exit to a failure, preserving all completed paths. It cannot
+replace a prior failure or interruption.
+
+The runner checks pending signals before dropping the current run's SIGTERM
+scope. A late signal stops a batch before its next entry. A successful final
+entry keeps its result and prints a warning. Only an interruption handled
+by the writer can claim that queued chunks were flushed for resume.
 
 The `writer_finished` event reports `parquet_dataset_path` for one phenotype or
 `parquet_dataset_paths` for a multi-phenotype run. These required paths point to
@@ -126,7 +138,7 @@ to preserve the public JSON shape without duplicate maps. Engine stages record
 through the native host; final timing files are written on success, failure,
 and interruption. A timing
 write error fails an otherwise successful run but never masks the primary run
-or interruption error.
+or interruption error. Standard output retains the saved artifact paths.
 
 Stage timing records only host stages that have active production producers.
 

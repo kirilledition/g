@@ -48,6 +48,25 @@ pytestmark = [pytest.mark.phase0_data, pytest.mark.phase1_parity]
 
 
 @dataclass(frozen=True)
+class WorkflowArtifacts:
+    """Verified inputs, resolved fixture paths and the generated configuration."""
+
+    input_sha256: dict[str, str]
+    prediction_file_sha256: dict[str, str]
+    prediction_paths: dict[str, Path]
+    resolved_paths: tuple[Path, ...]
+    config_sha256: str
+
+
+@dataclass(frozen=True)
+class OutputArtifacts:
+    """Ordered native parts and run metadata captured before reading the tables."""
+
+    parquet_sha256: dict[Path, str]
+    metadata_sha256: dict[Path, str]
+
+
+@dataclass(frozen=True)
 class RegenieParityResults:
     """Materialized production and upstream result tables."""
 
@@ -55,8 +74,8 @@ class RegenieParityResults:
     baseline_results: pl.DataFrame
     output_root: Path
     config_path: Path
-    observed_input_sha256: dict[str, str]
-    observed_prediction_file_sha256: dict[str, str]
+    inputs: WorkflowArtifacts
+    outputs: OutputArtifacts
     reference_correction_summary: tests.parity.harness.RegenieCorrectionSummary | None
 
 
@@ -156,9 +175,10 @@ def assert_workflow_input_hashes(workflow: tests.parity.harness.GoldenWorkflow) 
     return observed_hashes
 
 
-def assert_workflow_prediction_file_hashes(workflow: tests.parity.harness.GoldenWorkflow) -> dict[str, str]:
+def assert_workflow_prediction_file_hashes(
+    workflow: tests.parity.harness.GoldenWorkflow, prediction_file_paths: dict[str, Path]
+) -> dict[str, str]:
     """Verify every prediction file referenced by the hashed list."""
-    prediction_file_paths = workflow_prediction_file_paths(workflow)
     if set(prediction_file_paths) != set(workflow.prediction_file_sha256):
         raise AssertionError(f"Prediction-file manifest changed for {workflow.identifier}")
     observed_hashes: dict[str, str] = {}
@@ -272,6 +292,62 @@ def assert_firth_score_inputs(workflow: tests.parity.harness.GoldenWorkflow) -> 
     )
 
 
+def snapshot_workflow_artifacts(workflow: tests.parity.harness.GoldenWorkflow, config_path: Path) -> WorkflowArtifacts:
+    """Check pinned inputs, LOCO members and every oracle used for this model."""
+    observed_input_sha256 = assert_workflow_input_hashes(workflow)
+    prediction_paths = workflow_prediction_file_paths(workflow)
+    observed_prediction_file_sha256 = assert_workflow_prediction_file_hashes(workflow, prediction_paths)
+    baseline_path = DATA_DIRECTORY / workflow.expected_output_relative_path
+    baseline_log_path = DATA_DIRECTORY / workflow.expected_log_relative_path
+    tests.parity.harness.assert_file_sha256(baseline_path, workflow.expected_output_sha256)
+    tests.parity.harness.assert_file_sha256(baseline_log_path, workflow.expected_log_sha256)
+    if workflow.identifier == BINARY_APPROXIMATE_FIRTH_WORKFLOW.identifier:
+        assert_firth_score_inputs(workflow)
+
+    return WorkflowArtifacts(
+        input_sha256=observed_input_sha256,
+        prediction_file_sha256=observed_prediction_file_sha256,
+        prediction_paths=prediction_paths,
+        resolved_paths=tuple(path.resolve(strict=True) for path in (*required_workflow_paths(workflow), config_path)),
+        config_sha256=tests.parity.harness.sha256_file(config_path),
+    )
+
+
+def snapshot_output_artifacts(output_root: Path) -> OutputArtifacts:
+    """Capture the exact files used by the reader and the qualification report."""
+    if output_root.is_symlink():
+        raise AssertionError(f"Unexpected symlink at parity output root: {output_root}")
+    parquet_paths = tests.parity.harness.direct_parquet_paths(output_root)
+    run_directory = parquet_paths[0].parent.parent
+    required_run_metadata_paths = (run_directory / "run_manifest.json", run_directory / "effective_config.toml")
+    missing_run_metadata_paths = [path for path in required_run_metadata_paths if not path.is_file()]
+    if missing_run_metadata_paths:
+        missing_text = ", ".join(str(path) for path in missing_run_metadata_paths)
+        raise AssertionError(f"Completed parity run is missing metadata files: {missing_text}")
+    run_metadata_paths = tuple(sorted(path for path in run_directory.iterdir() if path.is_file()))
+    resolved_root = output_root.resolve(strict=True)
+    for path in (*parquet_paths, *run_metadata_paths):
+        if path.resolve(strict=True) != resolved_root / path.relative_to(output_root):
+            raise AssertionError(f"Unexpected symlink in parity output: {path}")
+    return OutputArtifacts(
+        parquet_sha256={path: tests.parity.harness.sha256_file(path) for path in parquet_paths},
+        metadata_sha256={path: tests.parity.harness.sha256_file(path) for path in run_metadata_paths},
+    )
+
+
+def assert_artifacts_unchanged(
+    workflow: tests.parity.harness.GoldenWorkflow, parity_results: RegenieParityResults
+) -> None:
+    """Reject changed paths, files or contents before accepting a comparison."""
+    try:
+        if snapshot_workflow_artifacts(workflow, parity_results.config_path) != parity_results.inputs:
+            raise AssertionError("Input paths or configuration changed")
+        if snapshot_output_artifacts(parity_results.output_root) != parity_results.outputs:
+            raise AssertionError("Native output files changed")
+    except (AssertionError, OSError) as error:
+        raise AssertionError(f"Artifacts changed during qualification for {workflow.identifier}: {error}") from error
+
+
 def run_workflow(
     workflow: tests.parity.harness.GoldenWorkflow,
     tmp_path_factory: pytest.TempPathFactory,
@@ -280,16 +356,6 @@ def run_workflow(
 ) -> RegenieParityResults:
     """Run one full production workflow and load its upstream oracle."""
     require_or_skip_workflow_data(workflow)
-    observed_input_sha256 = assert_workflow_input_hashes(workflow)
-    observed_prediction_file_sha256 = assert_workflow_prediction_file_hashes(workflow)
-    baseline_path = DATA_DIRECTORY / workflow.expected_output_relative_path
-    baseline_log_path = DATA_DIRECTORY / workflow.expected_log_relative_path
-    tests.parity.harness.assert_file_sha256(baseline_path, workflow.expected_output_sha256)
-    tests.parity.harness.assert_file_sha256(baseline_log_path, workflow.expected_log_sha256)
-    reference_correction_summary = parse_and_validate_reference_corrections(workflow, baseline_log_path)
-    if workflow.identifier == BINARY_APPROXIMATE_FIRTH_WORKFLOW.identifier:
-        assert_firth_score_inputs(workflow)
-
     temporary_directory = tmp_path_factory.mktemp(workflow.identifier)
     output_root = temporary_directory / "output"
     config_path = write_native_cli_config(
@@ -297,18 +363,25 @@ def run_workflow(
         output_root=output_root,
         jax_cache_directory=jax_cache_directory,
     )
+    inputs = snapshot_workflow_artifacts(workflow, config_path)
+    reference_correction_summary = parse_and_validate_reference_corrections(
+        workflow, DATA_DIRECTORY / workflow.expected_log_relative_path
+    )
     native_result = g._core.cli.run(["regenie", "--config", str(config_path)])
     if native_result.exit_code != 0:
         native_output = "".join((*native_result.stderr_chunks, *native_result.stdout_chunks))
         raise AssertionError(f"Native CLI parity run failed for {workflow.identifier}:\n{native_output}")
 
+    outputs = snapshot_output_artifacts(output_root)
     return RegenieParityResults(
-        observed_results=tests.parity.harness.read_direct_parquet_dataset(output_root),
-        baseline_results=tests.parity.harness.read_regenie_table(baseline_path),
+        observed_results=tests.parity.harness.read_parquet_parts(tuple(outputs.parquet_sha256)),
+        baseline_results=tests.parity.harness.read_regenie_table(
+            DATA_DIRECTORY / workflow.expected_output_relative_path
+        ),
         output_root=output_root,
         config_path=config_path,
-        observed_input_sha256=observed_input_sha256,
-        observed_prediction_file_sha256=observed_prediction_file_sha256,
+        inputs=inputs,
+        outputs=outputs,
         reference_correction_summary=reference_correction_summary,
     )
 
@@ -446,16 +519,8 @@ def write_qualification_report(
     if native_library_value is None:
         raise AssertionError("The loaded native extension has no filesystem path")
     native_library_path = Path(native_library_value)
-    parquet_paths = tests.parity.harness.direct_parquet_paths(parity_results.output_root)
-    run_directory = parquet_paths[0].parent.parent
-    required_run_metadata_paths = (run_directory / "run_manifest.json", run_directory / "effective_config.toml")
-    missing_run_metadata_paths = [path for path in required_run_metadata_paths if not path.is_file()]
-    if missing_run_metadata_paths:
-        missing_text = ", ".join(str(path) for path in missing_run_metadata_paths)
-        raise AssertionError(f"Completed parity run is missing metadata files: {missing_text}")
-    run_metadata_paths = tuple(sorted(path for path in run_directory.iterdir() if path.is_file()))
     input_paths = workflow_input_paths(workflow)
-    prediction_file_paths = workflow_prediction_file_paths(workflow)
+    prediction_file_paths = parity_results.inputs.prediction_paths
     configured_tolerances = {
         tolerance.observed_column: tolerance.absolute_tolerance for tolerance in workflow.tolerances
     }
@@ -493,19 +558,19 @@ def write_qualification_report(
         "configuration": {
             "metadata_options": workflow.g_cli_options,
             "toml_path": str(parity_results.config_path),
-            "toml_sha256": tests.parity.harness.sha256_file(parity_results.config_path),
+            "toml_sha256": parity_results.inputs.config_sha256,
         },
         "inputs": {
             option_name: {
                 "path": str(input_paths[option_name]),
-                "sha256": parity_results.observed_input_sha256[option_name],
+                "sha256": parity_results.inputs.input_sha256[option_name],
             }
             for option_name in tests.parity.harness.REQUIRED_INPUT_OPTION_NAMES
         },
         "prediction_files": {
             relative_path: {
                 "path": str(prediction_file_paths[relative_path]),
-                "sha256": parity_results.observed_prediction_file_sha256[relative_path],
+                "sha256": parity_results.inputs.prediction_file_sha256[relative_path],
             }
             for relative_path in sorted(prediction_file_paths)
         },
@@ -525,22 +590,22 @@ def write_qualification_report(
                 column_name: str(data_type) for column_name, data_type in parity_results.observed_results.schema.items()
             },
             "parquet_dataset_sha256": tests.parity.harness.sha256_file_set(
-                parquet_paths,
+                parity_results.outputs.parquet_sha256,
                 root=parity_results.output_root,
             ),
             "parquet_files": [
                 {
                     "relative_path": parquet_path.relative_to(parity_results.output_root).as_posix(),
-                    "sha256": tests.parity.harness.sha256_file(parquet_path),
+                    "sha256": file_hash,
                 }
-                for parquet_path in parquet_paths
+                for parquet_path, file_hash in parity_results.outputs.parquet_sha256.items()
             ],
             "run_metadata_files": [
                 {
                     "relative_path": metadata_path.relative_to(parity_results.output_root).as_posix(),
-                    "sha256": tests.parity.harness.sha256_file(metadata_path),
+                    "sha256": file_hash,
                 }
-                for metadata_path in run_metadata_paths
+                for metadata_path, file_hash in parity_results.outputs.metadata_sha256.items()
             ],
             "corrections": correction_summary_payload(observed_correction_summary),
         },
@@ -557,6 +622,7 @@ def write_qualification_report(
             for comparison in comparisons
         ],
     }
+    assert_artifacts_unchanged(workflow, parity_results)
     workflow_report_directory = qualification_report_directory() / workflow.identifier
     workflow_report_directory.mkdir(parents=True, exist_ok=True)
     timestamp = generated_at.strftime("%Y%m%dT%H%M%S.%fZ")
