@@ -248,10 +248,10 @@ def read_table(directory: Path, *, analysis: Analysis = Analysis.LINEAR) -> pa.T
     assert plan["score_dtype"] == ("float64" if analysis is Analysis.LINEAR else "float32")
     assert plan["output_writer"]["result_statistic_dtype"] == ("float32" if analysis is Analysis.SCORE else "float64")
     if analysis is Analysis.LINEAR:
-        assert plan["genotype_summary_policy"] == "float64_moments_v1"
+        assert plan["genotype_summary_policy"] == "float64_moments_exact_constant_dosage_v2"
         assert plan["jax_policy"]["linear_loco_policy"] == "scaled_prediction_full_null_variance_v1"
     else:
-        assert plan["genotype_summary_policy"] == "float64_moments_until_float32_boundary_v1"
+        assert plan["genotype_summary_policy"] == "float64_moments_exact_constant_dosage_until_float32_boundary_v2"
     tables = []
     for part in sorted((directory / "parts").glob("*.parquet")):
         table = pq.read_table(part)
@@ -278,6 +278,8 @@ def check_statistics(table: pa.Table, model: Model) -> Values:
         observed_dosage = dosage[~variant.missing]
         frequency = np.mean(observed_dosage) / 2
         assert table["A1FREQ"][index].as_py() == np.float32(frequency)
+        assert table["CORRECTION_METHOD"][index].as_py() == "score"
+        assert table["CORRECTION_STATUS"][index].as_py() == ("failed" if index == 6 else "success")
         expected = reference(model, dosage)
         if index == 6:
             assert np.isnan(row).all()
@@ -352,10 +354,10 @@ def incompatible_resume(directory: Path, run: Path) -> None:
     current_part = part.read_bytes()
     table = pq.read_table(part)
     footer = pq.read_metadata(part).metadata
-    key = b"g.output.chunk_commits"
+    keys = (b"g.output.chunk_commits", b"g.output.execution_plan_hash")
     schema = pa.schema(
         [field.with_type(pa.float32()) if field.name in STATISTICS else field for field in table.schema],
-        metadata={key: footer[key]},
+        metadata={key: footer[key] for key in keys},
     )
     pq.write_table(table.cast(schema), part)
     old_part = part.read_bytes()

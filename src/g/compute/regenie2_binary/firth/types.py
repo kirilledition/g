@@ -271,6 +271,11 @@ class ScalarApproximateFirthSolverParameters:
     use_cuda_components: bool
     compact_carriers: bool
 
+    @property
+    def sparse_pseudo_maximum_iterations(self) -> jax.Array:
+        """Use the same uncapped half-budget as Newton for carrier-only pseudo-Firth."""
+        return self.newton_raphson_maximum_iterations
+
 
 @jax.tree_util.register_dataclass
 @dataclass(frozen=True)

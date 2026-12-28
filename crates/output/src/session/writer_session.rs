@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -12,17 +13,25 @@ use crate::writer::{PendingPart, RegenieStep2ChunkJob, RegenieStep2ChunkWriteBat
 
 use super::worker_pool::{OutputWriteCompletionTracker, OutputWriterPool};
 
-pub(super) struct OutputWriterConfig {
-    pub(super) run_directory: PathBuf,
-    pub(super) parts_directory: PathBuf,
-    pub(super) collect_stage_timings: bool,
-    pub(super) output_mode: crate::schema::OutputMode,
-    pub(super) info_filter_plan_hash: Option<String>,
-    stream_parts: bool,
+pub(crate) struct OutputWriterConfig {
+    pub(crate) run_directory: PathBuf,
+    pub(crate) parts_directory: PathBuf,
+    pub(crate) execution_plan_hash: String,
+    pub(crate) planned_chunk_stops_by_start: Arc<BTreeMap<usize, usize>>,
+    pub(crate) resumed_chunk_identifiers: Arc<BTreeSet<usize>>,
+    pub(crate) collect_stage_timings: bool,
+    pub(crate) output_mode: crate::schema::OutputMode,
+    pub(crate) info_filter_plan_hash: Option<String>,
+}
+
+struct PendingOutput {
+    part: PendingPart,
+    submitted_chunk_identifiers: BTreeSet<usize>,
 }
 
 pub struct OutputWriterSession {
-    pending_chunks: Mutex<Option<PendingPart>>,
+    pending_chunks: Mutex<Option<PendingOutput>>,
+    stream_parts: bool,
     writer_pool: Arc<OutputWriterPool>,
     worker_error: Arc<Mutex<Option<String>>>,
     worker_commits: Arc<Mutex<Vec<manifest::RunManifestChunkCommit>>>,
@@ -40,13 +49,21 @@ impl OutputWriterSession {
         self.config.output_mode
     }
 
-    fn new_with_writer_pool(config: OutputWriterConfig, writer_pool: Arc<OutputWriterPool>) -> Self {
+    fn new_with_writer_pool(
+        config: OutputWriterConfig,
+        writer_pool: Arc<OutputWriterPool>,
+        stream_parts: bool,
+    ) -> Self {
         let worker_error = Arc::new(Mutex::new(None));
         let worker_commits = Arc::new(Mutex::new(Vec::new()));
         let stage_timings = Arc::new(Mutex::new(OutputStageTimingAccumulator::default()));
         let completion_tracker = OutputWriteCompletionTracker::new();
         Self {
-            pending_chunks: Mutex::new(Some(PendingPart::new())),
+            pending_chunks: Mutex::new(Some(PendingOutput {
+                part: PendingPart::new(),
+                submitted_chunk_identifiers: BTreeSet::new(),
+            })),
+            stream_parts,
             writer_pool,
             worker_error,
             worker_commits,
@@ -71,7 +88,7 @@ impl OutputWriterSession {
         Ok(std::mem::take(&mut *worker_commits))
     }
 
-    fn finish(&self, terminal_state: manifest::TerminalRunState<'_>) -> Result<(), OutputError> {
+    fn finish(&self, signal_name: Option<&str>) -> Result<(), OutputError> {
         let finish_start_time = start_optional_timing(self.config.collect_stage_timings);
         let flush_result = self.close_and_flush_pending_chunks();
         self.completion_tracker.wait()?;
@@ -79,6 +96,13 @@ impl OutputWriterSession {
         self.raise_if_worker_failed()?;
         flush_result?;
         let manifest_commit_start_time = start_optional_timing(self.config.collect_stage_timings);
+        let terminal_state = match signal_name {
+            Some(signal_name) => manifest::TerminalRunState::Interrupted { signal_name },
+            None => manifest::TerminalRunState::Completed {
+                planned_chunk_stops_by_start: &self.config.planned_chunk_stops_by_start,
+                info_filter_enabled: self.filters_info(),
+            },
+        };
         manifest::finalize_run_manifest(&self.config.run_directory, self.take_worker_commits()?, terminal_state)?;
         if let Some(start_time) = manifest_commit_start_time {
             self.record_stage_timing(|stage_timings| {
@@ -117,10 +141,24 @@ impl OutputWriterSession {
             let pending = guard
                 .as_mut()
                 .ok_or_else(|| OutputError::Runtime("Rust output writer session is already closed.".to_string()))?;
+            let start = usize::try_from(job.chunk_handle.chunk_identifier)
+                .map_err(|_| OutputError::InvalidInput("Output chunk identifier is out of bounds.".to_string()))?;
+            let stop = usize::try_from(job.chunk_handle.variant_stop_index()?).map_err(OutputError::runtime)?;
+            if self.config.planned_chunk_stops_by_start.get(&start) != Some(&stop) {
+                return Err(OutputError::InvalidInput(format!(
+                    "Output chunk {start}..{stop} does not match the planned chunk geometry."
+                )));
+            }
+            if self.config.resumed_chunk_identifiers.contains(&start)
+                || !pending.submitted_chunk_identifiers.insert(start)
+            {
+                return Err(OutputError::InvalidInput(format!("Output chunk {start} was already submitted.")));
+            }
+            let pending = &mut pending.part;
             pending.push(job)?;
             let batch = if pending.is_full() {
                 std::mem::replace(pending, PendingPart::new()).seal()?
-            } else if self.config.stream_parts {
+            } else if self.stream_parts {
                 pending.take_batch()
             } else {
                 None
@@ -150,7 +188,7 @@ impl OutputWriterSession {
 
     fn close_pending_part(&self) -> Result<Option<PendingPart>, OutputError> {
         match self.pending_chunks.lock() {
-            Ok(mut pending) => Ok(pending.take()),
+            Ok(mut pending) => Ok(pending.take().map(|pending| pending.part)),
             Err(poisoned) => {
                 // Drop the sender even on panic so no worker can wait for a seal.
                 poisoned.into_inner().take();
@@ -241,52 +279,23 @@ pub(crate) fn validate_output_writer_settings(
 ///
 /// # Errors
 ///
-/// Returns an error when the directory vector lengths differ, writer settings
-/// are invalid, or a writer pool cannot be created.
+/// Returns an error when writer settings are invalid or a writer pool cannot be created.
 pub(crate) fn create_output_writer_sessions(
-    run_directories: Vec<PathBuf>,
-    parts_directories: Vec<PathBuf>,
+    writer_configs: Vec<OutputWriterConfig>,
     writer_thread_count: u32,
-    output_mode: crate::schema::OutputMode,
-    info_filter_plan_hashes: Vec<Option<String>>,
-    collect_stage_timings: bool,
 ) -> Result<Vec<OutputWriterSession>, OutputError> {
-    if run_directories.len() != parts_directories.len() {
-        return Err(OutputError::InvalidInput(format!(
-            "Output writer run directory count ({}) does not match parts directory count ({}).",
-            run_directories.len(),
-            parts_directories.len()
-        )));
-    }
-    if run_directories.len() != info_filter_plan_hashes.len() {
-        return Err(OutputError::InvalidInput(
-            "Each output writer needs a matching INFO filter configuration.".to_string(),
-        ));
-    }
-    validate_output_writer_settings(writer_thread_count, run_directories.len())?;
-    if run_directories.is_empty() {
+    validate_output_writer_settings(writer_thread_count, writer_configs.len())?;
+    if writer_configs.is_empty() {
         return Ok(Vec::new());
     }
     let writer_thread_count = usize::try_from(writer_thread_count).map_err(OutputError::runtime)?;
     let writer_pool = OutputWriterPool::new(writer_thread_count, crate::WRITER_QUEUE_DEPTH)?;
     // Never let a pool shared across phenotypes wait for another chunk.
     // A producer blocked on a full queue could otherwise starve every worker.
-    let stream_parts = run_directories.len() == 1;
-    Ok(run_directories
+    let stream_parts = writer_configs.len() == 1;
+    Ok(writer_configs
         .into_iter()
-        .zip(parts_directories)
-        .zip(info_filter_plan_hashes)
-        .map(|((run_directory, parts_directory), info_filter_plan_hash)| {
-            let config = OutputWriterConfig {
-                run_directory,
-                parts_directory,
-                collect_stage_timings,
-                output_mode,
-                info_filter_plan_hash,
-                stream_parts,
-            };
-            OutputWriterSession::new_with_writer_pool(config, Arc::clone(&writer_pool))
-        })
+        .map(|config| OutputWriterSession::new_with_writer_pool(config, Arc::clone(&writer_pool), stream_parts))
         .collect())
 }
 
@@ -299,23 +308,23 @@ pub(crate) fn create_output_writer_sessions(
 pub(crate) fn finish_output_writer_sessions(
     writer_sessions: &[Arc<OutputWriterSession>],
     thread_count: usize,
-    terminal_state: manifest::TerminalRunState<'_>,
+    signal_name: Option<&str>,
 ) -> Result<(), OutputError> {
     if thread_count <= 1 {
         for writer_session in writer_sessions {
-            writer_session.finish(terminal_state)?;
+            writer_session.finish(signal_name)?;
         }
         return Ok(());
     }
-    let panic_message = match terminal_state {
-        manifest::TerminalRunState::Completed => "Output writer finish thread panicked.",
-        manifest::TerminalRunState::Interrupted { .. } => "Interrupted output writer finish thread panicked.",
+    let panic_message = match signal_name {
+        None => "Output writer finish thread panicked.",
+        Some(_) => "Interrupted output writer finish thread panicked.",
     };
     for writer_session_batch in writer_sessions.chunks(thread_count) {
         std::thread::scope(|scope| -> Result<(), OutputError> {
             let writer_handles = writer_session_batch
                 .iter()
-                .map(|writer_session| scope.spawn(move || writer_session.finish(terminal_state)))
+                .map(|writer_session| scope.spawn(move || writer_session.finish(signal_name)))
                 .collect::<Vec<_>>();
             for writer_handle in writer_handles {
                 writer_handle.join().map_err(|_| OutputError::Runtime(panic_message.to_string()))??;
@@ -328,55 +337,22 @@ pub(crate) fn finish_output_writer_sessions(
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
-    use super::{create_output_writer_sessions, finish_output_writer_sessions};
-    use crate::manifest::TerminalRunState;
+    use super::{create_output_writer_sessions, finish_output_writer_sessions, validate_output_writer_settings};
 
     #[test]
-    fn session_creation_validates_directory_geometry_and_writer_count() {
-        let mismatch = create_output_writer_sessions(
-            vec![PathBuf::from("run")],
-            Vec::new(),
-            1,
-            crate::schema::OutputMode::BinaryScore,
-            vec![None],
-            false,
-        )
-        .err()
-        .expect("directory count mismatch is rejected");
-        assert!(mismatch.to_string().contains("run directory count (1)"));
-
-        let empty = create_output_writer_sessions(
-            Vec::new(),
-            Vec::new(),
-            0,
-            crate::schema::OutputMode::BinaryScore,
-            Vec::new(),
-            false,
-        )
-        .expect("empty session set needs no workers");
+    fn session_creation_validates_writer_count() {
+        let empty = create_output_writer_sessions(Vec::new(), 0).expect("empty session set needs no workers");
         assert!(empty.is_empty());
 
-        let zero_workers = create_output_writer_sessions(
-            vec![PathBuf::from("run")],
-            vec![PathBuf::from("parts")],
-            0,
-            crate::schema::OutputMode::BinaryScore,
-            vec![None],
-            false,
-        )
-        .err()
-        .expect("nonempty session set needs workers");
+        let zero_workers = validate_output_writer_settings(0, 1).expect_err("nonempty session set needs workers");
         assert!(zero_workers.to_string().contains("Writer thread count must be at least 1"));
     }
 
     #[test]
     fn empty_session_completion_is_valid_for_serial_and_parallel_paths() {
         for thread_count in [0, 1, 2] {
-            finish_output_writer_sessions(&[], thread_count, TerminalRunState::Completed)
-                .expect("empty finish succeeds");
-            finish_output_writer_sessions(&[], thread_count, TerminalRunState::Interrupted { signal_name: "SIGTERM" })
+            finish_output_writer_sessions(&[], thread_count, None).expect("empty finish succeeds");
+            finish_output_writer_sessions(&[], thread_count, Some("SIGTERM"))
                 .expect("empty interrupted finish succeeds");
         }
     }

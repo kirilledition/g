@@ -37,7 +37,7 @@ def test_golden_metadata_covers_only_required_external_workflows() -> None:
 
 def test_upstream_golden_workflows_record_commands_hashes_rows_and_tolerances() -> None:
     metadata = tests.parity.harness.load_golden_metadata()
-    expected_statistic_columns = {"BETA", "SE", "CHISQ", "LOG10P"}
+    expected_statistic_columns = {"A1FREQ", "BETA", "SE", "CHISQ", "LOG10P"}
 
     for workflow in metadata.workflows:
         assert workflow.status == tests.parity.harness.ParityWorkflowStatus.EXTERNAL_GOLDEN
@@ -54,6 +54,8 @@ def test_upstream_golden_workflows_record_commands_hashes_rows_and_tolerances() 
         assert all(int(file_sha256, 16) >= 0 for file_sha256 in workflow.prediction_file_sha256.values())
         assert {tolerance.observed_column for tolerance in workflow.tolerances} == expected_statistic_columns
         assert all(tolerance.absolute_tolerance > 0.0 for tolerance in workflow.tolerances)
+        frequency = next(limit for limit in workflow.tolerances if limit.observed_column == "A1FREQ")
+        assert frequency.absolute_tolerance == pytest.approx(1.0e-6)
 
     assert (
         metadata.workflow_by_identifier("quantitative_single_bgen_loco").gate_status
@@ -83,14 +85,22 @@ def test_native_cli_config_emits_binary_section_only_for_binary_traits(tmp_path:
         output_root=tmp_path / "binary-output",
         jax_cache_directory=tmp_path / "jax-cache",
     )
+    firth_config_path = tests.test_regenie2_parity.write_native_cli_config(
+        metadata.workflow_by_identifier("binary_approximate_firth"),
+        output_root=tmp_path / "firth-output",
+        jax_cache_directory=tmp_path / "jax-cache",
+    )
 
     quantitative_config = quantitative_config_path.read_text(encoding="utf-8")
     binary_config = binary_config_path.read_text(encoding="utf-8")
     assert "\n[binary]\n" not in quantitative_config
     assert "\n[binary]\n" in binary_config
     assert 'fallback_method = "score_only"' in binary_config
-    assert "p_threshold = 0.05" in binary_config
+    assert "p_threshold" not in binary_config
     assert "firth_se = false" in binary_config
+    firth_config = firth_config_path.read_text(encoding="utf-8")
+    assert 'fallback_method = "firth_approximate"' in firth_config
+    assert "p_threshold = 0.05" in firth_config
 
 
 def test_validation_node_files_and_documentation_exist() -> None:
@@ -177,6 +187,8 @@ def test_statistic_comparison_uses_full_variant_key_and_strict_tolerance() -> No
     )
 
     assert comparison.row_count == 2
+    assert comparison.finite_pairs == 2
+    assert comparison.maximum_absolute_difference is not None
     assert comparison.maximum_absolute_difference < tolerance.absolute_tolerance
 
     boundary_results = variant_frame(beta_values=[1.5, 2.0], log10p_values=[2.0, 8.0])
@@ -215,6 +227,47 @@ def test_negative_differences_use_the_same_strict_absolute_boundary() -> None:
             )
 
 
+def test_golden_comparison_rejects_shared_nonfinite_and_reports_unavailable_maximum() -> None:
+    results = variant_frame(beta_values=[np.nan, -np.inf], log10p_values=[2.0, 8.0])
+    tolerance = tests.parity.harness.StatisticTolerance("BETA", "BETA", 0.001)
+    with pytest.raises(AssertionError):
+        tests.parity.harness.assert_statistic_columns_match(results, results, tolerance=tolerance, expected_row_count=2)
+    comparison = tests.parity.harness.measure_statistic_columns(
+        results, results, tolerance=tolerance, expected_row_count=2
+    )
+    assert comparison.finite_pairs == 0
+    assert comparison.maximum_absolute_difference is None
+    assert comparison.nonfinite_masks["neginf"] == {"upstream": 1, "native": 1, "mismatched": 0}
+    assert comparison.nonfinite_masks["nan"] == {"upstream": 1, "native": 1, "mismatched": 0}
+
+
+def test_effect_sign_change_fails_inside_absolute_tolerance() -> None:
+    observed = variant_frame(beta_values=[1.0e-9, 1.0], log10p_values=[2.0, 8.0])
+    reference = variant_frame(beta_values=[-1.0e-9, 1.0], log10p_values=[2.0, 8.0])
+    with pytest.raises(AssertionError, match="Effect signs differ"):
+        tests.parity.harness.assert_statistic_columns_match(
+            observed,
+            reference,
+            tolerance=tests.parity.harness.StatisticTolerance("BETA", "BETA", 0.001),
+            expected_row_count=2,
+        )
+
+
+@pytest.mark.parametrize(
+    ("actual", "expected"),
+    [(1.0000001, 1.0), (-1.0e-8, 0.0), (1.0e-6, 0.0), (np.nan, np.nan)],
+)
+def test_frequency_domain_and_exclusive_tolerance_are_enforced(actual: float, expected: float) -> None:
+    results = variant_frame(beta_values=[1.0, 2.0], log10p_values=[2.0, 8.0])
+    with pytest.raises(AssertionError):
+        tests.parity.harness.assert_statistic_columns_match(
+            results.with_columns(A1FREQ=pl.Series([actual, 0.4])),
+            results.with_columns(A1FREQ=pl.Series([expected, 0.4])),
+            tolerance=tests.parity.harness.StatisticTolerance("A1FREQ", "A1FREQ", 1.0e-6),
+            expected_row_count=2,
+        )
+
+
 def test_nonfinite_masks_match_exactly() -> None:
     reference_values = np.asarray([np.nan, np.inf, -np.inf, 1.0])
     tests.numerical.assert_absolute_difference_less_than(
@@ -235,6 +288,84 @@ def test_nonfinite_masks_match_exactly() -> None:
                 reference_values,
                 0.5,
             )
+
+
+def test_score_table_preserves_identifiers_and_float64_statistics(tmp_path: Path) -> None:
+    table = tmp_path / "scores.regenie"
+    table.write_text(
+        "CHROM GENPOS ID ALLELE0 ALLELE1 A1FREQ INFO N TEST BETA SE CHISQ LOG10P EXTRA\n"
+        "22 100 0001 A G 0.1 1 20 ADD 1.0000000001 1 1 1.30103 NA\n",
+        encoding="utf-8",
+    )
+    scores = tests.parity.harness.read_regenie_table(table)
+    assert scores.get_column("ID").item() == "0001"
+    assert scores.get_column("BETA").item() == 1.0000000001
+    assert scores.schema["INFO"] == pl.Float64
+    assert scores.schema["CHISQ"] == pl.Float64
+
+
+def test_variant_matching_rejects_fractional_positions() -> None:
+    results = variant_frame(beta_values=[1.0, 2.0], log10p_values=[1.0, 2.0])
+    changed = results.with_columns(GENPOS=pl.Series([100.5, 200.0]))
+    with pytest.raises(ValueError, match="integer coordinates"):
+        tests.parity.harness.assert_variant_key_order_match(changed, results, expected_row_count=2)
+
+
+def test_firth_candidates_detect_swapped_decisions_with_the_same_total() -> None:
+    scores = variant_frame(beta_values=[1.0, 2.0], log10p_values=[1.30104, 1.30102]).with_columns(
+        N=pl.lit(100), TEST=pl.lit("ADD")
+    )
+    results = scores.with_columns(CORRECTION_METHOD=pl.Series(["score", "firth_approximate"]))
+    decisions = tests.parity.harness.compare_firth_candidates(results, scores.reverse())
+    assert decisions.get_column("candidate_mismatch").to_list() == [True, True]
+    rounded = scores.with_columns(LOG10P=pl.Series([1.30103, 1.30102]))
+    decisions = tests.parity.harness.compare_firth_candidates(results, rounded)
+    assert decisions.get_column("ambiguous_candidate").to_list() == [True, False]
+    assert decisions.get_column("candidate_mismatch").to_list() == [False, True]
+
+
+@pytest.mark.parametrize(
+    ("column", "value", "reason"),
+    [
+        ("ID", None, "null variant keys"),
+        ("ALLELE1", "X", "variant keys differ"),
+        ("N", 99, "sample counts differ"),
+        ("TEST", "DOM", "only ADD tests"),
+        ("EXTRA", "CONVERGED;TEST_FAIL", "failed tests"),
+        ("LOG10P", np.inf, "finite and nonnegative"),
+    ],
+)
+def test_firth_rejects_inconsistent_score_evidence(column: str, value: str | float | None, reason: str) -> None:
+    scores = variant_frame(beta_values=[1.0, 2.0], log10p_values=[2.0, 1.0]).with_columns(
+        N=pl.lit(100), TEST=pl.lit("ADD")
+    )
+    results = scores.with_columns(CORRECTION_METHOD=pl.Series(["firth_approximate", "score"]))
+    with pytest.raises(AssertionError, match=reason):
+        tests.parity.harness.compare_firth_candidates(results, scores.with_columns(pl.lit(value).alias(column)))
+
+
+def test_firth_requires_the_paired_step1_inputs_and_pinned_score_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import tests.test_regenie2_parity
+
+    workflow = tests.test_regenie2_parity.BINARY_APPROXIMATE_FIRTH_WORKFLOW
+    scores = tests.test_regenie2_parity.BINARY_SCORE_ONLY_WORKFLOW
+    score_path = tmp_path / scores.expected_output_relative_path
+    score_path.parent.mkdir(parents=True)
+    score_path.write_text("original\n", encoding="utf-8")
+    scores = dataclasses.replace(scores, expected_output_sha256=tests.parity.harness.sha256_file(score_path))
+    monkeypatch.setattr(tests.test_regenie2_parity, "DATA_DIRECTORY", tmp_path)
+    monkeypatch.setattr(tests.test_regenie2_parity, "BINARY_SCORE_ONLY_WORKFLOW", scores)
+    assert score_path in tests.test_regenie2_parity.required_workflow_paths(workflow)
+    tests.test_regenie2_parity.assert_firth_score_inputs(workflow)
+    with pytest.raises(AssertionError, match="LOCO hashes"):
+        tests.test_regenie2_parity.assert_firth_score_inputs(dataclasses.replace(workflow, prediction_file_sha256={}))
+    with pytest.raises(AssertionError, match="input hashes"):
+        tests.test_regenie2_parity.assert_firth_score_inputs(dataclasses.replace(workflow, input_sha256={}))
+    score_path.write_text("changed\n", encoding="utf-8")
+    with pytest.raises(AssertionError, match="SHA-256"):
+        tests.test_regenie2_parity.assert_firth_score_inputs(workflow)
 
 
 def test_regenie_correction_summary_is_parsed_from_log(tmp_path: Path) -> None:

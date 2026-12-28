@@ -14,6 +14,22 @@ fn assert_legacy_policy_rejected_before_mutation(
     policy_parent: &str,
     policy_name: &str,
 ) {
+    assert_legacy_policy_rejected_for_format(
+        association_mode,
+        correction_method,
+        g_plan::GpuGenotypeFormat::Packed8,
+        policy_parent,
+        policy_name,
+    );
+}
+
+fn assert_legacy_policy_rejected_for_format(
+    association_mode: g_plan::AssociationMode,
+    correction_method: g_plan::BinaryFallbackMethod,
+    genotype_format: g_plan::GpuGenotypeFormat,
+    policy_parent: &str,
+    policy_name: &str,
+) {
     let directory = TestDirectory::new("legacy-compute-policy");
     let phenotype_names = [PRIMARY_PHENOTYPE];
     let inputs = test_inputs(&directory, &phenotype_names);
@@ -22,13 +38,28 @@ fn assert_legacy_policy_rejected_before_mutation(
     initial_plan_value.association_mode = association_mode;
     initial_plan_value.correction.method = correction_method;
     let run_directory = planned_run_directories(&initial_plan).remove(0);
-    let manager = initialize_manager(initial_plan, &inputs, &phenotype_names, &single_chunk_plan(0..1));
+    let make_header = || {
+        let mut input = header(PRIMARY_PHENOTYPE, &inputs, 1);
+        input.resolved_gpu_genotype_format = genotype_format;
+        input
+    };
+    let mut manager = OutputManager::open(initial_plan, "# test configuration\n".to_string()).expect("manager opens");
+    manager.initialize(vec![make_header()], &single_chunk_plan(0..1), false).expect("manager initializes");
     manager.abort().expect("initial manager closes");
     let manifest_path = run_directory.join("run_manifest.json");
     let config_path = run_directory.join("effective_config.toml");
     let original_config_bytes = std::fs::read(&config_path).expect("configuration is readable");
     let compatible_manifest = read_manifest(&run_directory);
-    for replacement in [None, Some("previous_numerical_policy")] {
+    let previous_policy = match (policy_name, association_mode) {
+        ("genotype_summary_policy", g_plan::AssociationMode::Regenie2Linear) => "float64_moments_v1",
+        ("genotype_summary_policy", g_plan::AssociationMode::Regenie2Binary) => {
+            "float64_moments_until_float32_boundary_v1"
+        }
+        ("approximate_firth_sparse_dispatch_policy", _) => "revalidate_after_orientation_v1",
+        ("linear_variance_policy", _) => "explicit_residual_near_cutoff_v2",
+        _ => "previous_numerical_policy",
+    };
+    for replacement in [None, Some(previous_policy)] {
         let mut legacy_manifest = compatible_manifest.clone();
         let policies = legacy_manifest
             .pointer_mut(policy_parent)
@@ -52,7 +83,7 @@ fn assert_legacy_policy_rejected_before_mutation(
         let mut resume_manager = OutputManager::open(resume_plan, "# changed numerical policy\n".to_string())
             .expect("legacy manager opens before compatibility validation");
         let error = resume_manager
-            .initialize(vec![header(PRIMARY_PHENOTYPE, &inputs, 1)], &single_chunk_plan(0..1), false)
+            .initialize(vec![make_header()], &single_chunk_plan(0..1), false)
             .expect_err("missing or mismatched numerical policy rejects legacy resume");
         assert!(error.to_string().contains(policy_name), "unexpected error: {error}");
         drop(resume_manager);
@@ -91,7 +122,9 @@ fn linear_resume_rejects_legacy_projection_policy() {
 
 #[test]
 fn linear_resume_requires_reduction_variance_and_tail_policies() {
-    for policy_name in ["linear_reduction_policy", "linear_variance_policy", "linear_tail_policy"] {
+    for policy_name in
+        ["linear_reduction_policy", "linear_variance_policy", "linear_tail_policy", "linear_score_status_policy"]
+    {
         assert_legacy_policy_rejected_before_mutation(
             g_plan::AssociationMode::Regenie2Linear,
             g_plan::BinaryFallbackMethod::ScoreOnly,
@@ -114,6 +147,79 @@ fn approximate_firth_resume_requires_dispatch_and_projection_policies() {
 }
 
 #[test]
+fn approximate_firth_resume_requires_current_pseudo_iteration_policy_for_every_format() {
+    for format in
+        [g_plan::GpuGenotypeFormat::Dosage, g_plan::GpuGenotypeFormat::Packed8, g_plan::GpuGenotypeFormat::Mixed]
+    {
+        assert_legacy_policy_rejected_for_format(
+            g_plan::AssociationMode::Regenie2Binary,
+            g_plan::BinaryFallbackMethod::FirthApproximate,
+            format,
+            "/execution_plan/jax_policy",
+            "approximate_firth_pseudo_iteration_policy",
+        );
+    }
+}
+
+#[test]
+fn packed8_firth_resume_rejects_legacy_orientation_in_packed_and_mixed_plans() {
+    for format in [g_plan::GpuGenotypeFormat::Packed8, g_plan::GpuGenotypeFormat::Mixed] {
+        assert_legacy_policy_rejected_for_format(
+            g_plan::AssociationMode::Regenie2Binary,
+            g_plan::BinaryFallbackMethod::FirthApproximate,
+            format,
+            "/execution_plan/jax_policy",
+            "binary_firth_packed8_policy",
+        );
+    }
+}
+
+#[test]
+fn packed8_firth_policy_is_absent_when_the_kernel_cannot_run() {
+    for (association_mode, correction_method, format) in [
+        (
+            g_plan::AssociationMode::Regenie2Linear,
+            g_plan::BinaryFallbackMethod::FirthApproximate,
+            g_plan::GpuGenotypeFormat::Mixed,
+        ),
+        (
+            g_plan::AssociationMode::Regenie2Binary,
+            g_plan::BinaryFallbackMethod::ScoreOnly,
+            g_plan::GpuGenotypeFormat::Packed8,
+        ),
+        (
+            g_plan::AssociationMode::Regenie2Binary,
+            g_plan::BinaryFallbackMethod::FirthApproximate,
+            g_plan::GpuGenotypeFormat::Dosage,
+        ),
+    ] {
+        let directory = TestDirectory::new("no-packed8-firth");
+        let names = [PRIMARY_PHENOTYPE];
+        let inputs = test_inputs(&directory, &names);
+        let mut plan = run_plan(&directory, &inputs, &names, false, 1);
+        let settings = Arc::get_mut(&mut plan).expect("plan has one owner");
+        settings.association_mode = association_mode;
+        settings.correction.method = correction_method;
+        let run_directory = planned_run_directories(&plan).remove(0);
+        let mut input = header(PRIMARY_PHENOTYPE, &inputs, 1);
+        input.resolved_gpu_genotype_format = format;
+        let mut manager = OutputManager::open(plan, "# test configuration\n".to_string()).expect("manager opens");
+        manager.initialize(vec![input], &single_chunk_plan(0..1), false).expect("manager initializes");
+        manager.abort().expect("manager closes");
+        let manifest = read_manifest(&run_directory);
+        let policies = &manifest["execution_plan"]["jax_policy"];
+        assert!(policies.get("binary_firth_packed8_policy").is_none());
+        if association_mode == g_plan::AssociationMode::Regenie2Binary
+            && correction_method == g_plan::BinaryFallbackMethod::FirthApproximate
+        {
+            assert_eq!(policies["approximate_firth_pseudo_iteration_policy"], "dense_cap_sparse_half_v1");
+        } else {
+            assert!(policies.get("approximate_firth_pseudo_iteration_policy").is_none());
+        }
+    }
+}
+
+#[test]
 fn resume_requires_current_compute_and_output_precision() {
     for (policy_parent, policy_name) in
         [("/execution_plan", "score_dtype"), ("/execution_plan/output_writer", "result_statistic_dtype")]
@@ -131,6 +237,16 @@ fn resume_requires_current_compute_and_output_precision() {
             );
         }
     }
+}
+
+#[test]
+fn score_only_rejects_unbound_parquet_part_policy() {
+    assert_legacy_policy_rejected_before_mutation(
+        g_plan::AssociationMode::Regenie2Binary,
+        g_plan::BinaryFallbackMethod::ScoreOnly,
+        "/execution_plan/output_writer",
+        "parquet_part_binding",
+    );
 }
 
 #[test]
@@ -171,6 +287,10 @@ fn resume_refreshes_descriptive_metadata_without_changing_the_execution_plan() {
     let resumed = initialize_manager(resume_plan, &inputs, &phenotype_names, &planned_ranges);
     let running = read_manifest(&run_directory);
     assert_eq!(running["status"], "running");
+    assert_eq!(
+        running["execution_plan"]["jax_policy"]["approximate_firth_pseudo_iteration_policy"],
+        "dense_cap_sparse_half_v1"
+    );
     assert!(running.get("interrupted_signal").is_none());
     assert_eq!(running["command"], original_command);
     assert_eq!(running["runtime"]["cpu_threads"], 2);

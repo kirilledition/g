@@ -43,7 +43,7 @@ fn store_values(output: &mut [f32; 4], values: arch::__m256d) {
 pub(super) fn write_prefix(
     raw: &Packed8RawStatistics,
     output: &mut ChunkOutputStatistics,
-    observation_count: f64,
+    observation_count: i32,
     maximum_dosage_sum: u64,
     maximum_dosage_square_sum: u64,
 ) -> usize {
@@ -55,8 +55,8 @@ pub(super) fn write_prefix(
     let maximum_square = arch::_mm256_set1_epi64x(maximum_dosage_square_sum.cast_signed());
     let zero = arch::_mm256_setzero_pd();
     let one = arch::_mm256_set1_pd(1.0);
-    let count = arch::_mm256_set1_pd(observation_count);
-    let twice_count = arch::_mm256_set1_pd(observation_count * 2.0);
+    let count = arch::_mm256_set1_pd(f64::from(observation_count));
+    let twice_count = arch::_mm256_set1_pd(f64::from(observation_count) * 2.0);
     let scale = arch::_mm256_set1_pd(PACKED8_PROBABILITY_SCALE);
     let square_scale = arch::_mm256_set1_pd(PACKED8_PROBABILITY_SCALE * PACKED8_PROBABILITY_SCALE);
     let complete_bytes = sums.len() / 2;
@@ -79,8 +79,10 @@ pub(super) fn write_prefix(
 
             // Match calculate_output_variant_statistics, including the order
             // of f64 divisions and the separate multiply and subtraction.
-            let dosage_sum = arch::_mm256_div_pd(to_exact_doubles(raw_sum), scale);
-            let dosage_square_sum = arch::_mm256_div_pd(to_exact_doubles(raw_square), square_scale);
+            let exact_sum = to_exact_doubles(raw_sum);
+            let exact_square = to_exact_doubles(raw_square);
+            let dosage_sum = arch::_mm256_div_pd(exact_sum, scale);
+            let dosage_square_sum = arch::_mm256_div_pd(exact_square, square_scale);
             let mean = arch::_mm256_div_pd(dosage_sum, count);
             let frequency = arch::_mm256_mul_pd(mean, arch::_mm256_set1_pd(0.5));
             let variance = arch::_mm256_max_pd(
@@ -98,6 +100,23 @@ pub(super) fn write_prefix(
             validity |= u8::try_from(mask).expect("four validity bits fit in a byte") << (half * 4);
             store_values(&mut frequencies[index], frequency);
             store_values(&mut scores[index], score);
+
+            // Equal integer products always round alike. Confirm matching
+            // lanes in u128 because unequal products may also round alike.
+            let candidates = arch::_mm256_cmp_pd::<{ arch::_CMP_EQ_OQ }>(
+                arch::_mm256_mul_pd(exact_sum, exact_sum),
+                arch::_mm256_mul_pd(exact_square, count),
+            );
+            let candidates = arch::_mm256_movemask_pd(candidates) & mask;
+            if candidates != 0 {
+                for (lane, value) in scores[index].iter_mut().enumerate() {
+                    if candidates & (1 << lane) != 0
+                        && super::packed8_dosage_is_constant(sums[index][lane], squares[index][lane], observation_count)
+                    {
+                        *value = 0.0;
+                    }
+                }
+            }
         }
         *validity_byte = validity;
     }

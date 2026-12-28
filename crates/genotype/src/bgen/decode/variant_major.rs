@@ -13,8 +13,7 @@ use super::probability::{
     validate_stored_probability_pair,
 };
 use super::{VariantDecodeFailure, VariantMajorTileDecodeRequest};
-use crate::common::DosageSummary;
-use crate::preprocess;
+use crate::common::{DosageSummary, SparseCandidateCounts};
 
 pub(in crate::bgen) fn decode_variant_major_dosage_tile<const LINEAR: bool>(
     request: VariantMajorTileDecodeRequest<'_>,
@@ -88,10 +87,9 @@ pub(in crate::bgen) fn decode_dosage_tile_with_info<const LINEAR: bool, const IN
         tile_stats.dosage_sum[tile_variant_index] = variant_decode_result.dosage_sum;
         tile_stats.dosage_square_sum[tile_variant_index] = variant_decode_result.dosage_square_sum;
         tile_stats.observation_count[tile_variant_index] = variant_decode_result.observation_count;
+        tile_stats.constant_dosage[tile_variant_index] = variant_decode_result.constant_dosage;
         if let Some(sparse_candidate_counts) = tile_stats.sparse_candidate_counts.as_mut() {
-            sparse_candidate_counts.zero_count[tile_variant_index] = variant_decode_result.zero_count;
-            sparse_candidate_counts.homozygous_alternate_count[tile_variant_index] =
-                variant_decode_result.homozygous_alternate_count;
+            sparse_candidate_counts[tile_variant_index] = variant_decode_result.sparse_candidate_counts;
         }
     }
     Ok(())
@@ -126,9 +124,8 @@ pub(in crate::bgen) fn validate_variant_major_tile_stats_lengths(
     if tile_stats.dosage_sum.len() == variant_count
         && tile_stats.dosage_square_sum.len() == variant_count
         && tile_stats.observation_count.len() == variant_count
-        && tile_stats.sparse_candidate_counts.as_ref().is_none_or(|counts| {
-            counts.zero_count.len() == variant_count && counts.homozygous_alternate_count.len() == variant_count
-        })
+        && tile_stats.constant_dosage.len() == variant_count
+        && tile_stats.sparse_candidate_counts.as_ref().is_none_or(|counts| counts.len() == variant_count)
     {
         return Ok(());
     }
@@ -221,7 +218,6 @@ fn decode_variant_dosages_into_variant_major_row<const LINEAR: bool, const INFO:
     membership: &[Membership],
     sums: &mut PanelSums,
 ) -> Result<DosageSummary, BgenError> {
-    let selected_sample_count = output_row.len();
     let parsed_probability_block = parse_dosage_block::<INFO>(probability_block, sample_count)?;
     let sample_ploidy_and_missingness = parsed_probability_block.sample_ploidy_and_missingness;
     let phased_flag = parsed_probability_block.phased_flag;
@@ -238,6 +234,28 @@ fn decode_variant_dosages_into_variant_major_row<const LINEAR: bool, const INFO:
         );
     }
 
+    decode_generic_dosages_into_variant_major_row::<LINEAR, INFO>(
+        &parsed_probability_block,
+        sample_selection,
+        output_row,
+        collect_sparse_candidate_counts,
+        membership,
+        sums,
+    )
+}
+
+fn decode_generic_dosages_into_variant_major_row<const LINEAR: bool, const INFO: bool>(
+    parsed_probability_block: &ParsedLayoutTwoProbabilityBlock<'_>,
+    sample_selection: &SampleSelection,
+    output_row: &mut [MaybeUninit<f64>],
+    collect_sparse_candidate_counts: bool,
+    membership: &[Membership],
+    sums: &mut PanelSums,
+) -> Result<DosageSummary, BgenError> {
+    let sample_ploidy_and_missingness = parsed_probability_block.sample_ploidy_and_missingness;
+    let sample_count = sample_ploidy_and_missingness.len();
+    let phased_flag = parsed_probability_block.phased_flag;
+    let probability_bit_count = parsed_probability_block.probability_bit_count;
     let maximum_probability_value =
         if probability_bit_count == 32 { u32::MAX } else { (1_u32 << probability_bit_count) - 1 };
     let probability_scale_denominator = f64::from(maximum_probability_value);
@@ -250,12 +268,16 @@ fn decode_variant_dosages_into_variant_major_row<const LINEAR: bool, const INFO:
         )));
     }
     let mut bit_reader = PackedProbabilityReader::new(parsed_probability_block.probability_bytes);
-    selected_sample_count_to_i32(selected_sample_count)?;
+    selected_sample_count_to_i32(output_row.len())?;
+    let mut minimum_numerator = u64::MAX;
+    let mut maximum_numerator = 0;
     let mut dosage_sum = DosageMoment::default();
     let mut dosage_square_sum = DosageMoment::default();
     let mut observation_count = 0_i32;
     let mut has_missing_values = false;
-    let mut sparse_candidate_counts = collect_sparse_candidate_counts.then_some((0_i32, 0_i32));
+    let mut raw_dosage_sum = 0_u64;
+    let mut zero_count = 0;
+    let mut homozygous_alternate_count = 0;
 
     for (file_sample_index, ploidy_and_missingness) in sample_ploidy_and_missingness.iter().copied().enumerate() {
         let is_missing = validate_diploid_sample_flags(ploidy_and_missingness, file_sample_index)?;
@@ -294,13 +316,22 @@ fn decode_variant_dosages_into_variant_major_row<const LINEAR: bool, const INFO:
             has_missing_values = true;
             continue;
         }
+        // Distinct probability pairs can encode the same dosage. Compare
+        // the selected, nonmissing numerators before rounding or imputation.
+        let numerator = 2 * u64::from(maximum_probability_value)
+            - u64::from(2 - phased_flag) * u64::from(first_probability)
+            - u64::from(second_probability);
+        minimum_numerator = minimum_numerator.min(numerator);
+        maximum_numerator = maximum_numerator.max(numerator);
         dosage_sum.add::<LINEAR>(dosage_value);
         dosage_square_sum.add::<LINEAR>(dosage_value * dosage_value);
         observation_count += 1;
-        if let Some((zero_count, homozygous_alternate_count)) = sparse_candidate_counts.as_mut() {
-            // Sparse Firth classification is defined on binary32 dosages.
-            #[allow(clippy::cast_possible_truncation)]
-            preprocess::increment_sparse_candidate_counts(dosage_value as f32, zero_count, homozygous_alternate_count);
+        if collect_sparse_candidate_counts {
+            // A near-two dosage can round to two before allele orientation.
+            // Count exact endpoints on the probability grid in both directions.
+            raw_dosage_sum += numerator;
+            zero_count += i32::from(numerator == 0);
+            homozygous_alternate_count += i32::from(numerator == 2 * u64::from(maximum_probability_value));
         }
     }
 
@@ -310,11 +341,25 @@ fn decode_variant_dosages_into_variant_major_row<const LINEAR: bool, const INFO:
         ));
     }
 
-    let dosage_sum = dosage_sum.total;
-    let dosage_square_sum = dosage_square_sum.total;
-    impute_variant_major_row_if_needed(output_row, dosage_sum, observation_count, has_missing_values);
-    let (zero_count, homozygous_alternate_count) = sparse_candidate_counts.unwrap_or_default();
-    Ok(DosageSummary { dosage_sum, dosage_square_sum, observation_count, zero_count, homozygous_alternate_count })
+    impute_variant_major_row_if_needed(output_row, dosage_sum.total, observation_count, has_missing_values);
+    let sparse_candidate_counts = if collect_sparse_candidate_counts {
+        SparseCandidateCounts::from_raw_sum(
+            raw_dosage_sum,
+            observation_count,
+            maximum_probability_value,
+            zero_count,
+            homozygous_alternate_count,
+        )
+    } else {
+        SparseCandidateCounts::default()
+    };
+    Ok(DosageSummary {
+        dosage_sum: dosage_sum.total,
+        dosage_square_sum: dosage_square_sum.total,
+        observation_count,
+        constant_dosage: minimum_numerator == maximum_numerator,
+        sparse_candidate_counts,
+    })
 }
 
 fn decode_unphased_eight_bit_dosages_into_variant_major_row<const LINEAR: bool, const INFO: bool>(

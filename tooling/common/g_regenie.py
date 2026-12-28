@@ -131,6 +131,8 @@ def validate_regenie_run_spec(spec: RegenieRunSpec) -> None:
         raise ValueError("REGENIE covariate columns must not contain empty values.")
     if spec.inputs.covariate_path is None and spec.inputs.covariate_columns:
         raise ValueError("REGENIE covariate columns require a covariate file.")
+    if spec.inputs.covariate_path is not None and not spec.inputs.covariate_columns:
+        raise ValueError("REGENIE covariate files require explicit covariate columns.")
     if spec.compute.bsize <= 0:
         raise ValueError("REGENIE bsize must be positive.")
     if spec.compute.cpu_threads is not None and spec.compute.cpu_threads <= 0:
@@ -174,7 +176,10 @@ def render_regenie_toml(spec: RegenieRunSpec) -> str:
     )
     if spec.binary is not None:
         lines.extend(["", "[binary]", f"fallback_method = {toml_string(spec.binary.fallback_method.value)}"])
-        if spec.binary.p_threshold is not None:
+        if (
+            spec.binary.fallback_method == RegenieBinaryFallback.FIRTH_APPROXIMATE
+            and spec.binary.p_threshold is not None
+        ):
             lines.append(f"p_threshold = {spec.binary.p_threshold!r}")
         if spec.binary.firth_se is not None:
             lines.append(f"firth_se = {str(spec.binary.firth_se).lower()}")

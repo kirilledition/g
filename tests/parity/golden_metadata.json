@@ -60,6 +60,11 @@
       },
       "tolerances": [
         {
+          "observed_column": "A1FREQ",
+          "baseline_column": "A1FREQ",
+          "absolute_tolerance": 0.000001
+        },
+        {
           "observed_column": "BETA",
           "baseline_column": "BETA",
           "absolute_tolerance": 0.001
@@ -163,6 +168,11 @@
       },
       "tolerances": [
         {
+          "observed_column": "A1FREQ",
+          "baseline_column": "A1FREQ",
+          "absolute_tolerance": 0.000001
+        },
+        {
           "observed_column": "BETA",
           "baseline_column": "BETA",
           "absolute_tolerance": 0.001
@@ -262,6 +272,11 @@
         "exact_significance_classifications": true
       },
       "tolerances": [
+        {
+          "observed_column": "A1FREQ",
+          "baseline_column": "A1FREQ",
+          "absolute_tolerance": 0.000001
+        },
         {
           "observed_column": "BETA",
           "baseline_column": "BETA",

@@ -18,21 +18,20 @@ def build_scalar_approximate_firth_solver_parameters(
     kernel_config: regenie2_binary_config.BinaryChunkConfig,
 ) -> regenie2_binary_firth_types.ScalarApproximateFirthSolverParameters:
     """Build explicit scalar approximate-Firth policy operands."""
-    pseudo_maximum_iterations = min(
-        kernel_config.approximate_firth.maximum_iterations // 2,
-        kernel_config.approximate_firth.pseudo_maximum_iterations,
+    phase_maximum_iterations = kernel_config.approximate_firth.maximum_iterations // 2
+    dense_pseudo_maximum_iterations = min(
+        phase_maximum_iterations, kernel_config.approximate_firth.pseudo_maximum_iterations
     )
-    newton_raphson_maximum_iterations = kernel_config.approximate_firth.maximum_iterations // 2
     return regenie2_binary_firth_types.ScalarApproximateFirthSolverParameters(
         minimum_variance=jnp.asarray(kernel_config.numerical.minimum_variance, dtype=jnp.float64),
         tolerance=jnp.asarray(kernel_config.approximate_firth.gradient_tolerance, dtype=jnp.float64),
         maximum_step_size=jnp.asarray(kernel_config.approximate_firth.maximum_step_size, dtype=jnp.float64),
-        pseudo_maximum_iterations=jnp.asarray(pseudo_maximum_iterations, dtype=jnp.int32),
+        pseudo_maximum_iterations=jnp.asarray(dense_pseudo_maximum_iterations, dtype=jnp.int32),
         pseudo_inner_maximum_iterations=jnp.asarray(
             kernel_config.approximate_firth.pseudo_inner_maximum_iterations,
             dtype=jnp.int32,
         ),
-        newton_raphson_maximum_iterations=jnp.asarray(newton_raphson_maximum_iterations, dtype=jnp.int32),
+        newton_raphson_maximum_iterations=jnp.asarray(phase_maximum_iterations, dtype=jnp.int32),
         line_search_maximum_attempts=jnp.asarray(
             kernel_config.approximate_firth.line_search_maximum_attempts,
             dtype=jnp.int32,
@@ -553,7 +552,15 @@ def initialize_single_variant_regenie_approximate_firth(
         active_sample_mask=active_sample_mask,
         full_null_deviance=full_null_deviance,
         non_active_deviance=non_active_deviance,
-        solver_parameters=solver_parameters,
+        # Full-width batches can contain both dense and masked carrier-only fits.
+        solver_parameters=dataclasses.replace(
+            solver_parameters,
+            pseudo_maximum_iterations=jnp.where(
+                sparse_correction,
+                solver_parameters.sparse_pseudo_maximum_iterations,
+                solver_parameters.pseudo_maximum_iterations,
+            ),
+        ),
     )
 
 
@@ -583,7 +590,11 @@ def initialize_compact_carrier_regenie_approximate_firth(
         active_sample_mask=active_carrier_slot_mask,
         full_null_deviance=jnp.asarray(full_null_deviance, dtype=jnp.float64),
         non_active_deviance=jnp.asarray(full_null_deviance, dtype=jnp.float64) - active_null_deviance,
-        solver_parameters=dataclasses.replace(solver_parameters, compact_carriers=True),
+        solver_parameters=dataclasses.replace(
+            solver_parameters,
+            compact_carriers=True,
+            pseudo_maximum_iterations=solver_parameters.sparse_pseudo_maximum_iterations,
+        ),
     )
 
 

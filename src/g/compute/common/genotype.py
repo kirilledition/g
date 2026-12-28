@@ -45,26 +45,31 @@ def decode_packed8_linear_dosage(packed_probability_pairs_by_variant: jax.Array)
     return divide_packed8_values(numerator, EIGHT_BIT_PROBABILITY_DENOMINATOR)
 
 
-def decode_packed8_probability_pairs_to_variant_major_dosage(
+def decode_packed8_firth_genotypes(
     packed_probability_pairs_by_variant: jax.Array,
-) -> jax.Array:
-    """Decode validated unphased 8-bit BGEN probability pairs to variant-major dosage.
+    native_genotype_mean: jax.Array,
+) -> RegenieGenotypeFlipResult:
+    """Orient selected Firth candidates before rounding their dosages.
 
     Args:
-        packed_probability_pairs_by_variant: Variant-major uint8 probability pairs.
+        packed_probability_pairs_by_variant: Selected unphased probability pairs.
+        native_genotype_mean: Original allele means for the selected rows.
 
     Returns:
-        Variant-major dosage matrix decoded on the active JAX device.
+        Oriented dosages and the mask for restoring reported effect signs.
 
     """
-    probability_values = jnp.asarray(packed_probability_pairs_by_variant, dtype=jnp.float32)
-    homozygous_reference_probability_byte = probability_values[:, :, 0]
-    heterozygous_probability_byte = probability_values[:, :, 1]
-    return (
-        float(PACKED8_DIPLOID_NUMERATOR)
-        - (ALLELE_COUNT_MULTIPLIER * homozygous_reference_probability_byte)
-        - heterozygous_probability_byte
-    ) / float(EIGHT_BIT_PROBABILITY_DENOMINATOR)
+    # Match the score kernel's comparison even for higher-precision input means.
+    flip_mask = jnp.asarray(native_genotype_mean, dtype=jnp.float32) > 1.0
+    pairs = jnp.asarray(packed_probability_pairs_by_variant, dtype=jnp.int32)
+    reference_numerator = 2 * pairs[:, :, 0] + pairs[:, :, 1]
+    # Subtracting a rounded dosage near two from two loses low-order bits.
+    numerator = jnp.where(flip_mask[:, None], reference_numerator, PACKED8_DIPLOID_NUMERATOR - reference_numerator)
+    dosage = divide_packed8_values(numerator, EIGHT_BIT_PROBABILITY_DENOMINATOR)
+    return RegenieGenotypeFlipResult(
+        genotype_matrix_by_variant=jax.lax.optimization_barrier(dosage.astype(jnp.float32)),
+        flip_mask=flip_mask,
+    )
 
 
 def decode_packed8_probability_pairs_to_regenie_score_genotypes(

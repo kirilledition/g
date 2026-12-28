@@ -12,8 +12,8 @@ pub(crate) use fingerprint::{build_manifest_value_sha256, manifest_file_fingerpr
 pub use header::{CurrentRunManifestHeaderInput, PredictionLocoFileFingerprint};
 pub(crate) use header::{build_current_run_manifest_header_value_with_cache, info_filter_plan_hash};
 pub(crate) use run::{
-    OutputRunPaths, RunManifestMetadata, initialize_output_run, inspect_output_run, reconcile_output_run_resume,
-    resolve_output_run_paths,
+    OutputRunPaths, RunManifestMetadata, execution_plan_hash, initialize_output_run, inspect_output_run,
+    reconcile_output_run_resume, resolve_output_run_paths,
 };
 pub(crate) use run::{read_run_manifest_chunk_commits_from_text, read_run_manifest_gpu_genotype_format_from_text};
 pub(crate) use terminal::{TerminalRunState, finalize_run_manifest};

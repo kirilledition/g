@@ -19,6 +19,7 @@ Public tuning guidance lives in [Performance Guide](../public/performance-guide.
 | Matrix comparisons | Compare CPU/GPU/cache combinations for standard workloads. | `tooling.cli.run_regenie2_matrix`. |
 | Deep profiling | Run multi-tool profiling campaigns with JAX and native evidence. | `tooling.cli.profile_regenie2_deep`. |
 | External comparison | Compare `g` with upstream or patched REGENIE under equivalent modes. | `tooling.cli.profile_regenie2_deep` with `tool.include_regenie_baseline=true`. |
+| REGENIE Step 2 | Compare the quantitative, binary score-only and approximate-Firth modes with the same inputs. | [Public example and comparison protocol](regenie-parity-suite.md#running-the-comparison). |
 | Competitor comparison | Compare `g` against a published competing implementation with explicit model caveats. | `tooling.cli.benchmark_torchgwas_chr22`, `tooling.cli.benchmark_tensorqtl_chr22`, `just slurm-gpu-bench-torchgwas-chr22`, `just slurm-gpu-bench-tensorqtl-chr22`. |
 
 See [Tooling](tooling.md) and [Justfile Command Reference](justfile.md) for

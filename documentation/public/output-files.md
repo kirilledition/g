@@ -85,8 +85,11 @@ results = dataset.dataset(
 table = results.to_table()
 ```
 
-Part files are committed atomically and carry chunk-commit metadata in their
-Parquet footer. The run manifest records the same commits for resume.
+Part files are committed atomically. Each Parquet footer carries
+`g.output.chunk_commits` and `g.output.execution_plan_hash`. The latter must
+match the execution plan hash in the corresponding phenotype manifest.
+Keep filenames unchanged and store backups outside `parts/`.
+
 With [mixed genotype delivery](configuration.md#mixed-genotype-delivery),
 `execution_plan.association_backend.genotype_format` in the manifest is
 `mixed`. Host-decoded and GPU-decoded chunks share the same Parquet dataset,
@@ -104,7 +107,9 @@ have fewer rows than its input span, including zero. Variant order and
 allele order are retained. Adjacent chunks can lose different numbers of
 variants, so join outputs by variant keys, never by ordinal row number.
 Use the manifest's `execution_plan.info_filter` to identify the INFO
-definition and selection rule. The physical `INFO` column remains `Float32`.
+definition and selection rule. Only filtered parts also carry
+`g.output.info_filter_plan_hash`, which must match the same execution plan
+hash. The physical `INFO` column remains `Float32`.
 
 ### Current pre-release schemas
 
@@ -129,7 +134,7 @@ parts have already lost precision. Casting them cannot recover it.
 | `ALLELE0` | `Utf8` | No | - | Reference/first allele string. |
 | `ALLELE1` | `Utf8` | No | - | Alternate/second allele string. |
 | `A1FREQ` | `Float32` | No | allele frequency | Observed allele-one frequency after sample alignment. |
-| `INFO` | `Float32` | Yes | INFO score | Default dosage INFO, null for undefined expected variance. With `--minINFO`, posterior INFO on the phenotype samples after filtering. |
+| `INFO` | `Float32` | Yes | INFO score | Default dosage INFO is zero for identical observed dosages with positive expected variance and null for no calls or zero expected variance. With `--minINFO`, posterior INFO on the phenotype samples after filtering. |
 | `N` | `Int32` | No | sample count | Number of observed genotypes used in statistics. |
 | `BETA` | by mode | No | effect size | Estimated effect for `ALLELE1`. |
 | `SE` | by mode | No | effect size standard error | Standard error for `BETA`. |
@@ -149,6 +154,12 @@ Current correction method/status pairs are:
 | `score` | `failed` | Score test did not produce a valid statistic, so no fallback candidate was selected. |
 | `firth_approximate` | `success` | Successful approximate-Firth fallback row. |
 | `firth_approximate` | `failed` | Approximate-Firth fallback failed. |
+
+For quantitative rows, `score` requires four finite statistics, a positive
+standard error, and nonnegative `CHISQ` and `LOG10P` for success.
+A failed row keeps any finite effect estimate and stores the other three
+statistics as `NaN`. A nonfinite effect estimate is also stored as `NaN`.
+This includes monomorphic variants that remain after input filtering.
 
 The `firth_approximate` label describes the current experimental correction
 diagnostic path. It does not imply exact Firth support. SPA correction labels

@@ -74,11 +74,12 @@ fn linear_reordered_resume_preserves_four_columns_beyond_float32_precision() {
         let execution = &manifest["execution_plan"];
         assert_eq!(execution["score_dtype"], "float64");
         assert_eq!(execution["output_writer"]["result_statistic_dtype"], "float64");
-        assert_eq!(execution["genotype_summary_policy"], "float64_moments_v1");
+        assert_eq!(execution["genotype_summary_policy"], "float64_moments_exact_constant_dosage_v2");
         assert_eq!(execution["jax_policy"]["linear_loco_policy"], "scaled_prediction_full_null_variance_v1");
-        assert_eq!(execution["jax_policy"]["linear_reduction_policy"], "independent_trait_reductions_v1");
-        assert_eq!(execution["jax_policy"]["linear_variance_policy"], "explicit_residual_near_cutoff_v1");
-        assert_eq!(execution["jax_policy"]["linear_tail_policy"], "uniform_chisq_logtaileval_v1");
+        assert_eq!(execution["jax_policy"]["linear_reduction_policy"], "independent_trait_reductions_v2");
+        assert_eq!(execution["jax_policy"]["linear_variance_policy"], "explicit_residual_constant_intercept_v3");
+        assert_eq!(execution["jax_policy"]["linear_score_status_policy"], "invalid_score_failed_f64_v1");
+        assert_eq!(execution["jax_policy"]["linear_tail_policy"], "uniform_chisq_logtaileval_v2");
         assert!(execution["jax_policy"].get("approximate_firth_sparse_dispatch_policy").is_none());
         assert!(execution["jax_policy"].get("approximate_firth_projection_policy").is_none());
         let part = only_parquet_part(&run_directory.join("parts"));
@@ -99,12 +100,12 @@ fn linear_reordered_resume_preserves_four_columns_beyond_float32_precision() {
     }
 }
 
-fn score_manager(directory: &TestDirectory, inputs: &TestInputs) -> OutputManager {
+fn score_plan(directory: &TestDirectory, inputs: &TestInputs) -> Arc<g_plan::RunPlan> {
     let names = [PRIMARY_PHENOTYPE];
     let mut plan = run_plan(directory, inputs, &names, false, 1);
     Arc::get_mut(&mut plan).expect("test plan has one owner").correction.method =
         g_plan::BinaryFallbackMethod::ScoreOnly;
-    initialize_manager(plan, inputs, &names, &single_chunk_plan(0..1))
+    plan
 }
 
 fn score_batch(trait_count: usize) -> Regenie2StatisticBatch {
@@ -138,7 +139,10 @@ fn binary_output_width_depends_on_the_plan_even_without_corrections() {
             chunk.statistics.log10_p_value[0] += increment;
             (manager, Regenie2StatisticBatch::BinaryFirth(chunk.statistics))
         } else {
-            (score_manager(&directory, &inputs), score_batch(1))
+            (
+                initialize_manager(score_plan(&directory, &inputs), &inputs, &names, &single_chunk_plan(0..1)),
+                score_batch(1),
+            )
         };
         let delivery = manager.delivery_state_for_phenotypes(&names.map(str::to_string)).unwrap();
         write_regenie2_multi_trait_chunk(&delivery.writer_sessions, None, &chunk.handle, statistics).unwrap();
@@ -174,10 +178,14 @@ fn mismatched_result_precision_never_publishes_a_partial_batch() {
     let names = [PRIMARY_PHENOTYPE];
     let inputs = test_inputs(&directory, &names);
     let ranges = single_chunk_plan(0..1);
-    let linear = initialize_manager(linear_plan(&directory, &inputs, &names, false), &inputs, &names, &ranges);
-    let firth = initialize_manager(run_plan(&directory, &inputs, &names, false, 1), &inputs, &names, &ranges);
     let score_directory = TestDirectory::new("mismatched-score");
-    let score = score_manager(&score_directory, &inputs);
+    let plans = [
+        linear_plan(&directory, &inputs, &names, false),
+        run_plan(&directory, &inputs, &names, false, 1),
+        score_plan(&score_directory, &inputs),
+    ];
+    let run_directories = plans.each_ref().map(|plan| planned_run_directories(plan).remove(0));
+    let [linear, firth, score] = plans.map(|plan| initialize_manager(plan, &inputs, &names, &ranges));
     let mut sessions = linear.delivery_state_for_phenotypes(&names.map(str::to_string)).unwrap().writer_sessions;
     sessions.extend(firth.delivery_state_for_phenotypes(&names.map(str::to_string)).unwrap().writer_sessions);
     sessions.extend(score.delivery_state_for_phenotypes(&names.map(str::to_string)).unwrap().writer_sessions);
@@ -202,9 +210,10 @@ fn mismatched_result_precision_never_publishes_a_partial_batch() {
             .expect_err("binary correction codes are incompatible with a linear writer");
     assert!(error.to_string().contains("binary correction codes"));
     drop(sessions);
-    for manager in [linear, firth, score] {
-        let completed = manager.finish().expect("sessions close");
-        assert_eq!(fs::read_dir(&completed[0].parts_directory).unwrap().count(), 0);
+    for (manager, run_directory) in [linear, firth, score].into_iter().zip(run_directories) {
+        let error = manager.finish().err().expect("an unwritten plan cannot complete");
+        assert!(error.to_string().contains("0 committed chunks"));
+        assert_eq!(fs::read_dir(run_directory.join("parts")).unwrap().count(), 0);
     }
 }
 

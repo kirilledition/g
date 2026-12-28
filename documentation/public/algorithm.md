@@ -164,10 +164,20 @@ Numerical policy:
 - The usual genotype sum of squares subtracts the squared projection norm.
   When cancellation threatens accuracy or the variance decision, the QT kernel
   recomputes that row from explicit residuals using the original centred
-  design. Both paths apply the same absolute and relative cutoffs.
-- In blocks of one to seven markers, the genotype projection and the
-  subsequent correction evaluate one row at a time. This limits variation
-  in reduction order with panel size, including the final partial block.
+  design. The kernel splits the covariate and coefficient into high and
+  low parts before subtracting the fitted value. This preserves small
+  residuals when two nearly equal values cancel. Both paths apply the
+  same strict absolute and relative cutoffs. During refinement a constant
+  dosage has exactly zero residual variance if the leading covariate is a
+  nonzero constant. This prevents QR rounding from making the variant
+  testable at very small cutoffs. Without that intercept the kernel
+  retains the original design and applies the configured cutoffs.
+- On CUDA, changing the number of traits can change the reduction order of
+  a matrix product. The projection uses a fixed height of the covariate
+  count plus eight rows, and the correction uses eight rows. Larger panels
+  use successive products of the same height. Padding affects only the
+  score rows and is discarded before reporting statistics. CPU blocks of
+  one to seven markers still evaluate one score row at a time.
 - The quantitative test evaluates a two-sided normal tail in log space.
   Its asymptotic expansion uses order eight to retain precision for large
   statistics. The binary test keeps its existing order of three.
@@ -231,7 +241,7 @@ SE_score = 1 / sqrt(Information)
 LOG10P = -log10(Pr[χ² with 1 degree of freedom ≥ observed χ²_score])
 ```
 
-For score-test rows, `BETA` is a score-test effect estimate at the null model. It is not a full per-variant logistic maximum-likelihood estimate unless approximate Firth correction replaces that row.
+For score-test rows, `BETA` is a score-test effect estimate at the null model. Successful approximate Firth rows report a penalized estimate with the covariate effects held in the offset.
 
 Numerical policy:
 
@@ -272,12 +282,35 @@ The determinant term is the Jeffreys-prior penalty used by Firth’s bias-reduct
 5. report the penalized likelihood-ratio statistic for successful corrected rows.
 
 The native sparse screen considers variants with observed minor allele
-count below 50. For selected variants, the solver checks the imputed
-dosages in minor-allele orientation before covariate projection. At least
+count strictly below 50. The decoder compares the smaller allele sum
+against 50 times the BGEN probability denominator before rounding.
+Only observed samples contribute to that count. The fraction of nonzero
+dosages uses all selected samples, including mean-imputed calls. The
+solver rechecks the imputed dosages in minor-allele orientation before
+covariate projection. At least
 half must be exactly zero, and at least one dosage must exceed the carrier
 threshold (default 0.0001). Otherwise the solver uses the full sample.
 This distinction matters for probabilistic genotypes. A dosage of 1.8
 becomes 0.2 after allele reversal and still counts as nonzero.
+The integer MAC check is a preliminary screen. The binary solver uses
+the stored float32 mean for orientation. If a mean just above one rounds
+to one, the second check can route the variant to the full sample.
+This changes the computation path without changing the MAC cutoff.
+
+The solver chooses the pseudo-Firth iteration limit after this second
+check. Both compact and masked sparse fits can use half the total
+iteration budget, rounded down. Dense fits also apply the configured
+pseudo-Firth cap. With the defaults this gives 125 outer iterations for
+sparse fits and 50 for dense fits. A slowly converging sparse fit can
+therefore finish in the pseudo-Firth phase before trying Newton–Raphson.
+
+For each selected packed8 candidate, the Firth solver chooses the allele
+using the same flip mask as the score calculation. It selects the integer
+dosage numerator before division by 255 and conversion to `float32`.
+This preserves small dosages that would otherwise lose precision when
+subtracting a rounded value near two from two. The solver restores the
+original effect direction for reporting. In a mixed run this rule applies
+to packed rows. Host-decoded dosage rows follow their existing path.
 
 The covariate-only Firth solver accepts a valid initial fit whose modified
 score already satisfies the convergence tolerance. This includes balanced,
@@ -300,10 +333,13 @@ validation.
 For corrected rows:
 
 ```text
-χ²_LRT = max(2 × (full Firth objective - null Firth objective), 0)
+χ²_LRT = 2 × (full Firth objective - null Firth objective)
 
 LOG10P = -log10(Pr[χ² with 1 degree of freedom ≥ observed χ²_LRT])
 ```
+
+A negative likelihood ratio fails that fit attempt. If every attempt fails,
+the row receives a failed correction status.
 
 Successful corrected rows have:
 
@@ -357,6 +393,14 @@ scoring receives `float32` arrays. Output `A1FREQ` and `INFO` use
 | `N` | Observed genotype count after sample alignment. |
 | `A1FREQ` | Observed allele-one frequency: mean observed allele-one dosage divided by `2`. |
 | `INFO` without `--minINFO` | Observed dosage variance divided by expected Hardy-Weinberg dosage variance, clamped to `[0, 1]`. Missing calls are not counted in the expected denominator. |
+
+With the default dosage calculation, G checks exact equality in the
+original integer probability encoding after sample selection and removal
+of missing calls. Different probability pairs can give identical dosages.
+When every observed dosage is equal and expected variance is positive,
+G reports exactly zero. With no observations or zero expected variance,
+G writes a null value. Other rows use the existing floating-point moments,
+so a zero alone cannot establish that two very close dosages were equal.
 
 ### Matching INFO filters on probabilistic genotypes
 

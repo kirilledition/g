@@ -119,9 +119,10 @@ For a binary job use `"trait_type": "binary"` and add this analysis setting:
 }
 ```
 
-The threshold must remain strictly between zero and one after native float32
-rounding; the rounded value is written explicitly to the generated TOML. The other correction
-choice is `score_only`. Optional
+The version-one JSON manifest requires a threshold for both binary modes.
+It must remain strictly between zero and one after float32 rounding.
+The runner writes the rounded value to the generated TOML only for
+`firth_approximate`. A `score_only` run uses no candidate threshold. Optional
 `resources.firth_batch_size` is a positive integer for binary jobs. When
 approximate Firth is selected, the default uses a power-of-two batch no greater than 256 or
 `max_chunk_variants`, reduced further when necessary to fit the declared
@@ -159,8 +160,11 @@ sample count and output disk requirements cannot yet be determined; those checks
 run again after localization.
 
 `profile` localizes and verifies every input before bounded encoding inspection.
-`run` performs localization, structural alignment, capacity planning and one
-fresh native execution. Change `tool.runner_prefix` only when the executable
+`run` first checks that it can import `pyarrow.parquet` after reading the job
+manifest. This catches missing output dependencies before checking or
+copying large inputs. Preflight, profiling and dry runs skip the import.
+The runner then performs localization, structural alignment, capacity planning
+and one fresh native execution. Change `tool.runner_prefix` only when the executable
 needs an explicit command prefix; it is a shell-free argument list, normally
 `[g,regenie]`.
 
@@ -201,6 +205,17 @@ also remain within the engine's signed 32-bit index domain. It caps the estimate
 at the declared memory multiplied by
 `memory_fraction`, which must be positive and at most 0.8. A configuration unable
 to accommodate even one estimated variant is rejected.
+
+When approximate Firth uses chunks wider than 1024 variants, the capacity
+report in `preflight.json` (when available) and `capacity.json` includes
+`firth_candidate_warning`. For a group of T traits the buffer holds
+`min(chunk_variants, 1024) × T` candidates before solver padding. Exceeding
+this limit depends on the observed candidate count. The warning alone
+does not stop the run. If the engine exits with an error, the runner
+preserves the warning in `status.json`. If `engine.stderr.log` confirms
+candidate overflow, start a new attempt with `resources.max_chunk_variants`
+at most 1024 and keep the same significance threshold. Increasing
+`firth_batch_size` does not increase this limit.
 
 This is a **conservative working-set heuristic, not an out-of-memory guarantee**.
 Compiler temporaries, genotype encodings, allocator fragmentation, simultaneous
@@ -283,8 +298,25 @@ remain intact.
 A successful exit code alone is insufficient. Publication additionally requires
 exactly the expected completed phenotype manifests, contiguous chunk coverage of
 all input variants, referenced Parquet parts with matching actual footer row
-counts and chunk commit metadata, safe paths, and SHA-256 identities. This check
-does not compare association values against REGENIE or inspect every data page.
+counts and chunk commit metadata, safe paths, and SHA-256 identities. Each part
+must carry the phenotype manifest's execution plan hash in
+`g.output.execution_plan_hash`. Outputs predating the `execution_plan_hash_v1`
+binding require a fresh run for publication.
+
+By default, each input variant must produce one row. For native `--minINFO`
+outputs, each chunk still covers its full input interval, even when the filter
+retains zero rows. The validator checks the Float64 threshold against its bit
+pattern in `execution_plan.info_filter` and requires the same plan hash in
+`g.output.info_filter_plan_hash` on every filtered part, including empty ones.
+The version-one Workbench job manifest does not expose this filter.
+
+For every approximate Firth run, publication requires the
+[pseudo-Firth iteration policy](resume-and-manifest.md) in the native
+execution plan. Packed8 and mixed input also require the packed8
+orientation policy. Older results missing a required policy need a new
+attempt in a separate directory.
+
+Validation does not compare association values against REGENIE or inspect every data page.
 The successful bundle contains outputs, logs and provenance, excludes localized
 source inputs and cache, and carries a hashed file inventory in `COMMITTED.json`.
 

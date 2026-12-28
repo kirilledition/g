@@ -56,6 +56,17 @@ committed variant range describe the original input. A commit's
 `row_count` counts retained rows, including zero for a completely filtered
 chunk. An empty part retains its schema and chunk commits for resume.
 
+The planned ranges must cover every input variant exactly once from index
+zero. Writers reject off-plan deliveries and duplicates, including resumed
+chunks. Completion requires one matching commit per planned chunk for each
+phenotype. Interruption permits partial coverage.
+
+All runs set `execution_plan.output_writer.parquet_part_binding` to
+`execution_plan_hash_v1`. Every part must be a regular file with its
+original name and unique `g.output.chunk_commits` and
+`g.output.execution_plan_hash` footer entries. The latter must match the
+phenotype's manifest even for parts recovered after a crash.
+
 Filtered runs add `execution_plan.info_filter` with policy
 `bgen_posterior_float64_v1`, scope, decimal `minimum_info` and hexadecimal
 `minimum_info_bits`. Joint filtering also requires
@@ -71,16 +82,24 @@ The manifest's `schema_version` remains 0. The association mode and correction
 plan determine `output_schema_version` and
 `execution_plan.output_writer.result_statistic_dtype`. Both binary modes
 retain `execution_plan.score_dtype = "float32"` and the genotype summary policy
-`float64_moments_until_float32_boundary_v1`. For QT the execution
-plan hash covers both `float64` dtype fields, the genotype summary policy
-`float64_moments_v1` and the LOCO policy
+`float64_moments_exact_constant_dosage_until_float32_boundary_v2`.
+For QT the execution plan hash covers both `float64` dtype fields, the
+genotype summary policy `float64_moments_exact_constant_dosage_v2`
+and the LOCO policy
 `scaled_prediction_full_null_variance_v1`. QT also fingerprints
-`linear_reduction_policy`, `linear_variance_policy` and `linear_tail_policy`.
+`linear_reduction_policy`, `linear_variance_policy`, `linear_score_status_policy`
+and `linear_tail_policy`. The variance policy covers the exact rejection of
+constant dosages when the leading covariate is an intercept.
 Approximate Firth fingerprints `approximate_firth_sparse_dispatch_policy`
-for sparse eligibility after allele orientation and
+for the exact observed minor allele count and the check of imputed
+nonzero dosages after allele orientation. It also records
 `approximate_firth_projection_policy` (`weighted_residuals_float64_v1`)
-for the weighted genotype residuals. QT and BT score-only plans omit
-both fields and retain their existing hashes.
+for the weighted genotype residuals and
+`approximate_firth_pseudo_iteration_policy` (`dense_cap_sparse_half_v1`)
+for the dense and sparse iteration limits. QT and BT score-only plans
+omit all three fields. The genotype summary policies require exactly zero dosage
+INFO for constant observed dosages with positive expected variance.
+The optional posterior INFO filter retains its separate policy.
 
 Strict resume validates the manifest and the ordered fields of every
 existing part before modifying the run. An incompatible numerical policy

@@ -6,7 +6,7 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
 use super::{
     PRIMARY_PHENOTYPE, TestDirectory, TestInputs, header, initialize_manager, metadata_store, only_parquet_part,
-    read_manifest, run_plan, single_chunk_plan, test_chunk, test_inputs,
+    planned_run_directories, read_manifest, run_plan, single_chunk_plan, test_chunk, test_inputs,
 };
 use crate::{OutputManager, Regenie2StatisticBatch, write_regenie2_multi_trait_chunk};
 
@@ -76,13 +76,14 @@ fn posterior_info_selects_full_rows_after_trait_slicing_and_preserves_empty_tail
         let builder = ParquetRecordBatchReaderBuilder::try_new(part).expect("metadata reads");
         let footer = builder.metadata().file_metadata();
         assert_eq!(footer.num_rows(), 1);
-        let hash = footer
-            .key_value_metadata()
-            .expect("footer metadata")
-            .iter()
-            .find(|entry| entry.key == crate::schema::INFO_FILTER_PLAN_HASH_METADATA_KEY)
-            .expect("filter hash metadata");
-        assert_eq!(hash.value.as_deref(), manifest["execution_plan_hash"].as_str());
+        for key in [crate::schema::EXECUTION_PLAN_HASH_METADATA_KEY, crate::schema::INFO_FILTER_PLAN_HASH_METADATA_KEY]
+        {
+            let mut hashes =
+                footer.key_value_metadata().expect("footer metadata").iter().filter(|entry| entry.key == key);
+            let hash = hashes.next().expect("plan hash metadata");
+            assert_eq!(hash.value.as_deref(), manifest["execution_plan_hash"].as_str());
+            assert!(hashes.next().is_none());
+        }
         let batch = builder.build().expect("reader builds").next().expect("one batch").expect("batch reads");
         assert_eq!(batch.num_rows(), 1);
         let column = |name: &str| batch.column_by_name(name).expect("column present").as_any();
@@ -159,6 +160,7 @@ fn writer_rejects_filter_mode_mismatch_before_enqueue() {
         } else {
             run_plan(&directory, &inputs, &names, false, 1)
         };
+        let run_directory = planned_run_directories(&plan).remove(0);
         let manager = initialize_manager(plan, &inputs, &names, &single_chunk_plan(0..2));
         let sessions =
             manager.delivery_state_for_phenotypes(&names.map(str::to_string)).expect("writer sessions").writer_sessions;
@@ -177,7 +179,10 @@ fn writer_rejects_filter_mode_mismatch_before_enqueue() {
         .expect_err("must reject mismatched INFO filter");
         assert!(error.to_string().contains("INFO selection"));
         drop(sessions);
-        let completed = manager.finish().expect("manager finishes");
-        assert_eq!(read_manifest(&completed[0].run_directory)["committed_chunks"], serde_json::json!([]));
+        let error = manager.finish().err().expect("the rejected chunk cannot complete the run");
+        assert!(error.to_string().contains("0 committed chunks"));
+        let manifest = read_manifest(&run_directory);
+        assert_eq!(manifest["status"], "running");
+        assert_eq!(manifest["committed_chunks"], serde_json::json!([]));
     }
 }

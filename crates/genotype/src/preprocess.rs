@@ -2,19 +2,56 @@
 
 use g_genotype_contracts::{ChunkOutputStatistics, NullableFloat32Column};
 
-use crate::common::{ChunkComputeStatistics, ChunkStatisticsPolicy, ChunkStats, Packed8RawStatistics};
+use crate::common::{
+    ChunkComputeStatistics, ChunkStatisticsPolicy, ChunkStats, Packed8RawStatistics, SparseCandidateCounts,
+};
 use crate::error::{GenotypeError, GenotypeResult};
 
 #[cfg(target_arch = "x86_64")]
 mod packed8_avx2;
 
 const PACKED8_PROBABILITY_SCALE: f64 = 255.0;
-const ZERO_DOSAGE_UPPER_BOUND: f32 = 1.0e-4;
-const HOMOZYGOUS_ALTERNATE_DOSAGE_THRESHOLD: f32 = 1.5;
-const SPARSE_ZERO_DENSITY_THRESHOLD: f64 = 0.5;
-const RARE_SPARSE_FIRTH_MINOR_ALLELE_COUNT_THRESHOLD: f64 = 50.0;
+const RARE_SPARSE_FIRTH_MINOR_ALLELE_COUNT_THRESHOLD: u64 = 50;
 const MAXIMUM_PACKED8_RAW_DOSAGE: u64 = 510;
 const MAXIMUM_PACKED8_RAW_DOSAGE_SQUARE: u64 = MAXIMUM_PACKED8_RAW_DOSAGE * MAXIMUM_PACKED8_RAW_DOSAGE;
+
+impl SparseCandidateCounts {
+    pub(crate) fn from_raw_sum(
+        raw_dosage_sum: u64,
+        observation_count: i32,
+        denominator: u32,
+        zero_count: i32,
+        homozygous_alternate_count: i32,
+    ) -> Self {
+        // Valid diploid counts satisfy 2 * i32::MAX * u32::MAX < 2^64.
+        // Subtract before scaling so a flipped count one unit below 50
+        // cannot round up to the cutoff even in the largest supported cohort.
+        let count = u64::try_from(observation_count).expect("observation count is nonnegative");
+        let scale = u64::from(denominator);
+        let raw_reference_sum = 2 * count * scale - raw_dosage_sum;
+        let minor_sum = raw_dosage_sum.min(raw_reference_sum);
+        Self {
+            zero_count,
+            homozygous_alternate_count,
+            below_minor_allele_limit: minor_sum < RARE_SPARSE_FIRTH_MINOR_ALLELE_COUNT_THRESHOLD * scale,
+            flip_alleles: raw_dosage_sum > raw_reference_sum,
+        }
+    }
+
+    fn is_candidate(self, selected_sample_count: i32) -> bool {
+        // Missing calls acquire a nonzero mean on polymorphic variants.
+        // Packed8 counts after a flip are an upper bound. The Firth kernel
+        // rechecks nonzero dosages after imputation and orientation.
+        let zeros = if self.flip_alleles { self.homozygous_alternate_count } else { self.zero_count };
+        self.below_minor_allele_limit && 2 * i64::from(zeros) >= i64::from(selected_sample_count)
+    }
+}
+
+pub(crate) fn packed8_dosage_is_constant(raw_sum: u64, raw_square_sum: u64, observation_count: i32) -> bool {
+    // Both moments fit in u64, but their products may require up to 80 bits.
+    let count = u128::try_from(observation_count).expect("observation count is nonnegative");
+    count > 0 && count * u128::from(raw_square_sum) == u128::from(raw_sum).pow(2)
+}
 
 struct OutputVariantStatistics {
     allele_one_frequency: f32,
@@ -50,19 +87,19 @@ pub(crate) fn build_empty_chunk_stats(
 
 // Reuse the binary64 buffers for the compute columns. Only output-facing
 // allele frequencies and INFO are rounded to binary32 here.
-#[allow(clippy::needless_pass_by_value)]
 pub(crate) fn build_chunk_stats_from_summaries(
     mut dosage_sum: Vec<f64>,
     mut dosage_square_sum: Vec<f64>,
     observation_count: Vec<i32>,
-    zero_count: Option<Vec<i32>>,
-    homozygous_alternate_count: Option<Vec<i32>>,
+    constant_dosage: &[bool],
+    sparse_candidate_counts: Option<&[SparseCandidateCounts]>,
     selected_sample_count: usize,
     statistics_policy: ChunkStatisticsPolicy,
 ) -> GenotypeResult<ChunkStats> {
     let selected_variant_count = observation_count.len();
     validate_summary_length("dosage sum", dosage_sum.len(), selected_variant_count)?;
     validate_summary_length("dosage square sum", dosage_square_sum.len(), selected_variant_count)?;
+    validate_summary_length("constant dosage", constant_dosage.len(), selected_variant_count)?;
     let selected_sample_count_i32 = checked_selected_sample_count(selected_sample_count)?;
     let mut allele_one_frequency = Vec::with_capacity(selected_variant_count);
     let mut info_score = NullableFloat32Column {
@@ -71,19 +108,13 @@ pub(crate) fn build_chunk_stats_from_summaries(
     };
     let mut sparse_candidate_mask =
         statistics_policy.collect_sparse_candidate_mask.then(|| Vec::with_capacity(selected_variant_count));
-    let sparse_candidate_counts = zero_count.as_ref().zip(homozygous_alternate_count.as_ref());
     if statistics_policy.collect_sparse_candidate_mask != sparse_candidate_counts.is_some() {
         return Err(GenotypeError::InvalidInput(
             "Sparse candidate count buffers do not match the requested statistics policy.".to_string(),
         ));
     }
-    if let Some((zero_count, homozygous_alternate_count)) = sparse_candidate_counts {
-        validate_summary_length("zero count", zero_count.len(), selected_variant_count)?;
-        validate_summary_length(
-            "homozygous alternate count",
-            homozygous_alternate_count.len(),
-            selected_variant_count,
-        )?;
+    if let Some(counts) = sparse_candidate_counts {
+        validate_summary_length("sparse candidate count", counts.len(), selected_variant_count)?;
     }
 
     for variant_index in 0..selected_variant_count {
@@ -119,25 +150,12 @@ pub(crate) fn build_chunk_stats_from_summaries(
             observed_dosage_square_sum,
             count_float,
             dosage_mean,
+            constant_dosage[variant_index],
         );
         allele_one_frequency.push(output_statistics.allele_one_frequency);
         info_score.push(output_statistics.info_score, output_statistics.info_score_is_valid);
-        if let (Some(sparse_candidate_mask), Some((zero_count, homozygous_alternate_count))) =
-            (sparse_candidate_mask.as_mut(), sparse_candidate_counts)
-        {
-            let allele_count = dosage_sum[variant_index];
-            let reference_allele_count = (2.0 * count_float) - allele_count;
-            let current_minor_allele_count = allele_count.min(reference_allele_count);
-            let regenie_flipped_zero_count = if allele_count > reference_allele_count {
-                homozygous_alternate_count[variant_index]
-            } else {
-                zero_count[variant_index]
-            };
-            let zero_density = f64::from(regenie_flipped_zero_count) / count_float;
-            sparse_candidate_mask.push(
-                zero_density >= SPARSE_ZERO_DENSITY_THRESHOLD
-                    && current_minor_allele_count < RARE_SPARSE_FIRTH_MINOR_ALLELE_COUNT_THRESHOLD,
-            );
+        if let (Some(mask), Some(rows)) = (sparse_candidate_mask.as_mut(), sparse_candidate_counts) {
+            mask.push(rows[variant_index].is_candidate(selected_sample_count_i32));
         }
         dosage_sum[variant_index] = dosage_mean;
     }
@@ -202,7 +220,7 @@ impl Packed8RawStatistics {
                     packed8_avx2::write_prefix(
                         &self,
                         &mut output,
-                        count_float,
+                        output_observation_count,
                         maximum_dosage_sum,
                         maximum_dosage_square_sum,
                     )
@@ -233,8 +251,13 @@ impl Packed8RawStatistics {
             let dosage_square_sum =
                 raw_dosage_square_sum as f64 / (PACKED8_PROBABILITY_SCALE * PACKED8_PROBABILITY_SCALE);
             let dosage_mean = dosage_sum / count_float;
-            let output_statistics =
-                calculate_output_variant_statistics(dosage_sum, dosage_square_sum, count_float, dosage_mean);
+            let output_statistics = calculate_output_variant_statistics(
+                dosage_sum,
+                dosage_square_sum,
+                count_float,
+                dosage_mean,
+                packed8_dosage_is_constant(raw_dosage_sum, raw_dosage_square_sum, output_observation_count),
+            );
             output.allele_one_frequency[variant_index] = output_statistics.allele_one_frequency;
             output.info_score.values[variant_index] = output_statistics.info_score;
             output.info_score.validity_bytes[variant_index / 8] |=
@@ -250,9 +273,13 @@ fn calculate_output_variant_statistics(
     observed_dosage_square_sum: f64,
     count_float: f64,
     dosage_mean: f64,
+    constant_dosage: bool,
 ) -> OutputVariantStatistics {
     let allele_one_frequency = dosage_mean / 2.0;
-    let variance_numerator = (observed_dosage_square_sum - (dosage_sum * dosage_mean)).max(0.0);
+    // Independent rounding of the two moments can create variance even for
+    // one observation. Compare raw dosages so tiny real differences survive.
+    let variance_numerator =
+        if constant_dosage { 0.0 } else { (observed_dosage_square_sum - (dosage_sum * dosage_mean)).max(0.0) };
     // INFO is defined on observed genotype calls. Missing calls are mean
     // imputed for association input, not the Hardy-Weinberg denominator.
     let expected_variance_numerator = count_float * 2.0 * allele_one_frequency * (1.0 - allele_one_frequency);
@@ -287,27 +314,27 @@ fn validate_summary_length(name: &str, observed: usize, expected: usize) -> Geno
     Ok(())
 }
 
-pub(crate) fn increment_sparse_candidate_counts(
-    dosage_value: f32,
-    zero_count: &mut i32,
-    homozygous_alternate_count: &mut i32,
-) {
-    if dosage_value <= ZERO_DOSAGE_UPPER_BOUND {
-        *zero_count += 1;
-    }
-    if dosage_value >= HOMOZYGOUS_ALTERNATE_DOSAGE_THRESHOLD {
-        *homozygous_alternate_count += 1;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use crate::common::{ChunkStatisticsPolicy, Packed8RawStatistics};
 
-    use super::build_chunk_stats_from_summaries;
+    use super::{SparseCandidateCounts, build_chunk_stats_from_summaries};
 
     const COMPLETE_STATISTICS_POLICY: ChunkStatisticsPolicy =
         ChunkStatisticsPolicy { retain_imputed_dosage_square_sum: true, collect_sparse_candidate_mask: true };
+
+    #[test]
+    fn minor_allele_count_boundary_is_exact_at_maximum_sample_count_and_probability_width() {
+        let scale = u64::from(u32::MAX);
+        let total = 2 * u64::from(i32::MAX.unsigned_abs()) * scale;
+        for raw_count in [50 * scale - 1, 50 * scale, 50 * scale + 1] {
+            for raw_sum in [raw_count, total - raw_count] {
+                let counts = SparseCandidateCounts::from_raw_sum(raw_sum, i32::MAX, u32::MAX, 0, 0);
+                assert_eq!(counts.below_minor_allele_limit, raw_count < 50 * scale);
+                assert_eq!(counts.flip_alleles, raw_sum > total / 2);
+            }
+        }
+    }
 
     #[test]
     fn chunk_stats_compute_means_info_and_sparse_candidates() {
@@ -315,8 +342,11 @@ mod tests {
             vec![1.0, 4.0],
             vec![1.0, 8.0],
             vec![3, 3],
-            Some(vec![2, 1]),
-            Some(vec![0, 2]),
+            &[false, false],
+            Some(&[
+                SparseCandidateCounts::from_raw_sum(1, 3, 1, 2, 0),
+                SparseCandidateCounts::from_raw_sum(4, 3, 1, 1, 2),
+            ]),
             3,
             COMPLETE_STATISTICS_POLICY,
         )
@@ -340,8 +370,8 @@ mod tests {
             vec![0.0],
             vec![0.0],
             vec![0],
-            Some(vec![0]),
-            Some(vec![0]),
+            &[false],
+            Some(&[SparseCandidateCounts::default()]),
             4,
             COMPLETE_STATISTICS_POLICY,
         )
@@ -361,7 +391,7 @@ mod tests {
             vec![1.0],
             vec![1.0],
             vec![2],
-            None,
+            &[false],
             None,
             4,
             ChunkStatisticsPolicy { retain_imputed_dosage_square_sum: true, collect_sparse_candidate_mask: false },
@@ -380,7 +410,7 @@ mod tests {
             vec![],
             vec![0.0],
             vec![0],
-            None,
+            &[false],
             None,
             1,
             ChunkStatisticsPolicy { retain_imputed_dosage_square_sum: false, collect_sparse_candidate_mask: false },
@@ -392,8 +422,8 @@ mod tests {
             vec![0.0],
             vec![0.0],
             vec![1],
-            Some(vec![1]),
-            Some(vec![0]),
+            &[true],
+            Some(&[SparseCandidateCounts::default()]),
             1,
             ChunkStatisticsPolicy { retain_imputed_dosage_square_sum: false, collect_sparse_candidate_mask: false },
         )
@@ -437,6 +467,25 @@ mod tests {
     }
 
     #[test]
+    fn packed8_constant_info_uses_both_device_moments_before_scaling() {
+        // Rotate constant triplets [129,129,129] and varying triplets
+        // [128,129,130] through the vector prefix and the scalar tail.
+        let output = Packed8RawStatistics {
+            dosage_sums: vec![387; 10],
+            dosage_square_sums: [49_923, 49_925].repeat(5),
+            statuses: vec![0; 10],
+            selected_sample_count: 3,
+        }
+        .into_output_statistics()
+        .expect("exact packed8 moments should convert");
+        assert_eq!(output.info_score.validity_bytes, [0xff, 0x03]);
+        for pair in output.info_score.values.chunks_exact(2) {
+            assert_eq!(pair[0].to_bits(), 0);
+            assert_eq!(pair[1].to_bits(), (4.0_f32 / 147_447.0).to_bits());
+        }
+    }
+
+    #[test]
     fn packed8_vectors_and_tails_match_scalar_output_bits() {
         // Rotate the special cases through both halves of a byte. Include
         // rare alleles in both orientations and near-cancelling moments.
@@ -450,6 +499,7 @@ mod tests {
                     statuses: vec![0; variant_count],
                     selected_sample_count,
                 };
+                let mut constant_dosage = Vec::with_capacity(variant_count);
                 for index in 0..variant_count {
                     let variant = u64::try_from(index).unwrap();
                     let [first, second, copies] = match variant % 11 {
@@ -462,6 +512,7 @@ mod tests {
                         6 => [0, 510, count / 2],
                         _ => [variant % 511, (variant * 137) % 511, (variant * 7927) % (count + 1)],
                     };
+                    constant_dosage.push(count > 0 && (copies == 0 || copies == count || first == second));
                     raw.dosage_sums.push(copies * first + (count - copies) * second);
                     raw.dosage_square_sums.push(copies * first * first + (count - copies) * second * second);
                 }
@@ -472,7 +523,7 @@ mod tests {
                     raw.dosage_sums.iter().map(|&value| value as f64 / 255.0).collect(),
                     raw.dosage_square_sums.iter().map(|&value| value as f64 / 65_025.0).collect(),
                     vec![i32::try_from(selected_count).unwrap(); variant_count],
-                    None,
+                    &constant_dosage,
                     None,
                     selected_sample_count,
                     ChunkStatisticsPolicy {

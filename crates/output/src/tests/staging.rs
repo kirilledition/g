@@ -75,9 +75,16 @@ fn failed_part_publication_leaves_hidden_staging_outside_dataset_discovery() {
     let legacy_path = directory.path.join(format!("{}.tmp", batch.chunk_file_name));
     std::fs::create_dir(&final_path).expect("directory prevents atomic publication");
 
-    writer::write_regenie_step2_chunk_job(&directory.path, batch, crate::schema::OutputMode::BinaryFirth, None, false)
-        .err()
-        .expect("publication fails after staging file closes");
+    writer::write_regenie_step2_chunk_job(
+        &directory.path,
+        batch,
+        crate::schema::OutputMode::BinaryFirth,
+        None,
+        "test-plan",
+        false,
+    )
+    .err()
+    .expect("publication fails after staging file closes");
 
     assert!(staging_path.is_file());
     assert!(!legacy_path.exists());
@@ -111,6 +118,7 @@ fn resume_removes_crashed_tail_before_regrouping_chunks() {
                 batch,
                 crate::schema::OutputMode::BinaryFirth,
                 None,
+                "test-plan",
                 false,
             )
             .expect("tail fixture writes");
@@ -327,6 +335,8 @@ fn streamed_parts_match_ready_batches_including_interrupted_tail() {
     }
     manager.finish_interrupted("SIGTERM").expect("both parts are sealed");
     let parts = run_directory.join("parts");
+    let manifest = read_manifest(&run_directory);
+    let execution_plan_hash = manifest["execution_plan_hash"].as_str().expect("manifest has a plan hash");
     for group in ranges.chunks(crate::CHUNKS_PER_PARQUET_FILE) {
         let batch = chunk_write_batch(group);
         let name = batch.chunk_file_name.clone();
@@ -335,6 +345,7 @@ fn streamed_parts_match_ready_batches_including_interrupted_tail() {
             batch,
             crate::schema::OutputMode::BinaryFirth,
             None,
+            execution_plan_hash,
             false,
         )
         .expect("ready batch writes")
@@ -342,7 +353,7 @@ fn streamed_parts_match_ready_batches_including_interrupted_tail() {
         assert_eq!(std::fs::read(parts.join(&name)).unwrap(), std::fs::read(directory.path.join(&name)).unwrap());
     }
     assert_eq!(std::fs::read_dir(&parts).unwrap().count(), 2);
-    assert_eq!(read_manifest(&run_directory)["committed_chunks"].as_array().unwrap().len(), 11);
+    assert_eq!(manifest["committed_chunks"].as_array().unwrap().len(), 11);
 }
 
 #[test]

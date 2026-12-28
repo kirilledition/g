@@ -75,21 +75,22 @@ fn is_chunk_staging_file_name(file_name: &str) -> bool {
 pub(crate) fn repair_strict_manifest_chunk_commits(
     parts_directory: &Path,
     manifest_json: &str,
-    planned_chunk_ranges: &[Range<usize>],
+    planned_chunk_stops_by_start: &BTreeMap<usize, usize>,
     output_mode: schema::OutputMode,
     info_filter_plan_hash: Option<&str>,
+    execution_plan_hash: &str,
 ) -> Result<Vec<manifest::RunManifestChunkCommit>, OutputError> {
-    let planned_chunk_stops_by_start = build_planned_chunk_stops_by_start(planned_chunk_ranges)?;
     let mut repaired_commits = BTreeMap::new();
     for chunk_commit in manifest::read_run_manifest_chunk_commits_from_text(manifest_json)? {
-        validate_chunk_commit_geometry(&chunk_commit, &planned_chunk_stops_by_start, info_filter_plan_hash.is_some())?;
+        validate_chunk_commit_geometry(&chunk_commit, planned_chunk_stops_by_start, info_filter_plan_hash.is_some())?;
         repaired_commits.insert(chunk_commit.chunk_identifier, chunk_commit);
     }
     let scanned_commits = scan_committed_chunk_commits(
         parts_directory,
-        &planned_chunk_stops_by_start,
+        planned_chunk_stops_by_start,
         output_mode,
         info_filter_plan_hash,
+        execution_plan_hash,
     )?
     .into_iter()
     .map(|chunk_commit| (chunk_commit.chunk_identifier, chunk_commit))
@@ -142,22 +143,41 @@ fn scan_committed_chunk_commits(
     planned_chunk_stops_by_start: &BTreeMap<usize, usize>,
     output_mode: schema::OutputMode,
     info_filter_plan_hash: Option<&str>,
+    execution_plan_hash: &str,
 ) -> Result<Vec<manifest::RunManifestChunkCommit>, OutputError> {
     if !parts_directory.exists() {
         return Ok(Vec::new());
     }
     let mut part_paths = Vec::new();
     for directory_entry in std::fs::read_dir(parts_directory).map_err(OutputError::runtime)? {
-        let part_path = directory_entry.map_err(OutputError::runtime)?.path();
+        let directory_entry = directory_entry.map_err(OutputError::runtime)?;
+        let part_path = directory_entry.path();
         if part_path.extension().is_some_and(|extension| extension == "parquet") {
+            if !directory_entry.file_type().map_err(OutputError::runtime)?.is_file() {
+                return Err(OutputError::InvalidInput(format!(
+                    "Strict resume Parquet part must be a regular file: {}",
+                    part_path.display()
+                )));
+            }
             part_paths.push(part_path);
+        } else if !directory_entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(['.', '_']) || is_chunk_staging_file_name(name))
+        {
+            // Arrow dataset discovery can read visible files regardless of
+            // extension, including a second copy named *.parquet.bak.
+            return Err(OutputError::InvalidInput(format!(
+                "Strict resume found an unexpected visible entry in parts: {}",
+                part_path.display()
+            )));
         }
     }
     part_paths.sort();
 
     let mut chunk_commits = BTreeMap::new();
     for part_path in part_paths {
-        let observation = inspect_parquet_part(&part_path, info_filter_plan_hash)?;
+        let observation = inspect_parquet_part(&part_path, info_filter_plan_hash, execution_plan_hash)?;
         // Parquet exposes file key-value metadata through the reconstructed
         // Arrow schema. Chunk-commit metadata is validated separately below;
         // logical compatibility is the ordered field contract.
@@ -183,7 +203,7 @@ fn scan_committed_chunk_commits(
     Ok(chunk_commits.into_values().collect())
 }
 
-fn build_planned_chunk_stops_by_start(
+pub(crate) fn build_planned_chunk_stops_by_start(
     planned_chunk_ranges: &[Range<usize>],
 ) -> Result<BTreeMap<usize, usize>, OutputError> {
     let mut planned_chunk_stops_by_start = BTreeMap::new();
@@ -201,10 +221,19 @@ fn build_planned_chunk_stops_by_start(
             )));
         }
     }
+    let mut expected_start = 0;
+    for (&start, &stop) in &planned_chunk_stops_by_start {
+        if start != expected_start {
+            return Err(OutputError::InvalidInput(format!(
+                "Planned output chunks must cover contiguous variants: expected start {expected_start}, got {start}."
+            )));
+        }
+        expected_start = stop;
+    }
     Ok(planned_chunk_stops_by_start)
 }
 
-fn validate_chunk_commit_geometry(
+pub(crate) fn validate_chunk_commit_geometry(
     chunk_commit: &manifest::RunManifestChunkCommit,
     planned_chunk_stops_by_start: &BTreeMap<usize, usize>,
     info_filter_enabled: bool,
@@ -259,6 +288,7 @@ fn validate_chunk_commit_geometry(
 fn inspect_parquet_part(
     part_path: &Path,
     info_filter_plan_hash: Option<&str>,
+    execution_plan_hash: &str,
 ) -> Result<PartCommitObservation, OutputError> {
     let input_file = File::open(part_path).map_err(OutputError::runtime)?;
     let parquet_arrow_reader = ParquetRecordBatchReaderBuilder::try_new(input_file).map_err(OutputError::runtime)?;
@@ -289,17 +319,33 @@ fn inspect_parquet_part(
         .and_then(|file_name| file_name.to_str())
         .ok_or_else(|| OutputError::Runtime("Parquet part file name is not UTF-8.".to_string()))?
         .to_string();
-    let chunk_commit_text = file_metadata
-        .key_value_metadata()
-        .and_then(|metadata| metadata.iter().find(|entry| entry.key == schema::CHUNK_COMMITS_METADATA_KEY))
-        .and_then(|entry| entry.value.as_deref())
-        .ok_or_else(|| {
-            OutputError::InvalidInput(format!(
-                "Strict resume Parquet part is missing chunk commit metadata: {}",
-                part_path.display()
-            ))
-        })?;
+    let unique_metadata = |key: &str| {
+        let mut entries = file_metadata.key_value_metadata()?.iter().filter(|entry| entry.key == key);
+        let value = entries.next()?.value.as_deref()?;
+        entries.next().is_none().then_some(value)
+    };
+    let chunk_commit_text = unique_metadata(schema::CHUNK_COMMITS_METADATA_KEY).ok_or_else(|| {
+        OutputError::InvalidInput(format!(
+            "Strict resume Parquet part has missing or duplicate chunk commit metadata: {}",
+            part_path.display()
+        ))
+    })?;
+    if unique_metadata(schema::EXECUTION_PLAN_HASH_METADATA_KEY) != Some(execution_plan_hash) {
+        return Err(OutputError::InvalidInput(format!(
+            "Strict resume Parquet part has a missing, duplicate or incompatible execution_plan_hash: {}",
+            part_path.display()
+        )));
+    }
     let chunk_commits = manifest::read_chunk_commits_from_text(chunk_commit_text, &part_file_name)?;
+    // An orphan renamed to the path of a pending chunk would be overwritten
+    // when that chunk is published, silently losing the recovered rows.
+    if let (Some(first), Some(last)) = (chunk_commits.first(), chunk_commits.last())
+        && part_file_name != crate::writer::build_part_file_name(first.chunk_identifier, last.chunk_identifier)
+    {
+        return Err(OutputError::InvalidInput(format!(
+            "Strict resume found a noncanonical Parquet part name: {part_file_name}."
+        )));
+    }
     let committed_row_count = chunk_commits
         .iter()
         .try_fold(0_i64, |total, chunk_commit| total.checked_add(chunk_commit.row_count))
@@ -355,7 +401,7 @@ mod tests {
     }
 
     fn write_empty_parquet_part(parts_directory: &Path, file_name: &str, schema: Schema) {
-        write_empty_part_with_metadata(parts_directory, file_name, schema, "[]", &[]);
+        write_empty_part_with_metadata(parts_directory, file_name, schema, "[]", &[], &["test-plan"]);
     }
 
     fn write_empty_part_with_metadata(
@@ -364,6 +410,7 @@ mod tests {
         schema: Schema,
         commits: &str,
         hashes: &[Option<&str>],
+        plan_hashes: &[&str],
     ) {
         let output_file = File::create(parts_directory.join(file_name)).expect("part file creates");
         let mut writer = ArrowWriter::try_new(output_file, Arc::new(schema), None).expect("Arrow writer initializes");
@@ -375,6 +422,12 @@ mod tests {
             writer.append_key_value_metadata(KeyValue {
                 key: crate::schema::INFO_FILTER_PLAN_HASH_METADATA_KEY.to_string(),
                 value: hash.map(str::to_owned),
+            });
+        }
+        for plan_hash in plan_hashes {
+            writer.append_key_value_metadata(KeyValue {
+                key: crate::schema::EXECUTION_PLAN_HASH_METADATA_KEY.to_string(),
+                value: Some((*plan_hash).to_string()),
             });
         }
         writer.close().expect("empty part closes");
@@ -391,7 +444,7 @@ mod tests {
             variant_start_index,
             variant_stop_index,
             row_count,
-            chunk_file_name: "part.parquet".to_string(),
+            chunk_file_name: crate::writer::build_part_file_name(chunk_identifier, chunk_identifier),
         }
     }
 
@@ -409,6 +462,10 @@ mod tests {
         }
         let error = build_planned_chunk_stops_by_start(&[0..2, 0..3]).expect_err("duplicate start is rejected");
         assert!(error.to_string().contains("duplicate start index 0"));
+        for ranges in [[0..2, 3..4], [0..3, 2..4], [1..2, 2..4]] {
+            let error = build_planned_chunk_stops_by_start(&ranges).expect_err("gaps and overlaps are rejected");
+            assert!(error.to_string().contains("contiguous"));
+        }
     }
 
     #[test]
@@ -455,25 +512,27 @@ mod tests {
     #[test]
     fn filtered_repair_binds_orphaned_empty_parts_to_exactly_one_matching_plan_hash() {
         let mode = crate::schema::OutputMode::Linear;
-        let planned_range = 4..7;
+        let planned_stops = BTreeMap::from([(0, 4), (4, 7)]);
         let repair = |directory: &Path, plan_hash: Option<&str>| {
             repair_strict_manifest_chunk_commits(
                 directory,
                 r#"{"committed_chunks": []}"#,
-                std::slice::from_ref(&planned_range),
+                &planned_stops,
                 mode,
                 plan_hash,
+                "current",
             )
         };
-        let empty_commit = r#"[{"chunk_identifier":4,"variant_start_index":4,"variant_stop_index":7,"row_count":0}]"#;
+        let empty_commit = r#"[{"chunk_identifier":4,"variant_start_index":4,"variant_stop_index":7,"chunk_file_name":"part_000000004.parquet","row_count":0}]"#;
         let write_part = |hashes: &[Option<&str>], commits: &str| {
             let directory = TestDirectory::new();
             write_empty_part_with_metadata(
                 &directory.path,
-                "part.parquet",
+                "part_000000004.parquet",
                 crate::schema::OutputSchema::for_mode(mode).chunk.as_ref().clone(),
                 commits,
                 hashes,
+                &["current"],
             );
             directory
         };
@@ -491,7 +550,7 @@ mod tests {
         }
         let wrong_rows = write_part(
             &[Some("current")],
-            r#"[{"chunk_identifier":4,"variant_start_index":4,"variant_stop_index":7,"row_count":1}]"#,
+            r#"[{"chunk_identifier":4,"variant_start_index":4,"variant_stop_index":7,"chunk_file_name":"part_000000004.parquet","row_count":1}]"#,
         );
         let error = repair(&wrong_rows.path, Some("current")).expect_err("footer must agree with actual file");
         assert!(error.to_string().contains("row count mismatch"));
@@ -501,13 +560,14 @@ mod tests {
     fn strict_repair_accepts_empty_manifest_when_parts_directory_is_absent() {
         let directory = TestDirectory::new();
         let missing_parts = directory.path.join("missing-parts");
-        let planned_range = 0..3;
+        let planned_stops = BTreeMap::from([(0, 3)]);
         let repaired = repair_strict_manifest_chunk_commits(
             &missing_parts,
             r#"{"committed_chunks": []}"#,
-            std::slice::from_ref(&planned_range),
+            &planned_stops,
             crate::schema::OutputMode::BinaryScore,
             None,
+            "test-plan",
         )
         .expect("empty missing parts repair is valid");
         assert!(repaired.is_empty());
@@ -521,13 +581,14 @@ mod tests {
                 {"chunk_identifier": 0, "variant_start_index": 0, "variant_stop_index": 3, "row_count": 3, "chunk_file_name": "second.parquet"}
             ]
         }"#;
-        let planned_range = 0..3;
+        let planned_stops = BTreeMap::from([(0, 3)]);
         let error = repair_strict_manifest_chunk_commits(
             Path::new("unused"),
             manifest,
-            std::slice::from_ref(&planned_range),
+            &planned_stops,
             crate::schema::OutputMode::BinaryScore,
             None,
+            "test-plan",
         )
         .expect_err("duplicate identifier is rejected");
         assert!(error.to_string().contains("duplicate chunk identifiers"));
@@ -558,6 +619,7 @@ mod tests {
                 &BTreeMap::new(),
                 crate::schema::OutputMode::BinaryScore,
                 None,
+                "test-plan",
             )
             .expect_err("incompatible field contract is rejected");
             assert!(error.to_string().contains("incompatible schema"), "unexpected error: {error}");
@@ -577,7 +639,7 @@ mod tests {
                 "canonical.parquet",
                 crate::schema::OutputSchema::for_mode(expected).chunk.as_ref().clone(),
             );
-            let commits = scan_committed_chunk_commits(&directory.path, &BTreeMap::new(), expected, None)
+            let commits = scan_committed_chunk_commits(&directory.path, &BTreeMap::new(), expected, None, "test-plan")
                 .expect("canonical empty part is accepted");
             assert!(commits.is_empty());
 
@@ -586,9 +648,67 @@ mod tests {
                 "incompatible.parquet",
                 crate::schema::OutputSchema::for_mode(incompatible).chunk.as_ref().clone(),
             );
-            let error = scan_committed_chunk_commits(&directory.path, &BTreeMap::new(), expected, None)
+            let error = scan_committed_chunk_commits(&directory.path, &BTreeMap::new(), expected, None, "test-plan")
                 .expect_err("one incompatible precision rejects the entire directory");
             assert!(error.to_string().contains("incompatible schema"), "unexpected error: {error}");
+        }
+    }
+
+    #[test]
+    fn strict_scan_rejects_visible_backup_files_without_removing_them() {
+        let directory = TestDirectory::new();
+        let backup = directory.path.join("part_000000000.parquet.bak");
+        std::fs::write(&backup, b"preserved").expect("visible backup is written");
+        let error = scan_committed_chunk_commits(
+            &directory.path,
+            &BTreeMap::new(),
+            crate::schema::OutputMode::BinaryScore,
+            None,
+            "test-plan",
+        )
+        .expect_err("dataset-visible backups cannot be ignored");
+        assert!(error.to_string().contains("unexpected visible entry"), "unexpected error: {error}");
+        assert_eq!(std::fs::read(backup).expect("backup is preserved"), b"preserved");
+    }
+
+    #[test]
+    fn strict_scan_rejects_part_symlinks_before_opening_their_targets() {
+        let directory = TestDirectory::new();
+        let target = directory.path.join("absent");
+        let link = directory.path.join("part_000000000.parquet");
+        std::os::unix::fs::symlink(target, link).expect("part symlink is created");
+        let error = scan_committed_chunk_commits(
+            &directory.path,
+            &BTreeMap::new(),
+            crate::schema::OutputMode::BinaryScore,
+            None,
+            "test-plan",
+        )
+        .expect_err("an output part must be an ordinary file");
+        assert!(error.to_string().contains("regular file"), "unexpected error: {error}");
+    }
+
+    #[test]
+    fn strict_scan_requires_one_matching_plan_hash() {
+        for hashes in [&[][..], &["other-plan"][..], &["test-plan", "other-plan"][..]] {
+            let directory = TestDirectory::new();
+            write_empty_part_with_metadata(
+                &directory.path,
+                "canonical.parquet",
+                crate::schema::OutputSchema::for_mode(crate::schema::OutputMode::BinaryScore).chunk.as_ref().clone(),
+                "[]",
+                &[],
+                hashes,
+            );
+            let error = scan_committed_chunk_commits(
+                &directory.path,
+                &BTreeMap::new(),
+                crate::schema::OutputMode::BinaryScore,
+                None,
+                "test-plan",
+            )
+            .expect_err("unbound or ambiguously bound part must fail");
+            assert!(error.to_string().contains("execution_plan_hash"), "unexpected error: {error}");
         }
     }
 }

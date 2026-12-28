@@ -35,9 +35,19 @@ and accumulate both moments with compensated binary64 summation.
 For binary tests the policy omits the square sums, preserves the
 existing unphased eight-bit binary32 reciprocal multiplication
 and supplies the observed mean for binary32 conversion at transfer.
-Sparse candidate decisions retain their existing thresholds. Packed
-genotype pairs remain bytes. Output frequency and INFO retain binary32
-storage and refer to observed calls.
+Packed genotype pairs remain bytes. Output frequency and INFO retain
+binary32 storage and refer to observed calls.
+
+The optional Firth sparse mask compares the observed minor allele count
+to the strict cutoff of 50 using integer probability numerators before
+scaling. Orientation uses those same observed counts. The zero count
+must cover at least half of all selected samples, including missing calls
+in the denominator because they receive the observed mean. Generic
+decoding counts exact endpoints before binary32 conversion. The unphased
+eight-bit path retains the GPU-compatible upper bound for flipped zeros.
+The compute backend rechecks nonzero dosages after orientation and
+imputation, then requires a nonempty carrier set. The separate carrier
+threshold never changes the observed minor allele count.
 
 ## Public functions
 
@@ -80,9 +90,11 @@ changes the binary64 INFO calculation.
 validated zlib packed8 input and exact complete calls throughout. It returns
 `None` for ineligible input. Opening a persisted matrix verifies the source
 and payload checksums. Only a published index generation can reuse the
-process-local result, including a rejection. The cache retains one result
-of up to 2 GiB and active batches can outlive its replacement. Callers must
-still finish the read session.
+process-local result, including a rejection. Keys pair that generation
+with the requested cache directory. The least recently used entries
+are evicted to keep at most `BGEN_INDEX_CACHE_CAPACITY` results and
+2 GiB of matrix payloads in total. Active batches can outlive eviction.
+Callers must still finish the read session.
 
 A complete compatibility scan validates every file sample and records one
 dosage-required bit per source variant. The versioned persistent cache binds

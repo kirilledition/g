@@ -46,6 +46,9 @@ An all-false mask requests dense correction. The solver only receives
 Direct kernel tests supply these same inputs and check results against
 independent references. The packed8 binary score determines allele orientation
 from the supplied means before decoding the probability pairs.
+Approximate Firth applies the same orientation to the integer numerators
+of the selected rows before rounding the candidate dosages to float32.
+It retains the flip mask for the reported effect direction.
 
 ### Repeated packed8 rows
 

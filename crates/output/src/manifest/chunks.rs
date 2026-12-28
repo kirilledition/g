@@ -55,7 +55,17 @@ pub(crate) fn read_chunk_commits_from_text(
     let chunk_commit_array = chunk_commit_values
         .as_array()
         .ok_or_else(|| OutputError::Runtime("Rust output writer chunk commit metadata must be a list.".to_string()))?;
-    chunk_commit_array.iter().map(|chunk_commit| read_chunk_commit(chunk_commit, chunk_file_name)).collect()
+    chunk_commit_array
+        .iter()
+        .map(|chunk_commit| {
+            if chunk_commit.get("chunk_file_name").and_then(Value::as_str) != Some(chunk_file_name) {
+                return Err(OutputError::InvalidInput(format!(
+                    "Strict resume found a noncanonical or mismatched Parquet part name: {chunk_file_name}."
+                )));
+            }
+            read_chunk_commit(chunk_commit, chunk_file_name)
+        })
+        .collect()
 }
 
 fn read_chunk_commit(committed_chunk: &Value, chunk_file_name: &str) -> OutputResult<RunManifestChunkCommit> {
@@ -129,8 +139,8 @@ mod tests {
     }
 
     #[test]
-    fn parquet_footer_commit_parser_uses_observed_part_name() {
-        let footer = json!([{
+    fn parquet_footer_commit_parser_requires_the_observed_part_name() {
+        let mut footer = json!([{
             "chunk_identifier": 4,
             "variant_start_index": 4,
             "variant_stop_index": 7,
@@ -138,6 +148,10 @@ mod tests {
             "chunk_file_name": "untrusted-name.parquet",
         }]);
 
+        let error = read_chunk_commits_from_text(&footer.to_string(), "observed.parquet")
+            .expect_err("foreign footer must be rejected");
+        assert!(error.to_string().contains("mismatched Parquet part name"));
+        footer[0]["chunk_file_name"] = json!("observed.parquet");
         let commits = read_chunk_commits_from_text(&footer.to_string(), "observed.parquet").expect("footer reads");
         assert_eq!(commits, [chunk_commit(4, "observed.parquet")]);
     }

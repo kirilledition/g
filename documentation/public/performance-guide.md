@@ -411,9 +411,14 @@ for ordinary delivery. Relative paths also disable the feature.
   unphased diploid calls, the original full sample order, little-endian
   storage and a matrix of at most 2 GiB. Subsets, reordered samples,
   mixed delivery and paired group execution use their existing paths.
-- The process retains the most recent eligible source or rejection
-  after the reader publishes its verified index. This requires another
-  open at least two seconds after the first observation. On filesystems
+- The process can keep up to eight results for verified sources,
+  including rejections. Matrices share a **2 GiB** limit in host memory.
+  Switching between chromosomes can reuse both matrices while their
+  indexes and rows remain cached. The least recently used entries leave
+  first. Active transfers keep their rows alive until they finish.
+- Reuse requires the same cache directory and a verified index. The
+  reader must reopen the source at least two seconds after its first
+  observation before it can publish that index. On filesystems
   with whole-second change times, creating a persistent copy also
   requires a later open in the same process.
 - Each file uses `40 + 4 × variants × ceil(samples / 16)` bytes. It holds
@@ -423,11 +428,12 @@ for ordinary delivery. Relative paths also disable the feature.
   scan. A damaged file is ignored and the engine can rebuild it. If
   writing fails, the prepared matrix can still be used in memory.
 
-On the tested V100, [warm timings and preparation costs](../development/gpu-architecture-review-2026-12-23.md#two-bit-storage-for-repeated-scans)
+The [original V100 measurements](../development/gpu-architecture-review-2026-12-23.md#two-bit-storage-for-repeated-scans)
 suggested about 28–50 scans to recover the cost of preparing a new file,
 or 9–16 scans when loading an existing copy. These estimates assume
 a verified index and memory-backed local storage. Leave the option off
-for one-off analyses.
+for one-off analyses. See the [host preparation measurements](../development/gpu-architecture-review-2026-12-23.md#alternating-two-bit-matrices)
+for the separate cost of switching between warmed inputs.
 
 ## Runtime Knobs
 
@@ -458,12 +464,35 @@ dosage sends its entire block through the CPU decoder, so the benefit depends
 on `--bsize` and how those variants are distributed. Warm up both delivery
 paths before measuring throughput.
 
-Approximate Firth uses an aggregate hard static JAX capacity of the configured
-value, capped by the static compute chunk width, multiplied by the trait count.
-The packaged per-trait scaling value is 1,024. A batch with more aggregate
-candidates is not truncated: it finishes the normal device-to-host result
-synchronization and then fails with an instruction to increase
-`[compute] firth_candidate_capacity`.
+### Sizing the approximate Firth candidate buffer
+
+The hard limit for a compute group is
+`min(firth_candidate_capacity, static chunk width) × trait count`.
+All traits in the group share this buffer. For example, two traits with
+1,536 and 512 candidates fit the default combined limit of 2,048.
+One more candidate in either trait exceeds that limit. The separate 64-carrier limit determines whether
+the solver can use a compact representation. The default
+`[compute] firth_batch_size` of 512 controls how many candidates the solver
+processes together. Increasing it leaves the hard limit unchanged.
+Larger solver batches can reduce cache-loading time in fresh processes while
+increasing device execution time. Measure the complete workflow when tuning.
+
+For one trait, the defaults allow 1,024 of 16,384 variants per full chunk
+(6.25%). With uniformly distributed null p-values and a threshold of 0.10,
+the expected count is 1,638.4. Even at 0.05 a local cluster of associations
+can exceed capacity. Estimate the peak count per chunk across the group
+using a matched score-only run. To accommodate every possible candidate,
+set `[trait] bsize` at or below `[compute] firth_candidate_capacity` and
+check the memory required on the target device.
+
+There is no automatic overflow retry. After device-to-host synchronization,
+the engine reports the actual count and capacity and rejects the entire
+overflowing batch. Earlier output parts may exist and the run is incomplete.
+Increase `[compute] firth_candidate_capacity` or reduce `[trait] bsize`
+and start a fresh run with a new output path. Both settings affect the
+execution plan, so the previous run cannot be resumed with those changes.
+
+### Device transfer and cache settings
 
 By default, for compatible zlib-compressed packed8 input, GPU runs transfer aligned raw
 DEFLATE members and decode them on the active device with nvCOMP. Selection,
@@ -498,12 +527,6 @@ Older pre-release configurations may contain
 `firth_newton_raphson_zero_start_iterations`. Remove that key when upgrading;
 the production scalar solver always starts at zero and the separate setting was
 unreachable, so it is no longer accepted.
-The V100-tuned binary path uses 512-lane Firth batches and a
-1,024-candidate-per-trait middle dispatch tier. Larger candidate sets retain
-the full-chunk overflow path.
-Larger batches can reduce some separate-process cache-load overhead while
-increasing device execution time, so compare complete workflows rather than
-choosing from compile or kernel timing alone.
 
 Project profiling recipes isolate CPU JAX caches by host and CPU feature
 fingerprint under `/tmp/g-jax-cpu-profile-cache` by default. This avoids reusing

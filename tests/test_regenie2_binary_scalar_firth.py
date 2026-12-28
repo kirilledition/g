@@ -15,6 +15,7 @@ import numpy.typing as npt
 import pytest
 
 import tests.numerical
+from g.compute.regenie2_binary import candidates as regenie2_binary_candidates
 from g.compute.regenie2_binary import config as regenie2_binary_config
 from g.compute.regenie2_binary import logistic as regenie2_binary_logistic
 from g.compute.regenie2_binary.firth import cuda_components as regenie2_binary_firth_cuda_components
@@ -43,6 +44,16 @@ class ScalarFirthComponentReference:
     score_adjustment: float
     penalized_deviance: float
     score: float
+
+
+@dataclass(frozen=True)
+class IndependentPseudoFirthResult:
+    """Independent upstream-style pseudo-Firth recurrence result."""
+
+    beta: float
+    standard_error: float
+    chi_squared: float
+    outer_iteration_count: int
 
 
 def build_scalar_firth_fixture() -> ScalarFirthFixture:
@@ -196,6 +207,185 @@ def test_scalar_solver_parameter_budget_is_split_between_pseudo_and_newton() -> 
     assert int(np.asarray(observed.pseudo_inner_maximum_iterations)) == 30
     assert int(np.asarray(observed.line_search_maximum_attempts)) == 20
     assert not observed.use_cuda_components
+
+
+@pytest.mark.parametrize(
+    ("maximum_iterations", "dense_cap", "dense_budget", "sparse_budget"),
+    [(250, 50, 50, 125), (39, 7, 7, 19), (39, 25, 19, 19)],
+)
+def test_pseudo_budget_is_selected_per_candidate(
+    maximum_iterations: int, dense_cap: int, dense_budget: int, sparse_budget: int
+) -> None:
+    """Keep the dense cap local to dense fits even in a mixed full-width batch."""
+    config = build_binary_chunk_config()
+    config = dataclasses.replace(
+        config,
+        approximate_firth=dataclasses.replace(
+            config.approximate_firth, maximum_iterations=maximum_iterations, pseudo_maximum_iterations=dense_cap
+        ),
+    )
+    solver = regenie2_binary_firth_scalar_approx
+    parameters = solver.build_scalar_approximate_firth_solver_parameters(config)
+    phenotype = jnp.arange(130) % 2
+    genotype = jnp.asarray(jnp.arange(130) < 65, dtype=jnp.float64)
+    offset = jnp.zeros_like(genotype)
+    null_deviance = jnp.asarray(2.0 * phenotype.size * math.log(2.0))
+
+    def initialize(sparse: jax.Array) -> regenie2_binary_firth_types.ScalarApproximateFirthInitialState:
+        return solver.initialize_single_variant_regenie_approximate_firth(
+            phenotype_vector=phenotype,
+            genotype_vector=genotype,
+            offset_vector=offset,
+            carrier_sample_mask=genotype > 0,
+            full_null_deviance=null_deviance,
+            sparse_correction=sparse,
+            solver_parameters=parameters,
+        )
+
+    mixed = jax.vmap(initialize)(jnp.asarray([False, True])).solver_parameters
+    compact = solver.initialize_compact_carrier_regenie_approximate_firth(
+        phenotype_vector=phenotype[:64],
+        genotype_vector=genotype[:64],
+        offset_vector=offset[:64],
+        active_carrier_slot_mask=genotype[:64] > 0,
+        full_null_deviance=null_deviance,
+        solver_parameters=parameters,
+    ).solver_parameters
+    np.testing.assert_array_equal(
+        np.asarray(mixed.pseudo_maximum_iterations),
+        np.asarray([dense_budget, sparse_budget], dtype=np.int32),
+        strict=True,
+    )
+    np.testing.assert_array_equal(mixed.newton_raphson_maximum_iterations, [sparse_budget, sparse_budget])
+    assert compact.compact_carriers
+    assert int(np.asarray(compact.pseudo_maximum_iterations)) == sparse_budget
+    assert int(np.asarray(compact.newton_raphson_maximum_iterations)) == sparse_budget
+
+
+def fit_independent_sparse_pseudo_firth(fixture: ScalarFirthFixture) -> IndependentPseudoFirthResult:
+    """Evaluate the packaged sparse pseudo-Firth recurrence independently in NumPy."""
+    beta = 0.0
+    components = compute_scalar_firth_component_reference(fixture)
+    null_deviance = components.penalized_deviance
+    active = fixture.active_sample_mask
+    genotype = fixture.genotype_vector[active].astype(np.float32)
+    phenotype = fixture.phenotype_vector[active].astype(np.float32)
+    offset = fixture.offset_vector[active].astype(np.float32)
+    beta_iteration_14 = 0.0
+    for outer_iteration in range(1, 126):
+        if outer_iteration >= 2 and abs(components.score) < 2.5e-4:
+            return IndependentPseudoFirthResult(
+                beta=beta,
+                standard_error=math.sqrt(1.0 / components.genotype_information),
+                chi_squared=null_deviance - components.penalized_deviance,
+                outer_iteration_count=outer_iteration,
+            )
+        if outer_iteration == 14:
+            beta_iteration_14 = beta
+        if outer_iteration == 15:
+            assert abs(beta - beta_iteration_14) <= 0.1
+        score = components.score
+        information = components.genotype_information
+        previous_step_size = math.inf
+        for _ in range(25):
+            step = score / information
+            assert abs(step) <= previous_step_size
+            previous_step_size = abs(step)
+            beta += step / max(abs(step) / 5.0, 1.0)
+            probability = np.reciprocal(np.float32(1.0) + np.exp(-(offset + genotype * np.float32(beta))))
+            score = float(np.sum(genotype * (phenotype - probability), dtype=np.float64)) + components.score_adjustment
+            weight = probability * (np.float32(1.0) - probability)
+            information = float(np.sum(genotype * genotype * weight, dtype=np.float64))
+            if abs(score) < 2.5e-4:
+                break
+        components = compute_scalar_firth_component_reference(dataclasses.replace(fixture, beta=beta))
+    raise AssertionError("Sparse reference failed to converge within its 125 iterations.")
+
+
+def test_sparse_dispatch_uses_uncapped_budget_at_compact_boundary() -> None:
+    """Check 64 compact and 65 masked carriers that converge only beyond the dense cap."""
+    sample_count = 130
+    carrier_counts = np.asarray([64, 65])
+    assert regenie2_binary_firth_batch_compute.SPARSE_FIRTH_CARRIER_CAPACITY == 64
+    carriers = np.arange(sample_count)[None, :] < carrier_counts[:, None]
+    dosages = np.where(carriers, 0.75, 0.0)
+    np.testing.assert_array_equal(dosages.sum(axis=1), [48.0, 48.75])
+    phenotype = np.zeros(sample_count, dtype=np.float64)
+    phenotype[1:65] = np.arange(1, 65) % 2
+    offset = np.full(sample_count, -1.0, dtype=np.float64)
+    # A low-weight first sample makes the carrier-only recurrence converge slowly.
+    square_root_weight = np.full(sample_count, 0.5, dtype=np.float64)
+    square_root_weight[0] = 0.001
+    leading_projection = -0.00428205128205128
+    projection = np.full(sample_count, math.sqrt((1.0 - leading_projection**2) / (sample_count - 1)))
+    projection[0] = leading_projection
+    weighted = dosages * square_root_weight
+    residuals = (weighted - np.outer(weighted @ projection, projection)) / square_root_weight
+    null_deviances = 2.0 * (np.logaddexp(0.0, offset) - phenotype * offset)
+    full_null_deviance = jnp.asarray(null_deviances.sum())
+    config = build_binary_chunk_config()
+    config = dataclasses.replace(
+        config,
+        approximate_firth=dataclasses.replace(
+            config.approximate_firth,
+            maximum_iterations=250,
+            pseudo_maximum_iterations=50,
+            pseudo_inner_maximum_iterations=25,
+            gradient_tolerance=2.5e-4,
+        ),
+    )
+    candidates = regenie2_binary_candidates.ScalarFirthCandidateBatchInputs(
+        lanes=regenie2_binary_candidates.FirthCandidateLaneInputs(
+            flat_trait_indices=jnp.zeros(2, dtype=jnp.int32),
+            flat_variant_indices=jnp.arange(2, dtype=jnp.int32),
+            flat_active_mask=jnp.ones(2, dtype=jnp.bool_),
+            phenotype_matrix=jnp.asarray(phenotype[None, :]),
+        ),
+        genotype_matrix_by_variant=jnp.asarray(residuals),
+        carrier_sample_mask=jnp.asarray(carriers),
+        genotype_flip_mask=jnp.zeros(2, dtype=jnp.bool_),
+        sparse_correction_mask=jnp.ones(2, dtype=jnp.bool_),
+        null_firth_offset_matrix=jnp.asarray(offset[None, :]),
+        full_null_deviance=jnp.broadcast_to(full_null_deviance, (2,)),
+        null_failed_mask=jnp.zeros(2, dtype=jnp.bool_),
+    )
+    observed = regenie2_binary_firth_batch_compute.compute_scalar_firth_multi_variantwise_fixed_batches(
+        candidate_inputs=candidates,
+        fallback_count=jnp.asarray(2, dtype=jnp.int32),
+        firth_batch_size=1,
+        kernel_config=config,
+    )
+    solver = regenie2_binary_firth_scalar_approx
+    parameters = solver.build_scalar_approximate_firth_solver_parameters(config)
+    for variant_index, active in enumerate(carriers):
+        fixture = ScalarFirthFixture(
+            phenotype_vector=phenotype,
+            genotype_vector=residuals[variant_index],
+            offset_vector=offset,
+            active_sample_mask=active,
+            non_active_deviance=float(null_deviances[~active].sum()),
+            beta=0.0,
+        )
+        reference = fit_independent_sparse_pseudo_firth(fixture)
+        assert 50 < reference.outer_iteration_count <= 125
+        # Reproduce the old cap on the same carriers, before any Newton fallback.
+        capped = solver.initialize_scalar_approximate_firth_with_active_samples(
+            phenotype_vector=jnp.asarray(phenotype),
+            genotype_vector=jnp.asarray(fixture.genotype_vector),
+            offset_vector=jnp.asarray(offset),
+            active_sample_mask=jnp.asarray(active),
+            full_null_deviance=full_null_deviance,
+            non_active_deviance=jnp.asarray(fixture.non_active_deviance),
+            solver_parameters=parameters,
+        )
+        assert not bool(np.asarray(solver.run_initialized_scalar_pseudo_firth_solver(capped).valid_mask))
+        assert bool(np.asarray(observed.valid_mask[variant_index]))
+        for actual, expected in (
+            (observed.beta[variant_index], reference.beta),
+            (observed.standard_error[variant_index], reference.standard_error),
+            (observed.chi_squared[variant_index], reference.chi_squared),
+        ):
+            tests.numerical.assert_absolute_difference_less_than(actual, expected, 5.0e-7)
 
 
 @pytest.mark.parametrize("newton", [False, True])

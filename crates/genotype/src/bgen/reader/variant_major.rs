@@ -5,14 +5,15 @@ use std::sync::OnceLock;
 use rayon::prelude::*;
 
 use crate::bgen::decode::{
-    InfoSelection, InfoSink, RegenieInfo, ThreadScratch, VariantMajorSparseCandidateCountsMut,
-    VariantMajorTileDecodeRequest, VariantMajorTileStatsMut, decode_dosage_tile_with_info,
-    decode_variant_major_dosage_tile, with_worker_thread_scratch,
+    InfoSelection, InfoSink, RegenieInfo, ThreadScratch, VariantMajorTileDecodeRequest, VariantMajorTileStatsMut,
+    decode_dosage_tile_with_info, decode_variant_major_dosage_tile, with_worker_thread_scratch,
 };
 use crate::bgen::error::BgenError;
 use crate::bgen::packed8;
 use crate::bgen::sample_selection::SampleSelection;
-use crate::common::{ChunkStatisticsPolicy, ChunkStats, GenotypeBatch, GenotypeBatchPayload, OwnedGenotypeBuffer};
+use crate::common::{
+    ChunkStatisticsPolicy, ChunkStats, GenotypeBatch, GenotypeBatchPayload, OwnedGenotypeBuffer, SparseCandidateCounts,
+};
 use crate::preprocess;
 
 use super::{BgenReadSession, BgenReaderCore, validate_variant_bounds};
@@ -86,8 +87,8 @@ struct VariantMajorStatsBuffers {
     dosage_sum: Vec<f64>,
     dosage_square_sum: Vec<f64>,
     observation_count: Vec<i32>,
-    zero_count: Option<Vec<i32>>,
-    homozygous_alternate_count: Option<Vec<i32>>,
+    constant_dosage: Vec<bool>,
+    sparse_candidate_counts: Option<Vec<SparseCandidateCounts>>,
 }
 
 /// Owned dosages and posterior INFO for the same logical variant range.
@@ -109,10 +110,10 @@ impl VariantMajorStatsBuffers {
             dosage_sum: vec![0.0_f64; selected_variant_count],
             dosage_square_sum: vec![0.0_f64; selected_variant_count],
             observation_count: vec![0_i32; selected_variant_count],
-            zero_count: statistics_policy.collect_sparse_candidate_mask.then(|| vec![0_i32; selected_variant_count]),
-            homozygous_alternate_count: statistics_policy
+            constant_dosage: vec![false; selected_variant_count],
+            sparse_candidate_counts: statistics_policy
                 .collect_sparse_candidate_mask
-                .then(|| vec![0_i32; selected_variant_count]),
+                .then(|| vec![SparseCandidateCounts::default(); selected_variant_count]),
         }
     }
 
@@ -125,8 +126,8 @@ impl VariantMajorStatsBuffers {
             self.dosage_sum,
             self.dosage_square_sum,
             self.observation_count,
-            self.zero_count,
-            self.homozygous_alternate_count,
+            &self.constant_dosage,
+            self.sparse_candidate_counts.as_deref(),
             selected_sample_count,
             statistics_policy,
         )
@@ -492,65 +493,41 @@ where
         ) -> Result<(), crate::bgen::decode::VariantDecodeFailure>
         + Sync,
 {
-    let VariantMajorStatsBuffers {
-        dosage_sum,
-        dosage_square_sum,
-        observation_count,
-        zero_count,
-        homozygous_alternate_count,
-    } = stats_buffers;
-    match (zero_count.as_mut(), homozygous_alternate_count.as_mut()) {
-        (Some(zero_count), Some(homozygous_alternate_count)) => selected_variant_records
-            .par_chunks(BGEN_DECODE_TILE_VARIANT_COUNT)
-            .zip(output_values.par_chunks_mut(output_tile_value_count))
-            .zip(dosage_sum.par_chunks_mut(BGEN_DECODE_TILE_VARIANT_COUNT))
-            .zip(dosage_square_sum.par_chunks_mut(BGEN_DECODE_TILE_VARIANT_COUNT))
-            .zip(observation_count.par_chunks_mut(BGEN_DECODE_TILE_VARIANT_COUNT))
-            .zip(zero_count.par_chunks_mut(BGEN_DECODE_TILE_VARIANT_COUNT))
-            .zip(homozygous_alternate_count.par_chunks_mut(BGEN_DECODE_TILE_VARIANT_COUNT))
-            .enumerate()
-            .try_for_each(
-                |(
-                    tile_index,
-                    (
-                        (
-                            ((((variant_records, output_tile), dosage_sum), dosage_square_sum), observation_count),
-                            zero_count,
-                        ),
-                        homozygous_alternate_count,
-                    ),
-                )| {
-                    let mut tile_stats = variant_major_tile_stats_mut(
-                        dosage_sum,
-                        dosage_square_sum,
-                        observation_count,
-                        Some((zero_count, homozygous_alternate_count)),
-                    );
-                    with_worker_thread_scratch(|thread_scratch| {
-                        decode_tile(thread_scratch, tile_index, variant_records, output_tile, &mut tile_stats)
-                    })
-                },
-            ),
-        (None, None) => selected_variant_records
-            .par_chunks(BGEN_DECODE_TILE_VARIANT_COUNT)
-            .zip(output_values.par_chunks_mut(output_tile_value_count))
-            .zip(dosage_sum.par_chunks_mut(BGEN_DECODE_TILE_VARIANT_COUNT))
-            .zip(dosage_square_sum.par_chunks_mut(BGEN_DECODE_TILE_VARIANT_COUNT))
-            .zip(observation_count.par_chunks_mut(BGEN_DECODE_TILE_VARIANT_COUNT))
-            .enumerate()
-            .try_for_each(
-                |(
-                    tile_index,
-                    ((((variant_records, output_tile), dosage_sum), dosage_square_sum), observation_count),
-                )| {
-                    let mut tile_stats =
-                        variant_major_tile_stats_mut(dosage_sum, dosage_square_sum, observation_count, None);
-                    with_worker_thread_scratch(|thread_scratch| {
-                        decode_tile(thread_scratch, tile_index, variant_records, output_tile, &mut tile_stats)
-                    })
-                },
-            ),
-        _ => unreachable!("sparse statistic buffers are allocated together"),
+    let statistics = (
+        stats_buffers.dosage_sum.par_chunks_mut(BGEN_DECODE_TILE_VARIANT_COUNT),
+        stats_buffers.dosage_square_sum.par_chunks_mut(BGEN_DECODE_TILE_VARIANT_COUNT),
+        stats_buffers.observation_count.par_chunks_mut(BGEN_DECODE_TILE_VARIANT_COUNT),
+        stats_buffers.constant_dosage.par_chunks_mut(BGEN_DECODE_TILE_VARIANT_COUNT),
+    )
+        .into_par_iter()
+        .map(|(dosage_sum, dosage_square_sum, observation_count, constant_dosage)| VariantMajorTileStatsMut {
+            dosage_sum,
+            dosage_square_sum,
+            observation_count,
+            constant_dosage,
+            sparse_candidate_counts: None,
+        });
+    let tiles = (
+        selected_variant_records.par_chunks(BGEN_DECODE_TILE_VARIANT_COUNT),
+        output_values.par_chunks_mut(output_tile_value_count),
+        statistics,
+    )
+        .into_par_iter()
+        .enumerate();
+    match &mut stats_buffers.sparse_candidate_counts {
+        Some(counts) => tiles.zip(counts.par_chunks_mut(BGEN_DECODE_TILE_VARIANT_COUNT)).try_for_each(
+            |((tile_index, (variant_records, output_tile, mut tile_stats)), counts)| {
+                tile_stats.sparse_candidate_counts = Some(counts);
+                with_worker_thread_scratch(|thread_scratch| {
+                    decode_tile(thread_scratch, tile_index, variant_records, output_tile, &mut tile_stats)
+                })
+            },
+        ),
+        None => tiles.try_for_each(|(tile_index, (variant_records, output_tile, mut tile_stats))| {
+            with_worker_thread_scratch(|thread_scratch| {
+                decode_tile(thread_scratch, tile_index, variant_records, output_tile, &mut tile_stats)
+            })
+        }),
     }
 }
 
@@ -574,21 +551,5 @@ fn pad_compute_statistics(statistics: &mut ChunkStats, compute_variant_count: us
     }
     if let Some(sparse_candidate_mask) = statistics.compute.sparse_candidate_mask.as_mut() {
         sparse_candidate_mask.resize(compute_variant_count, false);
-    }
-}
-
-fn variant_major_tile_stats_mut<'buffers>(
-    dosage_sum: &'buffers mut [f64],
-    dosage_square_sum: &'buffers mut [f64],
-    observation_count: &'buffers mut [i32],
-    sparse_candidate_counts: Option<(&'buffers mut [i32], &'buffers mut [i32])>,
-) -> VariantMajorTileStatsMut<'buffers> {
-    VariantMajorTileStatsMut {
-        dosage_sum,
-        dosage_square_sum,
-        observation_count,
-        sparse_candidate_counts: sparse_candidate_counts.map(|(zero_count, homozygous_alternate_count)| {
-            VariantMajorSparseCandidateCountsMut { zero_count, homozygous_alternate_count }
-        }),
     }
 }

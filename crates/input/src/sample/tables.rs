@@ -461,7 +461,7 @@ fn parse_phenotype_value(
     phenotype_name: &str,
     is_binary_trait: bool,
 ) -> SampleAlignmentResult<f64> {
-    let parsed_value = parse_trait_number(phenotype_value, is_binary_trait).map_err(|error| {
+    let parsed_value = phenotype_value.parse::<f64>().map_err(|error| {
         format!("Failed to parse phenotype column '{phenotype_name}' value '{phenotype_value}': {error}.")
     })?;
     if !parsed_value.is_finite() {
@@ -473,15 +473,18 @@ fn parse_phenotype_value(
     if !is_binary_trait {
         return Ok(parsed_value);
     }
-    // Binary phenotype coding is discrete: approximate comparisons would
-    // incorrectly admit values other than the specified 1 and 2 tokens.
-    if parsed_value.to_bits() == 1.0_f64.to_bits() {
-        return Ok(0.0);
+    // Even f64 can round a near-label to 1 or 2. Exact decimal encodings of
+    // either label have one nonzero digit before the exponent (e.g. 20e-1).
+    let significand = phenotype_value.split(['e', 'E']).next().unwrap_or_default();
+    if significand.bytes().filter(|&digit| matches!(digit, b'1'..=b'9')).count() == 1 {
+        if parsed_value.to_bits() == 1.0_f64.to_bits() {
+            return Ok(0.0);
+        }
+        if parsed_value.to_bits() == 2.0_f64.to_bits() {
+            return Ok(1.0);
+        }
     }
-    if parsed_value.to_bits() == 2.0_f64.to_bits() {
-        return Ok(1.0);
-    }
-    Err(format!("Binary phenotype must contain only values 1 and 2, found value {parsed_value}.").into())
+    Err(format!("Binary phenotype must contain only values 1 and 2, found value {phenotype_value}.").into())
 }
 
 fn parse_covariate_value(
@@ -511,9 +514,23 @@ mod tests {
         for missing_value in TABULAR_MISSING_VALUE_TOKENS {
             assert!(is_tabular_null_value(missing_value));
         }
-        for observed_value in ["NAN", "Inf", "-8", " NA "] {
+        for observed_value in ["NAN", "Inf", "-8", "-9.0", "-999", "-999.0", " NA "] {
             assert!(!is_tabular_null_value(observed_value));
         }
+    }
+
+    #[test]
+    fn binary_labels_must_be_exact_before_rounding() {
+        let invalid = ["0", "3", "-1", "1.00000001", "1.99999999", "1.00000000000000001", "2.00000000000000001e0"];
+        for invalid_value in invalid {
+            let error = parse_phenotype_value(invalid_value, "trait-a", true).expect_err("inexact binary label");
+            assert!(error.to_string().contains(invalid_value));
+        }
+        for (encoded_value, expected) in [("1", 0.0), ("2", 1.0), ("+01.00", 0.0), ("20e-1", 1.0), (".1E1", 0.0)] {
+            let result = parse_phenotype_value(encoded_value, "trait-a", true).expect("exact binary label");
+            assert!((result - expected).abs() < f64::EPSILON);
+        }
+        assert!(parse_phenotype_value("1.00000001", "trait-a", false).is_ok());
     }
 
     #[test]

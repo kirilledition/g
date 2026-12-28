@@ -237,6 +237,13 @@ trait count. Larger values enlarge the compiled approximate-Firth executable.
 If a batch exceeds the aggregate capacity, the run fails after normal batch
 synchronization instead of truncating candidates; increase the value and rerun.
 
+For approximate Firth, `[compute] firth_maximum_iterations` defaults to
+250. Each phase can use half that value, rounded down. The additional
+`firth_pseudo_maximum_iterations` cap (default 50) applies only to dense
+pseudo-Firth fits. Setting it to 1 no longer forces sparse fits into
+Newton–Raphson. The separate `firth_pseudo_inner_maximum_iterations`
+limit still applies to both paths.
+
 Setting `[output] writer_threads` fixes the Parquet writer count.
 Omitting it allows [automatic sizing](performance-guide.md#parquet-output)
 from four to six workers for large, fully cached GPU score scans.
@@ -287,6 +294,13 @@ Trait mode is resolved from `trait_type`, `qt`, and `bt`:
 - Otherwise the merged `trait_type` applies, defaulting to quantitative.
 - Binary-only options are rejected when the final trait type is quantitative and
   those options were explicitly provided.
+- An explicit `[binary].p_threshold` or `--pThresh` requires the final
+  `fallback_method` to be `firth_approximate`. For a score-only run, omit the
+  threshold even when its value is the packaged default. A current
+  `effective_config.toml` retains its metadata so the default threshold can
+  be replayed without counting as an explicit request.
+- Supply a covariate file and at least one selected column together. Omit both
+  for an intercept-only model.
 
 ## Effective Config And Manifest
 

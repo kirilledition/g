@@ -1,5 +1,6 @@
 //! Output writer adapter planning.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use arrow::array::{ArrayRef, PrimitiveArray};
@@ -67,15 +68,50 @@ struct Regenie2StatisticArrowArrays {
     correction_code: Option<ArrayRef>,
 }
 
+/// Derive QT diagnostics on the host from the four binary64 values we
+/// persist. A valid batch reuses the writer's constant success dictionary
+/// without allocating a status buffer or requesting another device transfer.
+fn classify_linear_scores(columns: &mut StatisticColumns<f64>) {
+    const SCORE_SUCCESS: u8 = 0;
+    const SCORE_FAILED: u8 = 1;
+    let value_count = columns.beta.len();
+    let rows = columns
+        .beta
+        .iter_mut()
+        .zip(&mut columns.standard_error)
+        .zip(&mut columns.chi_squared)
+        .zip(&mut columns.log10_p_value);
+    for (index, (((beta, standard_error), chi_squared), log10_p_value)) in rows.enumerate() {
+        if beta.is_finite()
+            && standard_error.is_finite()
+            && *standard_error > 0.0
+            && chi_squared.is_finite()
+            && *chi_squared >= 0.0
+            && log10_p_value.is_finite()
+            && *log10_p_value >= 0.0
+        {
+            continue;
+        }
+        if !beta.is_finite() {
+            *beta = f64::NAN;
+        }
+        *standard_error = f64::NAN;
+        *chi_squared = f64::NAN;
+        *log10_p_value = f64::NAN;
+        let codes = columns.correction_code.get_or_insert_with(|| vec![SCORE_SUCCESS; value_count]);
+        codes[index] = SCORE_FAILED;
+    }
+}
+
 /// Write one typed REGENIE statistic row to each active trait writer.
 ///
 /// `None` selects every writer in identity order without allocating an index
-/// vector. A slice selects the corresponding subset for resumed output.
+/// vector. A slice selects distinct writers in the supplied order.
 ///
 /// # Errors
 ///
-/// Returns an error when an active trait index is out of bounds or a writer
-/// rejects the chunk.
+/// Returns an error when an active trait index is repeated or out of bounds,
+/// or a writer rejects the chunk.
 pub fn write_regenie2_multi_trait_chunk(
     writer_sessions: &[Arc<OutputWriterSession>],
     active_trait_indices: Option<&[usize]>,
@@ -96,6 +132,17 @@ pub fn write_regenie2_multi_trait_chunk(
     }
     // Validate the entire selection before publishing any rows. This includes
     // reordered and partial selections recovered from interrupted runs.
+    // Strictly increasing indices are already unique and need no extra storage.
+    if let Some(indices) = active_trait_indices
+        && !indices.is_sorted_by(|left, right| left < right)
+    {
+        let mut selected_indices = BTreeSet::new();
+        for &index in indices {
+            if !selected_indices.insert(index) {
+                return Err(OutputError::InvalidInput(format!("Duplicate active trait index {index}.")));
+            }
+        }
+    }
     let mode = statistic_batch.output_mode();
     let trait_index = |position| active_trait_indices.map_or(position, |indices| indices[position]);
     for position in 0..active_trait_count {
@@ -115,12 +162,13 @@ pub fn write_regenie2_multi_trait_chunk(
         }
     }
     let statistic_arrays = match statistic_batch {
-        Regenie2StatisticBatch::Linear(columns) => {
+        Regenie2StatisticBatch::Linear(mut columns) => {
             if columns.correction_code.is_some() {
                 return Err(OutputError::InvalidInput(
                     "Linear statistics must not include binary correction codes.".to_string(),
                 ));
             }
+            classify_linear_scores(&mut columns);
             build_statistic_arrow_arrays::<Float64Type>(columns, expected_value_count)?
         }
         Regenie2StatisticBatch::Binary(columns) => {
@@ -198,7 +246,59 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{StatisticColumns, validate_statistic_batch_lengths};
+    use super::{StatisticColumns, classify_linear_scores, validate_statistic_batch_lengths};
+
+    #[test]
+    fn linear_score_status_rejects_invalid_fields_and_preserves_valid_rows() {
+        let mut columns = StatisticColumns {
+            trait_count: 2,
+            variant_count: 4,
+            beta: vec![1.0; 8],
+            standard_error: vec![0.5; 8],
+            chi_squared: vec![0.0; 8],
+            log10_p_value: vec![-0.0; 8],
+            correction_code: None,
+        };
+        classify_linear_scores(&mut columns);
+        assert!(columns.correction_code.is_none());
+        columns.beta[1] = f64::INFINITY;
+        columns.standard_error[2] = 0.0;
+        columns.standard_error[3] = f64::NAN;
+        columns.chi_squared[4] = -1.0;
+        columns.log10_p_value[5] = f64::NEG_INFINITY;
+        columns.log10_p_value[6] = -0.1;
+        classify_linear_scores(&mut columns);
+        assert_eq!(columns.correction_code, Some(vec![0, 1, 1, 1, 1, 1, 1, 0]));
+        assert!(columns.beta[1].is_nan());
+        assert_eq!(columns.beta[2].to_bits(), 1.0_f64.to_bits());
+        for field in [columns.standard_error, columns.chi_squared, columns.log10_p_value] {
+            assert!(field[1..7].iter().all(|value| value.is_nan()));
+            assert_eq!(field[0].to_bits(), field[7].to_bits());
+        }
+    }
+
+    #[test]
+    fn linear_score_status_distinguishes_tiny_positive_errors_from_zero_and_nonfinite_fields() {
+        for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut columns = StatisticColumns {
+                trait_count: 2,
+                variant_count: 4,
+                beta: vec![0.0, invalid, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                standard_error: vec![f64::MIN_POSITIVE, 1.0, invalid, 1.0, 1.0, -0.0, -f64::MIN_POSITIVE, 1.0],
+                chi_squared: vec![0.0, 0.0, 0.0, invalid, 0.0, 0.0, 0.0, 0.0],
+                log10_p_value: vec![0.0, 0.0, 0.0, 0.0, invalid, 0.0, 0.0, -0.0],
+                correction_code: None,
+            };
+            classify_linear_scores(&mut columns);
+            assert_eq!(columns.correction_code, Some(vec![0, 1, 1, 1, 1, 1, 1, 0]));
+            assert!(columns.beta[1].is_nan());
+            assert!(columns.beta[2..7].iter().all(|value| value.to_bits() == 0));
+            assert_eq!(columns.standard_error[0].to_bits(), f64::MIN_POSITIVE.to_bits());
+            for field in [columns.standard_error, columns.chi_squared, columns.log10_p_value] {
+                assert!(field[1..7].iter().all(|value| value.is_nan()));
+            }
+        }
+    }
 
     fn statistic_batch(value_count: usize) -> StatisticColumns<f32> {
         StatisticColumns {

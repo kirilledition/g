@@ -17,7 +17,6 @@ import tests.numerical
 import tests.test_regenie2_binary
 from g import types
 from g.backend import contracts, materialization
-from g.compute.common import genotype as compute_genotype
 from g.compute.common import result as association_result
 from g.compute.regenie2_binary import api as regenie2_binary_api
 from g.compute.regenie2_binary import candidates as regenie2_binary_candidates
@@ -106,15 +105,6 @@ class ScalarFirthOracleComponents:
     genotype_information: float
     penalized_deviance: float
     score: float
-
-
-@jax.tree_util.register_dataclass
-@dataclass(frozen=True)
-class MaterializedPackedScoreReference:
-    """Previous packed score boundary retaining rounded raw float32 dosages."""
-
-    genotype_matrix_by_variant: jax.Array
-    score_result: regenie2_binary_result.Regenie2MultiBinaryScoreChunkResult
 
 
 @dataclass(frozen=True)
@@ -1210,9 +1200,75 @@ def test_null_firth_failure_propagates_through_production_pipeline(
     assert bool(np.all(np.isnan(np.asarray(observed.association.log10_p_value))))
 
 
+def oriented_packed8_reference(probabilities: jax.Array, native_genotype_mean: jax.Array) -> npt.NDArray[np.float32]:
+    """Choose a homozygous probability byte independently before scaling the dosage."""
+    pairs = np.asarray(probabilities, dtype=np.int16)
+    reference = pairs[:, :, 0]
+    heterozygous = pairs[:, :, 1]
+    alternate = 255 - reference - heterozygous
+    flip_mask = np.asarray(native_genotype_mean, dtype=np.float32) > 1.0
+    homozygous = np.where(flip_mask[:, None], reference, alternate)
+    return ((2 * homozygous + heterozygous).astype(np.float64) / 255.0).astype(np.float32)
+
+
+def test_packed_firth_mirrors_all_diploid_probability_pairs() -> None:
+    """Require identical oriented dosages for all 32,896 mirrored diploid byte pairs."""
+    total, heterozygous = np.tril_indices(256)
+    assert total.size == 32_896
+    reference = 255 - total
+    alternate = total - heterozygous
+    # One extra homozygote puts the two native means on opposite sides of one.
+    forward = np.column_stack([np.append(reference, 255), np.append(heterozygous, 0)])
+    reverse = np.column_stack([np.append(alternate, 0), np.append(heterozygous, 0)])
+    packed = jnp.asarray(np.stack([forward, reverse]), dtype=jnp.uint8)
+    expected = (2 * reverse[:, 0] + reverse[:, 1]).astype(np.float64) / 255.0
+    native_means = jnp.asarray([expected.mean(), 2.0 - expected.mean()], dtype=jnp.float32)
+
+    @jax.jit
+    def select(values: jax.Array, means: jax.Array) -> regenie2_binary_firth_prepare.SelectedMultiFirthCandidateRows:
+        return regenie2_binary_firth_prepare.select_multi_firth_candidate_rows(
+            genotype_values_by_variant=values,
+            genotype_is_packed8=True,
+            native_genotype_mean=means,
+            candidate_mask=jnp.asarray([[True, True]]),
+            candidate_capacity=2,
+            firth_batch_size=2,
+        )
+
+    selected = select(packed, native_means)
+    np.testing.assert_array_equal(selected.flat_variant_indices, [0, 1])
+    np.testing.assert_array_equal(selected.genotype_flip_mask, [False, True])
+    np.testing.assert_array_equal(
+        np.asarray(selected.genotype_matrix_by_variant), np.stack([expected, expected]).astype(np.float32), strict=True
+    )
+
+
+def test_packed_firth_matches_score_orientation_near_mean_one() -> None:
+    """Apply the strict comparison after rounding native means to score precision."""
+    sample_count = 100_000
+    probabilities = np.zeros((3, sample_count, 2), dtype=np.uint8)
+    probabilities[:, :, 1] = 255
+    probabilities[:, 0, 1] = [255, 254, 253]
+    # A single extra dosage unit of 1/255 disappears at float32 precision. Two survive.
+    means = 1.0 + jnp.asarray([0.0, 1.0, 2.0], dtype=jnp.float64) / (255 * sample_count)
+    packed = jnp.asarray(probabilities)
+    selected = regenie2_binary_firth_prepare.select_multi_firth_candidate_rows(
+        genotype_values_by_variant=packed,
+        genotype_is_packed8=True,
+        native_genotype_mean=means,
+        candidate_mask=jnp.asarray([[True, True, True]]),
+        candidate_capacity=3,
+        firth_batch_size=3,
+    )
+    np.testing.assert_array_equal(selected.genotype_flip_mask, [False, False, True])
+    np.testing.assert_array_equal(
+        np.asarray(selected.genotype_matrix_by_variant), oriented_packed8_reference(packed, means), strict=True
+    )
+
+
 @pytest.mark.parametrize("override_mean", [False, True])
 def test_packed_fractional_corrections_match_materialized_dosages(*, override_mean: bool) -> None:
-    """Preserve decoded float32 rounding through flipping and residualization."""
+    """Match independent oriented dosages through residualization and effect restoration."""
     prepared = build_prepared_firth_pipeline()
     packed_probability_pairs = jnp.asarray(
         [
@@ -1234,39 +1290,25 @@ def test_packed_fractional_corrections_match_materialized_dosages(*, override_me
     )
     sparse_mask = jnp.asarray([False, True, False])
 
-    @jax.jit
-    def build_materialized_reference(
-        chromosome_state: regenie2_binary_state.Regenie2MultiBinaryScoreChromosomeState,
-        packed_genotypes: jax.Array,
-        genotype_mean: jax.Array,
-    ) -> MaterializedPackedScoreReference:
-        dosages = compute_genotype.decode_packed8_probability_pairs_to_variant_major_dosage(packed_genotypes)
-        return MaterializedPackedScoreReference(
-            genotype_matrix_by_variant=dosages,
-            score_result=regenie2_binary_score.compute_multi_binary_score_test_packed8_core(
-                chromosome_state=chromosome_state,
-                packed_probability_pairs_by_variant=packed_genotypes,
-                native_genotype_mean=genotype_mean,
-                firth_candidate_p_threshold=1.0,
-                minimum_variance=kernel_config.numerical.minimum_variance,
-                relative_variance_tolerance=kernel_config.numerical.relative_variance_tolerance,
-            ),
-        )
-
-    materialized_reference = build_materialized_reference(
-        prepared.chromosome_state.score_state,
-        packed_probability_pairs,
-        native_mean,
+    score_result = regenie2_binary_score.compute_multi_binary_score_test_packed8(
+        chromosome_state=prepared.chromosome_state.score_state,
+        packed_probability_pairs_by_variant=packed_probability_pairs,
+        native_genotype_mean=native_mean,
+        firth_candidate_p_threshold=1.0,
+        minimum_variance=kernel_config.numerical.minimum_variance,
+        relative_variance_tolerance=kernel_config.numerical.relative_variance_tolerance,
     )
+    # The reference dosages are already oriented. Disable the dense path's flip
+    # and restore the expected effect sign independently below.
     expected = fixed_capacity.compute_static_capacity_corrections_multi_firth_variant_major(
         chromosome_state=prepared.chromosome_state,
-        genotype_values_by_variant=materialized_reference.genotype_matrix_by_variant,
+        genotype_values_by_variant=jnp.asarray(oriented_packed8_reference(packed_probability_pairs, native_mean)),
         genotype_is_packed8=False,
-        result=materialized_reference.score_result,
+        result=score_result,
         firth_se=False,
         kernel_config=kernel_config.chunk_config,
         sparse_candidate_mask=sparse_mask,
-        native_genotype_mean=native_mean,
+        native_genotype_mean=jnp.zeros_like(native_mean),
     )
     observed = regenie2_binary_api.compute_regenie2_multi_binary_chunk_from_chromosome_state_packed8(
         chromosome_state=prepared.chromosome_state,
@@ -1276,9 +1318,12 @@ def test_packed_fractional_corrections_match_materialized_dosages(*, override_me
         sparse_candidate_mask=sparse_mask,
         native_genotype_mean=native_mean,
     )
-    assert int(np.asarray(expected.firth_candidate_count)) == 3
+    assert int(np.asarray(expected.firth_candidate_count)) == int(np.asarray(observed.firth_candidate_count)) == 3
     for field_name in ("beta", "standard_error", "chi_squared", "log10_p_value", "correction_code"):
         expected_values = np.asarray(getattr(expected.association, field_name))
+        if field_name == "beta":
+            restore_sign = (np.asarray(native_mean)[None, :] > 1.0) & np.isfinite(expected_values)
+            expected_values = np.where(restore_sign, -expected_values, expected_values)
         observed_values = np.asarray(getattr(observed.association, field_name))
         np.testing.assert_array_equal(observed_values.view(np.uint8), expected_values.view(np.uint8))
 
@@ -1295,12 +1340,12 @@ def test_packed_candidate_selection_matches_decoded_fractional_rows(candidate_ca
         dtype=jnp.uint8,
     )
     candidate_mask = jnp.asarray([[False, True, True], [True, False, True]])
-    decoded_dosages = compute_genotype.decode_packed8_probability_pairs_to_variant_major_dosage(
-        packed_probability_pairs
-    )
+    native_mean = tests.test_regenie2_binary.compute_packed8_genotype_mean(packed_probability_pairs)
+    decoded_dosages = oriented_packed8_reference(packed_probability_pairs, native_mean)
     expected = regenie2_binary_firth_prepare.select_multi_firth_candidate_rows(
-        genotype_values_by_variant=decoded_dosages,
+        genotype_values_by_variant=jnp.asarray(decoded_dosages),
         genotype_is_packed8=False,
+        native_genotype_mean=jnp.zeros_like(native_mean),
         candidate_mask=candidate_mask,
         candidate_capacity=candidate_capacity,
         firth_batch_size=2,
@@ -1308,11 +1353,15 @@ def test_packed_candidate_selection_matches_decoded_fractional_rows(candidate_ca
     observed = regenie2_binary_firth_prepare.select_multi_firth_candidate_rows(
         genotype_values_by_variant=packed_probability_pairs,
         genotype_is_packed8=True,
+        native_genotype_mean=native_mean,
         candidate_mask=candidate_mask,
         candidate_capacity=candidate_capacity,
         firth_batch_size=2,
     )
     np.testing.assert_array_equal(observed.genotype_matrix_by_variant, expected.genotype_matrix_by_variant)
+    np.testing.assert_array_equal(
+        observed.genotype_flip_mask, np.asarray(native_mean)[np.asarray(expected.flat_variant_indices)] > 1.0
+    )
     np.testing.assert_array_equal(observed.flat_trait_indices, expected.flat_trait_indices)
     np.testing.assert_array_equal(observed.flat_variant_indices, expected.flat_variant_indices)
     np.testing.assert_array_equal(observed.flat_active_mask, expected.flat_active_mask)
@@ -1321,7 +1370,7 @@ def test_packed_candidate_selection_matches_decoded_fractional_rows(candidate_ca
 def test_fixed_capacity_selection_and_merge_preserve_flat_candidate_order() -> None:
     """Select trait-major lanes and merge active, flipped, and failed results."""
     genotype_matrix_by_variant = jnp.asarray(
-        [[0.0, 0.5], [1.0, 1.5], [2.0, 0.0]],
+        [[0.0, 0.5], [1.0, 0.5], [2.0, 0.5]],
         dtype=jnp.float32,
     )
     candidate_mask = jnp.asarray(
@@ -1331,6 +1380,7 @@ def test_fixed_capacity_selection_and_merge_preserve_flat_candidate_order() -> N
     selected_rows = regenie2_binary_firth_prepare.select_multi_firth_candidate_rows(
         genotype_values_by_variant=genotype_matrix_by_variant,
         genotype_is_packed8=False,
+        native_genotype_mean=jnp.mean(genotype_matrix_by_variant, axis=1),
         candidate_mask=candidate_mask,
         candidate_capacity=4,
         firth_batch_size=2,
@@ -1374,7 +1424,7 @@ def test_fixed_capacity_selection_and_merge_preserve_flat_candidate_order() -> N
         result=score_result,
         firth_result=firth_result,
         lanes=lanes,
-        genotype_flip_mask=jnp.asarray([False, True, False, False]),
+        genotype_flip_mask=selected_rows.genotype_flip_mask,
         candidate_capacity=4,
         firth_se=False,
     )
@@ -1384,7 +1434,7 @@ def test_fixed_capacity_selection_and_merge_preserve_flat_candidate_order() -> N
     np.testing.assert_array_equal(np.asarray(selected_rows.flat_active_mask), np.asarray([True, True, True, False]))
     tests.numerical.assert_absolute_difference_less_than(
         selected_rows.genotype_matrix_by_variant,
-        np.asarray([[1.0, 1.5], [2.0, 0.0], [0.0, 0.5], [0.0, 0.5]]),
+        np.asarray([[1.0, 0.5], [0.0, 1.5], [0.0, 0.5], [0.0, 0.5]]),
         1.0e-12,
     )
     tests.numerical.assert_absolute_difference_less_than(
@@ -1455,27 +1505,33 @@ def test_host_materialization_rejects_production_fixed_capacity_overflow(
 
 def test_sparse_candidate_screen_rechecks_oriented_nonzeros_and_carriers() -> None:
     """Keep the half boundary, tiny nonzero dosages, empty carriers and padding distinct."""
-    prepared = build_prepared_firth_pipeline()
+    prepared = prepare_firth_pipeline(
+        fixture=build_reordered_multi_trait_fixture(),
+        kernel_config=build_binary_kernel_config(candidate_capacity=3, batch_size=2),
+    )
     dosages = np.zeros((6, 8), dtype=np.float32)
     dosages[:, :4] = 0.75
     # A fifth exact nonzero disqualifies the variant, even below the carrier threshold.
     dosages[1, 4] = 0.00005
     dosages[:2] = 2.0 - dosages[:2]
     dosages[2, :4] = 0.00005
-    selected = regenie2_binary_firth_prepare.SelectedMultiFirthCandidateRows(
-        candidate_count=jnp.asarray(5),
-        flat_active_mask=jnp.asarray([True, True, True, True, True, False]),
-        flat_trait_indices=jnp.zeros(6, dtype=jnp.int32),
-        flat_variant_indices=jnp.arange(6),
-        genotype_matrix_by_variant=jnp.asarray(dosages),
+    dosages[4, 3] = 0.0
+    # Selected rows have a different order from the native means and the MAC screen.
+    selected = regenie2_binary_firth_prepare.select_multi_firth_candidate_rows(
+        genotype_values_by_variant=jnp.asarray(dosages),
+        genotype_is_packed8=False,
+        native_genotype_mean=jnp.asarray(dosages.mean(axis=1)),
+        candidate_mask=jnp.asarray([[False, False, False, True, False, False], [True, True, True, False, True, False]]),
+        candidate_capacity=6,
+        firth_batch_size=2,
     )
+    np.testing.assert_array_equal(selected.flat_variant_indices, [3, 0, 1, 2, 4, 0])
     candidates = regenie2_binary_firth_prepare.prepare_scalar_firth_candidate_batch(
         chromosome_state=prepared.chromosome_state,
         selected_rows=selected,
         sparse_candidate_mask=jnp.asarray([True, True, True, False, True, True]),
         order_candidates=False,
         kernel_config=prepared.kernel_config.chunk_config,
-        native_genotype_mean=jnp.asarray(dosages.mean(axis=1)),
     )
-    np.testing.assert_array_equal(candidates.genotype_flip_mask, [True, True, False, False, False, False])
-    np.testing.assert_array_equal(candidates.sparse_correction_mask, [True, False, False, False, True, False])
+    np.testing.assert_array_equal(candidates.genotype_flip_mask, [False, True, True, False, False, True])
+    np.testing.assert_array_equal(candidates.sparse_correction_mask, [False, True, False, False, True, False])

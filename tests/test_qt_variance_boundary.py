@@ -23,23 +23,31 @@ NATIVE_RELATIVE = float(np.float32(1.0e-6))
 
 def build_chromosome(covariate: npt.NDArray[np.float64]) -> state.Regenie2MultiLinearChromosomeState:
     """Project a deterministic phenotype on an intercept and a single covariate."""
-    design = jnp.asarray(np.column_stack((np.ones(SAMPLE_COUNT), covariate)))
-    phenotype = jnp.tile(jnp.asarray([1.0, 1.0, -1.0, -1.0]), SAMPLE_COUNT // 4)[None, :]
+    sample_count = covariate.size
+    design = jnp.asarray(np.column_stack((np.ones(sample_count), covariate)))
+    phenotype = jnp.tile(jnp.asarray([1.0, 1.0, -1.0, -1.0]), sample_count // 4)[None, :]
     group = state.build_multi_linear_state(design, phenotype)
     return state.build_multi_linear_chromosome_state(group, jnp.zeros_like(phenotype))
 
 
-@pytest.mark.parametrize(("minimum", "relative"), [(NATIVE_MINIMUM, NATIVE_RELATIVE), (1.0e-8, 1.0e-7)])
+@pytest.mark.parametrize(
+    ("sample_count", "minimum", "relative"),
+    [(SAMPLE_COUNT, NATIVE_MINIMUM, NATIVE_RELATIVE), (SAMPLE_COUNT, 1.0e-8, 1.0e-7), (576, 1.0e-8, 1.0e-6)],
+)
 @pytest.mark.parametrize("relative_offset", [-1.0e-10, 0.0, 1.0e-10, 1.0e-3])
 def test_nearly_collinear_calls_respect_original_design(
-    minimum: float, relative: float, relative_offset: float
+    sample_count: int, minimum: float, relative: float, relative_offset: float
 ) -> None:
     """Resolve the decision from the exact binary64 inputs, including their rounding."""
     target = relative * (1.0 + relative_offset)
     gap = math.sqrt(2 * target / (1 - 2 * target))
     high, low = 1.0 + gap, 1.0 - gap
-    chromosome = build_chromosome(np.tile([-low, high, -high, low], SAMPLE_COUNT // 4))
-    dosages = jnp.tile(jnp.asarray([0.0, 1.0]), SAMPLE_COUNT // 2)[None, :]
+    if sample_count == 576 and relative_offset == 0.0:
+        # Preserve the binary64 inputs of the V100 regression just above the cutoff.
+        assert high == float.fromhex("0x1.005cae9712ef3p+0")
+        assert low == float.fromhex("0x1.ff46a2d1da21ap-1")
+    chromosome = build_chromosome(np.tile([-low, high, -high, low], sample_count // 4))
+    dosages = jnp.tile(jnp.asarray([0.0, 1.0]), sample_count // 2)[None, :]
     # Removing the intercept leaves [-1, 1, -1, 1] / 2 in every block.
     # Its squared projection gives this exact residual-to-raw norm ratio.
     upper, lower = fractions.Fraction(high), fractions.Fraction(low)
@@ -49,7 +57,7 @@ def test_nearly_collinear_calls_respect_original_design(
         chromosome_state=chromosome,
         genotype_matrix_by_variant=dosages,
         native_genotype_mean=jnp.asarray([0.5]),
-        genotype_imputed_dosage_square_sum=jnp.asarray([SAMPLE_COUNT / 2]),
+        genotype_imputed_dosage_square_sum=jnp.asarray([sample_count / 2]),
         linear_minimum_variance=minimum,
         linear_relative_variance_tolerance=relative,
     )
@@ -62,7 +70,7 @@ def test_nearly_collinear_calls_respect_original_design(
     # residuals after removing the covariate are proportional, so chi-square
     # equals the residual degrees of freedom under the score null.
     beta = float(-2 * (upper + lower) / (upper - lower))
-    degrees_of_freedom = SAMPLE_COUNT - 2
+    degrees_of_freedom = sample_count - 2
     standard_error = abs(beta) / math.sqrt(degrees_of_freedom)
     log_probability = -math.log10(math.erfc(math.sqrt(degrees_of_freedom / 2)))
     tests.numerical.assert_absolute_difference_less_than(

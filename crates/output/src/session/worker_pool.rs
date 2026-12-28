@@ -136,6 +136,18 @@ impl Drop for OutputWriteCompletionGuard {
     }
 }
 
+impl OutputWriteCompletionGuard {
+    fn run(self, worker_error: &Arc<Mutex<Option<String>>>, write: impl FnOnce() -> Result<(), OutputError>) {
+        // Publish a failure before unblocking a concurrent finish or abort.
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(write)) {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => record_worker_error(worker_error, error.to_string()),
+            Err(_) => record_worker_error(worker_error, "Rust output writer panicked.".to_string()),
+        }
+        drop(self);
+    }
+}
+
 pub(super) fn record_worker_error(worker_error: &Arc<Mutex<Option<String>>>, error: String) {
     if let Ok(mut worker_error_guard) = worker_error.lock()
         && worker_error_guard.is_none()
@@ -148,22 +160,14 @@ pub(super) fn record_worker_error(worker_error: &Arc<Mutex<Option<String>>>, err
 #[allow(clippy::needless_pass_by_value)]
 fn run_output_writer_worker(receiver: Receiver<OutputWriteTask>) {
     while let Ok(output_write_task) = receiver.recv() {
-        // Publish a panic before unblocking a concurrent finish or abort.
-        let _completion_guard = output_write_task.completion_guard;
-        let worker_error = output_write_task.worker_error;
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        output_write_task.completion_guard.run(&output_write_task.worker_error, || {
             run_output_write_task(
                 &output_write_task.config,
                 output_write_task.write_batch,
                 &output_write_task.stage_timings,
                 &output_write_task.worker_commits,
             )
-        }));
-        match result {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => record_worker_error(&worker_error, error.to_string()),
-            Err(_) => record_worker_error(&worker_error, "Rust output writer panicked.".to_string()),
-        }
+        });
     }
 }
 
@@ -178,6 +182,7 @@ fn run_output_write_task(
         write_batch,
         config.output_mode,
         config.info_filter_plan_hash.as_deref(),
+        &config.execution_plan_hash,
         config.collect_stage_timings,
     )?
     else {
@@ -224,6 +229,22 @@ mod tests {
         let guard = OutputWriteCompletionGuard { completion_tracker: tracker.clone() };
         drop(guard);
         tracker.wait().expect("zero pending writes return immediately");
+    }
+
+    #[test]
+    fn panic_is_published_before_completion_wakes_the_waiter() {
+        let tracker = OutputWriteCompletionTracker::new();
+        tracker.increment().expect("pending count increments");
+        let guard = OutputWriteCompletionGuard { completion_tracker: tracker.clone() };
+        let worker_error = Arc::new(Mutex::new(None));
+        let error_for_writer = Arc::clone(&worker_error);
+        let writer = std::thread::spawn(move || guard.run(&error_for_writer, || panic!("simulated writer failure")));
+        tracker.wait().expect("panicked writer releases its pending count");
+        assert_eq!(
+            worker_error.lock().expect("error lock is available").as_deref(),
+            Some("Rust output writer panicked.")
+        );
+        writer.join().expect("worker catches the panic");
     }
 
     #[test]

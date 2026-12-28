@@ -33,6 +33,7 @@ class CapacityPlan:
     estimated_chunk_working_set_bytes: int
     firth_batch_size: int | None
     out_of_memory_guarantee: bool = False
+    firth_candidate_warning: str | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -73,7 +74,7 @@ def read_sample_identifiers(path: Path, expected_sample_count: int) -> tuple[pro
     return result
 
 
-def finite_float32(value: str) -> float:
+def finite_float32(value: str | float) -> float:
     """Match native float32 parsing and reject overflow before engine launch."""
     try:
         result = struct.unpack("<f", struct.pack("<f", float(value)))[0]
@@ -84,20 +85,38 @@ def finite_float32(value: str) -> float:
     return result
 
 
-def finite_value(value: str, trait_type: manifest.TraitType) -> float:
-    """Apply the engine's numeric range for covariates, outcomes and predictions."""
+def finite_value(
+    value: str, trait_type: manifest.TraitType, *, phenotype: bool = False, compare_with_regenie: bool = False
+) -> float:
+    """Validate discrete labels and missing codes before trait-specific rounding."""
+    if not value.isascii() or "_" in value:
+        raise ValueError("Selected values must use ASCII numeric notation without underscores.")
+    numeric = float(value)
+    # REGENIE v4.1 compares parsed doubles against this exact sentinel.
+    if compare_with_regenie and numeric == -999.0:
+        raise ValueError("REGENIE treats numeric -999 as missing. Check the input encoding before comparing results.")
+    if phenotype and trait_type == manifest.TraitType.BINARY:
+        # The significand check also catches inexact labels that round to 1 or 2 in float64.
+        significand = value.lower().partition("e")[0]
+        if numeric not in (1.0, 2.0) or sum("1" <= digit <= "9" for digit in significand) != 1:
+            raise ValueError("Selected binary phenotypes must use 1=control and 2=case.")
+        return numeric
     if trait_type == manifest.TraitType.BINARY:
-        return finite_float32(value)
-    result = float(value)
-    if not math.isfinite(result):
+        return finite_float32(numeric)
+    if not math.isfinite(numeric):
         raise ValueError("Selected numeric values must be finite float64 values.")
-    return result
+    return numeric
 
 
 def read_selected_table(
-    path: Path, columns: tuple[str, ...], trait_type: manifest.TraitType, *, phenotype: bool
+    path: Path,
+    columns: tuple[str, ...],
+    trait_type: manifest.TraitType,
+    *,
+    phenotype: bool,
+    compare_with_regenie: bool = False,
 ) -> dict[profile.SampleIdentifier, tuple[float | None, ...]]:
-    """Read selected numeric values with the engine's missing-value conventions."""
+    """Read native table values and optionally reject incompatible REGENIE missing codes."""
     result: dict[profile.SampleIdentifier, tuple[float | None, ...]] = {}
     with path.open(encoding="utf-8", newline="") as source:
         records = csv.reader(source, delimiter="\t")
@@ -125,12 +144,15 @@ def read_selected_table(
             for index in indexes[2:]:
                 value = fields[index]
                 if value in MISSING_TOKENS:
+                    if compare_with_regenie and value not in {"NA", "nan"}:
+                        raise ValueError(
+                            "Ambiguous missing value for REGENIE comparison. Use NA for verified missing observations."
+                        )
                     values.append(None)
                     continue
-                numeric = finite_value(value, trait_type)
-                if phenotype and trait_type == manifest.TraitType.BINARY and numeric not in {1.0, 2.0}:
-                    raise ValueError("Binary phenotypes must use 1=control and 2=case.")
-                values.append(numeric)
+                values.append(
+                    finite_value(value, trait_type, phenotype=phenotype, compare_with_regenie=compare_with_regenie)
+                )
             result[identifier] = tuple(values)
     return result
 
@@ -152,7 +174,11 @@ def ascii_fields(line: str) -> list[str]:
 
 
 def validate_loco(
-    path: Path, selected: set[profile.SampleIdentifier], trait_type: manifest.TraitType
+    path: Path,
+    selected: set[profile.SampleIdentifier],
+    trait_type: manifest.TraitType,
+    *,
+    compare_with_regenie: bool = False,
 ) -> tuple[str, ...]:
     """Validate selected LOCO membership and finite values without retaining rows."""
     expected_keys = {identifier.loco_key() for identifier in selected}
@@ -175,7 +201,7 @@ def validate_loco(
                 raise ValueError("LOCO prediction file contains duplicate chromosome rows.")
             chromosomes.add(chromosome)
             for index in selected_indexes:
-                finite_value(fields[index], trait_type)
+                finite_value(fields[index], trait_type, compare_with_regenie=compare_with_regenie)
     if not chromosomes:
         raise ValueError("LOCO prediction file has no chromosome rows.")
     return tuple(sorted(chromosomes))
@@ -309,6 +335,14 @@ def plan_capacity(job: manifest.JobManifest, sample_count: int, variant_count: i
     correction = estimate_correction_memory(
         sample_count, phenotype_count, covariate_count, lower_width, firth_batch_size
     )
+    candidate_warning = None
+    if firth_batch_size is not None and lower_width > FIRTH_CANDIDATE_CAPACITY:
+        candidate_warning = (
+            f"At {lower_width} variants per chunk, the aggregate Firth candidate buffer may overflow. "
+            "If engine.stderr.log reports an aggregate Firth candidate count above capacity, "
+            f"start a new attempt with resources.max_chunk_variants at most {FIRTH_CANDIDATE_CAPACITY} "
+            "and the same threshold."
+        )
     return CapacityPlan(
         chunk_variants=lower_width,
         declared_memory_bytes=memory_bytes,
@@ -321,6 +355,7 @@ def plan_capacity(job: manifest.JobManifest, sample_count: int, variant_count: i
         bytes_per_variant_estimate=bytes_per_variant,
         estimated_chunk_working_set_bytes=fixed_memory + correction.total_bytes() + lower_width * bytes_per_variant,
         firth_batch_size=firth_batch_size,
+        firth_candidate_warning=candidate_warning,
     )
 
 

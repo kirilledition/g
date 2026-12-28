@@ -12,6 +12,7 @@ pub(crate) fn write_regenie_step2_chunk_job(
     job: RegenieStep2ChunkWriteBatch,
     output_mode: schema::OutputMode,
     info_filter_plan_hash: Option<&str>,
+    execution_plan_hash: &str,
     collect_stage_timings: bool,
 ) -> OutputResult<Option<RegenieStep2ChunkWriteResult>> {
     let total_start_time = start_optional_timing(collect_stage_timings);
@@ -25,6 +26,7 @@ pub(crate) fn write_regenie_step2_chunk_job(
         &output_schema.parquet_record_batch,
         &temporary_chunk_file_path,
         info_filter_plan_hash,
+        execution_plan_hash,
         collect_stage_timings,
     )?
     else {

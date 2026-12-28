@@ -9,10 +9,10 @@ use std::sync::{Arc, Mutex};
 use rayon::prelude::*;
 
 use super::decode::{ThreadScratch, parse_layout_two_probability_block, read_probability_block};
+use super::simd::CALLS_PER_WORD;
 use super::{BgenError, BgenReadSession, BgenReaderCore, simd};
 
-const CALLS_PER_WORD: usize = 16;
-const MAXIMUM_MATRIX_BYTES: usize = 2 * 1024 * 1024 * 1024;
+const MAXIMUM_CACHE_BYTES: usize = 2 * 1024 * 1024 * 1024;
 
 /// Immutable full-source rows. A clone keeps the allocation alive through an
 /// asynchronous transfer, even when another source replaces the cache entry.
@@ -42,7 +42,53 @@ struct CachedMatrix {
     matrix: Option<HardcallMatrix>,
 }
 
-static LAST_MATRIX: Mutex<Option<CachedMatrix>> = Mutex::new(None);
+impl CachedMatrix {
+    fn payload_bytes(&self) -> usize {
+        self.matrix.as_ref().map_or(0, |matrix| std::mem::size_of_val(matrix.words.as_slice()))
+    }
+}
+
+// Oldest first. The index cache limits the number of reusable generations,
+// including negative results. A separate byte limit bounds retained words.
+struct MatrixCache {
+    entries: Vec<CachedMatrix>,
+    maximum_bytes: usize,
+}
+
+impl MatrixCache {
+    const fn new(maximum_bytes: usize) -> Self {
+        Self { entries: Vec::new(), maximum_bytes }
+    }
+
+    fn lookup(&mut self, generation: u64, directory: &Path) -> Option<&CachedMatrix> {
+        let position =
+            self.entries.iter().position(|entry| entry.generation == generation && entry.directory == directory)?;
+        self.entries[position..].rotate_left(1);
+        self.entries.last()
+    }
+
+    // Return displaced owners so large allocations can be freed outside the lock.
+    fn publish(&mut self, entry: CachedMatrix) -> Vec<CachedMatrix> {
+        let Some(available) = self.maximum_bytes.checked_sub(entry.payload_bytes()) else {
+            return vec![entry];
+        };
+        // A concurrent preparation may already have published the same immutable rows.
+        if self.lookup(entry.generation, &entry.directory).is_some() {
+            return vec![entry];
+        }
+        let mut retained = self.entries.iter().map(CachedMatrix::payload_bytes).sum::<usize>();
+        let mut displaced = Vec::new();
+        while retained > available || self.entries.len() >= super::BGEN_INDEX_CACHE_CAPACITY {
+            let oldest = self.entries.remove(0);
+            retained -= oldest.payload_bytes();
+            displaced.push(oldest);
+        }
+        self.entries.push(entry);
+        displaced
+    }
+}
+
+static MATRICES: Mutex<MatrixCache> = Mutex::new(MatrixCache::new(MAXIMUM_CACHE_BYTES));
 
 impl BgenReadSession<'_> {
     /// Optionally prepare a lossless full-source hardcall matrix for the GPU.
@@ -74,14 +120,14 @@ impl BgenReadSession<'_> {
             .sample_count()
             .div_ceil(CALLS_PER_WORD)
             .checked_mul(reader.variant_count())
-            .filter(|count| *count <= MAXIMUM_MATRIX_BYTES / size_of::<u32>())
+            .filter(|count| *count <= MAXIMUM_CACHE_BYTES / size_of::<u32>())
         else {
             return Ok(None);
         };
         let generation = reader.verified_index_generation();
-        if let Some(entry) = LAST_MATRIX.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref()
-            && Some(entry.generation) == generation
-            && entry.directory == directory
+        if let Some(verified) = generation
+            && let Some(entry) =
+                MATRICES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).lookup(verified, directory)
         {
             return Ok(entry.matrix.clone());
         }
@@ -107,8 +153,8 @@ impl BgenReadSession<'_> {
         let matrix = words.map(|words| HardcallMatrix { words: Arc::new(words), sample_count: reader.sample_count() });
         if let Some(generation) = generation {
             let entry = CachedMatrix { directory: directory.to_owned(), generation, matrix: matrix.clone() };
-            let previous = LAST_MATRIX.lock().unwrap_or_else(std::sync::PoisonError::into_inner).replace(entry);
-            drop(previous);
+            let displaced = MATRICES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).publish(entry);
+            drop(displaced);
         }
         Ok(matrix)
     }
@@ -136,7 +182,7 @@ fn encode_source(reader: &BgenReaderCore, word_count: usize) -> Result<Option<Ve
                     && block.phased_flag == 0
                     && simd::all_samples_present_diploid_simd_or_scalar(block.sample_ploidy_and_missingness)
                     && block.probability_bytes.len() == samples * 2
-                    && encode_pairs(block.probability_bytes, row),
+                    && simd::encode_hardcalls(block.probability_bytes, row),
             )
         })
         .find_any(|outcome| !matches!(outcome, Ok(true)));
@@ -145,23 +191,6 @@ fn encode_source(reader: &BgenReaderCore, word_count: usize) -> Result<Option<Ve
         Some(Ok(_)) => Ok(None),
         None => Ok(Some(words)),
     }
-}
-
-fn encode_pairs(pairs: &[u8], destination: &mut [u32]) -> bool {
-    for (group, word) in pairs.chunks(2 * CALLS_PER_WORD).zip(destination) {
-        let mut packed = 0;
-        for (index, pair) in group.chunks_exact(2).enumerate() {
-            let code = match pair {
-                [255, 0] => 0,
-                [0, 255] => 1,
-                [0, 0] => 2,
-                _ => return false,
-            };
-            packed |= code << (index * 2);
-        }
-        *word = packed;
-    }
-    true
 }
 
 #[cfg(test)]
@@ -236,12 +265,60 @@ mod tests {
         }
     }
 
+    fn cached(generation: u64, words: usize) -> CachedMatrix {
+        CachedMatrix {
+            directory: PathBuf::from("/private"),
+            generation,
+            matrix: (words > 0)
+                .then(|| HardcallMatrix { words: Arc::new(vec![1; words]), sample_count: CALLS_PER_WORD }),
+        }
+    }
+
+    #[test]
+    fn alternating_generations_share_a_byte_budget_and_keep_in_flight_rows_alive() {
+        let directory = Path::new("/private");
+        let mut cache = MatrixCache::new(4 * size_of::<u32>());
+        assert!(cache.publish(cached(1, 2)).is_empty());
+        assert!(cache.publish(cached(2, 2)).is_empty());
+        let in_flight = cache.lookup(2, directory).unwrap().matrix.clone().unwrap();
+        assert!(cache.lookup(1, directory).is_some());
+        assert!(cache.lookup(2, Path::new("/another")).is_none());
+        assert!(cache.lookup(3, directory).is_none());
+        let displaced = cache.publish(cached(3, 2));
+        assert_eq!(displaced.len(), 1);
+        assert_eq!(displaced[0].generation, 2);
+        drop(displaced);
+        assert_eq!(in_flight.rows(0..2, CALLS_PER_WORD), Some(&[1, 1][..]));
+        assert!(cache.lookup(2, directory).is_none());
+        assert_eq!(cache.publish(cached(4, 5)).len(), 1);
+        assert!(cache.lookup(4, directory).is_none());
+        assert_eq!(cache.publish(cached(5, 4)).len(), 2);
+        assert_eq!(cache.entries.len(), 1);
+    }
+
+    #[test]
+    fn duplicate_publication_and_negative_entries_respect_the_index_limit() {
+        let directory = Path::new("/private");
+        let mut cache = MatrixCache::new(size_of::<u32>());
+        assert!(cache.publish(cached(1, 1)).is_empty());
+        let first = cache.lookup(1, directory).unwrap().matrix.clone().unwrap();
+        assert_eq!(cache.publish(cached(1, 1)).len(), 1);
+        assert!(Arc::ptr_eq(&first.words, &cache.lookup(1, directory).unwrap().matrix.as_ref().unwrap().words));
+        let capacity = super::super::BGEN_INDEX_CACHE_CAPACITY;
+        for generation in 2..=u64::try_from(capacity + 1).unwrap() {
+            drop(cache.publish(cached(generation, 0)));
+        }
+        assert_eq!(cache.entries.len(), capacity);
+        assert!(cache.lookup(1, directory).is_none());
+        assert!(cache.lookup(2, directory).unwrap().matrix.is_none());
+    }
+
     #[test]
     fn only_three_exact_pairs_are_encodable() {
         for first in 0..=u8::MAX {
             for second in 0..=u8::MAX {
                 let mut output = [u32::MAX];
-                let encoded = encode_pairs(&[first, second], &mut output);
+                let encoded = simd::encode_hardcalls(&[first, second], &mut output);
                 let reference = [[255, 0], [0, 255], [0, 0]].iter().position(|pair| *pair == [first, second]);
                 assert_eq!(encoded.then_some(usize::try_from(output[0]).unwrap()), reference);
             }
@@ -253,7 +330,7 @@ mod tests {
         for samples in 1_usize..=65 {
             let pairs: Vec<_> = (0..samples).flat_map(|index| [[255, 0], [0, 255], [0, 0]][index % 3]).collect();
             let mut words = vec![u32::MAX; samples.div_ceil(CALLS_PER_WORD)];
-            assert!(encode_pairs(&pairs, &mut words));
+            assert!(simd::encode_hardcalls(&pairs, &mut words));
             for index in 0..words.len() * CALLS_PER_WORD {
                 let code = (words[index / CALLS_PER_WORD] >> (index % CALLS_PER_WORD * 2)) & 3;
                 assert_eq!(usize::try_from(code).unwrap(), if index < samples { index % 3 } else { 0 });

@@ -1,6 +1,6 @@
 use std::mem::MaybeUninit;
 
-use crate::common::{BINARY_EIGHT_BIT_RECIPROCAL, DosageSummary};
+use crate::common::{BINARY_EIGHT_BIT_RECIPROCAL, DosageSummary, SparseCandidateCounts};
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod avx2;
@@ -57,12 +57,27 @@ impl EightBitRawIntegerSummary {
     // representable in f64. Retain that precision through moment calculations.
     #[allow(clippy::cast_precision_loss)]
     pub(super) fn into_decode_summary(self) -> DosageSummary {
+        let raw_sum = u64::try_from(self.raw_dosage_total).expect("validated 8-bit dosages are nonnegative");
         DosageSummary {
             dosage_sum: self.raw_dosage_total as f64 / 255.0,
             dosage_square_sum: self.raw_dosage_square_total as f64 / (255.0 * 255.0),
             observation_count: self.selected_observation_count,
-            zero_count: self.zero_count,
-            homozygous_alternate_count: self.homozygous_alternate_count,
+            constant_dosage: crate::preprocess::packed8_dosage_is_constant(
+                raw_sum,
+                self.raw_dosage_square_total,
+                self.selected_observation_count,
+            ),
+            sparse_candidate_counts: if self.collect_sparse_candidate_counts {
+                SparseCandidateCounts::from_raw_sum(
+                    raw_sum,
+                    self.selected_observation_count,
+                    255,
+                    self.zero_count,
+                    self.homozygous_alternate_count,
+                )
+            } else {
+                SparseCandidateCounts::default()
+            },
         }
     }
 }
@@ -120,6 +135,38 @@ pub(super) fn copy_unphased_eight_bit_probability_pairs_and_summarize_simd_or_sc
         output_probability_bytes,
         collect_sparse_candidate_counts,
     )
+}
+
+pub(super) const CALLS_PER_WORD: usize = 16;
+
+/// Encode only exact diploid calls. The caller discards the whole row on rejection.
+pub(super) fn encode_hardcalls(pairs: &[u8], destination: &mut [u32]) -> bool {
+    if !pairs.len().is_multiple_of(2) || destination.len() != pairs.len().div_ceil(2 * CALLS_PER_WORD) {
+        return false;
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if bgen_avx2_enabled() {
+        // SAFETY: AVX2 support was checked above. The tail uses the scalar encoder.
+        return unsafe { avx2::encode_hardcalls(pairs, destination) };
+    }
+    encode_hardcalls_scalar(pairs, destination)
+}
+
+fn encode_hardcalls_scalar(pairs: &[u8], destination: &mut [u32]) -> bool {
+    for (group, word) in pairs.chunks(2 * CALLS_PER_WORD).zip(destination) {
+        let mut packed = 0;
+        for (index, pair) in group.chunks_exact(2).enumerate() {
+            let code = match pair {
+                [255, 0] => 0,
+                [0, 255] => 1,
+                [0, 0] => 2,
+                _ => return false,
+            };
+            packed |= code << (index * 2);
+        }
+        *word = packed;
+    }
+    true
 }
 
 pub(super) fn all_samples_present_diploid_simd_or_scalar(sample_ploidy_and_missingness: &[u8]) -> bool {
@@ -346,6 +393,8 @@ mod tests {
         // this oracle independent of the production conversion helper.
         let mut raw_dosage_sum = 0.0_f64;
         let mut raw_dosage_square_sum = 0.0_f64;
+        let mut minimum = u16::MAX;
+        let mut maximum = 0;
         let mut zero_count = 0_i32;
         let mut homozygous_alternate_count = 0_i32;
         let (probability_pairs, _) = probabilities.as_chunks::<2>();
@@ -355,6 +404,8 @@ mod tests {
                 - 2 * u16::from(homozygous_reference_probability_byte)
                 - u16::from(heterozygous_probability_byte);
             let raw_dosage_value = f64::from(raw_dosage_integer);
+            minimum = minimum.min(raw_dosage_integer);
+            maximum = maximum.max(raw_dosage_integer);
             raw_dosage_sum += raw_dosage_value;
             raw_dosage_square_sum += raw_dosage_value * raw_dosage_value;
             if collect_sparse_candidate_counts {
@@ -370,8 +421,18 @@ mod tests {
             dosage_sum: raw_dosage_sum / 255.0,
             dosage_square_sum: raw_dosage_square_sum / (255.0 * 255.0),
             observation_count: i32::try_from(probability_pairs.len()).expect("test sample count should fit i32"),
-            zero_count,
-            homozygous_alternate_count,
+            constant_dosage: minimum == maximum,
+            sparse_candidate_counts: if collect_sparse_candidate_counts {
+                let total = 510.0 * f64::from(u32::try_from(probability_pairs.len()).expect("sample count fits u32"));
+                SparseCandidateCounts {
+                    zero_count,
+                    homozygous_alternate_count,
+                    below_minor_allele_limit: raw_dosage_sum.min(total - raw_dosage_sum) < 50.0 * 255.0,
+                    flip_alleles: raw_dosage_sum > total / 2.0,
+                }
+            } else {
+                SparseCandidateCounts::default()
+            },
         }
     }
 
@@ -406,8 +467,8 @@ mod tests {
         assert!((left.dosage_sum - right.dosage_sum).abs() < tolerance);
         assert!((left.dosage_square_sum - right.dosage_square_sum).abs() < tolerance * 4.0);
         assert_eq!(left.observation_count, right.observation_count);
-        assert_eq!(left.zero_count, right.zero_count);
-        assert_eq!(left.homozygous_alternate_count, right.homozygous_alternate_count);
+        assert_eq!(left.constant_dosage, right.constant_dosage);
+        assert_eq!(left.sparse_candidate_counts, right.sparse_candidate_counts);
     }
 
     fn probability_patterns(sample_count: usize) -> [Vec<u8>; 5] {
@@ -634,9 +695,9 @@ mod tests {
                 avx2_summary.observation_count,
                 i32::try_from(sample_count).expect("test sample count should fit i32")
             );
-            assert_eq!(avx2_summary.zero_count, 0);
+            assert_eq!(avx2_summary.sparse_candidate_counts.zero_count, 0);
             assert_eq!(
-                avx2_summary.homozygous_alternate_count,
+                avx2_summary.sparse_candidate_counts.homozygous_alternate_count,
                 i32::try_from(sample_count).expect("test sample count should fit i32")
             );
         }
@@ -662,8 +723,8 @@ mod tests {
 
                 assert_eq!(avx2_output, scalar.output_values);
                 assert_eq!(Some(avx2_summary), scalar.summary);
-                assert_eq!(avx2_summary.zero_count, 0);
-                assert_eq!(avx2_summary.homozygous_alternate_count, 0);
+                assert_eq!(avx2_summary.sparse_candidate_counts.zero_count, 0);
+                assert_eq!(avx2_summary.sparse_candidate_counts.homozygous_alternate_count, 0);
             }
         }
     }

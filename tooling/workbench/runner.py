@@ -114,7 +114,11 @@ def build_engine_spec(
     binary = (
         g_regenie.RegenieBinaryOptions(
             fallback_method=g_regenie.RegenieBinaryFallback(job.analysis.fallback_method.value),
-            p_threshold=job.analysis.p_threshold,
+            p_threshold=(
+                job.analysis.p_threshold
+                if job.analysis.fallback_method == manifest.FallbackMethod.FIRTH_APPROXIMATE
+                else None
+            ),
             firth_se=None,
         )
         if job.analysis.fallback_method is not None
@@ -356,8 +360,11 @@ def run_attempt(arguments: RunnerArguments) -> AttemptResult:
         status_path, {"status": "preparing", "attempt_id": attempt.name, "started_at": utc_timestamp()}
     )
     publishing_started = False
+    failure_context: dict[str, str] = {}
     try:
         job = manifest.load_manifest(attempt / "job.json")
+        if arguments.action == Action.RUN and not arguments.dry_run:
+            outputs.require_parquet()
         report = preflight.run_preflight(
             job,
             arguments.work_directory,
@@ -412,7 +419,13 @@ def run_attempt(arguments: RunnerArguments) -> AttemptResult:
         storage.write_json_atomic(
             status_path, {"status": "running", "attempt_id": attempt.name, "started_at": utc_timestamp()}
         )
-        execute_engine(command, attempt, environment)
+        try:
+            execute_engine(command, attempt, environment)
+        except subprocess.CalledProcessError as error:
+            if capacity.firth_candidate_warning is not None:
+                failure_context["firth_candidate_warning"] = capacity.firth_candidate_warning
+                error.add_note(capacity.firth_candidate_warning)
+            raise
         verify_localized_inputs(localized)
         validated_files = outputs.validate_completed_outputs(
             attempt / "engine", job.analysis.phenotype_columns, header.variant_count
@@ -441,6 +454,7 @@ def run_attempt(arguments: RunnerArguments) -> AttemptResult:
                 "error": str(error),
                 "completed_at": utc_timestamp(),
                 "publication_committed": None if publishing_started else False,
+                **failure_context,
             },
         )
         raise

@@ -966,6 +966,9 @@ def test_linear_panel_width_preserves_single_trait_bits() -> None:
     phenotypes = random.normal(size=(8, sample_count))
     predictions = random.normal(size=(8, sample_count))
     genotypes = random.integers(0, 3, size=(400, sample_count)).astype(np.float64)
+    # Extend the panel after drawing the original eight traits and genotypes.
+    phenotypes = np.vstack((phenotypes, random.normal(size=sample_count)))
+    predictions = np.vstack((predictions, random.normal(size=sample_count)))
 
     def evaluate(order: list[int]) -> list[npt.NDArray[np.uint64]]:
         target = order.index(0)
@@ -998,6 +1001,13 @@ def test_linear_panel_width_preserves_single_trait_bits() -> None:
         return [np.asarray(array).view(np.uint64) for array in target_arrays]
 
     single = evaluate([0])
-    for order in ([0, 1], [1, 0], [1, 0, 2], [3, 2, 1, 0], [7, 6, 5, 4, 0, 3, 2, 1]):
+    for order in (
+        [0, 1],
+        [1, 0],
+        [1, 0, 2],
+        [3, 2, 1, 0],
+        [7, 6, 5, 4, 0, 3, 2, 1],
+        [1, 2, 3, 4, 5, 6, 7, 8, 0],
+    ):
         for observed, expected in zip(evaluate(order), single, strict=True):
             np.testing.assert_array_equal(observed, expected, strict=True, err_msg=str(order))

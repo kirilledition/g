@@ -4,6 +4,7 @@ use arrow::datatypes::{DataType, Field, Schema};
 
 pub(crate) const INFO_FILTER_PLAN_HASH_METADATA_KEY: &str = "g.output.info_filter_plan_hash";
 pub(crate) const CHUNK_COMMITS_METADATA_KEY: &str = "g.output.chunk_commits";
+pub(crate) const EXECUTION_PLAN_HASH_METADATA_KEY: &str = "g.output.execution_plan_hash";
 
 /// All chunks of a Firth run use the same schema, even when none of the
 /// markers in a chunk reaches the correction threshold.
@@ -49,9 +50,10 @@ impl OutputSchema {
     }
 
     pub(crate) fn for_mode(mode: OutputMode) -> &'static Self {
-        static LINEAR: LazyLock<OutputSchema> =
-            LazyLock::new(|| OutputSchema::new(1, DataType::Float64, "float64", "float64_moments_v1"));
-        const BINARY_SUMMARY: &str = "float64_moments_until_float32_boundary_v1";
+        static LINEAR: LazyLock<OutputSchema> = LazyLock::new(|| {
+            OutputSchema::new(1, DataType::Float64, "float64", "float64_moments_exact_constant_dosage_v2")
+        });
+        const BINARY_SUMMARY: &str = "float64_moments_exact_constant_dosage_until_float32_boundary_v2";
         static BINARY_SCORE: LazyLock<OutputSchema> =
             LazyLock::new(|| OutputSchema::new(0, DataType::Float32, "float32", BINARY_SUMMARY));
         static BINARY_FIRTH: LazyLock<OutputSchema> =

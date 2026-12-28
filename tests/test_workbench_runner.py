@@ -13,12 +13,14 @@ import struct
 import subprocess
 import sys
 import time
+import tomllib
 import typing
 from pathlib import Path
 
 import pytest
 
-from tooling.workbench import manifest, preflight, runner, storage
+from tooling.common import g_regenie
+from tooling.workbench import manifest, outputs, preflight, runner, storage
 
 
 def source_record(path: Path) -> dict[str, manifest.JsonValue]:
@@ -26,10 +28,10 @@ def source_record(path: Path) -> dict[str, manifest.JsonValue]:
     return {"uri": str(path), "size_bytes": len(content), "sha256": hashlib.sha256(content).hexdigest()}
 
 
-def job_payload(root: Path) -> dict[str, manifest.JsonValue]:
+def job_payload(root: Path, *, variant_count: int = 2) -> dict[str, manifest.JsonValue]:
     root.mkdir(parents=True, exist_ok=True)
     bgen = root / "input.bgen"
-    bgen.write_bytes(struct.pack("<IIII4sI", 20, 20, 2, 8, b"bgen", 8) + b"records")
+    bgen.write_bytes(struct.pack("<IIII4sI", 20, 20, variant_count, 8, b"bgen", 8) + b"records")
     sample = root / "input.sample"
     sample.write_text("ID_1 ID_2 missing\n0 0 0\n" + "".join(f"family{index} person{index} 0\n" for index in range(8)))
     phenotype = root / "phenotype.tsv"
@@ -90,7 +92,8 @@ def job_arguments(
 def fake_engine(root: Path, mode: str) -> tuple[str, ...]:
     path = root / "fake_engine.py"
     path.write_text(
-        """import json
+        """import hashlib
+import json
 import os
 import signal
 import pathlib
@@ -116,11 +119,16 @@ for phenotype in configuration["input"]["pheno_columns"]:
     parts.mkdir(parents=True)
     commits = [{"chunk_identifier": 0, "variant_start_index": 0, "variant_stop_index": 2,
                 "row_count": 2, "chunk_file_name": "part.parquet"}]
+    plan = {"phenotype_name": phenotype, "variant_count": 2,
+            "association_mode": "regenie2_linear", "binary_correction_plan": {"method": "score_only"},
+            "association_backend": {"kind": "jax_dosage", "genotype_format": "dosage"}, "jax_policy": {},
+            "output_writer": {"parquet_part_binding": "execution_plan_hash_v1"}}
+    plan_hash = hashlib.sha256(json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     table = pyarrow.table({"GENPOS": [1, 2]}).replace_schema_metadata(
-        {b"g.output.chunk_commits": json.dumps(commits).encode()})
+        {b"g.output.chunk_commits": json.dumps(commits).encode(), b"g.output.execution_plan_hash": plan_hash.encode()})
     pyarrow.parquet.write_table(table, parts / "part.parquet")
     (run / "run_manifest.json").write_text(json.dumps({"status": "completed",
-        "execution_plan": {"phenotype_name": phenotype, "variant_count": 2}, "committed_chunks": commits}))
+        "execution_plan": plan, "execution_plan_hash": plan_hash, "committed_chunks": commits}))
 """
     )
     return (sys.executable, str(path), mode)
@@ -250,6 +258,40 @@ def test_remote_dry_run_never_starts_subprocess(tmp_path: Path, monkeypatch: pyt
     assert result.publication_uri is None
 
 
+def test_missing_parquet_stops_run_before_input_checks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    arguments = job_arguments(tmp_path, job_payload(tmp_path), ("g", "regenie"))
+
+    def unavailable() -> typing.NoReturn:
+        raise RuntimeError("PyArrow unavailable")
+
+    def forbidden(*arguments: object, **keywords: object) -> typing.NoReturn:
+        pytest.fail("A missing output validator must stop the run before input checks.")
+
+    monkeypatch.setattr(outputs, "require_parquet", unavailable)
+    monkeypatch.setattr(preflight, "run_preflight", forbidden)
+    with pytest.raises(RuntimeError, match="PyArrow unavailable"):
+        runner.run_attempt(arguments)
+    (attempt,) = arguments.work_directory.glob("attempt-*")
+    status = json.loads((attempt / "status.json").read_text())
+    assert status["status"] == "failed" and status["publication_committed"] is False
+    assert not (attempt / "inputs").exists()
+    assert not (tmp_path / "published").exists()
+
+
+@pytest.mark.parametrize("action", list(runner.Action))
+def test_planning_actions_skip_parquet(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, action: runner.Action) -> None:
+    arguments = job_arguments(tmp_path, job_payload(tmp_path), ("g", "regenie"))
+
+    def forbidden() -> typing.NoReturn:
+        pytest.fail("Dry-run, preflight and profiling must work without PyArrow.")
+
+    monkeypatch.setattr(outputs, "require_parquet", forbidden)
+    monkeypatch.setattr(runner.profile, "profile_bgen", lambda path, *args, **kwargs: runner.profile.read_header(path))
+    result = runner.run_attempt(dataclasses.replace(arguments, action=action, dry_run=action == runner.Action.RUN))
+    assert result.publication_uri is None
+    assert (result.attempt_directory / "preflight.json").is_file()
+
+
 def test_local_success_publishes_atomic_complete_bundle(tmp_path: Path) -> None:
     payload = job_payload(tmp_path)
     arguments = job_arguments(tmp_path, payload, fake_engine(tmp_path, "success"))
@@ -283,11 +325,56 @@ def test_failed_process_never_publishes_and_retry_is_new(tmp_path: Path, mode: s
     status = json.loads((attempts[0] / "status.json").read_text())
     assert status["status"] == "failed"
     assert status["publication_committed"] is False
+    assert "firth_candidate_warning" not in status
     assert not Path(str(payload["output_uri"])).exists()
     successful = dataclasses.replace(arguments, runner_prefix=fake_engine(tmp_path, "success"))
     result = runner.run_attempt(successful)
     assert result.attempt_directory != attempts[0]
     assert (attempts[0] / "engine.stderr.log").exists()
+
+
+@pytest.mark.parametrize(
+    ("method", "variant_count"),
+    [
+        (manifest.FallbackMethod.FIRTH_APPROXIMATE, 1024),
+        (manifest.FallbackMethod.FIRTH_APPROXIMATE, 1025),
+        (manifest.FallbackMethod.SCORE_ONLY, 1025),
+    ],
+)
+def test_engine_failure_preserves_conditional_firth_guidance(
+    tmp_path: Path, method: manifest.FallbackMethod, variant_count: int
+) -> None:
+    payload = job_payload(tmp_path, variant_count=variant_count)
+    analysis = manifest.mapping(payload["analysis"], "analysis")
+    analysis["trait_type"] = "binary"
+    analysis["binary"] = {"fallback_method": method.value, "p_threshold": 0.05}
+    phenotype = tmp_path / "phenotype.tsv"
+    phenotype.write_text(
+        "FID\tIID\ttrait\n" + "".join(f"family{index}\tperson{index}\t{1 + index % 2}\n" for index in range(8))
+    )
+    manifest.mapping(payload["inputs"], "inputs")["pheno_file"] = source_record(phenotype)
+    arguments = job_arguments(tmp_path, payload, fake_engine(tmp_path, "exit_failure"))
+    with pytest.raises(subprocess.CalledProcessError) as error:
+        runner.run_attempt(arguments)
+    assert error.value.returncode == 7
+    (attempt,) = arguments.work_directory.glob("attempt-*")
+    capacity = json.loads((attempt / "capacity.json").read_text())
+    assert json.loads((attempt / "preflight.json").read_text())["capacity"] == capacity
+    assert capacity["chunk_variants"] == variant_count
+    status = json.loads((attempt / "status.json").read_text())
+    assert status["error_type"] == "CalledProcessError"
+    assert status["publication_committed"] is False
+    assert not (tmp_path / "published").exists()
+    if method == manifest.FallbackMethod.FIRTH_APPROXIMATE and variant_count > 1024:
+        warning = capacity["firth_candidate_warning"]
+        assert status["firth_candidate_warning"] == warning
+        assert warning in error.value.__notes__
+        assert "If engine.stderr.log" in warning
+        assert "resources.max_chunk_variants" in warning and "1024" in warning
+        assert "same threshold" in warning
+    else:
+        assert capacity["firth_candidate_warning"] is None
+        assert "firth_candidate_warning" not in status
 
 
 def test_cloud_localization_pins_generation_and_verifies_bytes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -380,9 +467,14 @@ def test_publication_refuses_existing_destination_and_symlink(tmp_path: Path) ->
         storage.publish_bundle(bundle, str(output), "attempt-new", None)
 
 
-def test_dry_run_preflight_module_imports_no_jax() -> None:
+def test_dry_run_preflight_module_imports_no_jax_or_pyarrow() -> None:
     result = subprocess.run(
-        [sys.executable, "-c", "import sys; import tooling.workbench.runner; assert 'jax' not in sys.modules"],
+        [
+            sys.executable,
+            "-c",
+            "import sys; import tooling.workbench.runner; "
+            "assert 'jax' not in sys.modules; assert 'pyarrow' not in sys.modules",
+        ],
         capture_output=True,
         text=True,
         check=False,
@@ -525,6 +617,18 @@ def binary_job(job: manifest.JobManifest, phenotype_count: int, covariate_count:
     )
 
 
+def test_firth_warning_uses_planned_width_before_trait_group_padding(tmp_path: Path) -> None:
+    quantitative = manifest.parse_manifest(job_payload(tmp_path))
+    assert preflight.plan_capacity(quantitative, 8, 100_000).firth_candidate_warning is None
+    job = binary_job(quantitative, phenotype_count=2, covariate_count=1)
+    job = dataclasses.replace(job, resources=dataclasses.replace(job.resources, firth_batch_size=1000))
+    exact = preflight.plan_capacity(job, 8, 1024)
+    wider = preflight.plan_capacity(job, 8, 1025)
+    assert exact.padded_correction_candidate_lanes == wider.padded_correction_candidate_lanes == 3000
+    assert exact.firth_candidate_warning is None
+    assert wider.firth_candidate_warning is not None
+
+
 def test_firth_capacity_models_all_trait_candidates_and_covariate_gathers(tmp_path: Path) -> None:
     job = binary_job(manifest.parse_manifest(job_payload(tmp_path)), phenotype_count=8, covariate_count=20)
     plan = preflight.plan_capacity(job, 100_000, 100_000)
@@ -547,7 +651,8 @@ def test_firth_default_batch_adapts_to_large_cohort_without_discarding_samples(t
     job = binary_job(manifest.parse_manifest(job_payload(tmp_path)), phenotype_count=1, covariate_count=20)
     plan = preflight.plan_capacity(job, 400_000, 100_000)
     assert plan.firth_batch_size is not None and plan.firth_batch_size < 256
-    assert plan.chunk_variants >= 1
+    assert 1 <= plan.chunk_variants <= 1024
+    assert plan.firth_candidate_warning is None
     assert plan.estimated_chunk_working_set_bytes <= plan.working_memory_budget_bytes
     explicit = dataclasses.replace(job, resources=dataclasses.replace(job.resources, firth_batch_size=256))
     with pytest.raises(ValueError, match="cannot accommodate"):
@@ -654,6 +759,24 @@ except KeyboardInterrupt:
         if wrapper_identifier is not None:
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(wrapper_identifier, signal.SIGKILL)
+
+
+@pytest.mark.parametrize("method", list(manifest.FallbackMethod))
+def test_workbench_emits_threshold_only_for_firth(tmp_path: Path, method: manifest.FallbackMethod) -> None:
+    payload = job_payload(tmp_path)
+    analysis = manifest.mapping(payload["analysis"], "analysis")
+    analysis["trait_type"] = "binary"
+    analysis["binary"] = {"fallback_method": method.value, "p_threshold": 0.01}
+    job = manifest.parse_manifest(payload)
+    capacity = preflight.plan_capacity(job, sample_count=8, variant_count=2)
+    spec = runner.build_engine_spec(job, preflight.input_paths(job), tmp_path, tmp_path / "cache", capacity, ("g",))
+    binary = tomllib.loads(g_regenie.render_regenie_toml(spec))["binary"]
+    assert binary["fallback_method"] == method.value
+    assert job.analysis.p_threshold is not None
+    if method == manifest.FallbackMethod.FIRTH_APPROXIMATE:
+        assert binary["p_threshold"] == pytest.approx(job.analysis.p_threshold)
+    else:
+        assert "p_threshold" not in binary
 
 
 @pytest.mark.parametrize("threshold", [0.0, 1.0, 1.01, 0.999999999, 1e-100])

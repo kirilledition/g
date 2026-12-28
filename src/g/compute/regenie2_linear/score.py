@@ -12,6 +12,7 @@ from g.compute.regenie2_linear import state as regenie2_linear_state
 type Regenie2MultiLinearChunkResult = association_result.AssociationResult[jax.Array, None]
 
 
+CUDA_TRAIT_TILE_SIZE = 8
 LINEAR_STATIC_ARGUMENTS = ("linear_minimum_variance", "linear_relative_variance_tolerance")
 
 
@@ -85,11 +86,23 @@ def resolve_genotype_variance_boundary(
             # Reconstruct from the design itself. Even an exact projection
             # onto a rounded QR basis can straddle the original decision.
             def subtract_column(column: jax.Array, residuals: jax.Array) -> jax.Array:
-                return residuals - chromosome_state.centered_covariate_matrix[:, column] * coefficients[column]
+                # The leading parts have at most 26 significant bits each,
+                # so their product is exact in binary64. Subtract it first
+                # to keep the low terms when dosage and fit nearly cancel.
+                design = chromosome_state.centered_covariate_matrix[:, column]
+                coefficient = coefficients[column]
+                design_high = jax.lax.reduce_precision(design, exponent_bits=11, mantissa_bits=25)
+                coefficient_high = jax.lax.reduce_precision(coefficient, exponent_bits=11, mantissa_bits=25)
+                remainder = (design - design_high) * coefficient + design_high * (coefficient - coefficient_high)
+                return (residuals - design_high * coefficient_high) - remainder
 
             residuals = jax.lax.fori_loop(0, coefficients.size, subtract_column, normalized_dosages[variant])
             direct = regenie2_linear_state.stable_row_sum_squares(residuals[None, :])[0]
-            return norms.at[variant].set(direct)
+            # A leading intercept spans every constant row exactly. QR
+            # roundoff alone must never turn it into an estimable variant.
+            row = normalized_dosages[variant]
+            constant_in_design = chromosome_state.has_leading_intercept & jnp.all(row == row[0])
+            return norms.at[variant].set(jnp.where(constant_in_design, 0.0, direct))
 
         return jax.lax.fori_loop(0, jnp.count_nonzero(uncertain), refine_row, residual_sum_squares)
 
@@ -97,12 +110,27 @@ def resolve_genotype_variance_boundary(
 
 
 def project_score_rows(score_rows: jax.Array, variant_rows: jax.Array) -> jax.Array:
-    """Multiply score rows by transposed variant rows in a consistent reduction order."""
-    # For short tails the matrix kernel can change its reduction order with
-    # the panel height. Give each row the same contraction shape instead.
+    """Keep the short-block reduction order on CPU."""
     if variant_rows.shape[0] < 8:
         return jax.lax.map(lambda row: variant_rows @ row, score_rows)
     return score_rows @ variant_rows.T
+
+
+def fixed_height_rows(rows: jax.Array, height: int) -> jax.Array:
+    """Pad the leading dimension and group independent score rows into tiles."""
+    padding = (-rows.shape[0]) % height
+    widths = [(0, padding)] + [(0, 0)] * (rows.ndim - 1)
+    padded = jax.lax.optimization_barrier(jnp.pad(rows, widths))
+    return padded.reshape(-1, height, *rows.shape[1:])
+
+
+def project_cuda_score_rows(score_rows: jax.Array, variant_rows: jax.Array, covariate_count: int) -> jax.Array:
+    """Keep shared covariate and phenotype contractions independent of panel size."""
+    # The first tile includes all covariates. Reuse their projection for the
+    # entire panel and leave the variant and participant dimensions intact.
+    tiles = fixed_height_rows(score_rows, covariate_count + CUDA_TRAIT_TILE_SIZE)
+    products = jax.lax.map(lambda tile: jax.lax.optimization_barrier(tile @ variant_rows.T), tiles)
+    return products.reshape(-1, variant_rows.shape[0])[: score_rows.shape[0]]
 
 
 def compute_regenie2_linear_chunk_trait_major_variant_major_core(
@@ -138,15 +166,13 @@ def compute_regenie2_linear_chunk_trait_major_variant_major_core(
         shifted_sum_squares,
     )
     covariate_count = chromosome_state.adjusted_residual_projection_coordinate_matrix.shape[1]
-    stacked_projection_product = project_score_rows(
-        chromosome_state.score_left_hand_matrix, normalized_genotype_matrix_by_variant
+    score_rows = chromosome_state.score_left_hand_matrix
+    stacked_projection_product = jax.lax.platform_dependent(
+        cuda=lambda: project_cuda_score_rows(score_rows, normalized_genotype_matrix_by_variant, covariate_count),
+        default=lambda: project_score_rows(score_rows, normalized_genotype_matrix_by_variant),
     )
     covariate_projection_coordinates = stacked_projection_product[:covariate_count, :]
     raw_covariance_with_phenotype = stacked_projection_product[covariate_count:, :]
-    covariance_with_phenotype = raw_covariance_with_phenotype - project_score_rows(
-        chromosome_state.adjusted_residual_projection_coordinate_matrix, covariate_projection_coordinates.T
-    )
-
     projection_sum_squares = jnp.einsum(
         "ij,ij->j",
         covariate_projection_coordinates,
@@ -172,16 +198,57 @@ def compute_regenie2_linear_chunk_trait_major_variant_major_core(
         jnp.reciprocal(genotype_residual_sum_squares),
         0.0,
     )
+    response_coordinates = chromosome_state.adjusted_residual_projection_coordinate_matrix
+    adjusted_squares = chromosome_state.adjusted_residual_sum_squares
+    inverse_degrees_of_freedom = jnp.reciprocal(chromosome_state.degrees_of_freedom)
+
+    def evaluate_panel(
+        covariance: jax.Array, correction: jax.Array, sum_squares: jax.Array
+    ) -> Regenie2MultiLinearChunkResult:
+        return compute_linear_statistics(
+            covariance - correction,
+            sum_squares * inverse_degrees_of_freedom,
+            genotype_residual_sum_squares_inverse,
+            positive_genotype_residual_mask,
+        )
+
+    def standard_panel() -> Regenie2MultiLinearChunkResult:
+        correction = project_score_rows(response_coordinates, covariate_projection_coordinates.T)
+        return evaluate_panel(raw_covariance_with_phenotype, correction, adjusted_squares)
+
+    def cuda_panel() -> Regenie2MultiLinearChunkResult:
+        # Keep the tile through the final statistics. Slicing earlier lets
+        # XLA fuse the one-trait correction differently from a wider panel.
+        def evaluate_tile(inputs: tuple[jax.Array, jax.Array, jax.Array]) -> Regenie2MultiLinearChunkResult:
+            covariance, coordinates, sum_squares = inputs
+            correction = jax.lax.optimization_barrier(coordinates @ covariate_projection_coordinates)
+            return jax.lax.optimization_barrier(evaluate_panel(covariance, correction, sum_squares))
+
+        tiles = (
+            fixed_height_rows(raw_covariance_with_phenotype, CUDA_TRAIT_TILE_SIZE),
+            fixed_height_rows(response_coordinates, CUDA_TRAIT_TILE_SIZE),
+            fixed_height_rows(adjusted_squares, CUDA_TRAIT_TILE_SIZE),
+        )
+        estimates = jax.lax.map(evaluate_tile, tiles)
+        trait_count, variant_count = raw_covariance_with_phenotype.shape
+        return jax.tree.map(lambda field: field.reshape(-1, variant_count)[:trait_count], estimates)
+
+    return jax.lax.platform_dependent(cuda=cuda_panel, default=standard_panel)
+
+
+def compute_linear_statistics(
+    covariance_with_phenotype: jax.Array,
+    null_mean_squared_error: jax.Array,
+    genotype_residual_sum_squares_inverse: jax.Array,
+    positive_genotype_residual_mask: jax.Array,
+) -> Regenie2MultiLinearChunkResult:
+    """Compute all four statistics from projected covariance and shared genotype norms."""
     covariance_squared = covariance_with_phenotype * covariance_with_phenotype
     beta = jnp.where(
         positive_genotype_residual_mask[None, :],
         covariance_with_phenotype * genotype_residual_sum_squares_inverse[None, :],
         jnp.nan,
     )
-    # XLA may divide a single SSE directly but multiply a panel by the
-    # reciprocal of its shared degrees of freedom. Use one rounding order.
-    inverse_degrees_of_freedom = jnp.reciprocal(chromosome_state.degrees_of_freedom)
-    null_mean_squared_error = chromosome_state.adjusted_residual_sum_squares * inverse_degrees_of_freedom
     positive_null_mean_squared_error_mask = null_mean_squared_error > 0.0
     standard_error = jnp.where(
         positive_genotype_residual_mask[None, :] & positive_null_mean_squared_error_mask[:, None],

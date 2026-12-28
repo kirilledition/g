@@ -20,6 +20,9 @@ use crate::{
 
 const PRIMARY_PHENOTYPE: &str = "trait_alpha";
 
+#[path = "tests/coverage.rs"]
+mod coverage;
+
 #[path = "tests/info.rs"]
 mod info;
 
@@ -391,7 +394,8 @@ fn writer_persists_nullable_info_labels_and_pre_release_contract_versions() {
     assert!(execution.get("info_filter").is_none());
     assert_eq!(execution["score_dtype"], "float32");
     assert_eq!(execution["output_writer"]["result_statistic_dtype"], "float64");
-    assert_eq!(execution["genotype_summary_policy"], "float64_moments_until_float32_boundary_v1");
+    assert_eq!(execution["output_writer"]["parquet_part_binding"], "execution_plan_hash_v1");
+    assert_eq!(execution["genotype_summary_policy"], "float64_moments_exact_constant_dosage_until_float32_boundary_v2");
     assert_eq!(manifest["status"], "completed");
     assert_eq!(manifest["committed_chunks"].as_array().expect("commits are a list").len(), 1);
 
@@ -403,6 +407,12 @@ fn writer_persists_nullable_info_labels_and_pre_release_contract_versions() {
     assert!(builder.schema().field_with_name("INFO").expect("INFO field exists").is_nullable());
     let footer_metadata = builder.metadata().file_metadata().key_value_metadata().expect("footer metadata exists");
     assert!(footer_metadata.iter().any(|entry| entry.key == crate::schema::CHUNK_COMMITS_METADATA_KEY));
+    assert!(!footer_metadata.iter().any(|entry| entry.key == crate::schema::INFO_FILTER_PLAN_HASH_METADATA_KEY));
+    let plan_hash = footer_metadata
+        .iter()
+        .find(|entry| entry.key == crate::schema::EXECUTION_PLAN_HASH_METADATA_KEY)
+        .expect("footer binds the part to the execution plan");
+    assert_eq!(plan_hash.value.as_deref(), manifest["execution_plan_hash"].as_str());
     let batches = builder.build().expect("part reader builds").collect::<Result<Vec<_>, _>>().expect("part reads");
     assert_eq!(batches.len(), 1);
     let batch = &batches[0];
@@ -552,7 +562,7 @@ fn reordered_partial_traits_preserve_trait_major_values_across_resume() {
     )
     .expect("reordered subset writes");
     drop(sessions);
-    manager.finish().expect("initial manager finishes");
+    manager.finish_interrupted("SIGTERM").expect("partial trait output is resumable");
 
     let resume_plan = run_plan(&directory, &inputs, &phenotype_names, true, 2);
     let resume_manager = initialize_manager(resume_plan, &inputs, &phenotype_names, &planned_ranges);
@@ -985,7 +995,10 @@ fn strict_resume_rejects_legacy_linear_and_approximate_firth_policies_before_mut
             }
             g_plan::AssociationMode::Regenie2Binary => {
                 let policies = &legacy_manifest["execution_plan"]["jax_policy"];
-                assert_eq!(policies["approximate_firth_sparse_dispatch_policy"], "revalidate_after_orientation_v1");
+                assert_eq!(
+                    policies["approximate_firth_sparse_dispatch_policy"],
+                    "exact_observed_mac_imputed_nonzeros_v2"
+                );
                 assert_eq!(policies["approximate_firth_projection_policy"], "weighted_residuals_float64_v1");
                 assert!(policies.get("linear_reduction_policy").is_none());
                 assert!(policies.get("linear_variance_policy").is_none());
@@ -1035,7 +1048,7 @@ fn score_only_resume_fingerprints_null_logistic_policy_without_firth_policy() {
     assert_eq!(original_manifest["execution_plan"]["output_writer"]["result_statistic_dtype"], "float32");
     assert_eq!(
         original_manifest["execution_plan"]["genotype_summary_policy"],
-        "float64_moments_until_float32_boundary_v1"
+        "float64_moments_exact_constant_dosage_until_float32_boundary_v2"
     );
     assert!(original_manifest["execution_plan"].get("linear_kernel_config").is_none());
     assert_eq!(

@@ -14,6 +14,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from tests import test_qt_precision as fixture
+from tooling.workbench import outputs
 
 # Each block of four observed participants has dosages [0, 1, 1, 2].
 # At dosage one, the two homozygotes each have posterior probability weight / 255.
@@ -119,9 +120,18 @@ def read(output: Path, trait: str, expected: list[int]) -> pa.Table:
         sum(start < position <= start + 4 for position in expected) for start in (0, 4, 8)
     ]
     parts = sorted((run / "parts").glob("*.parquet"))
-    footer_records = [
-        row for part in parts for row in json.loads(pq.read_metadata(part).metadata[b"g.output.chunk_commits"])
-    ]
+    execution_plan = manifest["execution_plan"]
+    assert execution_plan["output_writer"]["parquet_part_binding"] == "execution_plan_hash_v1"
+    expected_hash = manifest["execution_plan_hash"].encode("ascii")
+    footer_records: list[dict[str, object]] = []
+    for part in parts:
+        metadata = pq.read_metadata(part).metadata
+        assert metadata[b"g.output.execution_plan_hash"] == expected_hash
+        if "info_filter" in execution_plan:
+            assert metadata[b"g.output.info_filter_plan_hash"] == expected_hash
+        else:
+            assert b"g.output.info_filter_plan_hash" not in metadata
+        footer_records.extend(json.loads(metadata[b"g.output.chunk_commits"]))
     assert footer_records == commits
     table = pa.concat_tables([pq.read_table(part) for part in parts])
     assert table.schema.field("INFO").type == pa.float32()
@@ -146,6 +156,7 @@ def compare(baseline: pa.Table, output: Path, trait: str, expected: list[int]) -
 def verify(directory: Path) -> None:
     """Distinguish a union failure, a target-only failure and an unrounded cutoff."""
     original = scan(directory, "unfiltered")
+    outputs.validate_completed_outputs(original, ("target", "companion"), len(TARGET_WEIGHTS))
     target = read(original, "target", list(range(1, 10)))
     companion = read(original, "companion", list(range(1, 10)))
     assert target["INFO"].to_pylist() == companion["INFO"].to_pylist() == [1.0] * 9
@@ -177,6 +188,7 @@ def verify(directory: Path) -> None:
     empty = scan(directory, "empty", "--minINFO", str(HIGH))
     compare(target, empty, "target", [])
     compare(companion, empty, "companion", [])
+    outputs.validate_completed_outputs(empty, ("target", "companion"), len(TARGET_WEIGHTS))
     files = [*empty.rglob("run_manifest.json"), *empty.rglob("*.parquet")]
     snapshot = [path.read_bytes() for path in files]
     scan(directory, "empty", "--minINFO", str(LOW), resume=True, reject=True)

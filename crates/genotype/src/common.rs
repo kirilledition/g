@@ -114,8 +114,16 @@ pub(crate) struct DosageSummary {
     pub(crate) dosage_sum: f64,
     pub(crate) dosage_square_sum: f64,
     pub(crate) observation_count: i32,
+    pub(crate) constant_dosage: bool,
+    pub(crate) sparse_candidate_counts: SparseCandidateCounts,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct SparseCandidateCounts {
     pub(crate) zero_count: i32,
     pub(crate) homozygous_alternate_count: i32,
+    pub(crate) below_minor_allele_limit: bool,
+    pub(crate) flip_alleles: bool,
 }
 
 #[derive(Debug, Eq, PartialEq)]

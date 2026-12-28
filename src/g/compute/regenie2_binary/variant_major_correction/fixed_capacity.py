@@ -78,6 +78,7 @@ def compute_static_capacity_corrections_multi_firth_variant_major(
     selected_rows = regenie2_binary_firth_batch_prepare.select_multi_firth_candidate_rows(
         genotype_values_by_variant=genotype_values_by_variant,
         genotype_is_packed8=genotype_is_packed8,
+        native_genotype_mean=native_genotype_mean,
         candidate_mask=candidate_mask,
         candidate_capacity=candidate_capacity,
         firth_batch_size=firth_batch_size,
@@ -92,7 +93,6 @@ def compute_static_capacity_corrections_multi_firth_variant_major(
         order_candidates=candidate_capacity
         > firth_batch_size * (2 if kernel_config.approximate_firth.use_cuda_components else 1),
         kernel_config=kernel_config,
-        native_genotype_mean=native_genotype_mean,
     )
     firth_result = regenie2_binary_firth_batch_compute.compute_scalar_firth_multi_variantwise_fixed_batches(
         candidate_inputs=candidate_inputs,

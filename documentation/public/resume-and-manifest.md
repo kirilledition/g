@@ -46,7 +46,8 @@ Pre-release manifest schema version `0` stores immutable compatibility state onc
 fields are limited to manifest/output schema versions and mutable lifecycle
 metadata such as status, committed chunks, command, runtime, and interruption
 state. The pre-release Parquet output schema is version `1` for quantitative
-traits and `0` for binary traits. Both allow a null `INFO` when its
+traits, `0` for binary score-only runs and `2` for binary runs with approximate
+Firth. All three allow a null `INFO` when its
 expected-variance denominator is undefined.
 
 Initialization publishes the running status, command and runtime metadata
@@ -139,24 +140,46 @@ committed output; an interruption flushes writers and records its signal.
 
 After the writers finish successfully, completion or interruption records new
 chunk commits and the terminal status together in one atomic manifest update.
-If that update fails, the run reports an error. When new commits exist, it also
-attempts to record those commits while retaining the previous status and signal;
-this fallback does not count as successful completion. Finalized Parquet parts
-remain available for strict resume reconciliation if manifest persistence fails.
-The manifest format and compatibility checks are unchanged.
+For each phenotype, `completed` requires exactly one commit for every planned
+chunk. The plan covers every variant once, from zero to the declared variant
+count. Recovered commits count toward this check. The writer rejects repeated
+or off-plan deliveries before writing them. A missing chunk or a worker
+failure prevents completion. An interrupted run may contain a subset of the
+planned chunks.
 
-Resume requires current chunk commit metadata in every Parquet part.
-Parts without the native writer's `g.output.chunk_commits` footer metadata are
-rejected instead of being reconstructed from data columns. Every part must use
-the current production Parquet schema, and its footer commits must have unique
-chunk identifiers, exact row counts, and ranges matching the current BGEN
-chunk plan.
+When sending a chunk to a subset of traits, the writer accepts each
+selected trait index once. It rejects duplicate or out-of-range indices
+before submitting any rows from that batch. A caller can correct the
+selection and retry the same chunk.
+
+If the manifest update fails, the run reports an error. When new commits
+exist, it also attempts to record those commits while retaining the previous
+status and signal. This fallback does not count as successful completion.
+Finalized Parquet parts remain available for strict resume reconciliation if
+manifest persistence fails.
+
+Every Parquet part must contain exactly one `g.output.chunk_commits` footer
+entry and one `g.output.execution_plan_hash` entry matching the phenotype's
+manifest. The same checks apply to parts recovered after a crash, even if
+the manifest never recorded those commits. This prevents accidental reuse
+of a sibling phenotype's part with identical chunk boundaries. The plan hash
+identifies the analysis. It does not verify the contents of individual data
+pages. Every part must use the current production Parquet schema, with unique
+chunk identifiers and ranges matching the BGEN chunk plan.
+
+Keep the original part filenames. Resume accepts only regular Parquet files
+and checks each name against the footer filename and the first and last
+chunk identifiers in write order. A symbolic link or an unexpected visible
+file or directory under `parts/`, including a backup copy with a different
+extension, can block resume. Move backups outside the dataset. Use a single
+writer per run and leave the files unchanged until the process exits.
 
 For a CPU run with `--minINFO`, the execution plan records the posterior
 calculation policy, exact binary64 cutoff and scope. Joint mode also binds
 the ordered sample union, including groups already completed on resume.
 Changing the filter or its joint union requires a fresh output directory.
-Filtered parts carry the filter plan hash in the footer. Each chunk
+Only filtered parts also carry a single `g.output.info_filter_plan_hash`
+footer entry matching the same execution plan hash. Each chunk
 retains its original half-open BGEN range. Its `row_count` counts emitted
 rows and can be zero. A fully filtered chunk is committed once. The sum of
 retained counts must match the physical part. For an unfiltered run each
@@ -174,6 +197,11 @@ compares the current requested run against the canonical `execution_plan` and
 its hash. A mismatch fails with a message naming the first incompatible
 manifest field. Earlier manifest layouts are not adapted because the
 application has no released legacy output contract.
+
+Start a fresh output directory for any run created before
+`execution_plan.output_writer.parquet_part_binding` was set to
+`execution_plan_hash_v1`. This includes binary score-only runs. Matching
+schema versions alone do not imply that resume is possible.
 
 Incompatible resume attempts are non-mutating: `run_manifest.json` remains
 unchanged and `effective_config.toml` is not newly created or overwritten until
@@ -209,8 +237,8 @@ and binary modes; their results cannot be mixed with current parts.
 Quantitative output schema 1 requires binary64 association statistics in
 the execution plan and all existing parts. The plan records
 `score_dtype` and `result_statistic_dtype` as `float64`, the genotype
-summary policy as `float64_moments_v1` and the linear LOCO policy as
-`scaled_prediction_full_null_variance_v1`. The manifest format version is
+summary policy as `float64_moments_exact_constant_dosage_v2` and the linear
+LOCO policy as `scaled_prediction_full_null_variance_v1`. The manifest format version is
 independent of the output schema version. Version 0 quantitative output,
 incompatible plans and old part schemas require a fresh run in another
 directory. Leave completed files in the original directory unchanged.
@@ -220,20 +248,42 @@ The execution plan hash also covers the following entries in
 
 | Analysis | Key | Required value | Computation |
 | --- | --- | --- | --- |
-| Quantitative | `linear_reduction_policy` | `independent_trait_reductions_v1` | Each trait uses the same reduction order across panel sizes. |
-| Quantitative | `linear_variance_policy` | `explicit_residual_near_cutoff_v1` | The variance calculation uses explicit residuals near the cutoff. |
-| Quantitative | `linear_tail_policy` | `uniform_chisq_logtaileval_v1` | Blocks of one to seven markers use fixed row contractions and the log normal tail uses order eight. |
-| Binary with approximate Firth | `approximate_firth_sparse_dispatch_policy` | `revalidate_after_orientation_v1` | Sparse eligibility is checked again after allele orientation. |
+| Quantitative | `linear_reduction_policy` | `independent_trait_reductions_v2` | CUDA uses fixed matrix heights across trait panels. |
+| Quantitative | `linear_variance_policy` | `explicit_residual_constant_intercept_v3` | Explicit residuals preserve low bits near the cutoff. An intercept absorbs constant dosages exactly. |
+| Quantitative | `linear_score_status_policy` | `invalid_score_failed_f64_v1` | The writer validates all four binary64 score statistics before assigning a status. |
+| Quantitative | `linear_tail_policy` | `uniform_chisq_logtaileval_v2` | Short blocks use row contractions on CPU and fixed-height products on CUDA. The log normal tail uses order eight. |
+| Binary with approximate Firth | `approximate_firth_sparse_dispatch_policy` | `exact_observed_mac_imputed_nonzeros_v2` | The observed MAC cutoff uses integer counts. The solver rechecks sparsity after imputation and orientation. |
 | Binary with approximate Firth | `approximate_firth_projection_policy` | `weighted_residuals_float64_v1` | The weighted genotype projection computes residuals in float64. |
+| Binary with approximate Firth | `approximate_firth_pseudo_iteration_policy` | `dense_cap_sparse_half_v1` | Sparse fits use half the total iterations. Only dense fits apply the additional pseudo-Firth cap. |
+| Binary with approximate Firth and packed8 or mixed input | `binary_firth_packed8_policy` | `orient_numerator_before_float32_v1` | Packed rows select the allele before rounding the candidate dosage to float32. |
 
-Start a fresh run when an applicable entry is missing or differs, even if the
-Parquet schema matches. This also applies to quantitative runs that already
-used binary64 columns but preceded these numerical policies.
+The last policy depends on the resolved format in
+`execution_plan.association_backend.genotype_format`. A mixed plan can
+deliver packed rows, even if no variant ultimately needs correction.
+Quantitative, binary score-only and dosage-only Firth plans omit this key.
+Workbench checks this distinction before publishing results.
+
+Start a fresh run in a new output directory when a required policy is
+missing or differs, even if the Parquet schema matches. This includes
+quantitative runs with the v1 or v2 variance policy and approximate-Firth
+runs with `revalidate_after_orientation_v1` or without the pseudo-Firth
+iteration policy, including dosage-only runs. To finish an earlier run,
+keep the original binary, configuration and inputs together.
+Strict resume rejects incompatible plans before modifying any output.
 
 Binary score-only runs retain schema 0 and can resume if the existing
 compatibility checks pass. An approximate-Firth plan requires output
 schema 2 with `score_dtype` set to `float32` and `result_statistic_dtype`
-set to `float64`. The binary genotype summary policy stays unchanged.
+set to `float64`. Both binary modes record the genotype summary policy
+`float64_moments_exact_constant_dosage_until_float32_boundary_v2`.
+
+The new summary policies check exact equality for [dosage INFO](algorithm.md#matching-info-filters-on-probabilistic-genotypes).
+Earlier `float64_moments_v1` and `float64_moments_until_float32_boundary_v1`
+runs could report a small positive value for identical observed dosages.
+Start a fresh run in a separate directory for either earlier policy.
+This applies even to filtered runs because the manifest records the
+genotype summary policy separately from `execution_plan.info_filter`.
+The posterior calculation and the `--minINFO` cutoff are unchanged.
 
 If a partial Firth run uses schema 0 or predates the float64 projection, restart
 the entire run in a new output directory. Even if every completed chunk

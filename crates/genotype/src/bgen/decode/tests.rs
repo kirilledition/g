@@ -13,8 +13,38 @@ struct DecodedTile {
     dosage_sum: Vec<f64>,
     dosage_square_sum: Vec<f64>,
     observation_count: Vec<i32>,
-    zero_count: Option<Vec<i32>>,
-    homozygous_alternate_count: Option<Vec<i32>>,
+    constant_dosage: Vec<bool>,
+    sparse_candidate_counts: Option<Vec<crate::common::SparseCandidateCounts>>,
+}
+
+impl DecodedTile {
+    fn assert_sparse_counts(&self, expected: &[(i32, i32)]) {
+        let counts = self.sparse_candidate_counts.as_ref().expect("sparse counts should be retained");
+        assert_eq!(counts.len(), expected.len());
+        for (row, &(zero_count, homozygous_alternate_count)) in counts.iter().zip(expected) {
+            assert_eq!(row.zero_count, zero_count);
+            assert_eq!(row.homozygous_alternate_count, homozygous_alternate_count);
+        }
+    }
+
+    fn into_sparse_mask(self, selected_sample_count: usize) -> Vec<bool> {
+        crate::preprocess::build_chunk_stats_from_summaries(
+            self.dosage_sum,
+            self.dosage_square_sum,
+            self.observation_count,
+            &self.constant_dosage,
+            self.sparse_candidate_counts.as_deref(),
+            selected_sample_count,
+            crate::common::ChunkStatisticsPolicy {
+                retain_imputed_dosage_square_sum: false,
+                collect_sparse_candidate_mask: true,
+            },
+        )
+        .expect("boundary probability blocks should build statistics")
+        .compute
+        .sparse_candidate_mask
+        .expect("sparse candidate mask should be retained")
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -160,22 +190,17 @@ fn decode_encoded_blocks<const LINEAR: bool>(
     let mut dosage_sum = vec![0.0_f64; probability_blocks.len()];
     let mut dosage_square_sum = vec![0.0_f64; probability_blocks.len()];
     let mut observation_count = vec![0_i32; probability_blocks.len()];
-    let mut zero_count = collect_sparse_candidate_counts.then(|| vec![0_i32; probability_blocks.len()]);
-    let mut homozygous_alternate_count = collect_sparse_candidate_counts.then(|| vec![0_i32; probability_blocks.len()]);
+    let mut constant_dosage = vec![false; probability_blocks.len()];
+    let mut sparse_candidate_counts = collect_sparse_candidate_counts
+        .then(|| vec![crate::common::SparseCandidateCounts::default(); probability_blocks.len()]);
     let mut thread_scratch = ThreadScratch::default();
     {
-        let sparse_candidate_counts = match (zero_count.as_mut(), homozygous_alternate_count.as_mut()) {
-            (Some(zero_count), Some(homozygous_alternate_count)) => {
-                Some(VariantMajorSparseCandidateCountsMut { zero_count, homozygous_alternate_count })
-            }
-            (None, None) => None,
-            _ => unreachable!("sparse candidate count buffers are allocated together"),
-        };
         let mut tile_stats = VariantMajorTileStatsMut {
             dosage_sum: &mut dosage_sum,
             dosage_square_sum: &mut dosage_square_sum,
             observation_count: &mut observation_count,
-            sparse_candidate_counts,
+            constant_dosage: &mut constant_dosage,
+            sparse_candidate_counts: sparse_candidate_counts.as_deref_mut(),
         };
         decode_variant_major_dosage_tile::<LINEAR>(
             VariantMajorTileDecodeRequest {
@@ -197,8 +222,8 @@ fn decode_encoded_blocks<const LINEAR: bool>(
         dosage_sum,
         dosage_square_sum,
         observation_count,
-        zero_count,
-        homozygous_alternate_count,
+        constant_dosage,
+        sparse_candidate_counts,
     })
 }
 
@@ -447,8 +472,7 @@ fn variant_major_eight_bit_decode_preserves_selection_order_and_imputes_missing_
     assert!((identity.dosage_sum[0] - 3.0).abs() < 1.0e-6);
     assert!((identity.dosage_square_sum[0] - 5.0).abs() < 1.0e-6);
     assert_eq!(identity.observation_count, vec![3]);
-    assert_eq!(identity.zero_count, Some(vec![1]));
-    assert_eq!(identity.homozygous_alternate_count, Some(vec![1]));
+    identity.assert_sparse_counts(&[(1, 1)]);
 
     let contiguous = decode_blocks(std::slice::from_ref(&all_present_block), 3, &[1, 2], true)
         .unwrap_or_else(|_| panic!("contiguous variant-major decode should succeed"));
@@ -561,14 +585,14 @@ fn assert_eight_bit_decode_matches_legacy_lookup(
         );
     }
     if collect_sparse_candidate_counts {
-        assert_eq!(decoded.zero_count.as_ref().expect("zero counts should be retained")[variant_index], zero_count);
-        assert_eq!(
-            decoded.homozygous_alternate_count.as_ref().expect("alternate counts should be retained")[variant_index],
-            homozygous_alternate_count
-        );
+        let counts = decoded.sparse_candidate_counts.as_ref().expect("sparse counts should be retained");
+        assert_eq!(counts[variant_index].zero_count, zero_count);
+        assert_eq!(counts[variant_index].homozygous_alternate_count, homozygous_alternate_count);
+        let reference_sum = 510 * u64::try_from(observation_count).unwrap() - raw_dosage_sum;
+        assert_eq!(counts[variant_index].flip_alleles, raw_dosage_sum > reference_sum);
+        assert_eq!(counts[variant_index].below_minor_allele_limit, raw_dosage_sum.min(reference_sum) < 50 * 255);
     } else {
-        assert!(decoded.zero_count.is_none());
-        assert!(decoded.homozygous_alternate_count.is_none());
+        assert!(decoded.sparse_candidate_counts.is_none());
     }
 }
 
@@ -653,8 +677,7 @@ fn eight_bit_indexed_decode_preserves_sparse_count_boundaries_and_excludes_missi
         );
     }
     assert_eq!(decoded.observation_count, vec![7, 6]);
-    assert_eq!(decoded.zero_count, Some(vec![1, 1]));
-    assert_eq!(decoded.homozygous_alternate_count, Some(vec![3, 2]));
+    decoded.assert_sparse_counts(&[(1, 3), (1, 2)]);
 }
 
 #[test]
@@ -679,8 +702,7 @@ fn eight_bit_missing_imputation_rounds_integer_mean_once_and_handles_all_missing
     assert_eq!(decoded.dosage_sum, vec![220.0 / 255.0, 0.0]);
     assert_eq!(decoded.dosage_square_sum, vec![24_200.0 / 65_025.0, 0.0]);
     assert_eq!(decoded.observation_count, vec![2, 0]);
-    assert_eq!(decoded.zero_count, Some(vec![0, 0]));
-    assert_eq!(decoded.homozygous_alternate_count, Some(vec![0, 0]));
+    decoded.assert_sparse_counts(&[(0, 0), (0, 0)]);
 }
 
 #[test]
@@ -714,7 +736,7 @@ fn large_eight_bit_cohorts_preserve_fractional_moments_and_missing_imputation() 
             decoded.dosage_sum,
             decoded.dosage_square_sum,
             decoded.observation_count,
-            None,
+            &decoded.constant_dosage,
             None,
             sample_count_usize,
             crate::common::ChunkStatisticsPolicy {
@@ -723,6 +745,8 @@ fn large_eight_bit_cohorts_preserve_fractional_moments_and_missing_imputation() 
             },
         )
         .expect("accurate fractional moments should build statistics");
+        assert_eq!(statistics.output.info_score.validity_bytes, vec![0b11]);
+        assert_eq!(statistics.output.info_score.values, vec![0.0, 0.0]);
         for mean in statistics.compute.genotype_mean {
             assert!((mean - expected_dosage).abs() < f64::EPSILON);
         }
@@ -733,6 +757,49 @@ fn large_eight_bit_cohorts_preserve_fractional_moments_and_missing_imputation() 
             assert!((total / expected_square_sum - 1.0).abs() < 2.0 * f64::EPSILON);
         }
     }
+}
+
+#[test]
+fn exact_dosage_equality_uses_only_observed_selected_calls() {
+    let mut blocks = Vec::new();
+    for (bits, numerator) in [(8, 129_u32), (16, 32_781), (32, 2_147_483_671)] {
+        let scale = u32::MAX >> (32 - bits);
+        let first = scale - numerator;
+        let pairs = [first, numerator, scale, 0, 0, 0, first + 1, numerator - 2, first, numerator];
+        blocks.push(probability_block(5, &[2, 2, 0x82, 2, 2], 0, bits, &pairs));
+        // Change two dosages by one unit in opposite directions. The mean
+        // stays constant, and for 32-bit probabilities so does the f32 dosage.
+        let mut varied = pairs;
+        varied[0] += 1;
+        varied[1] -= 1;
+        varied[8] -= 1;
+        varied[9] += 1;
+        blocks.push(probability_block(5, &[2, 2, 0x82, 2, 2], 0, bits, &varied));
+    }
+    blocks.push(probability_block(5, &[2, 2, 0x82, 0x82, 0x82], 0, 8, &[254, 1, 255, 0, 0, 0, 0, 0, 0, 0]));
+    let decoded = decode_blocks(&blocks, 5, &[0, 2, 3, 4], false)
+        .unwrap_or_else(|_| panic!("masked fractional dosages should decode"));
+    assert_eq!(decoded.constant_dosage, [true, false, true, false, true, false, true]);
+    let statistics = crate::preprocess::build_chunk_stats_from_summaries(
+        decoded.dosage_sum,
+        decoded.dosage_square_sum,
+        decoded.observation_count,
+        &decoded.constant_dosage,
+        None,
+        4,
+        crate::common::ChunkStatisticsPolicy {
+            retain_imputed_dosage_square_sum: true,
+            collect_sparse_candidate_mask: false,
+        },
+    )
+    .expect("masked dosage statistics should build");
+    assert_eq!(statistics.output.observation_count, [3, 3, 3, 3, 3, 3, 1]);
+    assert_eq!(statistics.output.info_score.validity_bytes, [0x7f]);
+    for index in [0, 2, 4, 6] {
+        assert_eq!(statistics.output.info_score.values[index].to_bits(), 0);
+    }
+    assert!(statistics.output.info_score.values[1] > 0.0);
+    assert!(statistics.output.info_score.values[3] > 0.0);
 }
 
 #[test]
@@ -753,8 +820,8 @@ fn large_eight_bit_decode_preserves_rare_variant_info_and_allele_bounds() {
         decoded.dosage_sum,
         decoded.dosage_square_sum,
         decoded.observation_count,
-        decoded.zero_count,
-        decoded.homozygous_alternate_count,
+        &decoded.constant_dosage,
+        decoded.sparse_candidate_counts.as_deref(),
         sample_count_usize,
         crate::common::ChunkStatisticsPolicy {
             retain_imputed_dosage_square_sum: true,
@@ -768,6 +835,90 @@ fn large_eight_bit_decode_preserves_rare_variant_info_and_allele_bounds() {
     }
     assert_eq!(statistics.output.info_score.validity_bytes, vec![0b11]);
     assert_eq!(statistics.compute.sparse_candidate_mask, Some(vec![true, true]));
+}
+
+#[test]
+fn generic_sparsity_counts_exact_endpoints_before_rounding_and_includes_imputed_samples() {
+    let maximum = u32::MAX;
+    let blocks = [
+        probability_block(4, &[2; 4], 0, 32, &[0, 0, 0, 0, 0, maximum, 0, maximum]),
+        probability_block(4, &[2; 4], 0, 32, &[0, 0, 0, 1, 0, maximum, 0, maximum]),
+        probability_block(4, &[2; 4], 0, 32, &[maximum, 0, maximum - 1, 1, 0, maximum, 0, maximum]),
+        probability_block(4, &[2, 2, 0x82, 0x82], 0, 32, &[0, 0, 0, maximum, 0, 0, 0, 0]),
+    ];
+    let decoded = decode_blocks_with_precision::<false>(&blocks, 4, &[0, 1, 2, 3], true)
+        .unwrap_or_else(|_| panic!("32-bit endpoints and missing calls should decode"));
+    // The second row's 2 - 1/(2^32 - 1) rounds to 2 on binary32 transfer.
+    // It still has three nonzero entries after exact minor-allele coding.
+    decoded.assert_sparse_counts(&[(0, 2), (0, 1), (1, 0), (0, 1)]);
+    assert_eq!(decoded.into_sparse_mask(4), [true, false, false, false]);
+}
+
+#[test]
+fn sparse_candidates_respect_exact_minor_allele_count_across_encodings_and_sample_orders() {
+    let identity = (0..200).collect::<Vec<_>>();
+    let reversed = (0..200).rev().collect::<Vec<_>>();
+    for bit_count in [8_u8, 16, 32] {
+        let maximum = u32::MAX >> (32 - bit_count);
+        let smaller = maximum / 5;
+        let larger = maximum - smaller;
+        for phased in [0_u8, 1] {
+            for flipped in [false, true] {
+                for (first, second) in [(smaller, larger), (larger, smaller)] {
+                    // 50 * 0.2 + 50 * 0.8 is exactly 50 on the probability
+                    // grid. Vary one numerator by a single unit on each side.
+                    let mut blocks = Vec::new();
+                    for initial in [first - 1, first, first + 1] {
+                        let mut numerators = vec![first; 50];
+                        numerators[0] = initial;
+                        numerators.extend([second; 50]);
+                        numerators.extend([0; 100]);
+                        let probabilities = numerators
+                            .into_iter()
+                            .flat_map(|numerator| match (phased, flipped) {
+                                (0, false) => [maximum - numerator, numerator],
+                                (0, true) => [0, numerator],
+                                (_, false) => [maximum - numerator, maximum],
+                                (_, true) => [numerator, 0],
+                            })
+                            .collect::<Vec<_>>();
+                        blocks.push(probability_block(200, &[2; 200], phased, bit_count, &probabilities));
+                    }
+                    for sample_indices in [&identity, &reversed] {
+                        let decoded = decode_blocks_with_precision::<false>(&blocks, 200, sample_indices, true)
+                            .unwrap_or_else(|_| panic!("boundary probability blocks should decode"));
+                        assert_eq!(
+                            decoded.into_sparse_mask(200),
+                            [true, false, false],
+                            "bits={bit_count}, phased={phased}, flipped={flipped}, first={first}",
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn imputed_calls_count_as_nonzero_in_both_allele_orientations() {
+    // Four selected samples. One observed minor call, one or two zeros,
+    // and the remainder imputed to the positive mean. Ignore the fifth.
+    for bits in [8, 16, 32] {
+        let maximum = u32::MAX >> (32 - bits);
+        for flipped in [false, true] {
+            let zero = if flipped { [0, 0] } else { [maximum, 0] };
+            let missing = [0, 0];
+            let heterozygote = [0, maximum];
+            let mut blocks = Vec::new();
+            for (flag, third) in [(2, zero), (0x82, missing)] {
+                let calls = [zero, heterozygote, third, missing, zero].concat();
+                blocks.push(probability_block(5, &[2, 2, flag, 0x82, 2], 0, bits, &calls));
+            }
+            let decoded = decode_blocks_with_precision::<false>(&blocks, 5, &[3, 1, 0, 2], true)
+                .unwrap_or_else(|_| panic!("missing genotypes should decode"));
+            assert_eq!(decoded.into_sparse_mask(4), [true, false], "bits={bits}, flipped={flipped}");
+        }
+    }
 }
 
 #[test]
@@ -863,8 +1014,7 @@ fn variant_major_tile_collects_statistics_and_rejects_shape_mismatches() {
     assert_eq!(decoded.dosage_sum, vec![1.0, 2.0]);
     assert_eq!(decoded.dosage_square_sum, vec![1.0, 4.0]);
     assert_eq!(decoded.observation_count, vec![2, 2]);
-    assert_eq!(decoded.zero_count, Some(vec![1, 1]));
-    assert_eq!(decoded.homozygous_alternate_count, Some(vec![0, 1]));
+    decoded.assert_sparse_counts(&[(1, 0), (1, 1)]);
 
     let mut mmap = first_block;
     let second_offset = mmap.len();
@@ -881,6 +1031,7 @@ fn variant_major_tile_collects_statistics_and_rejects_shape_mismatches() {
         dosage_sum: &mut dosage_sum,
         dosage_square_sum: &mut dosage_square_sum,
         observation_count: &mut observation_count,
+        constant_dosage: &mut [false; 2],
         sparse_candidate_counts: None,
     };
     let shape_failure = decode_variant_major_dosage_tile::<true>(
@@ -904,6 +1055,7 @@ fn variant_major_tile_collects_statistics_and_rejects_shape_mismatches() {
         dosage_sum: &mut short_dosage_sum,
         dosage_square_sum: &mut dosage_square_sum,
         observation_count: &mut observation_count,
+        constant_dosage: &mut [false; 2],
         sparse_candidate_counts: None,
     };
     assert!(

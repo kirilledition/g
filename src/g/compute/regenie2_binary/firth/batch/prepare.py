@@ -16,13 +16,14 @@ from g.compute.regenie2_binary import state as regenie2_binary_state
 @jax.tree_util.register_dataclass
 @dataclass(frozen=True)
 class SelectedMultiFirthCandidateRows:
-    """Selected fixed-capacity candidate rows before solver-specific preparation."""
+    """Selected dosages in solver orientation and the mask for restoring effect signs."""
 
     candidate_count: jax.Array
     flat_active_mask: jax.Array
     flat_trait_indices: jax.Array
     flat_variant_indices: jax.Array
     genotype_matrix_by_variant: jax.Array
+    genotype_flip_mask: jax.Array
 
 
 def residualize_and_scale_multi_genotypes_for_approximate_firth(
@@ -50,11 +51,12 @@ def select_multi_firth_candidate_rows(
     *,
     genotype_values_by_variant: jax.Array,
     genotype_is_packed8: bool,
+    native_genotype_mean: jax.Array,
     candidate_mask: jax.Array,
     candidate_capacity: int,
     firth_batch_size: int,
 ) -> SelectedMultiFirthCandidateRows:
-    """Select candidate rows and decode only selected packed probabilities."""
+    """Select and orient candidate rows, decoding only the selected packed probabilities."""
     variant_count = genotype_values_by_variant.shape[0]
     batch_plan = regenie2_binary_candidate_planning.build_device_firth_batch_plan(
         candidate_mask.reshape((-1,)),
@@ -62,25 +64,29 @@ def select_multi_firth_candidate_rows(
         firth_batch_size=firth_batch_size,
     )
     flat_variant_indices = batch_plan.flat_indices % variant_count
+    candidate_genotype_mean = jnp.take(native_genotype_mean, flat_variant_indices, axis=0)
     if genotype_is_packed8:
-        selected_genotypes = compute_genotype.decode_packed8_probability_pairs_to_variant_major_dosage(
-            jnp.take(genotype_values_by_variant, flat_variant_indices, axis=0)
+        oriented = compute_genotype.decode_packed8_firth_genotypes(
+            jnp.take(genotype_values_by_variant, flat_variant_indices, axis=0),
+            native_genotype_mean=candidate_genotype_mean,
         )
-        # Keep the previous float32 materialization boundary before allele
-        # subtraction and weighted residualization can fuse with decoding.
-        selected_genotypes = jax.lax.optimization_barrier(selected_genotypes)
     else:
         selected_genotypes = jnp.take(
             jnp.asarray(genotype_values_by_variant, dtype=jnp.float32),
             flat_variant_indices,
             axis=0,
         )
+        oriented = compute_genotype.build_regenie_flipped_genotypes(
+            selected_genotypes,
+            native_genotype_mean=candidate_genotype_mean,
+        )
     return SelectedMultiFirthCandidateRows(
         candidate_count=batch_plan.candidate_count,
         flat_active_mask=batch_plan.flat_active_mask,
         flat_trait_indices=batch_plan.flat_indices // variant_count,
         flat_variant_indices=flat_variant_indices,
-        genotype_matrix_by_variant=selected_genotypes,
+        genotype_matrix_by_variant=oriented.genotype_matrix_by_variant,
+        genotype_flip_mask=oriented.flip_mask,
     )
 
 
@@ -91,15 +97,9 @@ def prepare_scalar_firth_candidate_batch(
     sparse_candidate_mask: jax.Array,
     order_candidates: bool,
     kernel_config: regenie2_binary_config.BinaryChunkConfig,
-    native_genotype_mean: jax.Array,
 ) -> regenie2_binary_candidate_planning.ScalarFirthCandidateBatchInputs:
     """Prepare only the arrays consumed by scalar approximate Firth."""
-    candidate_genotype_mean = jnp.take(native_genotype_mean, selected_rows.flat_variant_indices, axis=0)
-    genotype_flip_result = compute_genotype.build_regenie_flipped_genotypes(
-        selected_rows.genotype_matrix_by_variant,
-        native_genotype_mean=candidate_genotype_mean,
-    )
-    raw_genotype_matrix_by_variant = genotype_flip_result.genotype_matrix_by_variant
+    raw_genotype_matrix_by_variant = selected_rows.genotype_matrix_by_variant
     carrier_sample_mask = (
         raw_genotype_matrix_by_variant > kernel_config.approximate_firth.sparse_carrier_dosage_threshold
     )
@@ -139,7 +139,7 @@ def prepare_scalar_firth_candidate_batch(
         lanes=lanes,
         genotype_matrix_by_variant=genotype_matrix_by_variant,
         carrier_sample_mask=carrier_sample_mask,
-        genotype_flip_mask=genotype_flip_result.flip_mask,
+        genotype_flip_mask=selected_rows.genotype_flip_mask,
         sparse_correction_mask=flat_sparse_candidate_mask,
         null_firth_offset_matrix=chromosome_state.null_firth_offset_matrix,
         full_null_deviance=jnp.take(
