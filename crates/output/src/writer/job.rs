@@ -1,3 +1,5 @@
+use std::fs::File;
+use std::io::Write;
 use std::path::Path;
 
 use crate::error::{OutputError, OutputResult};
@@ -15,19 +17,38 @@ pub(crate) fn write_regenie_step2_chunk_job(
     execution_plan_hash: &str,
     collect_stage_timings: bool,
 ) -> OutputResult<Option<RegenieStep2ChunkWriteResult>> {
+    write_chunk_job_with_writer(
+        parts_directory,
+        job,
+        schema::OutputSchema::for_mode(output_mode),
+        info_filter_plan_hash,
+        execution_plan_hash,
+        collect_stage_timings,
+        std::convert::identity,
+    )
+}
+
+pub(crate) fn write_chunk_job_with_writer<Writer: Write + Send>(
+    parts_directory: &Path,
+    job: RegenieStep2ChunkWriteBatch,
+    output_schema: &schema::OutputSchema,
+    info_filter_plan_hash: Option<&str>,
+    execution_plan_hash: &str,
+    collect_stage_timings: bool,
+    wrap_file: impl FnOnce(File) -> Writer,
+) -> OutputResult<Option<RegenieStep2ChunkWriteResult>> {
     let total_start_time = start_optional_timing(collect_stage_timings);
     // Arrow dataset discovery skips hidden files, including incomplete writes
     // left behind when a process stops before the atomic rename.
     let temporary_chunk_file_path = parts_directory.join(format!(".{}.tmp", job.chunk_file_name));
-    let output_schema = schema::OutputSchema::for_mode(output_mode);
     let Some(stream_write_result) = streams::write_regenie_step2_chunks_to_parquet_file(
         job,
-        &output_schema.chunk,
-        &output_schema.parquet_record_batch,
+        output_schema,
         &temporary_chunk_file_path,
         info_filter_plan_hash,
         execution_plan_hash,
         collect_stage_timings,
+        wrap_file,
     )?
     else {
         return Ok(None);

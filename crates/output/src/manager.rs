@@ -15,8 +15,8 @@ use crate::manifest::{
     read_run_manifest_gpu_genotype_format_from_text, reconcile_output_run_resume, resolve_output_run_paths,
 };
 use crate::session::{
-    OutputWriterConfig, OutputWriterSession, create_output_writer_sessions, finish_output_writer_sessions,
-    validate_output_writer_settings,
+    OutputWriterConfig, OutputWriterSession, WriterFinishError, create_output_writer_sessions,
+    finish_output_writer_sessions, validate_output_writer_settings,
 };
 const COMMAND_INTERFACE: &str = "g regenie";
 
@@ -68,14 +68,17 @@ fn validate_output_directory_ownership(runs: &[ManagedOutputRun]) -> OutputResul
     Ok(())
 }
 
-fn remove_validated_staging_files(runs: &[ManagedOutputRun]) -> OutputResult<()> {
-    let staging_paths = runs
-        .iter()
-        .map(|run| crate::resume::find_stale_chunk_staging_files(&run.paths.parts_directory))
-        .collect::<OutputResult<Vec<_>>>()?
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>();
+fn remove_validated_staging_files(runs: &[ManagedOutputRun], collect_stage_timings: bool) -> OutputResult<()> {
+    let mut staging_paths = Vec::new();
+    for run in runs {
+        staging_paths.extend(crate::resume::find_stale_chunk_staging_files(&run.paths.parts_directory)?);
+        staging_paths.extend(crate::metadata::stale_staging_file(&run.paths.manifest_path())?);
+        let _ = crate::metadata::inspect_file(&run.effective_config_path)?;
+        if collect_stage_timings {
+            let timing_path = run.paths.run_directory.join(crate::timing::OUTPUT_STAGE_TIMING_FILE_NAME);
+            staging_paths.extend(crate::metadata::stale_staging_file(&timing_path)?);
+        }
+    }
     crate::resume::remove_stale_chunk_staging_files(&staging_paths)
 }
 
@@ -86,6 +89,7 @@ pub struct OutputDeliveryState {
 }
 
 /// Final artifacts for one phenotype output.
+#[derive(Debug)]
 pub struct CompletedOutputRun {
     pub run_directory: PathBuf,
     pub parts_directory: PathBuf,
@@ -244,7 +248,7 @@ impl OutputManager {
             std::iter::repeat_with(|| None).take(self.runs.len()).collect()
         };
         if self.run_plan.output.resume {
-            remove_validated_staging_files(&self.runs)?;
+            remove_validated_staging_files(&self.runs, collect_stage_timings)?;
         }
         for run in &self.runs {
             std::fs::create_dir_all(&run.paths.parts_directory).map_err(OutputError::runtime)?;
@@ -273,7 +277,11 @@ impl OutputManager {
                     })
                     .collect::<OutputResult<BTreeSet<_>>>()?,
             );
-            std::fs::write(&run.effective_config_path, &self.effective_config_toml).map_err(OutputError::runtime)?;
+            crate::metadata::publish(
+                &run.effective_config_path,
+                self.effective_config_toml.as_bytes(),
+                crate::metadata::Kind::Configuration,
+            )?;
             writer_configs.push(OutputWriterConfig {
                 run_directory: run.paths.run_directory.clone(),
                 parts_directory: run.paths.parts_directory.clone(),
@@ -346,9 +354,16 @@ impl OutputManager {
             OutputError::InvalidInput("Output manager must be initialized before completion.".to_string())
         })?;
         let thread_count = finish_thread_count(self.writer_thread_count, writer_sessions.len())?;
-        finish_output_writer_sessions(writer_sessions, thread_count, signal_name)?;
-        self.terminal = true;
-        Ok(())
+        let result = finish_output_writer_sessions(writer_sessions, thread_count, signal_name);
+        self.terminal = !matches!(result, Err(WriterFinishError::Output(_)));
+        match result {
+            Ok(()) => Ok(()),
+            Err(WriterFinishError::Output(error)) => Err(error),
+            Err(WriterFinishError::Timing(error)) => Err(OutputError::StageTiming {
+                message: error.to_string(),
+                completed_outputs: if signal_name.is_none() { self.take_completion() } else { Vec::new() },
+            }),
+        }
     }
 
     /// Abort every writer and discard pending chunks.

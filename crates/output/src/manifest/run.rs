@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::File;
-use std::io::{ErrorKind, Write};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -15,6 +14,12 @@ use crate::resume;
 pub(crate) struct OutputRunPaths {
     pub run_directory: PathBuf,
     pub parts_directory: PathBuf,
+}
+
+impl OutputRunPaths {
+    pub(crate) fn manifest_path(&self) -> PathBuf {
+        self.run_directory.join(RUN_MANIFEST_FILE_NAME)
+    }
 }
 
 #[must_use]
@@ -46,6 +51,7 @@ pub(crate) fn inspect_output_run(
 
 pub(crate) fn load_run_manifest_json(run_directory: &Path) -> Result<Option<String>, OutputError> {
     let manifest_path = run_directory.join(RUN_MANIFEST_FILE_NAME);
+    let _ = crate::metadata::inspect_file(&manifest_path)?;
     let manifest_json = match std::fs::read_to_string(&manifest_path) {
         Ok(manifest_json) => manifest_json,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
@@ -262,6 +268,7 @@ pub(super) fn with_locked_run_manifest(
     let manifest_lock = get_run_manifest_update_lock();
     let _manifest_guard =
         manifest_lock.lock().map_err(|_| OutputError::runtime("Run manifest update lock was poisoned."))?;
+    let _ = crate::metadata::inspect_file(&manifest_path)?;
     let manifest_text = match std::fs::read_to_string(&manifest_path) {
         Ok(manifest_text) => manifest_text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -274,13 +281,9 @@ pub(super) fn with_locked_run_manifest(
 }
 
 pub(super) fn write_run_manifest_value_atomic(manifest_path: &Path, manifest: &Value) -> OutputResult<()> {
-    let temporary_manifest_path = manifest_path.with_extension("json.tmp");
-    let mut temporary_manifest_file = File::create(&temporary_manifest_path).map_err(OutputError::runtime)?;
-    let manifest_bytes = serde_json::to_vec_pretty(manifest).map_err(OutputError::runtime)?;
-    temporary_manifest_file.write_all(&manifest_bytes).map_err(OutputError::runtime)?;
-    temporary_manifest_file.write_all(b"\n").map_err(OutputError::runtime)?;
-    temporary_manifest_file.sync_all().map_err(OutputError::runtime)?;
-    std::fs::rename(&temporary_manifest_path, manifest_path).map_err(OutputError::runtime)
+    let mut manifest_bytes = serde_json::to_vec_pretty(manifest).map_err(OutputError::runtime)?;
+    manifest_bytes.push(b'\n');
+    crate::metadata::publish(manifest_path, &manifest_bytes, crate::metadata::Kind::Manifest)
 }
 
 fn get_run_manifest_update_lock() -> &'static Mutex<()> {

@@ -179,7 +179,7 @@ fn writer_rejects_filter_mode_mismatch_before_enqueue() {
         .expect_err("must reject mismatched INFO filter");
         assert!(error.to_string().contains("INFO selection"));
         drop(sessions);
-        let error = manager.finish().err().expect("the rejected chunk cannot complete the run");
+        let error = manager.finish().expect_err("the rejected chunk cannot complete the run");
         assert!(error.to_string().contains("0 committed chunks"));
         let manifest = read_manifest(&run_directory);
         assert_eq!(manifest["status"], "running");

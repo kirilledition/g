@@ -247,7 +247,7 @@ For the supported compatibility surface, see [Compatibility](compatibility.md).
 | Batch-wide config, output-root, or process-policy failure | Exit before creating output for any batch entry. |
 | Per-entry preflight or runtime failure during `g batch` | Stop at the failing entry, preserve earlier completed outputs, and do not start later entries. |
 | Runtime failure during `g regenie` | Exit `1` and print a concise `Error: ...` line without a Python traceback. Configured logs and telemetry contain structured failure details. |
-| First SIGINT or SIGTERM during `g regenie` | Flush queued chunks for resume, print an interruption message, and exit with `128 + signal_number` such as `130` for SIGINT. |
+| First SIGINT or SIGTERM during `g regenie` | Flush queued chunks for resume, print an interruption message, and exit with `128 + signal_number` such as `130` for SIGINT. If flushing data or manifests fails, report the cause and exit with code `1`. |
 | Signal first observed after saving all output | Keep the paths and report a warning. A completed final entry retains exit code `0`. If batch entries remain, stop before the next one with code `130` for SIGINT or `143` for SIGTERM. |
 | Timing, telemetry close or logging close failure after saving output | Print the saved paths, report the error and exit `1`. Check the completed manifests before deciding to retry. A prior failure or interruption keeps its original exit code and message. |
 | Second SIGTERM during graceful drain | Terminate immediately with the operating system's default SIGTERM action. |

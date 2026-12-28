@@ -686,7 +686,7 @@ fn finish_reports_a_manifest_removed_after_initialization() {
     let manifest_path = run_directory.join("run_manifest.json");
     std::fs::remove_file(&manifest_path).expect("external manifest deletion succeeds");
 
-    let error = manager.finish().err().expect("finish must reject the missing manifest");
+    let error = manager.finish().expect_err("finish must reject the missing manifest");
     assert!(
         matches!(
             error,
@@ -1213,7 +1213,7 @@ fn manager_validates_initialization_and_trait_routing() {
     unfinished_plan.output.output_run_root = unfinished_root.display().to_string();
     let unfinished_manager =
         OutputManager::open(Arc::new(unfinished_plan), "# unfinished\n".to_string()).expect("manager opens");
-    let error = unfinished_manager.finish().err().expect("finish before initialization must fail");
+    let error = unfinished_manager.finish().expect_err("finish before initialization must fail");
     assert!(error.to_string().contains("must be initialized before completion"));
 
     let duplicate_plan = run_plan(&directory, &inputs, &phenotype_names, false, 2);
@@ -1224,4 +1224,90 @@ fn manager_validates_initialization_and_trait_routing() {
         .err()
         .expect("duplicate output phenotype must fail");
     assert!(error.to_string().contains("Duplicate phenotype output name"));
+}
+
+fn finish_with_blocked_metadata(writer_thread_count: u32, interrupted: bool, blocked_names: &[&str]) {
+    let directory = TestDirectory::new("flush-after-error");
+    let phenotype_names = [PRIMARY_PHENOTYPE, "trait_beta", "trait_gamma"];
+    let inputs = test_inputs(&directory, &phenotype_names);
+    let ranges = single_chunk_plan(0..1);
+    let plan = run_plan(&directory, &inputs, &phenotype_names, false, writer_thread_count);
+    let run_directories = planned_run_directories(&plan);
+    let headers = phenotype_names.iter().map(|name| header(name, &inputs, 1)).collect();
+    let mut manager = OutputManager::open(plan, "# timing\n".to_string()).expect("manager opens");
+    manager.initialize(headers, &ranges, true).expect("manager initializes with timing");
+    let delivery = manager.delivery_state_for_phenotypes(&phenotype_names.map(str::to_string)).unwrap();
+    let chunk = test_chunk(&metadata_store(1), 0..1, phenotype_names.len());
+    write_regenie2_multi_trait_chunk(
+        &delivery.writer_sessions,
+        None,
+        &chunk.handle,
+        Regenie2StatisticBatch::BinaryFirth(chunk.statistics),
+    )
+    .expect("all writers accept their buffered tail");
+    drop(delivery);
+
+    for (run, name) in run_directories.iter().zip(blocked_names) {
+        std::fs::create_dir(run.join(name)).expect("directory blocks metadata publication");
+    }
+    let result = if interrupted { manager.finish_interrupted("SIGINT") } else { manager.finish().map(drop) };
+    let error = result.expect_err("metadata failure is reported");
+    let mut original_parts = Vec::new();
+    for (index, run) in run_directories.iter().enumerate() {
+        let manifest = read_manifest(run);
+        let part = run.join("parts/part_000000000.parquet");
+        assert!(part.is_file(), "lost accepted tail at {} after {error}", part.display());
+        original_parts.push(std::fs::read(part).unwrap());
+        if blocked_names.get(index) == Some(&"run_manifest.json.tmp") {
+            assert_eq!(manifest["status"], "running");
+        } else {
+            assert_eq!(manifest["status"], if interrupted { "interrupted" } else { "completed" });
+            assert_eq!(manifest["committed_chunks"][0]["chunk_identifier"], 0);
+            if interrupted {
+                assert_eq!(manifest["interrupted_signal"], "SIGINT");
+            }
+        }
+    }
+    assert_eq!(
+        error.to_string().contains("preserving chunk commits also failed"),
+        blocked_names.contains(&"run_manifest.json.tmp"),
+        "{error}"
+    );
+    for (run, name) in run_directories.iter().zip(blocked_names) {
+        std::fs::remove_dir(run.join(name)).unwrap();
+    }
+    let resumed = initialize_manager(
+        run_plan(&directory, &inputs, &phenotype_names, true, writer_thread_count),
+        &inputs,
+        &phenotype_names,
+        &ranges,
+    );
+    resumed.finish().expect("all three tails resume without recomputation");
+    for (run, original) in run_directories.iter().zip(original_parts) {
+        assert_eq!(std::fs::read(run.join("parts/part_000000000.parquet")).unwrap(), original);
+        assert_eq!(read_manifest(run)["status"], "completed");
+    }
+}
+
+#[test]
+fn accepted_tails_survive_serial_manifest_failure() {
+    finish_with_blocked_metadata(1, false, &["run_manifest.json.tmp"]);
+}
+
+#[test]
+fn accepted_tails_survive_parallel_timing_failure_during_interruption() {
+    finish_with_blocked_metadata(2, true, &["output_stage_timings.json.tmp"]);
+}
+
+#[test]
+fn accepted_tails_survive_both_failures_with_manifest_error_first() {
+    for writer_thread_count in [1, 2] {
+        for interrupted in [false, true] {
+            finish_with_blocked_metadata(
+                writer_thread_count,
+                interrupted,
+                &["output_stage_timings.json.tmp", "run_manifest.json.tmp"],
+            );
+        }
+    }
 }

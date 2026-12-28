@@ -1,8 +1,8 @@
 use std::fs::File;
+use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 
-use arrow::datatypes::Schema;
 use parquet::arrow::ArrowWriter;
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::metadata::KeyValue;
@@ -22,23 +22,26 @@ use super::{
     RegenieStep2ChunkWriteBatch, RegenieStep2ParquetFileWriteTiming, RegenieStep2RecordBatchBuildTiming,
 };
 
-pub(super) fn write_regenie_step2_chunks_to_parquet_file(
+pub(super) fn write_regenie_step2_chunks_to_parquet_file<Writer: Write + Send>(
     batch: RegenieStep2ChunkWriteBatch,
-    chunk_schema: &Arc<Schema>,
-    parquet_record_batch_schema: &Arc<Schema>,
+    output_schema: &schema::OutputSchema,
     chunk_file_path: &Path,
     info_filter_plan_hash: Option<&str>,
     execution_plan_hash: &str,
     collect_stage_timings: bool,
+    wrap_file: impl FnOnce(File) -> Writer,
 ) -> OutputResult<Option<RegenieStep2ChunkStreamWriteResult>> {
     let file_create_start_time = start_optional_timing(collect_stage_timings);
-    let output_file = File::create(chunk_file_path).map_err(OutputError::runtime)?;
+    let output_file = File::create_new(chunk_file_path).map_err(|error| {
+        OutputError::Runtime(format!("Cannot create Parquet staging file '{}': {error}", chunk_file_path.display()))
+    })?;
     let file_create = file_create_start_time.map_or(0.0, |start_time| start_time.elapsed().as_secs_f64());
 
     let writer_init_start_time = start_optional_timing(collect_stage_timings);
     let writer_properties = build_regenie_step2_parquet_writer_properties();
-    let mut writer = ArrowWriter::try_new(output_file, Arc::clone(chunk_schema), Some(writer_properties))
-        .map_err(OutputError::runtime)?;
+    let mut writer =
+        ArrowWriter::try_new(wrap_file(output_file), Arc::clone(&output_schema.chunk), Some(writer_properties))
+            .map_err(OutputError::runtime)?;
     let writer_init = writer_init_start_time.map_or(0.0, |start_time| start_time.elapsed().as_secs_f64());
 
     let mut record_batch_build_timing = RegenieStep2RecordBatchBuildTiming::default();
@@ -63,7 +66,7 @@ pub(super) fn write_regenie_step2_chunks_to_parquet_file(
         let record_batch_build_start_time = start_optional_timing(collect_stage_timings);
         let record_batch_build_result = build_regenie_step2_record_batch(
             chunk_job,
-            Arc::clone(parquet_record_batch_schema),
+            Arc::clone(&output_schema.parquet_record_batch),
             &mut array_cache,
             collect_stage_timings,
         )?;

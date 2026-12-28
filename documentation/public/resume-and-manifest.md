@@ -52,10 +52,20 @@ expected-variance denominator is undefined.
 
 Initialization publishes the running status, command and runtime metadata
 together after validating the execution plan. The effective configuration is
-written next, before any writer starts. If this step fails, the running
-manifest can refer to an intended configuration path whose file is incomplete
-or missing. A validated resume refreshes the descriptive fields and writes
-the configuration again.
+published next, before any writer starts. Each metadata file is written to
+a new file in the same directory and renamed when ready. If configuration
+publication fails, the running manifest can refer to an older configuration
+or a missing file. A validated resume refreshes the descriptive fields and
+writes the configuration again.
+
+Reserve `run_manifest.json`, `run_manifest.json.tmp`, and
+`effective_config.toml` for the writer. Profile mode also reserves `output_stage_timings.json`
+and `output_stage_timings.json.tmp`. If present, these paths must be regular
+files. Resume checks the reserved paths for every selected phenotype before
+removing stale temporary files. Earlier runs could contain user-created
+`effective_config.toml.tmp` backups. The writer leaves existing configuration
+backups and abandoned temporary copies untouched and chooses the next free
+name, such as `effective_config.toml.1.tmp`.
 
 The manifest is the resume authority. It is intentionally stricter than a file
 name check.
@@ -185,7 +195,8 @@ rows and can be zero. A fully filtered chunk is committed once. The sum of
 retained counts must match the physical part. For an unfiltered run each
 count must still equal the input span.
 
-Part writes use hidden temporary files. Compatible resume removes recognized
+Part writes create hidden temporary files exclusively. An occupied staging
+name blocks that write and preserves the existing file. Compatible resume removes recognized
 stale temporary part files, including visible temporary files from older
 writers, after all selected runs pass validation. An incompatible resume leaves
 these files untouched along with the other output artifacts.

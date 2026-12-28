@@ -370,14 +370,20 @@ where
                 stage_timing_recorder,
             )
         });
-        execution_result.map_err(|error| match error {
-            g_engine::EngineRunError::Interrupted(error) => host.flushed_interruption_error(error),
-            g_engine::EngineRunError::Failure { message } => host.run_error(message),
-        })
+        match execution_result {
+            Ok(artifacts) => Ok(completed_terminal_result(&artifacts)),
+            Err(g_engine::EngineRunError::StageTiming { message, artifacts }) => {
+                let mut output = completed_terminal_result(&artifacts);
+                output.append(runtime_close_failure_result(output.exit_code, "OutputStageTimingError", &message));
+                Ok(output)
+            }
+            Err(g_engine::EngineRunError::Interrupted(error)) => Err(host.flushed_interruption_error(error)),
+            Err(g_engine::EngineRunError::Failure { message }) => Err(host.run_error(message)),
+        }
     })();
     // Resolve the writer's outcome before closing any diagnostic resources.
     let mut output = match execution_result {
-        Ok(artifacts) => completed_terminal_result(&artifacts),
+        Ok(output) => output,
         Err(error) => terminal_result_from_error(host, Some(native_session.telemetry_session()), &thread_name, &error),
     };
     if let Err(error) = native_session.finish_timing() {

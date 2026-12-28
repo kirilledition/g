@@ -1,9 +1,11 @@
 use std::fs::File;
+use std::io::Write;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
 use arrow::array::{Float64Array, StringArray, UInt8Array};
+use arrow::datatypes::{DataType, Field, Fields, Schema};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde_json::Value;
 
@@ -11,7 +13,22 @@ use super::{
     PRIMARY_PHENOTYPE, TestDirectory, header, initialize_manager, metadata_store, planned_run_directories,
     read_manifest, run_plan, single_chunk_plan, test_chunk, test_inputs,
 };
+use crate::schema::{OutputMode, OutputSchema};
 use crate::{OutputManager, Regenie2StatisticBatch, resume, write_regenie2_multi_trait_chunk, writer};
+
+fn chunk_job(chunk: super::TestChunk) -> writer::RegenieStep2ChunkJob {
+    writer::RegenieStep2ChunkJob {
+        chunk_handle: chunk.handle,
+        beta: Arc::new(Float64Array::from(chunk.statistics.beta)),
+        se: Arc::new(Float64Array::from(chunk.statistics.standard_error)),
+        chisq: Arc::new(Float64Array::from(chunk.statistics.chi_squared)),
+        log10p: Arc::new(Float64Array::from(chunk.statistics.log10_p_value)),
+        correction_code: chunk
+            .statistics
+            .correction_code
+            .map(|values| Arc::new(UInt8Array::from(values)) as arrow::array::ArrayRef),
+    }
+}
 
 fn chunk_write_batch(chunk_ranges: &[Range<usize>]) -> writer::RegenieStep2ChunkWriteBatch {
     let last_range = chunk_ranges.last().expect("test batch contains chunks");
@@ -19,19 +36,7 @@ fn chunk_write_batch(chunk_ranges: &[Range<usize>]) -> writer::RegenieStep2Chunk
     let mut pending = writer::PendingPart::new();
     for chunk_range in chunk_ranges {
         let chunk = test_chunk(&store, chunk_range.clone(), 1);
-        pending
-            .push(writer::RegenieStep2ChunkJob {
-                chunk_handle: chunk.handle,
-                beta: Arc::new(Float64Array::from(chunk.statistics.beta)),
-                se: Arc::new(Float64Array::from(chunk.statistics.standard_error)),
-                chisq: Arc::new(Float64Array::from(chunk.statistics.chi_squared)),
-                log10p: Arc::new(Float64Array::from(chunk.statistics.log10_p_value)),
-                correction_code: chunk
-                    .statistics
-                    .correction_code
-                    .map(|values| Arc::new(UInt8Array::from(values)) as arrow::array::ArrayRef),
-            })
-            .expect("test chunk fits the part");
+        pending.push(chunk_job(chunk)).expect("test chunk fits the part");
     }
     pending.seal().expect("test part seals").expect("test part contains chunks")
 }
@@ -385,4 +390,125 @@ fn failed_stream_reports_worker_error_on_abort_and_finish() {
         assert_eq!(std::fs::read_dir(parts).unwrap().count(), 0);
         resumed.abort().unwrap();
     }
+}
+
+#[test]
+fn staging_collision_never_truncates_a_file_or_follows_a_link() {
+    for symlink in [false, true] {
+        let directory = TestDirectory::new("staging-collision");
+        let batch = chunk_write_batch(&single_chunk_plan(0..1));
+        let final_path = directory.path.join(&batch.chunk_file_name);
+        let staging_path = directory.path.join(format!(".{}.tmp", batch.chunk_file_name));
+        let protected = directory.write(".other-output", b"committed");
+        if symlink {
+            std::os::unix::fs::symlink(&protected, &staging_path).unwrap();
+        } else {
+            std::fs::hard_link(&protected, &staging_path).unwrap();
+        }
+
+        let error = writer::write_regenie_step2_chunk_job(
+            &directory.path,
+            batch,
+            OutputMode::BinaryFirth,
+            None,
+            "test-plan",
+            false,
+        )
+        .err()
+        .expect("a pre-existing staging entry must block writing");
+        assert!(error.to_string().contains(&staging_path.display().to_string()), "{error}");
+        assert!(!final_path.exists());
+        assert_eq!(std::fs::read(&protected).unwrap(), b"committed");
+        assert_eq!(std::fs::read(&staging_path).unwrap(), b"committed");
+        assert_eq!(staging_path.is_symlink(), symlink);
+    }
+}
+
+fn assert_unpublished_after_failure<Writer: Write + Send>(
+    batch: writer::RegenieStep2ChunkWriteBatch,
+    schema: &OutputSchema,
+    wrap_file: impl FnOnce(File) -> Writer,
+    expected_error: &str,
+) {
+    let directory = TestDirectory::new("failed-stream");
+    let foreign = directory.write(".unrelated.tmp", b"unrelated");
+    let final_path = directory.path.join(&batch.chunk_file_name);
+    let staging_path = directory.path.join(format!(".{}.tmp", batch.chunk_file_name));
+    let error = writer::write_chunk_job_with_writer(&directory.path, batch, schema, None, "test-plan", true, wrap_file)
+        .err()
+        .expect("a failed stream cannot publish commits");
+    assert!(error.to_string().contains(expected_error), "{error}");
+    assert!(!final_path.exists());
+    assert!(read_dataset_identifiers(&directory.path).unwrap().is_empty());
+
+    let staging = resume::find_stale_chunk_staging_files(&directory.path).unwrap();
+    assert_eq!(staging, [staging_path]);
+    resume::remove_stale_chunk_staging_files(&staging).unwrap();
+    writer::write_regenie_step2_chunk_job(
+        &directory.path,
+        chunk_write_batch(&single_chunk_plan(0..1)),
+        OutputMode::BinaryFirth,
+        None,
+        "test-plan",
+        true,
+    )
+    .expect("the same part can be retried")
+    .expect("the retry publishes a commit");
+    assert!(final_path.is_file());
+    assert_eq!(read_dataset_identifiers(&directory.path).unwrap().len(), 1);
+    assert_eq!(std::fs::read(foreign).unwrap(), b"unrelated");
+}
+
+#[test]
+fn invalid_parquet_schema_leaves_only_hidden_staging() {
+    let schema = OutputSchema::for_mode(OutputMode::BinaryFirth);
+    let unsupported = OutputSchema {
+        version: schema.version,
+        statistic_dtype: schema.statistic_dtype,
+        genotype_summary_policy: schema.genotype_summary_policy,
+        chunk: Arc::new(Schema::new(vec![Field::new("empty", DataType::Struct(Fields::empty()), false)])),
+        parquet_record_batch: Arc::clone(&schema.parquet_record_batch),
+    };
+    assert_unpublished_after_failure(
+        chunk_write_batch(&single_chunk_plan(0..1)),
+        &unsupported,
+        std::convert::identity,
+        "empty structs",
+    );
+}
+
+struct RejectWrites(File);
+
+impl Write for RejectWrites {
+    fn write(&mut self, _bytes: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::other("injected first physical write failure"))
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
+#[test]
+fn first_physical_parquet_write_failure_leaves_only_hidden_staging() {
+    assert_unpublished_after_failure(
+        chunk_write_batch(&single_chunk_plan(0..1)),
+        OutputSchema::for_mode(OutputMode::BinaryFirth),
+        RejectWrites,
+        "injected first physical write failure",
+    );
+}
+
+#[test]
+fn unequal_column_lengths_leave_only_hidden_staging() {
+    let mut chunk = chunk_job(test_chunk(&metadata_store(1), 0..1, 1));
+    chunk.beta = Arc::new(Float64Array::from(vec![0.5, 0.75]));
+    let mut pending = writer::PendingPart::new();
+    pending.push(chunk).unwrap();
+    assert_unpublished_after_failure(
+        pending.seal().unwrap().unwrap(),
+        OutputSchema::for_mode(OutputMode::BinaryFirth),
+        std::convert::identity,
+        "same length",
+    );
 }

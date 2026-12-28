@@ -8,6 +8,7 @@ mod chunk;
 mod error;
 mod manager;
 mod manifest;
+mod metadata;
 mod paths;
 mod resume;
 mod schema;

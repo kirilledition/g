@@ -44,6 +44,7 @@ class CallbackScenario:
     stage: CallbackStage
     failure: FailureKind
     occurrence: int
+    block_stage_timing: bool = False
 
 
 @dataclass(frozen=True)
@@ -72,6 +73,8 @@ class StubLinearBackend:
         self.visited_stages.append(stage)
         if stage != self.scenario.stage or self.visited_stages.count(stage) != self.scenario.occurrence:
             return
+        if self.scenario.block_stage_timing:
+            (native_run_directory(self.scenario.directory) / "output_stage_timings.json.tmp").mkdir()
         if self.scenario.failure == FailureKind.KEYBOARD_INTERRUPT:
             raise KeyboardInterrupt
         if self.scenario.failure == FailureKind.SIGINT:
@@ -163,7 +166,7 @@ def encode_bgen_variant(chromosome: str) -> bytes:
     return metadata + struct.pack("<I", len(probabilities)) + probabilities
 
 
-def write_native_inputs(directory: Path) -> Path:
+def write_native_inputs(directory: Path, *, profile: bool = False) -> Path:
     """Write two chromosomes so a later interruption can flush earlier results."""
     header = struct.pack("<IIII4sI", 20, 20, 2, 4, b"bgen", 8)
     (directory / "input.bgen").write_bytes(header + encode_bgen_variant("22") + encode_bgen_variant("23"))
@@ -182,8 +185,9 @@ def write_native_inputs(directory: Path) -> Path:
     )
     (directory / "predictions.list").write_text("trait predictions.loco\n", encoding="utf-8")
     config_path = directory / "run.toml"
+    telemetry = "profile" if profile else "off"
     config_path.write_text(
-        "[diagnostics]\ntelemetry = 'off'\n[compute]\ncpu_threads = 1\n[output]\nwriter_threads = 1\n",
+        f"[diagnostics]\ntelemetry = '{telemetry}'\n[compute]\ncpu_threads = 1\n[output]\nwriter_threads = 1\n",
         encoding="utf-8",
     )
     return config_path
@@ -201,7 +205,7 @@ def run_child_scenario(scenario: CallbackScenario) -> None:
     sys.modules["jax"] = StubJaxModule("jax")
     sys.modules["jaxlib"] = StubJaxlibModule("jaxlib")
     sys.modules["g.jax_backend"] = StubBackendModule(backend)
-    config_path = write_native_inputs(scenario.directory)
+    config_path = write_native_inputs(scenario.directory, profile=scenario.block_stage_timing)
     arguments = [
         "regenie",
         "--config",
@@ -231,6 +235,7 @@ def run_child_scenario(scenario: CallbackScenario) -> None:
         json.dumps(
             {
                 "exit_code": result.exit_code,
+                "stdout": "".join(result.stdout_chunks),
                 "stderr": "".join(result.stderr_chunks),
                 "visited_stages": backend.visited_stages,
             },
@@ -248,6 +253,7 @@ def observe_scenario(scenario: CallbackScenario) -> dict[str, object]:
             scenario.stage.value,
             scenario.failure.value,
             str(scenario.occurrence),
+            str(int(scenario.block_stage_timing)),
         ],
         capture_output=True,
         text=True,
@@ -305,6 +311,35 @@ def test_backend_interrupt_flushes_buffered_chromosome_output(tmp_path: Path) ->
     assert output_table.column("CHROM").to_pylist() == ["22"]
 
 
+@pytest.mark.parametrize("failure", [FailureKind.NONE, FailureKind.KEYBOARD_INTERRUPT])
+def test_stage_timing_failure_preserves_saved_output(tmp_path: Path, failure: FailureKind) -> None:
+    """Block the timing file after initialization, with the first chromosome buffered."""
+    observed = observe_scenario(
+        CallbackScenario(tmp_path, CallbackStage.PREPARE_CHROMOSOME, failure, 2, block_stage_timing=True),
+    )
+    run_directory = native_run_directory(tmp_path).resolve()
+    assert (run_directory / "output_stage_timings.json.tmp").is_dir()
+    manifest = read_manifest(tmp_path)
+    if failure == FailureKind.NONE:
+        assert observed["exit_code"] == 1, observed
+        assert "timing" in typing.cast("str", observed["stderr"]).lower()
+        stdout = typing.cast("str", observed["stdout"])
+        assert f"Run saved to {run_directory}" in stdout
+        assert f"Parquet dataset saved to {run_directory / 'parts'}" in stdout
+        assert manifest["status"] == "completed"
+        expected_chromosomes = ["22", "23"]
+    else:
+        assert observed["exit_code"] == 130, observed
+        assert "Interrupted by SIGINT" in typing.cast("str", observed["stderr"])
+        assert manifest["status"] == "interrupted"
+        assert manifest["interrupted_signal"] == "SIGINT"
+        expected_chromosomes = ["22"]
+    assert len(typing.cast("list[object]", manifest["committed_chunks"])) == len(expected_chromosomes)
+    parts = list((run_directory / "parts").glob("*.parquet"))
+    assert len(parts) == 1
+    assert pq.read_table(parts[0]).column("CHROM").to_pylist() == expected_chromosomes
+
+
 def test_runtime_error_text_does_not_become_an_interruption(tmp_path: Path) -> None:
     observed = observe_scenario(
         CallbackScenario(tmp_path, CallbackStage.PREPARE_CHROMOSOME, FailureKind.RUNTIME_ERROR, 1),
@@ -332,5 +367,11 @@ def test_callback_fixture_completes_without_an_injected_failure(tmp_path: Path) 
 
 if __name__ == "__main__":
     run_child_scenario(
-        CallbackScenario(Path(sys.argv[1]), CallbackStage(sys.argv[2]), FailureKind(sys.argv[3]), int(sys.argv[4])),
+        CallbackScenario(
+            Path(sys.argv[1]),
+            CallbackStage(sys.argv[2]),
+            FailureKind(sys.argv[3]),
+            int(sys.argv[4]),
+            block_stage_timing=sys.argv[5] == "1",
+        ),
     )

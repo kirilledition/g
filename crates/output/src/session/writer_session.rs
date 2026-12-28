@@ -24,6 +24,14 @@ pub(crate) struct OutputWriterConfig {
     pub(crate) info_filter_plan_hash: Option<String>,
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum WriterFinishError {
+    #[error(transparent)]
+    Output(#[from] OutputError),
+    #[error("Output timing failed: {0}")]
+    Timing(OutputError),
+}
+
 struct PendingOutput {
     part: PendingPart,
     submitted_chunk_identifiers: BTreeSet<usize>,
@@ -88,7 +96,7 @@ impl OutputWriterSession {
         Ok(std::mem::take(&mut *worker_commits))
     }
 
-    fn finish(&self, signal_name: Option<&str>) -> Result<(), OutputError> {
+    fn finish(&self, signal_name: Option<&str>) -> Result<(), WriterFinishError> {
         let finish_start_time = start_optional_timing(self.config.collect_stage_timings);
         let flush_result = self.close_and_flush_pending_chunks();
         self.completion_tracker.wait()?;
@@ -104,6 +112,14 @@ impl OutputWriterSession {
             },
         };
         manifest::finalize_run_manifest(&self.config.run_directory, self.take_worker_commits()?, terminal_state)?;
+        self.finish_timing(manifest_commit_start_time, finish_start_time).map_err(WriterFinishError::Timing)
+    }
+
+    fn finish_timing(
+        &self,
+        manifest_commit_start_time: Option<Instant>,
+        finish_start_time: Option<Instant>,
+    ) -> Result<(), OutputError> {
         if let Some(start_time) = manifest_commit_start_time {
             self.record_stage_timing(|stage_timings| {
                 stage_timings.manifest_commit_seconds += start_time.elapsed().as_secs_f64();
@@ -309,30 +325,41 @@ pub(crate) fn finish_output_writer_sessions(
     writer_sessions: &[Arc<OutputWriterSession>],
     thread_count: usize,
     signal_name: Option<&str>,
-) -> Result<(), OutputError> {
+) -> Result<(), WriterFinishError> {
+    // Every phenotype may own a buffered tail. Finish all sessions in plan
+    // order, retaining the first data/manifest error ahead of timing errors.
+    let mut first_failure = None;
+    let mut record = |result: Result<(), WriterFinishError>| {
+        if let Err(error) = result
+            && (first_failure.is_none()
+                || matches!(
+                    (&first_failure, &error),
+                    (Some(WriterFinishError::Timing(_)), WriterFinishError::Output(_))
+                ))
+        {
+            first_failure = Some(error);
+        }
+    };
     if thread_count <= 1 {
         for writer_session in writer_sessions {
-            writer_session.finish(signal_name)?;
+            record(writer_session.finish(signal_name));
         }
-        return Ok(());
+    } else {
+        for writer_session_batch in writer_sessions.chunks(thread_count) {
+            std::thread::scope(|scope| {
+                let writer_handles = writer_session_batch
+                    .iter()
+                    .map(|writer_session| scope.spawn(move || writer_session.finish(signal_name)))
+                    .collect::<Vec<_>>();
+                for writer_handle in writer_handles {
+                    record(writer_handle.join().unwrap_or_else(|_| {
+                        Err(OutputError::Runtime("Output writer finish thread panicked.".to_string()).into())
+                    }));
+                }
+            });
+        }
     }
-    let panic_message = match signal_name {
-        None => "Output writer finish thread panicked.",
-        Some(_) => "Interrupted output writer finish thread panicked.",
-    };
-    for writer_session_batch in writer_sessions.chunks(thread_count) {
-        std::thread::scope(|scope| -> Result<(), OutputError> {
-            let writer_handles = writer_session_batch
-                .iter()
-                .map(|writer_session| scope.spawn(move || writer_session.finish(signal_name)))
-                .collect::<Vec<_>>();
-            for writer_handle in writer_handles {
-                writer_handle.join().map_err(|_| OutputError::Runtime(panic_message.to_string()))??;
-            }
-            Ok(())
-        })?;
-    }
-    Ok(())
+    first_failure.map_or(Ok(()), Err)
 }
 
 #[cfg(test)]

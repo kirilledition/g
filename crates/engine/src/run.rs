@@ -133,7 +133,7 @@ pub(crate) enum RunExecutionError<BackendError, HookError> {
     Delivery(#[source] DeliveryError<BackendError, HookError>),
     #[error("Association delivery was interrupted.")]
     Interrupted(#[source] HookError),
-    #[error("Association delivery was interrupted and queued output could not be flushed.")]
+    #[error("Association delivery was interrupted and queued output could not be flushed: {output}")]
     InterruptedOutputFlush {
         interruption: HookError,
         #[source]

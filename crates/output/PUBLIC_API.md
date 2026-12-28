@@ -41,6 +41,12 @@ Filesystem mutation starts in `initialize` after the complete output plan and
 headers validate. Individual writer-session lifecycle methods remain
 crate-private.
 
+Normal and interrupted finalization drain every writer in bounded batches.
+The first data or manifest failure in plan order takes precedence over any
+timing failure. `OutputError::StageTiming` means all terminal manifests
+were published. It carries the completed output paths for a normal finish
+and an empty list for an interrupted finish.
+
 `write_regenie2_multi_trait_chunk` consumes a typed batch in active trait
 order. A missing index slice selects all writers in order. A supplied slice
 selects the writers for a partial batch. Before submitting any rows the

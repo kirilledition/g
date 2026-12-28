@@ -8,6 +8,9 @@ pub enum OutputError {
     InvalidInput(String),
     #[error("Run manifest '{}' is missing during a lifecycle update.", manifest_path.display())]
     MissingRunManifest { manifest_path: PathBuf },
+    /// Every terminal manifest was published. Only the timing report failed.
+    #[error("Output stage timing failed: {message}")]
+    StageTiming { message: String, completed_outputs: Vec<crate::manager::CompletedOutputRun> },
     #[error("{0}")]
     Runtime(String),
 }

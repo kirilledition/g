@@ -211,7 +211,7 @@ fn mismatched_result_precision_never_publishes_a_partial_batch() {
     assert!(error.to_string().contains("binary correction codes"));
     drop(sessions);
     for (manager, run_directory) in [linear, firth, score].into_iter().zip(run_directories) {
-        let error = manager.finish().err().expect("an unwritten plan cannot complete");
+        let error = manager.finish().expect_err("an unwritten plan cannot complete");
         assert!(error.to_string().contains("0 committed chunks"));
         assert_eq!(fs::read_dir(run_directory.join("parts")).unwrap().count(), 0);
     }

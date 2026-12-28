@@ -209,4 +209,13 @@ Diagnostics paths are derived from the output run directory; the production
 frontend currently exposes only `[diagnostics].telemetry`.
 
 Successful CLI runs print each phenotype run directory and its `parts/`
-Parquet dataset directory.
+Parquet dataset directory. If all manifests completed but an output timing
+report failed, the CLI still prints those paths and exits with code 1.
+A timing error during an otherwise successful interruption leaves the
+signal exit code intact.
+
+At completion or interruption each phenotype flushes its accepted chunks,
+even if another phenotype fails. A data or manifest failure takes priority
+over a timing failure. Inspect the individual manifests before resuming.
+A finished part can be recovered during validated resume even if the
+corresponding manifest update failed.

@@ -320,3 +320,149 @@ fn resumed_output_rejects_retargeted_parts_links_before_cleanup_or_writes() {
         assert_eq!(std::fs::read(parts_directory.join("part_000000000.parquet.tmp")).unwrap(), b"preserve staging");
     }
 }
+
+#[test]
+fn resumed_metadata_replaces_hard_links_without_modifying_committed_parts() {
+    for linked_name in
+        ["effective_config.toml", "effective_config.toml.tmp", "run_manifest.json.tmp", "output_stage_timings.json.tmp"]
+    {
+        let directory = TestDirectory::new("linked-metadata");
+        let phenotype_names = [PRIMARY_PHENOTYPE];
+        let inputs = test_inputs(&directory, &phenotype_names);
+        let plan = run_plan(&directory, &inputs, &phenotype_names, false, 1);
+        let planned_ranges = single_chunk_plan(0..1);
+        let manager = initialize_manager(plan, &inputs, &phenotype_names, &planned_ranges);
+        let delivery = manager.delivery_state_for_phenotypes(&[PRIMARY_PHENOTYPE.to_string()]).unwrap();
+        let chunk = test_chunk(&metadata_store(1), 0..1, 1);
+        write_regenie2_multi_trait_chunk(
+            &delivery.writer_sessions,
+            None,
+            &chunk.handle,
+            Regenie2StatisticBatch::BinaryFirth(chunk.statistics),
+        )
+        .expect("initial chunk writes");
+        drop(delivery);
+        let completed = manager.finish().expect("initial run completes");
+        let run_directory = &completed[0].run_directory;
+        let part = run_directory.join("parts/part_000000000.parquet");
+        let original = std::fs::read(&part).expect("committed part exists");
+        let linked_path = run_directory.join(linked_name);
+        if linked_path.exists() {
+            std::fs::remove_file(&linked_path).expect("replace fixture metadata");
+        }
+        std::fs::hard_link(&part, &linked_path).expect("metadata alias exists");
+
+        let resume_plan = run_plan(&directory, &inputs, &phenotype_names, true, 1);
+        let mut resumed = OutputManager::open(resume_plan, "# resumed\n".to_string()).expect("resume plans");
+        resumed.initialize(vec![header(PRIMARY_PHENOTYPE, &inputs, 1)], &planned_ranges, true).expect("resume starts");
+        resumed.finish().expect("resumed run completes");
+        assert_eq!(std::fs::read(&part).unwrap(), original, "overwrote committed part through {linked_name}");
+        assert_eq!(std::fs::read(run_directory.join("effective_config.toml")).unwrap(), b"# resumed\n");
+        assert!(run_directory.join("output_stage_timings.json").is_file());
+        if linked_name == "effective_config.toml.tmp" {
+            assert_eq!(std::fs::read(&linked_path).unwrap(), original);
+        } else if matches!(linked_name, "run_manifest.json.tmp" | "output_stage_timings.json.tmp") {
+            assert!(!linked_path.exists());
+        }
+    }
+}
+
+#[test]
+fn resumed_metadata_rejects_reserved_links_before_any_phenotype_cleanup() {
+    for linked_name in [
+        "run_manifest.json",
+        "run_manifest.json.tmp",
+        "effective_config.toml",
+        "output_stage_timings.json",
+        "output_stage_timings.json.tmp",
+    ] {
+        let directory = TestDirectory::new("invalid-metadata");
+        let phenotype_names = [PRIMARY_PHENOTYPE, "trait_beta"];
+        let inputs = test_inputs(&directory, &phenotype_names);
+        let plan = run_plan(&directory, &inputs, &phenotype_names, false, 2);
+        let run_directories = planned_run_directories(&plan);
+        let planned_ranges = single_chunk_plan(0..1);
+        initialize_manager(plan, &inputs, &phenotype_names, &planned_ranges).abort().expect("initial manager closes");
+        let staging = run_directories[0].join("parts/.part_000000000.parquet.tmp");
+        std::fs::write(&staging, b"preserve").expect("stage first phenotype");
+        let first_manifest = run_directories[0].join("run_manifest.json");
+        let original = std::fs::read(&first_manifest).unwrap();
+        let resume_plan = run_plan(&directory, &inputs, &phenotype_names, true, 2);
+        let mut manager = OutputManager::open(resume_plan, "# rejected\n".to_string()).expect("resume plans");
+        let linked_path = run_directories[1].join(linked_name);
+        let target = directory.path.join("link-target");
+        if linked_path.exists() {
+            std::fs::rename(&linked_path, &target).expect("relocate existing metadata");
+        } else {
+            std::fs::write(&target, b"untouched").expect("link target exists");
+        }
+        let target_bytes = std::fs::read(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &linked_path).expect("metadata symlink exists");
+
+        let headers = phenotype_names.iter().map(|name| header(name, &inputs, 1)).collect();
+        let error = manager.initialize(headers, &planned_ranges, true).expect_err("metadata alias must fail");
+        assert!(error.to_string().contains(linked_name), "{error}");
+        assert_eq!(std::fs::read(&target).unwrap(), target_bytes);
+        assert!(linked_path.is_symlink());
+        assert_eq!(std::fs::read(&staging).unwrap(), b"preserve");
+        assert_eq!(std::fs::read(&first_manifest).unwrap(), original);
+    }
+}
+
+#[test]
+fn resumed_metadata_preserves_unreserved_configuration_backups() {
+    let directory = TestDirectory::new("config-backups");
+    let phenotype_names = [PRIMARY_PHENOTYPE];
+    let inputs = test_inputs(&directory, &phenotype_names);
+    let plan = run_plan(&directory, &inputs, &phenotype_names, false, 1);
+    let run = planned_run_directories(&plan).remove(0);
+    let ranges = single_chunk_plan(0..1);
+    initialize_manager(plan, &inputs, &phenotype_names, &ranges).abort().unwrap();
+    let backup = run.join("effective_config.toml.tmp");
+    let link = run.join("effective_config.toml.1.tmp");
+    std::fs::write(&backup, b"keep").unwrap();
+    std::os::unix::fs::symlink(&backup, &link).unwrap();
+    let resume_plan = run_plan(&directory, &inputs, &phenotype_names, true, 1);
+    let mut manager = OutputManager::open(resume_plan, "# reloaded\n".to_string()).unwrap();
+    manager.initialize(vec![header(PRIMARY_PHENOTYPE, &inputs, 1)], &ranges, false).unwrap();
+    manager.abort().unwrap();
+    assert_eq!(std::fs::read(backup).unwrap(), b"keep");
+    assert!(link.is_symlink());
+    assert_eq!(std::fs::read(run.join("effective_config.toml")).unwrap(), b"# reloaded\n");
+    assert!(!run.join("effective_config.toml.2.tmp").exists());
+}
+
+#[test]
+fn resumed_metadata_skips_timing_paths_when_collection_is_disabled() {
+    let directory = TestDirectory::new("unused-timing");
+    let phenotype_names = [PRIMARY_PHENOTYPE];
+    let inputs = test_inputs(&directory, &phenotype_names);
+    let plan = run_plan(&directory, &inputs, &phenotype_names, false, 1);
+    let run_directory = planned_run_directories(&plan).remove(0);
+    let planned_ranges = single_chunk_plan(0..1);
+    initialize_manager(plan, &inputs, &phenotype_names, &planned_ranges).abort().unwrap();
+    let foreign_path = run_directory.join("output_stage_timings.json.tmp");
+    std::fs::create_dir(&foreign_path).unwrap();
+    let resume_plan = run_plan(&directory, &inputs, &phenotype_names, true, 1);
+    initialize_manager(resume_plan, &inputs, &phenotype_names, &planned_ranges).abort().unwrap();
+    assert!(foreign_path.is_dir());
+}
+
+#[test]
+fn fresh_metadata_refuses_a_link_added_after_initialization() {
+    let directory = TestDirectory::new("late-metadata-link");
+    let phenotype_names = [PRIMARY_PHENOTYPE];
+    let inputs = test_inputs(&directory, &phenotype_names);
+    let plan = run_plan(&directory, &inputs, &phenotype_names, false, 1);
+    let run_directory = planned_run_directories(&plan).remove(0);
+    let manager = initialize_manager(plan, &inputs, &phenotype_names, &single_chunk_plan(0..1));
+    let manifest = run_directory.join("run_manifest.json");
+    let original = std::fs::read(&manifest).unwrap();
+    let target = directory.write("other-output", b"unrelated");
+    let temporary_path = run_directory.join("run_manifest.json.tmp");
+    std::os::unix::fs::symlink(&target, &temporary_path).expect("late symlink exists");
+    manager.finish_interrupted("SIGTERM").expect_err("a new link cannot be used as staging");
+    assert_eq!(std::fs::read(&target).unwrap(), b"unrelated");
+    assert_eq!(std::fs::read(&manifest).unwrap(), original);
+    assert!(temporary_path.is_symlink());
+}

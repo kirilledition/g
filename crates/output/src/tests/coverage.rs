@@ -84,7 +84,7 @@ fn partial_finish_can_only_complete_after_exact_repair() {
     submit(&manager, &names, 0..2).expect("first chunk is accepted");
     let duplicate = submit(&manager, &names, 0..2).expect_err("duplicate delivery is rejected");
     assert!(duplicate.to_string().contains("already submitted"));
-    let error = manager.finish().err().expect("the missing tail prevents completion");
+    let error = manager.finish().expect_err("the missing tail prevents completion");
     assert!(error.to_string().contains("2 planned chunks"), "unexpected error: {error}");
     assert_eq!(read_manifest(&run_directory)["status"], "running");
     let part_path = only_parquet_part(&run_directory.join("parts"));

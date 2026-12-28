@@ -92,6 +92,8 @@ pub(crate) enum CoordinatedRunDetailError<BackendError, HookError> {
 pub enum EngineRunError<HookError> {
     #[error("{message}")]
     Failure { message: String },
+    #[error("Output stage timing failed: {message}")]
+    StageTiming { message: String, artifacts: Vec<PhenotypeRunArtifact> },
     #[error("Native run was interrupted.")]
     Interrupted(HookError),
 }
@@ -147,6 +149,17 @@ where
         CoordinatedRunDetailError::Execution(RunExecutionError::Interrupted(error)) => {
             EngineRunError::Interrupted(error)
         }
+        CoordinatedRunDetailError::Execution(RunExecutionError::InterruptedOutputFlush {
+            interruption,
+            output: g_output::OutputError::StageTiming { message, .. },
+        }) => {
+            tracing::warn!(target: "g.engine", "Failed to save output timings after interruption: {message}");
+            EngineRunError::Interrupted(interruption)
+        }
+        CoordinatedRunDetailError::Execution(RunExecutionError::OutputFinish(g_output::OutputError::StageTiming {
+            message,
+            completed_outputs,
+        })) => EngineRunError::StageTiming { message, artifacts: output_artifacts(completed_outputs) },
         error => EngineRunError::Failure { message: error.to_string() },
     }
 }
@@ -309,6 +322,16 @@ fn record_delivery_reports<BackendError, HookError>(
     Ok(())
 }
 
+fn output_artifacts(completed_outputs: Vec<g_output::CompletedOutputRun>) -> Vec<PhenotypeRunArtifact> {
+    completed_outputs
+        .into_iter()
+        .map(|run| PhenotypeRunArtifact {
+            output_run_directory: run.run_directory.display().to_string(),
+            parquet_dataset_directory: run.parts_directory.display().to_string(),
+        })
+        .collect()
+}
+
 fn complete_artifacts<BackendError, HookError>(
     completed_outputs: Vec<g_output::CompletedOutputRun>,
     telemetry_session: &TelemetryRunSession,
@@ -317,13 +340,7 @@ fn complete_artifacts<BackendError, HookError>(
     phenotype_count: i64,
     single_phenotype_name: Option<&str>,
 ) -> Result<Vec<PhenotypeRunArtifact>, CoordinatedRunDetailError<BackendError, HookError>> {
-    let artifacts = completed_outputs
-        .into_iter()
-        .map(|run| PhenotypeRunArtifact {
-            output_run_directory: run.run_directory.display().to_string(),
-            parquet_dataset_directory: run.parts_directory.display().to_string(),
-        })
-        .collect::<Vec<_>>();
+    let artifacts = output_artifacts(completed_outputs);
     if phenotype_count == 1 {
         let phenotype_name = single_phenotype_name.ok_or(CoordinatedRunDetailError::MissingPhenotypeOutput)?;
         let artifact = artifacts.first().ok_or(CoordinatedRunDetailError::MissingPhenotypeOutput)?;
@@ -383,6 +400,31 @@ mod tests {
     #[derive(Debug, Eq, PartialEq, thiserror::Error)]
     #[error("test interruption")]
     struct TestInterruption;
+
+    #[test]
+    fn timing_failure_after_interruption_keeps_signal_but_failed_flush_does_not() {
+        for failed_flush in [false, true] {
+            let output = if failed_flush {
+                g_output::OutputError::Runtime("flush failed".to_string())
+            } else {
+                g_output::OutputError::StageTiming {
+                    message: "timing failed".to_string(),
+                    completed_outputs: Vec::new(),
+                }
+            };
+            let error = engine_run_error_from_detail::<TestBackendError, TestInterruption>(
+                CoordinatedRunDetailError::Execution(RunExecutionError::InterruptedOutputFlush {
+                    interruption: TestInterruption,
+                    output,
+                }),
+            );
+            if failed_flush {
+                assert!(matches!(error, EngineRunError::Failure { message } if message.contains("flush failed")));
+            } else {
+                assert!(matches!(error, EngineRunError::Interrupted(TestInterruption)));
+            }
+        }
+    }
 
     #[test]
     fn error_boundary_preserves_interruptions_and_renders_other_failures() {

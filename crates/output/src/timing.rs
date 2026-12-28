@@ -6,7 +6,7 @@ use serde_json::json;
 use crate::error::OutputError;
 use crate::writer::RegenieStep2ChunkWriteTiming;
 
-const OUTPUT_STAGE_TIMING_FILE_NAME: &str = "output_stage_timings.json";
+pub(crate) const OUTPUT_STAGE_TIMING_FILE_NAME: &str = "output_stage_timings.json";
 
 #[derive(Default)]
 pub(crate) struct OutputStageTimingAccumulator {
@@ -114,11 +114,9 @@ pub(crate) fn write_stage_timing_snapshot(
         },
     });
     let timing_path = run_directory.join(OUTPUT_STAGE_TIMING_FILE_NAME);
-    let temporary_timing_path = timing_path.with_extension("json.tmp");
     let mut timing_text = serde_json::to_string_pretty(&payload).map_err(OutputError::runtime)?;
     timing_text.push('\n');
-    std::fs::write(&temporary_timing_path, timing_text).map_err(OutputError::runtime)?;
-    std::fs::rename(&temporary_timing_path, &timing_path).map_err(OutputError::runtime)
+    crate::metadata::publish(&timing_path, timing_text.as_bytes(), crate::metadata::Kind::Timing)
 }
 
 #[cfg(test)]
