@@ -12,7 +12,7 @@ import jax.dlpack
 import numpy as np
 import numpy.typing as npt
 
-from g.backend import contracts, materialization, packed8_cache
+from g.backend import contracts, hardcall_cache, materialization, packed8_cache
 from g.compute.common import compressed_genotype, hardcall
 
 
@@ -230,6 +230,7 @@ class BackendTransport:
         """Release incomplete reservations left by an earlier interrupted analysis."""
         packed8_cache.discard_unfinished_transfers()
         self.packed8_validation = packed8_cache.StatisticsValidation(complete=False)
+        self.hardcall_cache = hardcall_cache.begin_scan()
 
     def transfer_batch(
         self,
@@ -261,8 +262,10 @@ class BackendTransport:
         words: npt.NDArray[np.uint32],
         sample_count: int,
         compute_variant_count: int,
+        index_generation: int | None,
+        variant_start: int,
     ) -> HardcallUpload:
-        """Transfer two-bit words asynchronously and let the compute worker expand them."""
+        """Transfer or reuse immutable words and expand them on the compute worker."""
         if (
             sample_count <= 0
             or words.dtype != np.uint32
@@ -271,8 +274,14 @@ class BackendTransport:
             or words.shape[1] != (sample_count + hardcall.SAMPLES_PER_WORD - 1) // hardcall.SAMPLES_PER_WORD
         ):
             raise ValueError("Invalid two-bit hardcall batch geometry or dtype.")
+        if self.hardcall_cache is None:
+            device_words = jax.device_put(words, may_alias=False)
+        else:
+            device_words = self.hardcall_cache.transfer(
+                words, sample_count, compute_variant_count, index_generation, variant_start, self.packed8_validation
+            )
         return HardcallUpload(
-            words=jax.device_put(words, may_alias=False),
+            words=device_words,
             sample_count=sample_count,
             compute_variant_count=compute_variant_count,
         )

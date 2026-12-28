@@ -49,6 +49,9 @@ with the requested cache directory. The least recently used entries
 are evicted to keep at most `BGEN_INDEX_CACHE_CAPACITY` results and
 2 GiB of matrix payloads in total. Active batches can outlive eviction.
 Callers must still finish the read session.
+`HardcallMatrix::verified_index_generation()` exposes the owning reader's
+published generation or `None`. Only verified ranges can be reused on
+the device.
 
 A complete compatibility scan validates every file sample and records one
 dosage-required bit per source variant. The versioned persistent cache binds

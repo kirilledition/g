@@ -20,9 +20,16 @@ const MAXIMUM_CACHE_BYTES: usize = 2 * 1024 * 1024 * 1024;
 pub struct HardcallMatrix {
     words: Arc<Vec<u32>>,
     sample_count: usize,
+    generation: Option<u64>,
 }
 
 impl HardcallMatrix {
+    /// Return the immutable source identity issued after index verification.
+    #[must_use]
+    pub fn verified_index_generation(&self) -> Option<u64> {
+        self.generation
+    }
+
     /// Borrow a checked, row-major range with sixteen two-bit calls per word.
     #[must_use]
     pub fn rows(&self, variants: Range<usize>, sample_count: usize) -> Option<&[u32]> {
@@ -150,7 +157,11 @@ impl BgenReadSession<'_> {
                 encoded
             };
         reader.ensure_source_unchanged("BGEN source changed while opening prepared hardcalls.")?;
-        let matrix = words.map(|words| HardcallMatrix { words: Arc::new(words), sample_count: reader.sample_count() });
+        let matrix = words.map(|words| HardcallMatrix {
+            words: Arc::new(words),
+            sample_count: reader.sample_count(),
+            generation,
+        });
         if let Some(generation) = generation {
             let entry = CachedMatrix { directory: directory.to_owned(), generation, matrix: matrix.clone() };
             let displaced = MATRICES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).publish(entry);
@@ -241,6 +252,7 @@ mod tests {
             reader.packed8_compatibility_with_cache().unwrap();
             assert!(session.prepare_in(Path::new("relative")).unwrap().is_none());
             let matrix = session.prepare_in(directory).unwrap().unwrap();
+            assert_eq!(matrix.verified_index_generation(), reader.verified_index_generation());
             assert_eq!(matrix.rows(0..2, 17), Some(&[0x8000_0004, 1, 2, 2][..]));
             session.finish().unwrap();
             assert!(reader.read_session(&identity[1..]).unwrap().prepare_in(directory).unwrap().is_none());
@@ -269,8 +281,11 @@ mod tests {
         CachedMatrix {
             directory: PathBuf::from("/private"),
             generation,
-            matrix: (words > 0)
-                .then(|| HardcallMatrix { words: Arc::new(vec![1; words]), sample_count: CALLS_PER_WORD }),
+            matrix: (words > 0).then(|| HardcallMatrix {
+                words: Arc::new(vec![1; words]),
+                sample_count: CALLS_PER_WORD,
+                generation: Some(generation),
+            }),
         }
     }
 
@@ -288,6 +303,7 @@ mod tests {
         assert_eq!(displaced.len(), 1);
         assert_eq!(displaced[0].generation, 2);
         drop(displaced);
+        assert_eq!(in_flight.verified_index_generation(), Some(2));
         assert_eq!(in_flight.rows(0..2, CALLS_PER_WORD), Some(&[1, 1][..]));
         assert!(cache.lookup(2, directory).is_none());
         assert_eq!(cache.publish(cached(4, 5)).len(), 1);
@@ -340,7 +356,7 @@ mod tests {
 
     #[test]
     fn range_checks_preserve_row_stride_and_async_ownership() {
-        let matrix = HardcallMatrix { sample_count: 17, words: Arc::new(vec![1, 0, 2, 1, 8, 2]) };
+        let matrix = HardcallMatrix { generation: None, sample_count: 17, words: Arc::new(vec![1, 0, 2, 1, 8, 2]) };
         assert!(matrix.rows(0..1, 16).is_none());
         assert!(matrix.rows(0..4, 17).is_none());
         assert!(matrix.rows(1..1, 17).is_none());

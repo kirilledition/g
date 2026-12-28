@@ -72,7 +72,10 @@ impl PyJaxBackend {
     }
 
     pub(super) fn packed8_validation(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
-        self.resident_packed8.then(|| self.backend.getattr(py, "packed8_validation")).transpose()
+        let needs_validation = self.resident_packed8
+            || (self.genotype_delivery_capability == native_engine::GenotypeDeliveryCapability::RawDeflatePacked8
+                && !self.backend.getattr(py, "hardcall_cache")?.is_none(py));
+        needs_validation.then(|| self.backend.getattr(py, "packed8_validation")).transpose()
     }
 }
 
@@ -589,10 +592,14 @@ fn transfer_genotype_batch(
                 .map_err(PyJaxBackendError::Python)
         }
         native_genotype::GenotypeBatchPayload::Hardcalls(matrix) => {
+            let generation = matrix.verified_index_generation();
             let words =
                 array_conversion::hardcall_view(py, matrix, variant_start_index, logical_variant_count, sample_count)?;
             let payload = backend
-                .call_method1("transfer_hardcalls", (words, sample_count, compute_variant_count))
+                .call_method1(
+                    "transfer_hardcalls",
+                    (words, sample_count, compute_variant_count, generation, variant_start_index),
+                )
                 .map_err(PyJaxBackendError::Python)?;
             Ok(JaxBatch { payload: payload.unbind(), statistics: BatchStatistics::Packed8(None) })
         }

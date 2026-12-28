@@ -421,6 +421,38 @@ a verified index and memory-backed local storage. Leave the option off
 for one-off analyses. See the [host preparation measurements](../development/gpu-architecture-review-2026-12-23.md#alternating-two-bit-matrices)
 for the separate cost of switching between warmed inputs.
 
+### Keep exact genotypes on the GPU
+
+For sequential analyses of one warmed, eligible BGEN file, you can also
+keep the two-bit words on a single GPU. Set the absolute
+`GWAS_ENGINE_HARDCALL_CACHE_DIR` path described above, use separate output
+directories and run the analyses in one Python process.
+
+```python
+from g import cli
+from g.backend import hardcall_cache
+
+with hardcall_cache.resident_hardcalls(maximum_bytes=1024**3) as cache:
+    for configuration in ("binary.toml", "quantitative.toml", "firth.toml"):
+        exit_code = cli.run(["regenie", "--config", configuration])
+        if exit_code:
+            raise SystemExit(exit_code)
+    print(cache.hits, cache.misses, cache.resident_bytes)
+```
+
+The first scan with a verified index uploads the blocks. Later scans can
+reuse them after that call succeeds. Each analysis still computes its own
+statistics and association results. A new or unverified index on the
+two-bit path clears the previous entries. The existing `resident_packed8`
+scope takes precedence if both are open.
+
+Use this internal helper sequentially with one visible GPU. A block that
+does not fit streams as usual. Allow extra memory for working arrays,
+output and the GPU allocator. Exiting the scope releases the cache's
+references. The [warm V100 experiment](../development/gpu-architecture-review-2026-12-23.md#reusing-two-bit-words-on-the-gpu)
+used 908 MiB of retained words for chromosome 10 and 251 MiB for chromosome
+22, measured separately. One-off CLI calls cannot benefit from this reuse.
+
 ## Runtime Knobs
 
 Use the current packaged defaults first. Override only with measurements.

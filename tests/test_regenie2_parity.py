@@ -20,6 +20,7 @@ import jax.dlpack
 import pytest
 
 import g._core
+import g.backend.hardcall_cache
 import g.backend.packed8_cache
 import g.backend.transport
 import tests.parity.harness
@@ -706,33 +707,58 @@ def test_hardcall_packed8_preserves_all_three_workflows(
     parity_jax_cache_directory: Path,
     packed8_workflows: list[tuple[tests.parity.harness.GoldenWorkflow, RegenieParityResults]],
 ) -> None:
-    """Require two-bit delivery for every full block and the partial chr22 tail."""
+    """Compare streamed and resident two-bit delivery for every full block and the partial chr22 tail."""
     directory = tmp_path / "hardcalls"
     monkeypatch.setenv("GWAS_ENGINE_HARDCALL_CACHE_DIR", str(directory))
     original = g.backend.transport.BackendTransport.transfer_hardcalls
-    transferred_rows: list[int] = []
+    transferred_ranges: list[tuple[int, int]] = []
 
     def observe_transfer(
         backend: g.backend.transport.BackendTransport,
         words: npt.NDArray[np.uint32],
         sample_count: int,
         compute_variant_count: int,
+        index_generation: int | None,
+        variant_start: int,
     ) -> g.backend.transport.HardcallUpload:
         assert not words.flags.writeable
-        transferred_rows.append(words.shape[0])
-        return original(backend, words, sample_count, compute_variant_count)
+        transferred_ranges.append((variant_start, words.shape[0]))
+        return original(backend, words, sample_count, compute_variant_count, index_generation, variant_start)
+
+    def check_scan(workflow: tests.parity.harness.GoldenWorkflow, ordinary: RegenieParityResults, output: Path) -> int:
+        transferred_ranges.clear()
+        assert_repeated_scan_matches(workflow, ordinary, output, parity_jax_cache_directory)
+        width = metadata_integer(workflow.g_cli_options, "chunk_size")
+        rows = workflow.expected_row_count
+        assert transferred_ranges == [(start, min(width, rows - start)) for start in range(0, rows, width)]
+        return len(transferred_ranges)
 
     monkeypatch.setattr(g.backend.transport.BackendTransport, "transfer_hardcalls", observe_transfer)
     # The ordinary scans started index observation. Allow publication even
     # on a filesystem that only records change times to the nearest second.
     time.sleep(2.1)
     for workflow, ordinary in packed8_workflows:
-        transferred_rows.clear()
-        assert_repeated_scan_matches(workflow, ordinary, tmp_path, parity_jax_cache_directory)
-        width = metadata_integer(workflow.g_cli_options, "chunk_size")
-        rows = workflow.expected_row_count
-        assert transferred_rows == [min(width, rows - start) for start in range(0, rows, width)]
+        check_scan(workflow, ordinary, tmp_path)
     assert len(list(directory.glob("*.hardcall"))) == 1
+
+    if len(jax.local_devices()) != 1:
+        return
+    warmup = tmp_path / "warmup"
+    warmup.mkdir()
+    resident = tmp_path / "resident"
+    resident.mkdir()
+    with g.backend.hardcall_cache.resident_hardcalls(maximum_bytes=512 * 1024**2) as cache:
+        first_workflow, first_ordinary = packed8_workflows[0]
+        blocks = check_scan(first_workflow, first_ordinary, warmup)
+        assert cache.misses == blocks
+        assert cache.hits == 0
+        assert cache.resident_bytes > 0
+        for workflow, ordinary in packed8_workflows:
+            previous_hits = cache.hits
+            scanned = check_scan(workflow, ordinary, resident)
+            assert cache.hits == previous_hits + scanned
+            assert cache.misses == blocks
+    assert cache.resident_bytes == 0
 
 
 @pytest.mark.skipif(

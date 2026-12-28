@@ -2186,3 +2186,56 @@ were faster in all eight pairs for each chromosome. Loading an existing
 file bypasses the encoder, so the smaller changes on load cannot be
 attributed to AVX2. All 96 measurements returned the same words as
 the reference for that chromosome.
+
+## Reusing two-bit words on the GPU
+
+Job 110107 compared repeated uploads of a warm host matrix with reuse of
+its device words on a V100 PCIe with 16 GiB, eight physical CPU cores
+and four writers. Each input used 2,504 samples. The full chr10 scan
+covered 1,515,830 rows in 93 blocks. The full chr22 scan covered 418,943
+rows in 26 blocks. Each final block retained only its logical rows.
+The retained payloads were 951,941,240 and 263,096,204 bytes respectively.
+
+The [individual pairs](gpu-resident-hardcalls-2026-12-28.csv) include
+all observations. In the `resident` experiment both arms kept the device
+allocation live. The control uploaded the words again. The prototype
+pinned a single immutable host allocation for the life of each process.
+The integrated implementation uses a verified index generation and range
+instead of a pointer. It also checks the device, sample count, logical
+and padded widths, and successful completion of the filling call. Only
+the words are shared. Decoding, statistics, scoring and output still run
+for each phenotype. The following timings measure the prototype.
+
+| Input | Mode | Upload (ms) | Reuse (ms) | Paired time saved | Faster pairs |
+| --- | --- | ---: | ---: | ---: | ---: |
+| chr10 | QT | 274.82 | 202.19 | 27.46% | 12/12 |
+| chr10 | Binary | 266.38 | 212.57 | 21.43% | 12/12 |
+| chr10 | Binary with Firth | 404.76 | 267.49 | 34.61% | 12/12 |
+| chr22 | QT | 121.15 | 96.81 | 20.82% | 12/12 |
+| chr22 | Binary | 124.57 | 104.74 | 13.93% | 12/12 |
+| chr22 | Binary with Firth | 155.82 | 125.60 | 20.20% | 12/12 |
+
+Each time is the median of 12 full calls after warmup, with six pairs
+in each order and compilation forbidden. The percentage is the median
+of the savings within each pair. Timing includes output and excludes
+the first fill. Control latency varied, particularly for chr10 QT,
+where median savings by order were 67.52 and 145.73 ms. No outliers
+were removed. Every timed result matched the reference Parquet digest,
+row count and block count from job 108542.
+
+The independent `switch` experiment in the same file checked the existing
+multi-index host cache against the previous single-matrix build. It won
+all 36 pairs when alternating chromosomes, saving 73.65–83.16% per call
+across the six cases. These savings apply to a different access pattern
+and cannot be added to the GPU savings.
+
+### Direct two-bit scoring
+
+Job 110029 stopped during warmup because the direct scoring prototype
+changed the Parquet digests in the Firth workflow. Summary job 110673
+flagged this failure. A separate comparison in job 111257 checked all
+1,934,773 rows. The schema, variant order, missingness, correction
+choices and significance decisions at 0.05 and 5 × 10⁻⁸ matched.
+All 80,813 Firth-corrected rows were identical. The remaining score
+differences were within the project's absolute tolerances. The run
+provided no timed comparison, so it does not establish a speedup.
