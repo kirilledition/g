@@ -95,7 +95,7 @@ cache-keys = [
 line-length = 120
 target-version = "py314"
 include = ["*.py", "*.pyi", "*.ipynb", "pyproject.toml"]
-exclude = ["reference/", "scripts/", ".agents/", ".git/"]
+exclude = ["reference/", ".agents/", ".git/"]
 
 [tool.ruff.lint]
 fixable = ["ALL"]
@@ -133,12 +133,9 @@ ignore = [
 ]
 
 [tool.ruff.lint.per-file-ignores]
+"scripts/update_readme_code_summary.py" = ["D100", "D202"]
 "tests/*" = [
     "D", # docstrings
-]
-"scripts/*" = [
-    "D",    # docstrings
-    "T201", # allow print() in scripts
 ]
 
 [tool.ruff.lint.flake8-import-conventions]

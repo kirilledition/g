@@ -22,7 +22,6 @@ nav = [
     "public/input-files.md",
     "public/output-files.md",
     "public/resume-and-manifest.md",
-    "public/api-python.md",
     "public/performance-guide.md",
     "public/gpu-and-clusters.md",
     "public/all-of-us.md",
@@ -55,7 +54,6 @@ nav = [
     "development/compute-kernels.md",
     "development/performance-discovery.md",
     "development/simd-optimization-reference.md",
-    "development/symphony.md",
   ] },
 ]
 extra_css = ["assets/stylesheets/g-docs.css"]

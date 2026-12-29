@@ -2,3 +2,8 @@
 max_threads = 12
 max_depth = 3
 job_max_runtime_seconds = 14400
+
+# Use the flake's ctx7 CLI without changing the user's MCP transport.
+[[skills.config]]
+name = "context7-mcp"
+enabled = false

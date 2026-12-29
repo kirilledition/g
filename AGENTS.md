@@ -5,19 +5,21 @@ You are an AI coding assistant working on high-performance GPU-accelerated GWAS 
 ## **Environment & Tooling**
 
 * **Package Management:** uv (Python).
+* **Library documentation:** In this repository, use the [find-docs skill](.codex/skills/find-docs/SKILL.md) with `nix develop --command ctx7` for Context7 lookups. This takes precedence over user-level Context7 MCP instructions.
 * **Task Runner:** just. Always check the Justfile for available project-specific commands.  
 * **Linting & Formatting:** Ensure code passes before committing (use nix develop):  
   * just check
   * just test
-* New features should be implemented in separate git worktrees in ~/Projects/g-worktrees. History of that brunch should be on github. After feature is done, integrate to main and remove the worktree
-* On gauss server use slurm srun on landau node to run code that requires nvidia gpu. Use cantor or other free node with all available cores to run cpu workloads. Do not run heavy computation, compilations, large test suits on head gauss node.
+* Implement new features in separate Git worktrees under `~/Projects/g-worktrees`. Push the branch history to GitHub. After integration into `main`, remove the worktree.
+* On gauss, use SLURM `srun` on `landau` for NVIDIA GPU jobs. Use `cantor` or another free CPU node with all allocated cores for CPU workloads. Keep builds, heavy computation and large test suites off the login node.
    
 ## **Repository Structure**
 
-* src/: Unified source directory.  
+* src/: Python package and Rust bindings.
+* crates/ and native/: Rust workspace and native CUDA support.
 * tests/: Pytest suite for mathematical regressions and correctness.  
 * tooling/: Hydra-based internal CLI tools and reusable development tooling modules.
-* scripts/: Symphony-specific automation left untouched by the tooling migration.
+* scripts/: Maintenance scripts for the README code summary.
 * data/: Local git-ignored directory for 1KG variants and simulated phenotypes. **Never commit files in this directory.**  
 * documentation/: Project documentation.
 

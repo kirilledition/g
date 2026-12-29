@@ -9,27 +9,28 @@ but do not expose `nix`, `cargo`, `rustfmt`, or `cargo-clippy` directly.
 Linux native builds also require a `cc` compiler driver plus `mold` and
 `ld.mold` on `PATH`; the repo Cargo configuration uses them by default.
 
-If `just` is installed, use the local no-Nix lane for day-to-day iteration:
+With `just` and Cargo available, use the following commands on a workstation
+or compute node. `check-local` calls `cargo metadata` to check workspace
+boundaries.
 
 ```bash
 just check-local
 just test-local
 ```
 
-Equivalent commands without `just`:
+For a prepared environment without Cargo, run the Python checks directly.
+Use `--no-sync` to avoid rebuilding the extension.
 
 ```bash
-uv run ruff format --check .
-uv run ruff check .
-uv run ty check src tests scripts tooling
-uv run pytest tests/test_regenie2_linear.py tests/test_regenie2_binary.py
-uv run pytest tests/ -m "not phase0_data and not phase1_parity"
+uv run --no-sync ruff format --check .
+uv run --no-sync ruff check .
+uv run --no-sync ty check src tests scripts tooling deploy/workbench
+uv run --no-sync pytest tests/test_regenie2_linear.py tests/test_regenie2_binary.py
+uv run --no-sync pytest tests/ -m "not phase0_data and not phase1_parity"
 ```
 
-The pytest commands are the normal local smoke for the installed native
-extension. When a Rust toolchain is available to maturin, they also exercise
-extension rebuilds through the `uv` cache keys. For an explicit
-native-extension compile smoke in that environment, run:
+These tests use the installed native extension. When a Rust toolchain is
+available, verify that the extension still builds with the following command.
 
 ```bash
 uv run maturin develop

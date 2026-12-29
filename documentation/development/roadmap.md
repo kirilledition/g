@@ -34,10 +34,10 @@ Parquet dataset output.
 
 ## Tracked Follow-Ups
 
-Roadmap work should be tracked in Linear rather than as unchecked tasks in this
-file. The current docs-task audit generated focused follow-ups for packed8
-custom-kernel profiling and binary benchmark diagnostics. See
-[Agent Memory](../scratchpad/memory.md) for the audit summary and Linear links.
+The documentation audit identified two areas for further measurement. Profile
+the packed8 custom kernel and investigate the binary benchmark diagnostics.
+Use the [performance discovery playbook](performance-discovery.md) to record
+the baseline and validation procedure for each.
 
 The `.bgi` follow-up must preserve the current index-free BGEN scan as a
 fallback, validate that the index belongs to the exact opened BGEN source, and

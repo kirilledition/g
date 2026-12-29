@@ -25,9 +25,6 @@ slurm_cpu_memory := env_var_or_default('GWAS_ENGINE_CPU_MEMORY', env_var_or_defa
 slurm_cpu_extra_arguments := env_var_or_default('GWAS_ENGINE_CPU_EXTRA_ARGS', env_var_or_default('GWAS_ENGINE_SLURM_EXTRA_ARGS', ''))
 slurm_cpu_exclusive := env_var_or_default('GWAS_ENGINE_SLURM_EXCLUSIVE', '1')
 server_env := '. tooling/server/server_env.sh'
-symphony_elixir_dir := env_var_or_default('SYMPHONY_ELIXIR_DIR', '/mnt/beegfs/kirill/Projects/symphony/elixir')
-symphony_port := env_var_or_default('SYMPHONY_PORT', '4000')
-symphony_worktree_root := env_var_or_default('SYMPHONY_WORKTREE_ROOT', '/mnt/beegfs/kirill/Projects/g-worktrees/symphony')
 cuda_native_sources := 'native/cuda-driver/cuda_driver.h crates/compute-cuda/native/firth_components_ffi.cc crates/compute-cuda/native/firth_components_kernel.cu crates/genotype-cuda/native/nvcomp_abi.h crates/genotype-cuda/native/packed8_deflate_ffi.cc crates/genotype-cuda/native/packed8_kernel.cu'
 
 default: help
@@ -152,7 +149,7 @@ data-build-patched-regenie:
 server-setup-tools:
     UV_CACHE_DIR="${UV_CACHE_DIR:-/tmp/g-uv-cache}" UV_LINK_MODE="${UV_LINK_MODE:-copy}" uv run --no-project --with 'hydra-core==1.3.8' --with 'pooch==1.9.0' python -m tooling.cli.server --config-name server_bootstrap_tools
 
-# Bootstrap a CPU-only development environment on the login node
+# Bootstrap the development environment on a workstation or compute node
 dev-bootstrap:
     {{ server_env }} && uv python install {{ python_version }}
     {{ server_env }} && uv sync --python {{ python_version }} --group dev
@@ -259,28 +256,6 @@ doctor-jax:
     {{ server_env }} && uv sync --group dev --frozen --no-install-project --inexact
     {{ server_env }} && PYTHONPATH=src:. uv run --no-sync python -m tooling.cli.performance --config-name performance_jax_runtime
 
-# Check local Symphony prerequisites without starting the daemon
-symphony-doctor:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    . tooling/server/server_env.sh
-    symphony_env_file="${SYMPHONY_ENV_FILE:-$HOME/.config/g-symphony/env}"
-    if [[ -f "${symphony_env_file}" ]]; then
-      set -a
-      . "${symphony_env_file}"
-      set +a
-    fi
-    if ! command -v python3 >/dev/null 2>&1; then
-      echo "FAIL python3 command: not found on PATH" >&2
-      echo "  Remediation: Install Python 3 or load the server development environment." >&2
-      exit 1
-    fi
-    python3 scripts/symphony_doctor.py \
-      --repository-root "${PWD}" \
-      --symphony-env-file "${symphony_env_file}" \
-      --symphony-elixir-dir "{{symphony_elixir_dir}}" \
-      --symphony-worktree-root "{{symphony_worktree_root}}"
-
 # --- documentation ---
 
 # Serve the Zensical documentation site locally
@@ -296,78 +271,6 @@ docs-build:
 # Build documentation and verify dynamic rendering guardrails
 docs-check: docs-build
     uv run --no-sync python -m tooling.debug.check_docs_rendering
-
-# --- Symphony ---
-
-# Run Symphony against the repo workflow template
-symphony-run:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    . tooling/server/server_env.sh
-    symphony_env_file="${SYMPHONY_ENV_FILE:-$HOME/.config/g-symphony/env}"
-    if [[ -f "${symphony_env_file}" ]]; then
-      set -a
-      . "${symphony_env_file}"
-      set +a
-    fi
-    if [[ -z "${LINEAR_API_KEY:-}" ]]; then
-      echo "Missing LINEAR_API_KEY. Add it to ${symphony_env_file}." >&2
-      exit 1
-    fi
-    if [[ -z "${LINEAR_PROJECT_SLUG:-}" ]]; then
-      echo "Missing LINEAR_PROJECT_SLUG. Add it to ${symphony_env_file}." >&2
-      exit 1
-    fi
-    if [[ ! "${LINEAR_PROJECT_SLUG}" =~ ^[A-Za-z0-9._-]+$ ]]; then
-      echo "LINEAR_PROJECT_SLUG contains unexpected characters." >&2
-      exit 1
-    fi
-    mkdir -p "{{symphony_worktree_root}}"
-    runtime_workflow="${SYMPHONY_RUNTIME_WORKFLOW:-/tmp/g-symphony-${USER:-user}.WORKFLOW.md}"
-    escaped_project_slug="$(printf '%s' "${LINEAR_PROJECT_SLUG}" | sed 's/[#&\\]/\\&/g')"
-    sed "s#__LINEAR_PROJECT_SLUG__#${escaped_project_slug}#g" WORKFLOW.md > "${runtime_workflow}"
-    cd "{{symphony_elixir_dir}}"
-    exec mise exec -- ./bin/symphony \
-      --i-understand-that-this-will-be-running-without-the-usual-guardrails \
-      --port "{{symphony_port}}" \
-      "${runtime_workflow}"
-
-# Safely fast-forward the local main checkout after a Symphony direct merge
-symphony-sync-main *arguments:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    repository_root="{{ justfile_directory() }}"
-    cd "${repository_root}"
-    . tooling/server/server_env.sh
-    uv run --no-sync python -m tooling.cli.symphony_sync_main --repository "${repository_root}" {{ arguments }}
-
-# Dry-run stale Symphony worktree and branch cleanup
-symphony-cleanup *arguments:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    . tooling/server/server_env.sh
-    symphony_env_file="${SYMPHONY_ENV_FILE:-$HOME/.config/g-symphony/env}"
-    if [[ -f "${symphony_env_file}" ]]; then
-      set -a
-      . "${symphony_env_file}"
-      set +a
-    fi
-    export SYMPHONY_WORKTREE_ROOT="{{symphony_worktree_root}}"
-    uv run python -m tooling.cli.symphony_cleanup --repository "$PWD" --worktree-root "{{symphony_worktree_root}}" {{ arguments }}
-
-# Apply stale Symphony worktree cleanup after reviewing symphony-cleanup
-symphony-cleanup-apply *arguments:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    . tooling/server/server_env.sh
-    symphony_env_file="${SYMPHONY_ENV_FILE:-$HOME/.config/g-symphony/env}"
-    if [[ -f "${symphony_env_file}" ]]; then
-      set -a
-      . "${symphony_env_file}"
-      set +a
-    fi
-    export SYMPHONY_WORKTREE_ROOT="{{symphony_worktree_root}}"
-    uv run python -m tooling.cli.symphony_cleanup --repository "$PWD" --worktree-root "{{symphony_worktree_root}}" --apply {{ arguments }}
 
 # --- SLURM substrates ---
 
@@ -807,7 +710,7 @@ test-local-focused:
     uv sync --group dev --frozen --no-install-project
     PYTHONPATH=src:. uv run --no-sync pytest --confcutdir=tests/parity tests/parity/test_regenie_parity_harness.py
 
-# Non-heavy no-Nix test suite
+# Run the non-data suite without Nix on a workstation or compute node
 test-local:
     uv run pytest tests/ -m "not phase0_data and not phase1_parity"
 

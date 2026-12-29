@@ -23,8 +23,6 @@ DEFAULT_DOCUMENTATION_PATHS = (
     Path("documentation/development/justfile.md"),
     Path("documentation/development/tooling.md"),
     Path("documentation/development/server-gauss-slurm.md"),
-    Path("documentation/development/symphony.md"),
-    Path("WORKFLOW.md"),
 )
 ALLOWED_RECIPE_PREFIXES = {
     "bench",
@@ -46,7 +44,6 @@ ALLOWED_RECIPE_PREFIXES = {
     "rust",
     "server",
     "slurm",
-    "symphony",
     "test",
     "typecheck",
     "upgrade",

@@ -54,7 +54,8 @@ recipe should use `--config-name`.
 
 ## Core Development
 
-Use these on the login node when they are lightweight:
+Run these commands on a workstation or compute node. On gauss, follow the
+[SLURM guide](server-gauss-slurm.md) to submit builds and tests.
 
 ```bash
 just doctor

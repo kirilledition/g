@@ -4,12 +4,13 @@
 | --- | --- | --- |
 | Pre-release draft; server-specific development operations | main branch as of 2026-06-30 gauss SLURM workflows | Development maintainers |
 
-This repository was originally developed inside the Nix flake on a personal machine. On the Ubuntu SLURM server, keep `just` as the single entrypoint and split work between:
+Use `just` to submit work from the gauss login node.
 
-- login node: dependency sync, formatting, linting, CPU-only tests, lightweight iteration
-- GPU node (`landau` by default): JAX CUDA probing, GPU tests, GPU benchmarks, REGENIE profiling
-- CPU compute node (`cantor` by default): full CPU validation, Rust builds/tests,
-  Python test parallelism, CPU-heavy benchmark runs
+- Keep inspection, planning, and lightweight checks on the login node.
+- Use the GPU node (`landau` by default) for JAX CUDA probing, GPU tests, GPU
+  benchmarks, and REGENIE profiling.
+- Use a CPU compute node (`cantor` by default) for environment builds, CPU
+  validation, Rust builds and tests, data preparation, and CPU benchmarks.
 
 ## Required Host Tooling
 
@@ -29,56 +30,47 @@ comparing new benchmarks with older runs. You can install Python with
 
 ## Bootstrap
 
-First-run setup before `just` is available:
+Before `just` is available, run the bootstrap in a CPU allocation. Start in the
+repository root.
 
 ```bash
-UV_CACHE_DIR=/tmp/g-uv-cache uv run --no-project \
-  --with 'hydra-core==1.3.8' \
-  --with 'pooch==1.9.0' \
-  python -m tooling.cli.server --config-name server_bootstrap_tools
+srun --nodelist=cantor --ntasks=1 --cpus-per-task=40 --exclusive \
+  env UV_CACHE_DIR=/tmp/g-uv-cache uv run --no-project \
+    --with 'hydra-core==1.3.8' \
+    --with 'pooch==1.9.0' \
+    python -m tooling.cli.server --config-name server_bootstrap_tools
 source tooling/server/server_env.sh
 ```
 
 `--no-project` is required for this first run: it prevents `uv` from trying to
 compile `g` before the bootstrap has installed Mold.
 
-CPU-oriented login-node setup after the first-run dev-bootstrap:
+The development environment includes the native extension. Build it and check
+the toolchain on a compute node.
 
 ```bash
-just dev-bootstrap
-```
-
-GPU-capable environment:
-
-```bash
-just dev-bootstrap-gpu
-```
-
-Sanity checks:
-
-```bash
-just doctor-server
-just doctor
+just slurm-cpu-just dev-bootstrap
+just slurm-cpu-just doctor-server
+just slurm-cpu-just doctor
 just doctor-baselines
 ```
 
+For GPU work, run `just slurm-gpu-just dev-bootstrap-gpu` on the GPU node.
+
 ## Workflow Tiers
 
-Run quick iteration on the login node:
+With the environment already prepared, use these quick checks on the login
+node.
 
 ```bash
-just check-local
-just test-local
 just test-local-focused
 just perf-smoke
 just perf-compare BASE.json NEW.json
 ```
 
-`check-local` runs Python format/lint/type checks plus a focused native-extension
-smoke. `test-local` runs the non-data Python suite serially. These are the right
-commands for small edits and head-node feedback.
-
-Use one CPU SLURM node for full CPU validation:
+`test-local-focused` checks the external parity harness without building the
+project. Both `test-local` and `test` run the full non-data Python suite.
+Submit that suite and any checks that can trigger native builds through SLURM.
 
 ```bash
 just slurm-cpu-check
@@ -86,31 +78,20 @@ just slurm-cpu-test
 just slurm-cpu-rust-build
 just slurm-cpu-rust-test
 just slurm-cpu-coverage
-just slurm-gpu-test-parity-required
 ```
 
-`slurm-cpu-check` wraps `just check`. `slurm-cpu-test` runs the non-data Python
-suite with large-node pytest parallelism. External parity is deliberately a
-fresh GPU process: use the blocking GPU recipe above when the required local
-fixtures are present. Do not run full `just check`, full
-`just test`, Rust dependency builds, or Rust test builds directly on the login
-node.
+`slurm-cpu-check` wraps `just check`. `slurm-cpu-test` runs the non-data
+Python suite with parallel pytest workers. For external parity with the
+required local fixtures, use `just slurm-gpu-test-parity-required` in a
+separate GPU allocation.
 
-`perf-smoke` and `perf-compare` are intentionally login-node-safe. Do not run
-`perf-gpu`, full benchmark sweeps, or GPU commands directly on the
-login node.
-
-Prepare benchmark data only after `plink2` is available:
+After installing `plink2`, prepare benchmark data and generate the binary
+REGENIE Step 1 predictions on the CPU node. The baseline recipe includes
+`data-prepare`.
 
 ```bash
-just data-prepare
-```
-
-Generate binary REGENIE step 1 predictions required by binary step 2:
-
-```bash
-just data-baseline-binary
-just data-verify-binary-gpu-inputs
+just slurm-cpu-just data-baseline-binary
+just slurm-cpu-just data-verify-binary-gpu-inputs
 ```
 
 ## CPU Workflow Through SLURM
@@ -173,14 +154,11 @@ the full allocated CPU count through Cargo's own scheduler.
 
 Build-environment defaults:
 
-- Do not share one global Rust `target/` directory across Symphony worktrees by
-  default; that can reduce cold builds but risks cross-worktree contention and
-  confusing invalidation during unattended branch work.
+- Keep a separate Rust `target/` directory in each worktree to avoid build
+  contention and repeated invalidation across branches.
 - SLURM jobs default to `target/slurm/<node>/` because `target-cpu=native`
   artifacts are not safe to reuse across heterogeneous nodes. Set
   `CARGO_TARGET_DIR` explicitly to override this location.
-- Do not push every focused test through SLURM; local `check-local`,
-  `test-local`, and targeted `uv run pytest ...` remain faster for small edits.
 - Cargo uses the repo-local `.cargo/config.toml` for Linux Rust builds:
   `target-cpu=native` is enabled and `cc` selects Mold with
   `-fuse-ld=mold`. Run `just server-setup-tools` when `mold` or `ld.mold` is
@@ -273,8 +251,8 @@ Post-change timings on the same node and allocation:
 
 Use large-node validation when the command will compile Rust dependencies, build
 Rust tests, run the full Python suite, or combine Python and Rust checks. For
-single-file Python changes, targeted `uv run pytest tests/<file>.py` or
-`just test-local-focused` is usually faster than queueing a SLURM job.
+small Python checks that need no build, use `uv run --no-sync pytest` with
+a specific test name in an existing environment.
 
 The binary chr22 GPU run uses:
 
@@ -294,7 +272,7 @@ data/regenie2_binary_chr22_gpu.g/trait_0001_phenotype_binary.regenie2_binary.run
 
 ## Notes
 
-- `just upgrade-deps` is now Python-package only. Nix lockfile updates moved to `just upgrade-nix-lock`.
+- `just upgrade-deps` updates both Python and Nix dependencies. Use `just upgrade-python-deps` or `just upgrade-nix-lock` to update only one.
 - `just doctor-jax` should be treated as a host-specific check. On a login node without NVIDIA libraries, CPU fallback is expected.
 - JAX persistent compilation cache defaults to
   `<platform temporary directory>/<user>/g-jax-cache`; use TOML

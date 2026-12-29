@@ -5,8 +5,6 @@ tool:
     - documentation/development/justfile.md
     - documentation/development/tooling.md
     - documentation/development/server-gauss-slurm.md
-    - documentation/development/symphony.md
-    - WORKFLOW.md
 
 hydra:
   job:

@@ -56,6 +56,23 @@ just docs-build
 uv sync --frozen --group dev
 ```
 
+## Context7 documentation lookup
+
+The development shell provides `ctx7` from the pinned Nixpkgs input. Run the
+following commands from the project root. Inside `nix develop`, omit
+`nix develop --command`.
+
+```bash
+nix develop --command ctx7 --version
+nix develop --command ctx7 library Context7 "How do I query documentation?"
+nix develop --command ctx7 docs /upstash/context7 "How do I query documentation?"
+```
+
+In a trusted checkout, Codex uses the project’s `find-docs` skill and
+disables the `context7-mcp` skill. User-configured MCP servers remain
+available. Documentation queries require network access. Keep credentials
+and private data out of the repository and the query text.
+
 ## Local GPU check on NixOS
 
 Use the same flake and locked packages as the CPU setup. In a fresh shell on
@@ -96,12 +113,8 @@ setup belongs in [No-Nix Development](no-nix-development.md).
 
 ## Common Checks
 
-Login-node-safe local checks:
-
-```bash
-just check-local
-just test-local-focused
-```
+On the gauss login node, use `just test-local-focused` with a prepared
+environment. Run `just check-local` on a workstation or compute node.
 
 Repository-wide checks:
 
