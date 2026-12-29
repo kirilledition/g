@@ -12,14 +12,20 @@ repo_rust_directory="${tools_directory}/rust"
 repo_cargo_home="${repo_rust_directory}/cargo"
 repo_rustup_home="${repo_rust_directory}/rustup"
 
-export PATH="${tools_directory}/bin:${HOME}/.local/bin:${repo_cargo_home}/bin:${PATH}"
-export UV_CACHE_DIR="${UV_CACHE_DIR:-/tmp/g-uv-cache}"
-export UV_LINK_MODE="${UV_LINK_MODE:-copy}"
-if [ -z "${CARGO_HOME:-}" ] && [ -x "${repo_cargo_home}/bin/cargo" ]; then
-  export CARGO_HOME="${repo_cargo_home}"
-fi
-if [ -z "${RUSTUP_HOME:-}" ] && [ -x "${repo_cargo_home}/bin/rustup" ]; then
-  export RUSTUP_HOME="${repo_rustup_home}"
+if [ -n "${IN_NIX_SHELL:-}" ]; then
+  # Keep the shell toolchain and uv cache consistent across direct and just runs.
+  export PATH="${PATH}:${tools_directory}/bin:${repo_cargo_home}/bin"
+  export UV_CACHE_DIR="${UV_CACHE_DIR:-$(uv cache dir)}"
+else
+  export PATH="${tools_directory}/bin:${HOME}/.local/bin:${repo_cargo_home}/bin:${PATH}"
+  export UV_CACHE_DIR="${UV_CACHE_DIR:-/tmp/g-uv-cache}"
+  export UV_LINK_MODE="${UV_LINK_MODE:-copy}"
+  if [ -z "${CARGO_HOME:-}" ] && [ -x "${repo_cargo_home}/bin/cargo" ]; then
+    export CARGO_HOME="${repo_cargo_home}"
+  fi
+  if [ -z "${RUSTUP_HOME:-}" ] && [ -x "${repo_cargo_home}/bin/rustup" ]; then
+    export RUSTUP_HOME="${repo_rustup_home}"
+  fi
 fi
 export PYO3_PYTHON="${PYO3_PYTHON:-python3.14}"
 

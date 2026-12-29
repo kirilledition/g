@@ -7,7 +7,45 @@
 Use `uv` for dependency management and `just` for project commands. Run
 `just help` before choosing a task-specific recipe.
 
-## Start Here
+## Local CPU setup on NixOS
+
+From a fresh checkout on x86-64 Linux, use the flake's Python 3.14 and Rust
+toolchain. The first build needs access to the pinned dependencies. The Python
+environment includes CUDA libraries even for CPU runs. The smoke test creates
+its own inputs and needs neither a GPU nor a dataset download.
+
+```bash
+nix develop --no-update-lock-file
+export UV_FROZEN=1 UV_PYTHON_DOWNLOADS=never
+export JAX_PLATFORMS=cpu JAX_ENABLE_X64=true
+export CARGO_BUILD_JOBS=4 GWAS_ENGINE_PYTEST_WORKERS=1
+uv sync --frozen --group dev
+uv run --no-sync python -c 'import g._core, jax; print(g._core.__file__, jax.__version__, jax.devices()); assert jax.config.x64_enabled and jax.default_backend() == "cpu"'
+uv run --no-sync g --help
+uv run --no-sync g regenie --help
+uv run --no-sync pytest -q tests/test_qt_precision.py::test_native_qt_precision_and_resume
+```
+
+The test checks numerical precision, Parquet output and recovery from an
+interrupted run. The shell keeps Nix tools first when a recipe loads the
+server environment. It also provides the C++ runtime for Python wheels and
+the system headers for the pinned Clang-Tidy. Some prebuilt development
+tools expect the standard Linux ELF loader. The tested NixOS host provides
+it through `nix-ld`.
+
+Run the CPU checks in the same shell. The checks and documentation build
+switch dependency groups, so restore the development environment afterwards.
+
+```bash
+just check
+uv sync --frozen --group dev
+just rust-test
+just test
+just docs-build
+uv sync --frozen --group dev
+```
+
+## Other development environments
 
 ```bash
 just dev-bootstrap

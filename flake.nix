@@ -24,6 +24,19 @@
             "rustfmt"
           ];
         };
+        pythonLibraries = pkgs.lib.makeLibraryPath [
+          pkgs.python314
+          pkgs.stdenv.cc.cc.lib
+          pkgs.zlib
+        ];
+        # The pinned clang-tidy wheel runs outside the Nix compiler wrapper.
+        cxxHeaders = "${pkgs.stdenv.cc.cc}/include/c++/${pkgs.stdenv.cc.cc.version}";
+        clangSystemHeaders = pkgs.lib.concatStringsSep ":" [
+          cxxHeaders
+          "${cxxHeaders}/${pkgs.stdenv.hostPlatform.config}"
+          "${cxxHeaders}/backward"
+          "${pkgs.stdenv.cc.libc.dev}/include"
+        ];
         plink1Package = pkgs.stdenvNoCC.mkDerivation {
           pname = "plink";
           version = "1.90b7.11";
@@ -118,14 +131,19 @@
             ++ lib.optionals stdenv.isLinux [ mold ];
 
           shellHook = ''
-            export UV_PYTHON=python3.14
-            export PYO3_PYTHON=python3.14
+            export UV_PYTHON=${pkgs.python314}/bin/python3.14
+            # Recipes that request --python 3.14 must also use the shell interpreter.
+            export UV_PYTHON_PREFERENCE=only-system
+            export PYO3_PYTHON="$UV_PYTHON"
+            ${pkgs.lib.optionalString pkgs.stdenv.isLinux ''
+              export CPLUS_INCLUDE_PATH="${clangSystemHeaders}''${CPLUS_INCLUDE_PATH:+:$CPLUS_INCLUDE_PATH}"
+            ''}
             export CFLAGS="-D_DEFAULT_SOURCE ''${CFLAGS:+$CFLAGS}"
             export CXXFLAGS="-D_DEFAULT_SOURCE ''${CXXFLAGS:+$CXXFLAGS}"
             export JAVA_HOME=${pkgs.openjdk11_headless}
             export SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt
             export NIX_SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt
-            export LD_LIBRARY_PATH=${pkgs.python314}/lib:/run/opengl-driver/lib:''${NIX_LD_LIBRARY_PATH:+:$NIX_LD_LIBRARY_PATH}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+            export LD_LIBRARY_PATH="${pythonLibraries}:/run/opengl-driver/lib''${NIX_LD_LIBRARY_PATH:+:$NIX_LD_LIBRARY_PATH}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
             echo "GWAS Engine dev shell ready (uv, Rust, plink, plink2, regenie, Hail runtime tools)."
           '';
         };
