@@ -212,8 +212,9 @@ samples the inflated rows alone require 120 MiB. See the
 
 The opt-in regression `test_scheduled_packed8_preserves_logical_rows_and_isolates_invalid_mappings`
 runs with `GWAS_ENGINE_TEST_NATIVE_CUDA_PACKED8=1` in a GPU pytest process.
-Run the full chromosome parity tests before the regression in the same
-process so the native backend registers the targets. The regression covers
+Use `just test-gpu-local` to register the targets with the synthetic
+allele-symmetry CLI tests before the regressions. Keep the tests in one
+pytest process because registration is process-local. The regression covers
 all three return layouts, shared reads, a bad checksum, an invalid index,
 unused slots and compute padding. With the same opt-in,
 `test_scheduled_packed8_preserves_rows_across_inflate_split` checks aliases

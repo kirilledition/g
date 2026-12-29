@@ -45,6 +45,26 @@ just docs-build
 uv sync --frozen --group dev
 ```
 
+## Local GPU check on NixOS
+
+Use the same flake and locked packages as the CPU setup. In a fresh shell on
+a workstation with a compatible NVIDIA driver, run
+
+```bash
+nix develop --no-update-lock-file
+export UV_FROZEN=1 UV_PYTHON_DOWNLOADS=never CARGO_BUILD_JOBS=4
+uv sync --frozen --group dev
+nvidia-smi
+just doctor-jax
+just test-gpu-local
+```
+
+The recipe selects CUDA only for this process. It checks GPU placement,
+precision, resume, compressed genotypes and approximate Firth using generated
+inputs. It disables JAX memory preallocation so the desktop can share the card.
+For real scans, select the device in the
+[TOML configuration](../public/gpu-and-clusters.md).
+
 ## Other development environments
 
 ```bash

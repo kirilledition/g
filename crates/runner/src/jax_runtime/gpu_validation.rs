@@ -24,7 +24,7 @@ pub(crate) fn plan_jax_gpu_validation(
             status: JaxGpuValidationStatus::Failed,
             message: "JAX GPU execution was requested, but this process cannot see the NVIDIA driver or device files. \
                       Observed no /dev/nvidiactl, no /dev/nvidia-uvm, and no /proc/driver/nvidia. \
-                      Run on a GPU allocation/node or expose the NVIDIA devices to this container/session."
+                      Check the NVIDIA driver and device access in this session or container. On a cluster, request a GPU."
                 .into(),
         };
     }
@@ -32,10 +32,9 @@ pub(crate) fn plan_jax_gpu_validation(
         return JaxGpuValidationPlan {
             status: JaxGpuValidationStatus::Failed,
             message: "JAX GPU execution was requested, but no CUDA-enabled JAX backend could be initialized. \
-                      The JAX CUDA plugin failed while initializing the backend. Confirm that the process is running \
-                      on a GPU node, the NVIDIA driver is loaded, CUDA device files are visible, and the installed \
-                      JAX CUDA plugin matches the node driver/runtime. Install the GPU dependency group when needed, \
-                      for example: `uv sync --python 3.14 --group dev --group gpu`."
+                      Check the NVIDIA driver, device access and CUDA_VISIBLE_DEVICES in this session. \
+                      Verify that the driver supports the installed JAX CUDA plugin. In a source checkout, \
+                      restore the pinned CUDA dependencies with `uv sync --frozen`."
                 .into(),
         };
     }
@@ -82,6 +81,7 @@ mod tests {
         let plan = plan_jax_gpu_validation(true, true, &[]);
         assert_eq!(plan.status, JaxGpuValidationStatus::Failed);
         assert!(plan.message.contains("no CUDA-enabled JAX backend could be initialized"));
+        assert!(plan.message.contains("`uv sync --frozen`"));
     }
 
     #[test]

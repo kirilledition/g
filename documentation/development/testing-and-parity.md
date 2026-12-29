@@ -15,6 +15,7 @@ share the same defect.
 | --- | --- | --- |
 | External-contract harness | `just test-local-focused` | Login-node safe; reads metadata and tiny in-memory frames only. |
 | Active non-data Python suite | `just test-local` | Run on an appropriate CPU allocation when JAX compilation would be material. |
+| Local CUDA regressions | `just test-gpu-local` | Run on an NVIDIA workstation or GPU allocation with generated inputs. |
 | Optional external parity | `just test-parity` | Full chr22 GPU work when fixtures exist; missing local fixtures skip. |
 | Blocking required-fixture parity | `just slurm-gpu-test-parity-required` | Serialized GPU-node release gate for all three workflows; missing fixtures fail the test. |
 | Full repository suite | `just test-full` | GPU allocation only; CPU and parity tests run in separate processes. |

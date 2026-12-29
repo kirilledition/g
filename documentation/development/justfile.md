@@ -10,6 +10,12 @@ workflows and delegates workflow truth to saved Hydra configs under
 
 Run `just help` for the full recipe list.
 
+## Local GPU tests
+
+Run `just test-gpu-local` on an NVIDIA workstation or inside a GPU allocation.
+It runs the native CUDA and precision tests on generated inputs in a single
+pytest worker. See [the NixOS setup](index.md#local-gpu-check-on-nixos).
+
 ## All of Us and Workbench
 
 These recipes select saved configs for the experimental

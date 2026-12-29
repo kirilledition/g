@@ -843,6 +843,22 @@ test-cpu:
 # Run the non-data Python suite on an appropriate CPU allocation.
 test: test-cpu
 
+# Exercise the native CUDA targets and CLI on generated inputs without a scheduler
+test-gpu-local:
+    # The allele-symmetry CLI run registers CUDA FFI targets in this pytest process.
+    JAX_PLATFORMS=cuda JAX_ENABLE_X64=true XLA_PYTHON_CLIENT_PREALLOCATE=false \
+      G_REGENIE_PARITY_DEVICE=gpu GWAS_ENGINE_TEST_NATIVE_CUDA_FIRTH=1 GWAS_ENGINE_TEST_NATIVE_CUDA_PACKED8=1 \
+      uv run --frozen --group dev pytest -n 0 -q -rs \
+      tests/test_firth_allele_symmetry.py \
+      tests/test_compressed_genotype.py::test_scheduled_packed8_preserves_logical_rows_and_isolates_invalid_mappings \
+      tests/test_compressed_genotype.py::test_scheduled_packed8_preserves_rows_across_inflate_split \
+      tests/test_regenie2_binary_cuda_firth.py::test_cuda_component_block_boundaries \
+      tests/test_regenie2_binary_cuda_pseudo.py::test_compact_pseudo_matches_jax_decisions_and_state \
+      tests/test_regenie2_binary_cuda_pseudo.py::test_cuda_firth_iterations_match_jax \
+      tests/test_regenie2_binary_scalar_firth.py::test_mixed_scalar_batch_preserves_independent_solver_results \
+      tests/test_regenie2_binary_pipeline.py::test_interleaved_firth_candidates_keep_original_variant_order \
+      tests/test_qt_precision.py::test_native_qt_precision_and_resume
+
 # Run CPU tests and external parity in separate processes so JAX backend policy
 # is established independently for each lifecycle.
 test-full:

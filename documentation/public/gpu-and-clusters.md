@@ -11,9 +11,9 @@
 device = "gpu" # or "cpu"
 ```
 
-CPU support is installed by the base runtime dependencies. GPU support requires the
-[GPU installation flow](installation.md#gpu-install-from-source) and a scheduler allocation on a GPU
-node.
+The [source installation](installation.md#gpu-install-from-source) includes
+CUDA-enabled JAX. A workstation with a compatible NVIDIA driver can run
+`g` directly. On a managed cluster, request a GPU allocation first.
 
 GPU acceleration is workload-dependent. Single-trait runs can be limited by BGEN decode, host-device
 transfer, or output writing rather than JAX compute.
@@ -48,31 +48,26 @@ or I/O-bound runs when:
 - approximate-Firth candidate density is low enough that GPU work is sparse;
 - the command repeatedly changes shapes and recompiles.
 
-## What To Check First
-
-Run these checks inside the same environment and allocation where the scan will
-run:
-
-```bash
-hostname
-uv run python -c "import jax; print(jax.devices())"
-uv run g regenie --help
-```
-
-If JAX does not list the expected GPU, fix the node allocation, driver, CUDA, or
-JAX install before tuning `g`.
-
 ## Probe the JAX Runtime
 
-Run this check in the same environment and on the same kind of node where the scan will run:
+On a workstation, open the environment you will use for the scan. On a cluster,
+run the same checks inside the job allocation. From a synced source checkout, run
 
 ```bash
-uv run python -c "import jax; print(jax.devices())"
+nvidia-smi
+JAX_PLATFORMS=cuda uv run --no-sync python -c "import jax; print(jax.devices('gpu'))"
+uv run --no-sync g regenie --help
 ```
 
-If JAX cannot see the expected accelerator, fix the driver, CUDA, or JAX wheel environment before
-measuring `g` performance. On a login node without NVIDIA devices, a CPU-only result can be
-expected even when the GPU environment is otherwise valid.
+Expect a CUDA device such as `CudaDevice(id=0)`. If the probe fails, check the
+NVIDIA driver and whether `CUDA_VISIBLE_DEVICES` hides the card. Restore the
+locked environment with `uv sync --frozen` if dependencies have drifted.
+
+Set `device = "gpu"` in the scan's `[compute]` section. Run
+`uv run --no-sync g regenie --config gpu.toml` with your complete configuration.
+Check the log for `Selected JAX platform cuda` and `JAX GPU validation succeeded`.
+A NixOS smoke test with generated inputs is in the
+[development guide](../development/index.md#local-gpu-check-on-nixos).
 
 ## Generic SLURM GPU Job
 
@@ -183,8 +178,8 @@ R580-or-newer driver. Upgrade the cluster hardware and driver before changing
 the project to the CUDA 13 extra.
 
 Binary approximate-Firth GPU runs use CUDA for component evaluation and
-for the inner pseudo-logistic loop on batches with 64 sample positions.
-Other sample widths retain the JAX inner loop. The CUDA kernels require
+for the inner pseudo-logistic loop at widths of 64 or 129 through 16,384
+sample positions. Other widths retain the JAX inner loop. The CUDA kernels require
 driver API 12.2 or newer and compute capability 7.0 or newer. Selection is
 automatic and independent of nvCOMP. If the capability check or either
 target registration fails, `g` continues the GPU run with JAX for both
