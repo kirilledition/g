@@ -12,7 +12,9 @@ from g.compute.regenie2_linear import state as regenie2_linear_state
 type Regenie2MultiLinearChunkResult = association_result.AssociationResult[jax.Array, None]
 
 
-CUDA_TRAIT_TILE_SIZE = 8
+# Keep one projection geometry across panel widths. Four trait rows plus
+# the intercept and two covariates fit in an eight-row matrix tile.
+CUDA_TRAIT_TILE_SIZE = 4
 LINEAR_STATIC_ARGUMENTS = ("linear_minimum_variance", "linear_relative_variance_tolerance")
 
 
@@ -217,21 +219,16 @@ def compute_regenie2_linear_chunk_trait_major_variant_major_core(
         return evaluate_panel(raw_covariance_with_phenotype, correction, adjusted_squares)
 
     def cuda_panel() -> Regenie2MultiLinearChunkResult:
-        # Keep the tile through the final statistics. Slicing earlier lets
-        # XLA fuse the one-trait correction differently from a wider panel.
-        def evaluate_tile(inputs: tuple[jax.Array, jax.Array, jax.Array]) -> Regenie2MultiLinearChunkResult:
-            covariance, coordinates, sum_squares = inputs
-            correction = jax.lax.optimization_barrier(coordinates @ covariate_projection_coordinates)
-            return jax.lax.optimization_barrier(evaluate_panel(covariance, correction, sum_squares))
-
-        tiles = (
-            fixed_height_rows(raw_covariance_with_phenotype, CUDA_TRAIT_TILE_SIZE),
-            fixed_height_rows(response_coordinates, CUDA_TRAIT_TILE_SIZE),
-            fixed_height_rows(adjusted_squares, CUDA_TRAIT_TILE_SIZE),
+        # Keep the contraction height fixed, then evaluate all traits together.
+        # With statistics inside the map, XLA can fuse a one-tile panel
+        # differently and change low bits when a fifth trait is added.
+        tiles = fixed_height_rows(response_coordinates, CUDA_TRAIT_TILE_SIZE)
+        products = jax.lax.map(
+            lambda tile: jax.lax.optimization_barrier(tile @ covariate_projection_coordinates), tiles
         )
-        estimates = jax.lax.map(evaluate_tile, tiles)
         trait_count, variant_count = raw_covariance_with_phenotype.shape
-        return jax.tree.map(lambda field: field.reshape(-1, variant_count)[:trait_count], estimates)
+        correction = products.reshape(-1, variant_count)[:trait_count]
+        return evaluate_panel(raw_covariance_with_phenotype, jax.lax.optimization_barrier(correction), adjusted_squares)
 
     return jax.lax.platform_dependent(cuda=cuda_panel, default=standard_panel)
 

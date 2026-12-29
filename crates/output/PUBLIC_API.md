@@ -94,7 +94,9 @@ genotype summary policy `float64_moments_exact_constant_dosage_v2`
 and the LOCO policy
 `scaled_prediction_full_null_variance_v1`. QT also fingerprints
 `linear_reduction_policy`, `linear_variance_policy`, `linear_score_status_policy`
-and `linear_tail_policy`. The variance policy covers the exact rejection of
+and `linear_tail_policy`. CUDA quantitative runs use
+`independent_trait_reductions_cuda4_v3` for four-row trait tiles. CPU
+quantitative runs retain `independent_trait_reductions_v2`. The variance policy covers the exact rejection of
 constant dosages when the leading covariate is an intercept.
 Approximate Firth fingerprints `approximate_firth_sparse_dispatch_policy`
 for the exact observed minor allele count and the check of imputed

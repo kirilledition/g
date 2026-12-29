@@ -24,6 +24,11 @@ per-phenotype timing report failed. An interrupted run with the same
 diagnostic failure retains its typed interruption after a successful flush.
 A failed flush remains an execution failure.
 
+`AssociationBackend::supports_binary_dosage_storage` defaults to false.
+A backend that opts in can receive independently owned binary32 dosage
+arrays for binary traits on the host dosage path. Linear deliveries still
+use binary64 dosages. Packed inputs retain their original representation.
+
 The backend receives aligned phenotype, covariate and chromosome prediction
 matrices as binary64 buffers. Quantitative preflight and computation preserve
 this precision. For binary traits the input values were parsed as binary32

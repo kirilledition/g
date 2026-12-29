@@ -2,7 +2,7 @@
 
 | Status | Applies to | Owner |
 | --- | --- | --- |
-| Pre-release draft; guidance, not a benchmark guarantee | CPU and GPU Step 2 implementation as of 2026-12-23 | Public user docs |
+| Pre-release draft; guidance, not a benchmark guarantee | CPU and GPU Step 2 implementation as of 2026-12-29 | Public user docs |
 
 Performance depends on genotype format, trait mode, phenotype count, BGEN
 decode cost, host-device transfer, JAX compilation, Parquet writing, storage, and
@@ -45,6 +45,14 @@ preserve rare-allele variance in large cohorts. This adds reduction work to the
 native-summary path; raw moments alone cannot safely reconstruct that variance.
 Unshifted variants continue to use the supplied native sums of squares.
 
+For quantitative packed8 data the decoder looks up one binary64 dosage for
+each weighted byte sum. The table uses the same division by 255 as the
+scalar calculation. CUDA projects four trait rows at a time, keeping
+the same matrix height when a panel gains or loses traits. The previous
+eight-row CUDA policy can round matrix products differently. Finish a
+partial quantitative GPU run with its original build or choose a fresh
+output directory. CPU quantitative runs retain their previous resume policy.
+
 Covariate preparation uses `float64` conditioning and QR once per aligned
 sample group. Quantitative analysis uses `float64` for the basis, residuals,
 decoded dosages, moments, score operands and four association statistics.
@@ -78,6 +86,16 @@ Binary scoring also checks whether dosages vary across samples. The decoded
 path carries that check through its existing sample tiles; the materialized
 path performs a per-variant comparison reduction.
 
+For CPU score-only runs on BGEN dosages, the decoder computes statistics
+and imputes missing calls before rounding the matrix to the same binary32
+values consumed by JAX. Each queued block owns its result. The decoder
+retains a private binary64 workspace across blocks. Faster production can
+raise peak host memory because more blocks overlap. On a Ryzen 7 9800X3D
+with 2,504 samples and 16,384 variants per block, process peak RSS rose
+from about 1.7 GiB to 2.3–2.5 GiB. Check the allocation and reduce `bsize`
+when memory is tight. CPU approximate Firth retains its previous conversion
+path, and quantitative association keeps binary64 dosages.
+
 For packed8 binary input, approximate Firth retains the packed chunk and decodes
 only selected correction rows. It avoids keeping a full float32 dosage matrix
 alive through scoring and correction; correction capacity and sample count
@@ -94,7 +112,10 @@ discarded updates zero pseudo-logistic iterations or line-search attempts.
 Active variants retain their configured limits, precision and convergence
 checks. Benefits depend on candidate density and fallback frequency.
 When capacity is twice the batch size and the dense and compact streams
-each fit one nonempty batch, the GPU path dispatches both together.
+each fit one nonempty batch, the GPU path dispatches both together if
+every sparse fit stays within the compact carrier limit. All samples then participate
+in each dense fit, so the excluded samples contribute exactly zero deviance.
+A sparse fit above the limit still uses the full-width masked calculation.
 Larger streams use the usual spill handling. This optimization is
 independent of the number of phenotype groups.
 
@@ -144,6 +165,15 @@ process-policy compatibility before starting. Run-owned input, output, and
 resume preflight remains per entry. The process reuses JAX/CUDA state, compiled
 executables, and verified BGEN indexes. Shape changes may compile an additional
 executable, so group configs with stable shapes when throughput is the priority.
+
+On one RTX 4080 SUPER with the 1KG chromosome 22 fixture (2,504 samples,
+418,943 variants), three quantitative scans took 3.10 s as separate
+processes and 1.32 s as one batch. A quantitative scan, a binary score scan
+and a binary approximate-Firth scan took 3.64 s and 2.24 s respectively.
+These are local medians of two groups per method in A–B–B–A order after
+warming a shared disk cache. They include process startup, output and exit.
+Each scan used its own output directory. The optional resident cache was
+disabled. Measure the entire series when deciding whether to use batch mode.
 
 Approximate-Firth chunk executables specialize on correction settings and
 prepared chromosome operands. Changing only the null-logistic or null-Firth

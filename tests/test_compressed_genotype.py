@@ -140,13 +140,18 @@ def install_fake_packed8_ffi(
 
 
 def test_compiled_linear_dosage_preserves_every_packed8_numerator() -> None:
-    """Match direct binary64 division for every valid dosage after JIT compilation."""
-    numerators = np.arange(511, dtype=np.int32)
-    complement = 510 - numerators
-    pairs = np.stack((complement // 2, complement % 2), axis=-1).astype(np.uint8)
-    decoded = jax.jit(genotype.decode_packed8_linear_dosage)(jnp.asarray(pairs[None]))
-    expected = numerators[None].astype(np.float64) / 255
-    np.testing.assert_array_equal(np.asarray(decoded), expected, strict=True)
+    """Match binary64 division bit for bit across the entire pair of input bytes."""
+    byte_values = np.arange(256, dtype=np.uint8)
+    pairs = np.stack(np.meshgrid(byte_values, byte_values, indexing="ij"), axis=-1)
+    decoded = jax.jit(genotype.decode_packed8_linear_dosage)(jnp.asarray(pairs))
+    expected = (510 - 2 * pairs[:, :, 0].astype(np.int32) - pairs[:, :, 1]).astype(np.float64) / 255
+    np.testing.assert_array_equal(np.asarray(decoded).view(np.uint64), expected.view(np.uint64), strict=True)
+
+
+def test_linear_dosage_rejects_disabled_double_precision() -> None:
+    """Prevent silent truncation of the dosage table in an FP32 process."""
+    with jax.enable_x64(new_val=False), pytest.raises(RuntimeError, match="require JAX x64"):
+        genotype.decode_packed8_linear_dosage(jnp.zeros((1, 1, 2), dtype=jnp.uint8))
 
 
 @pytest.mark.parametrize(

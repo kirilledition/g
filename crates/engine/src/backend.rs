@@ -86,6 +86,11 @@ pub trait AssociationBackend: Send + Sync {
     /// Return the genotype delivery modes supported by this backend instance.
     fn genotype_delivery_capability(&self) -> GenotypeDeliveryCapability;
 
+    /// Accept host-decoded binary-trait dosages rounded to binary32 after imputation.
+    fn supports_binary_dosage_storage(&self) -> bool {
+        false
+    }
+
     /// Accept prepared two-bit calls for an identity selection without a resident GPU cache.
     fn supports_prepared_hardcalls(&self) -> bool {
         false

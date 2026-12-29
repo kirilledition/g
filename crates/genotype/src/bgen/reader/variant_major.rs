@@ -251,7 +251,11 @@ impl BgenReadSession<'_> {
         let compute_output_value_count = compute_variant_count
             .checked_mul(read_shape.selected_sample_count)
             .ok_or_else(|| BgenError::Range("Integer overflow while sizing compute dosage BGEN output.".to_string()))?;
-        let mut output_values = Vec::<f64>::with_capacity(compute_output_value_count);
+        let scratch_pool =
+            self.binary_dosage_scratch.as_ref().filter(|_| !statistics_policy.retain_imputed_dosage_square_sum);
+        let mut output_values = scratch_pool
+            .and_then(|pool| pool.take_matching(|values| values.capacity() >= compute_output_value_count))
+            .unwrap_or_else(|| Vec::with_capacity(compute_output_value_count));
         let statistics = {
             let uninitialized_output = &mut output_values.spare_capacity_mut()[..compute_output_value_count];
             let (logical_output, compute_tail) = uninitialized_output.split_at_mut(logical_output_value_count);
@@ -273,7 +277,18 @@ impl BgenReadSession<'_> {
             // compute allocation before success is published.
             output_values.set_len(compute_output_value_count);
         }
-        Ok(OwnedVariantMajorDecode { genotypes: OwnedGenotypeBuffer::Dosage(output_values), statistics })
+        let genotypes = if let Some(pool) = scratch_pool {
+            // Round only the final imputed values. Each queued batch owns its
+            // binary32 output independently of this session's decoder scratch.
+            #[expect(clippy::cast_possible_truncation, reason = "Binary association uses binary32 input arrays.")]
+            let binary_values = output_values.par_iter().map(|&value| value as f32).collect();
+            output_values.clear();
+            pool.release(output_values);
+            OwnedGenotypeBuffer::BinaryDosage(binary_values)
+        } else {
+            OwnedGenotypeBuffer::Dosage(output_values)
+        };
+        Ok(OwnedVariantMajorDecode { genotypes, statistics })
     }
 
     fn decode_owned_packed8_batch(

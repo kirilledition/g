@@ -45,6 +45,7 @@ pub struct BgenReadSession<'reader> {
     pub(super) reader: &'reader BgenReaderCore,
     pub(super) sample_selection: SampleSelection,
     info_selection: OnceLock<super::decode::InfoSelection>,
+    binary_dosage_scratch: Option<crate::common::SessionBufferPool<Vec<f64>>>,
     pub(super) packed8_buffer_pool: Arc<Packed8BufferPool>,
     pub(super) compressed_packed8_state: OnceLock<super::raw_deflate::CompressedPacked8SessionState>,
 }
@@ -227,6 +228,7 @@ impl BgenReaderCore {
             reader: self,
             sample_selection,
             info_selection: OnceLock::new(),
+            binary_dosage_scratch: None,
             packed8_buffer_pool: Arc::new(Packed8BufferPool::default()),
             compressed_packed8_state: OnceLock::new(),
         })
@@ -366,6 +368,16 @@ impl BgenReaderCore {
 }
 
 impl BgenReadSession<'_> {
+    /// Store binary-trait dosages as binary32 after computing statistics and imputation.
+    ///
+    /// Linear batches retain binary64 storage. The session recycles only private
+    /// decoder scratch, never the output buffers transferred to consumers.
+    #[must_use]
+    pub fn with_binary_dosage_storage(mut self) -> Self {
+        self.binary_dosage_scratch = Some(crate::common::SessionBufferPool::default());
+        self
+    }
+
     /// Close a delivery session after verifying that its mapped source stayed stable.
     ///
     /// # Errors
@@ -1034,6 +1046,68 @@ mod tests {
         empty_session.finish().expect("empty delivery session source should remain stable");
         selected_session.finish().expect("selected delivery session source should remain stable");
 
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn binary_dosage_storage_preserves_live_batches_and_reuses_only_decoder_scratch() {
+        let path = temporary_bgen_path("binary-dosage-storage");
+        let mut bytes = minimal_bgen_header_bytes(2, 3, 2 << 2);
+        for pairs in [[200, 0, 0, 0, 55, 1], [55, 0, 0, 0, 199, 1]] {
+            let mut block = trusted_probability_block(&pairs);
+            block[9] = 0x82;
+            bytes.extend(variant_payload(&block));
+        }
+        fs::write(&path, bytes).expect("fractional BGEN fixture should be written");
+        let reader = BgenReaderCore::open(&path).expect("BGEN reader should open");
+        let reference = reader.read_session(&[2, 1, 0]).expect("selection should build");
+        let compact = reader.read_session(&[2, 1, 0]).expect("selection should build").with_binary_dosage_storage();
+        let pool = compact.binary_dosage_scratch.as_ref().expect("compact delivery should enable pooling");
+        let policy =
+            ChunkStatisticsPolicy { retain_imputed_dosage_square_sum: false, collect_sparse_candidate_mask: true };
+        let mut live_batches = Vec::new();
+        let mut previous_address = None;
+        for start in 0..2 {
+            live_batches
+                .push(compact.decode_variant_major_batch(start, start + 1, 2, false, policy).expect("binary decode"));
+            let scratch = pool.take_matching(|_| true).expect("scratch should already have returned");
+            assert_eq!(scratch.len(), 0);
+            assert!(scratch.capacity() >= 6);
+            if let Some(address) = previous_address {
+                assert_eq!(scratch.as_ptr(), address);
+            }
+            previous_address = Some(scratch.as_ptr());
+            pool.release(scratch);
+        }
+        for (start, batch) in live_batches.into_iter().enumerate() {
+            let expected =
+                reference.decode_variant_major_batch(start, start + 1, 2, false, policy).expect("reference decode");
+            let GenotypeBatchPayload::Decoded { genotypes: OwnedGenotypeBuffer::Dosage(wide), statistics: summaries } =
+                expected.payload
+            else {
+                panic!("the default session should keep binary64 storage");
+            };
+            let GenotypeBatchPayload::Decoded { genotypes: OwnedGenotypeBuffer::BinaryDosage(values), statistics } =
+                batch.payload
+            else {
+                panic!("binary delivery should use binary32 storage");
+            };
+            assert_eq!(statistics, summaries);
+            assert_eq!(values.len(), wide.len());
+            for (value, expected_value) in values.into_iter().zip(wide) {
+                #[expect(clippy::cast_possible_truncation, reason = "Match the original binary backend conversion.")]
+                let rounded = expected_value as f32;
+                assert_eq!(value.to_bits(), rounded.to_bits());
+            }
+        }
+        let linear =
+            ChunkStatisticsPolicy { retain_imputed_dosage_square_sum: true, collect_sparse_candidate_mask: false };
+        assert_same_dosage_batch(
+            &compact.decode_variant_major_batch(0, 2, 3, false, linear).expect("linear decode"),
+            &reference.decode_variant_major_batch(0, 2, 3, false, linear).expect("reference decode"),
+        );
+        reference.finish().expect("reference source should remain stable");
+        compact.finish().expect("compact source should remain stable");
         let _ = fs::remove_file(path);
     }
 

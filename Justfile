@@ -761,6 +761,8 @@ test-gpu-local:
       tests/test_regenie2_binary_cuda_pseudo.py::test_cuda_firth_iterations_match_jax \
       tests/test_regenie2_binary_scalar_firth.py::test_mixed_scalar_batch_preserves_independent_solver_results \
       tests/test_regenie2_binary_pipeline.py::test_interleaved_firth_candidates_keep_original_variant_order \
+      tests/test_compressed_genotype.py::test_compiled_linear_dosage_preserves_every_packed8_numerator \
+      tests/test_regenie2_linear.py::test_linear_panel_width_preserves_single_trait_bits \
       tests/test_qt_precision.py::test_native_qt_precision_and_resume
 
 # Run CPU tests and external parity in separate processes so JAX backend policy

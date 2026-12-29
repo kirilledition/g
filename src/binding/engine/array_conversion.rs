@@ -155,6 +155,16 @@ pub(super) fn into_python_genotype_batch(
         native_genotype::OwnedGenotypeBuffer::Dosage(values) => {
             Ok(numeric_input(py, kind, (variant_count, sample_count), values)?.into_any().unbind())
         }
+        native_genotype::OwnedGenotypeBuffer::BinaryDosage(values) => {
+            if matches!(kind, BackendKind::Linear) {
+                return Err(PyJaxBackendError::InvalidInput(
+                    "Linear association requires binary64 dosages.".to_string(),
+                ));
+            }
+            let array = Array::from_shape_vec((variant_count, sample_count), values)
+                .map_err(|error| PyJaxBackendError::InvalidInput(format!("Invalid backend input shape: {error}")))?;
+            Ok(array.into_pyarray(py).into_any().unbind())
+        }
         native_genotype::OwnedGenotypeBuffer::Packed8(values) => {
             let owner = Bound::new(py, Packed8ArrayOwner { values }).map_err(PyJaxBackendError::Python)?;
             let array_view = ArrayView3::from_shape((variant_count, sample_count, 2), &owner.get().values[..])

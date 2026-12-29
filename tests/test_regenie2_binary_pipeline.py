@@ -1061,26 +1061,32 @@ def test_sparse_firth_requires_double_precision_for_both_tail_statistics() -> No
 
 
 @pytest.mark.parametrize(
-    "carrier_counts",
+    ("carrier_counts", "sparse_candidates"),
     [
-        (64, 65, 63, 66, 62, 67),
-        (65, 64, 66, 63, 62),
-        (65, 64, 66, 67, 68),
-        (64, 65, 63, 62, 61),
-        (65, 66, 64, 67, 68, 69, 70, 71),
-        (64, 63, 65, 62, 61, 60, 59, 58),
+        ((64, 65, 63, 66, 62, 67), (True, False, True, False, True, False)),
+        ((64, 64, 63, 63), (True, False, True, False)),
+        ((64, 65, 63, 66, 62, 67), None),
+        ((65, 64, 66, 63, 62), None),
+        ((65, 64, 66, 67, 68), None),
+        ((64, 65, 63, 62, 61), None),
+        ((65, 66, 64, 67, 68, 69, 70, 71), None),
+        ((64, 63, 65, 62, 61, 60, 59, 58), None),
     ],
     ids=[
         "paired-full-streams",
         "paired-padded-streams",
+        "masked-full-streams",
+        "masked-padded-streams",
         "second-dense-batch",
         "second-compact-batch",
         "third-dense-batch",
         "third-compact-batch",
     ],
 )
-def test_interleaved_firth_candidates_keep_original_variant_order(carrier_counts: tuple[int, ...]) -> None:
-    """Check variant order across 64/65 carriers, full and padded batches, and either stream spilling."""
+def test_interleaved_firth_candidates_keep_original_variant_order(
+    carrier_counts: tuple[int, ...], sparse_candidates: tuple[bool, ...] | None
+) -> None:
+    """Check paired dense fits, masked overflow, padding and either stream spilling."""
     fixture = build_sparse_capacity_fixture(64)
     genotypes = np.concatenate(
         [build_sparse_capacity_fixture(count).genotype_matrix_by_variant for count in carrier_counts]
@@ -1089,7 +1095,11 @@ def test_interleaved_firth_candidates_keep_original_variant_order(carrier_counts
         fixture,
         genotype_matrix_by_variant=genotypes,
         native_genotype_mean=genotypes.mean(axis=1),
-        sparse_candidate_mask=np.ones(len(carrier_counts), dtype=np.bool_),
+        sparse_candidate_mask=(
+            np.ones(len(carrier_counts), dtype=np.bool_)
+            if sparse_candidates is None
+            else np.asarray(sparse_candidates, dtype=np.bool_)
+        ),
     )
     config = build_binary_kernel_config(candidate_capacity=len(carrier_counts), batch_size=3)
     if os.environ.get("GWAS_ENGINE_TEST_NATIVE_CUDA_FIRTH") == "1":

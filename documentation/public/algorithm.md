@@ -174,7 +174,7 @@ Numerical policy:
   retains the original design and applies the configured cutoffs.
 - On CUDA, changing the number of traits can change the reduction order of
   a matrix product. The projection uses a fixed height of the covariate
-  count plus eight rows, and the correction uses eight rows. Larger panels
+  count plus four rows, and the correction uses four rows. Larger panels
   use successive products of the same height. Padding affects only the
   score rows and is discarded before reporting statistics. CPU blocks of
   one to seven markers still evaluate one score row at a time.
