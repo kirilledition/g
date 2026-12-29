@@ -479,7 +479,7 @@ mod tests {
         .into_output_statistics()
         .expect("exact packed8 moments should convert");
         assert_eq!(output.info_score.validity_bytes, [0xff, 0x03]);
-        for pair in output.info_score.values.chunks_exact(2) {
+        for pair in output.info_score.values.as_chunks::<2>().0 {
             assert_eq!(pair[0].to_bits(), 0);
             assert_eq!(pair[1].to_bits(), (4.0_f32 / 147_447.0).to_bits());
         }
@@ -606,8 +606,8 @@ mod tests {
         // One heterozygous call among homozygous calls has this analytical
         // observed variance / Hardy-Weinberg variance, independent of allele.
         let expected_info = 2.0 * f64::from(sample_count - 1) / f64::from(2 * sample_count - 1);
-        for variant_index in 0..2 {
-            assert!((f64::from(output.info_score.values[variant_index]) - expected_info).abs() < 3.0e-8);
+        for &info_score in &output.info_score.values[..2] {
+            assert!((f64::from(info_score) - expected_info).abs() < 3.0e-8);
         }
         assert_eq!(output.info_score.values[0].to_bits(), output.info_score.values[1].to_bits());
         assert_eq!(output.info_score.validity_bytes, vec![0b0011]);

@@ -158,7 +158,11 @@ remaining 12,288 slots, including empty streams for duplicates. All other
 batch sizes and three-column inputs use one launch. Both ranges share one
 descriptor setup, one output slab and one finalizer on the XLA stream.
 Each range uses its own slice of the pointer, size and status arrays.
-The temporary buffer holds the larger of the two workspace requirements.
+The CUDA 12 wheel loads `libnvcomp.so.6`. With nvCOMP 6.1, the binding
+calls `nvcompBatchedDeflateDecompressGetTempSize` on the same XLA stream
+as each decompression launch. The query returns immediately. The temporary
+buffer holds the larger of the two workspace requirements. Each launch
+provides the per-chunk actual lengths and statuses required by nvCOMP 6.
 No count or boundary is read back from the GPU.
 
 Identical compressed members can share one inflated row. Each physical slot
@@ -368,7 +372,7 @@ Materialized association columns are copied once from NumPy into Rust-owned
 vectors before the asynchronous output pipeline accepts them. Output then
 moves those vectors into Arrow buffers without copying the statistic values
 again. A NumPy read-only flag does not establish allocation ownership: with
-the supported JAX 0.11.0 CPU runtime, `device_get` can return a NumPy view whose
+the JAX 0.11.1 CPU runtime, `device_get` can return a NumPy view whose
 base is a `PyCapsule`, whose `owndata` flag is false, and whose allocation is
 shared with the JAX array and later calls to `device_get`.
 

@@ -155,7 +155,7 @@ pub(super) fn encode_hardcalls(pairs: &[u8], destination: &mut [u32]) -> bool {
 fn encode_hardcalls_scalar(pairs: &[u8], destination: &mut [u32]) -> bool {
     for (group, word) in pairs.chunks(2 * CALLS_PER_WORD).zip(destination) {
         let mut packed = 0;
-        for (index, pair) in group.chunks_exact(2).enumerate() {
+        for (index, pair) in group.as_chunks::<2>().0.iter().enumerate() {
             let code = match pair {
                 [255, 0] => 0,
                 [0, 255] => 1,
@@ -196,13 +196,13 @@ pub(super) fn all_unphased_eight_bit_probability_pairs_valid_simd_or_scalar(pack
 }
 
 fn all_samples_present_diploid_scalar(sample_ploidy_and_missingness: &[u8]) -> bool {
-    let mut ploidy_chunks = sample_ploidy_and_missingness.chunks_exact(PRESENT_DIPLOID_BYTE_GROUP.len());
-    for ploidy_chunk in &mut ploidy_chunks {
-        if ploidy_chunk != PRESENT_DIPLOID_BYTE_GROUP {
+    let (ploidy_chunks, remainder) = sample_ploidy_and_missingness.as_chunks::<{ PRESENT_DIPLOID_BYTE_GROUP.len() }>();
+    for ploidy_chunk in ploidy_chunks {
+        if *ploidy_chunk != PRESENT_DIPLOID_BYTE_GROUP {
             return false;
         }
     }
-    ploidy_chunks.remainder().iter().all(|ploidy_byte| *ploidy_byte == 2)
+    remainder.iter().all(|ploidy_byte| *ploidy_byte == 2)
 }
 
 fn all_unphased_eight_bit_probability_pairs_valid_scalar(packed_probability_bytes: &[u8]) -> bool {

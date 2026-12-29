@@ -5,60 +5,60 @@ readme = "README.md"
 authors = [
     { name = "kirill denisov", email = "101817863+kirilledition@users.noreply.github.com" },
 ]
-requires-python = ">=3.14,<3.15"
+requires-python = ">=3.14,<3.16"
 dependencies = [
-    "jax[cuda12]==0.11.0",
-    "nvidia-libnvcomp-cu12>=5.3.0.16,<6; sys_platform == 'linux' and platform_machine == 'x86_64'",
-    "numpy>=2.5.1",
+    "jax[cuda12]==0.11.1",
+    "nvidia-libnvcomp-cu12>=6.1.0.15,<7; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "numpy>=2.6.0",
 ]
 
 [dependency-groups]
 dev = [
     "gputil>=1.4.0",
-    "hydra-core>=1.3.2",
-    "maturin>=1.14.1,<2.0",
-    "memray>=1.19.3",
-    "omegaconf>=2.3.0",
-    "pooch>=1.8.2",
-    "polars>=1.43.0",
+    "hydra-core>=1.3.8",
+    "maturin>=1.17.3,<2.0",
+    "memray>=1.21.0",
+    "omegaconf>=2.3.1",
+    "pooch>=1.9.0",
+    "polars>=2.2.0",
     "psutil>=7.2.2",
     "py-cpuinfo>=9.0.0",
-    "pyarrow>=24.0.0",
-    "pytest>=9.0.3",
+    "pyarrow>=27.0.0",
+    "pytest>=9.2.0",
     "pytest-cov>=7.1.0",
-    "pytest-xdist>=3.8.0",
-    "ruff>=0.15.22",
-    "scalene>=2.3.0",
-    "ty>=0.0.62",
-    "skylos>=4.30.0",
+    "pytest-xdist>=3.9.0",
+    "ruff>=0.17.8",
+    "scalene>=2.4.0",
+    "ty>=1.5.0",
+    "skylos>=5.13.0",
 ]
 cuda-format = [
-    "clang-format==22.1.8",
+    "clang-format==23.1.8",
 ]
 cuda-lint = [
-    "clang-tidy==22.1.8; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "clang-tidy==23.1.8; sys_platform == 'linux' and platform_machine == 'x86_64'",
     "nvidia-cuda-cccl-cu12==12.9.27; sys_platform == 'linux' and platform_machine == 'x86_64'",
     "nvidia-cuda-nvcc-cu12==12.9.86; sys_platform == 'linux' and platform_machine == 'x86_64'",
     "nvidia-cuda-runtime-cu12==12.9.79; sys_platform == 'linux' and platform_machine == 'x86_64'",
     "nvidia-curand-cu12==10.3.10.19; sys_platform == 'linux' and platform_machine == 'x86_64'",
 ]
 docs = [
-    "mkdocstrings-python>=2.0.4",
-    "zensical>=0.0.51,<0.0.52",
+    "mkdocstrings-python>=2.0.12",
+    "zensical>=0.1.8,<0.2",
 ]
-cpu = ["jax[cpu]==0.11.0"]
+cpu = ["jax[cpu]==0.11.1"]
 workbench = [
-    "hydra-core>=1.3.2",
-    "omegaconf>=2.3.0",
-    "pyarrow>=24.0.0",
+    "hydra-core>=1.3.8",
+    "omegaconf>=2.3.1",
+    "pyarrow>=27.0.0",
 ]
-workbench-build = ["maturin>=1.14.1,<2.0"]
+workbench-build = ["maturin>=1.17.3,<2.0"]
 
 [project.scripts]
 g = "g.cli:main"
 
 [build-system]
-requires = ["maturin>=1.14.1,<2.0"]
+requires = ["maturin>=1.17.3,<2.0"]
 build-backend = "maturin"
 
 [tool.maturin]
@@ -71,6 +71,7 @@ python-source = "src"
 cache-keys = [
     { file = ".cargo/config.toml" },
     { file = "pyproject.toml" },
+    { file = "rust-toolchain.toml" },
     { file = "src/**/*.rs" },
     { file = "crates/**/*.rs" },
     { file = "crates/**/build.rs" },
@@ -78,6 +79,7 @@ cache-keys = [
     { file = "crates/**/*.cu" },
     { file = "crates/**/*.h" },
     { file = "native/**/*.h" },
+    { file = "native/**/*.rs" },
     { file = "crates/**/*.ptx" },
     { file = "vendor/openxla/**/*.h" },
     { file = "vendor/openxla/*.md" },
@@ -92,6 +94,7 @@ cache-keys = [
 [tool.ruff]
 line-length = 120
 target-version = "py314"
+include = ["*.py", "*.pyi", "*.ipynb", "pyproject.toml"]
 exclude = ["reference/", "scripts/", ".agents/", ".git/"]
 
 [tool.ruff.lint]
@@ -142,6 +145,7 @@ ignore = [
 banned-from = ["typing"]
 
 [tool.ruff.lint.flake8-import-conventions.extend-aliases]
+"datetime" = "datetime"
 "jax.numpy" = "jnp"
 "numpy.typing" = "npt"
 "polars" = "pl"

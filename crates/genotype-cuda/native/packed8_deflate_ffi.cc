@@ -22,7 +22,7 @@
 #include "nvcomp_abi.h"
 
 static_assert(XLA_FFI_API_MAJOR == 0);
-static_assert(XLA_FFI_API_MINOR == 3);
+static_assert(XLA_FFI_API_MINOR == 4);
 static_assert(sizeof(std::size_t) == sizeof(std::uint64_t));
 
 struct GGenotypeCudaCapability {
@@ -185,7 +185,7 @@ class NvcompApi {
  public:
   NvcompApi()
       : library_(
-            g::cuda_native::open_dynamic_library<CudaErrorFactory>("libnvcomp.so.5",
+            g::cuda_native::open_dynamic_library<CudaErrorFactory>("libnvcomp.so.6",
                                                                    InitializationStatus::kNvcompLibraryUnavailable)),
         get_properties_(g::cuda_native::load_dynamic_library_symbol<NvcompGetProperties, CudaErrorFactory>(
             library_.get(),
@@ -207,7 +207,7 @@ class NvcompApi {
             g::cuda_native::load_dynamic_library_symbol<NvcompDeflateGetTemporarySize, CudaErrorFactory>(
                 library_.get(),
                 "nvCOMP",
-                "nvcompBatchedDeflateDecompressGetTempSizeAsync",
+                "nvcompBatchedDeflateDecompressGetTempSize",
                 InitializationStatus::kRequiredSymbolUnavailable)),
         decompress_(g::cuda_native::load_dynamic_library_symbol<NvcompDeflateDecompress, CudaErrorFactory>(
             library_.get(),
@@ -240,9 +240,10 @@ class NvcompApi {
 
   [[nodiscard]] std::size_t temporary_size(std::size_t chunk_count,
                                            std::size_t row_bytes,
-                                           std::size_t total_output_bytes) const {
+                                           std::size_t total_output_bytes,
+                                           CudaStream stream) const {
     std::size_t temporary_bytes = 0;
-    check(get_temporary_size_(chunk_count, row_bytes, options_, &temporary_bytes, total_output_bytes),
+    check(get_temporary_size_(chunk_count, row_bytes, options_, &temporary_bytes, total_output_bytes, stream),
           "query nvCOMP DEFLATE temporary size");
     return temporary_bytes;
   }
@@ -829,7 +830,7 @@ class RuntimeState {
     if (properties.version < g::genotype_cuda::abi::kMinimumNvcompVersion ||
         properties.version >= g::genotype_cuda::abi::kMaximumNvcompVersion) {
       fail_initialization(InitializationStatus::kNvcompVersionUnsupported,
-                          "expected 5.2 <= nvCOMP < 6, observed encoded version " + std::to_string(properties.version));
+                          "expected 6.1 <= nvCOMP < 7, observed encoded version " + std::to_string(properties.version));
     }
     if (capability.cuda_driver_version < kMinimumCudaDriverVersion) {
       fail_initialization(InitializationStatus::kCudaDriverTooOld,
@@ -1019,7 +1020,7 @@ Error decode_packed8_members(BufferR1<DataType::U8> compressed_slab,
     std::size_t temporary_bytes = 0;
     for (const std::size_t count : batch_counts) {
       if (count != 0) {
-        temporary_bytes = std::max(temporary_bytes, nvcomp.temporary_size(count, row_bytes, count * row_bytes));
+        temporary_bytes = std::max(temporary_bytes, nvcomp.temporary_size(count, row_bytes, count * row_bytes, stream));
       }
     }
 

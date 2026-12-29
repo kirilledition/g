@@ -155,8 +155,10 @@ def test_module_import_does_not_load_jax_or_pyarrow() -> None:
         [
             sys.executable,
             "-c",
-            "import sys; import tooling.workbench.outputs; "
-            "assert 'jax' not in sys.modules; assert 'pyarrow' not in sys.modules",
+            (
+                "import sys; import tooling.workbench.outputs; "
+                "assert 'jax' not in sys.modules; assert 'pyarrow' not in sys.modules"
+            ),
         ],
         check=False,
         capture_output=True,

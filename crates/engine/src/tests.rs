@@ -1926,7 +1926,7 @@ fn coordinated_resume_initializes_backend_only_for_pending_phenotypes() {
     );
     assert!(matches!(interrupted, Err(crate::EngineRunError::Interrupted(TestBackendError("interrupt")))));
     assert_eq!(fixture.manifest("trait-a")["committed_chunks"].as_array().expect("commit list").len(), 1);
-    assert!(fixture.manifest("trait-b")["committed_chunks"].as_array().expect("commit list").is_empty());
+    assert_eq!(fixture.manifest("trait-b")["committed_chunks"], serde_json::json!([]));
     let preserved_part = std::fs::read_dir(fixture.directory.join("output/trait-a.run/parts"))
         .expect("committed phenotype has output")
         .next()

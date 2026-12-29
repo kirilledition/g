@@ -11,8 +11,8 @@ use crate::binding::cli::python_interruption_signal_name;
 
 static NVCOMP_FFI_REGISTRATION: PyOnceLock<()> = PyOnceLock::new();
 static FIRTH_COMPONENTS_FFI_REGISTRATION: PyOnceLock<bool> = PyOnceLock::new();
-const SUPPORTED_JAX_VERSION: &str = "0.11.0";
-const SUPPORTED_JAXLIB_VERSION: &str = "0.11.0";
+const SUPPORTED_JAX_VERSION: &str = "0.11.1";
+const SUPPORTED_JAXLIB_VERSION: &str = "0.11.1";
 
 pub(super) fn validate_jax_runtime_versions(py: Python<'_>) -> PyResult<()> {
     let jax_version = PyModule::import(py, "jax")?.getattr("__version__")?.extract::<String>()?;
@@ -50,10 +50,10 @@ fn register_nvcomp_ffi_target_once(py: Python<'_>) -> PyResult<()> {
         contextual_backend_error(py, error, "GPU packed8 delivery requires the official nvidia-libnvcomp-cu12 package")
     })?;
     let loaded_library = nvcomp_module.call_method0("load_library").map_err(|error| {
-        contextual_backend_error(py, error, "The official nvidia.libnvcomp loader failed to load libnvcomp.so.5")
+        contextual_backend_error(py, error, "The official nvidia.libnvcomp loader failed to load libnvcomp.so.6")
     })?;
     if loaded_library.is_none() {
-        return Err(PyRuntimeError::new_err("The official nvidia.libnvcomp loader could not find libnvcomp.so.5."));
+        return Err(PyRuntimeError::new_err("The official nvidia.libnvcomp loader could not find libnvcomp.so.6."));
     }
 
     let capability = g_genotype_cuda::initialize_nvcomp_runtime(0)
@@ -180,29 +180,29 @@ mod tests {
 
     #[test]
     fn wrong_jax_version_is_rejected_independently() {
-        let error = jax_runtime_version_error("0.11.1", SUPPORTED_JAXLIB_VERSION)
+        let error = jax_runtime_version_error("0.11.0", SUPPORTED_JAXLIB_VERSION)
             .expect("a mismatched JAX version should be rejected");
 
-        assert!(error.contains("jax==0.11.0 and jaxlib==0.11.0"));
-        assert!(error.contains("observed jax==0.11.1 and jaxlib==0.11.0"));
+        assert!(error.contains("jax==0.11.1 and jaxlib==0.11.1"));
+        assert!(error.contains("observed jax==0.11.0 and jaxlib==0.11.1"));
         assert!(error.contains("uv sync --frozen"));
     }
 
     #[test]
     fn wrong_jaxlib_version_is_rejected_independently() {
-        let error = jax_runtime_version_error(SUPPORTED_JAX_VERSION, "0.11.1")
+        let error = jax_runtime_version_error(SUPPORTED_JAX_VERSION, "0.11.0")
             .expect("a mismatched jaxlib version should be rejected");
 
-        assert!(error.contains("observed jax==0.11.0 and jaxlib==0.11.1"));
+        assert!(error.contains("observed jax==0.11.1 and jaxlib==0.11.0"));
     }
 
     #[test]
     fn local_and_prerelease_suffixes_are_rejected() {
         for (jax_version, jaxlib_version) in [
-            ("0.11.0+local", SUPPORTED_JAXLIB_VERSION),
-            (SUPPORTED_JAX_VERSION, "0.11.0+local"),
-            ("0.11.0rc1", SUPPORTED_JAXLIB_VERSION),
-            (SUPPORTED_JAX_VERSION, "0.11.0rc1"),
+            ("0.11.1+local", SUPPORTED_JAXLIB_VERSION),
+            (SUPPORTED_JAX_VERSION, "0.11.1+local"),
+            ("0.11.1rc1", SUPPORTED_JAXLIB_VERSION),
+            (SUPPORTED_JAX_VERSION, "0.11.1rc1"),
         ] {
             assert!(
                 jax_runtime_version_error(jax_version, jaxlib_version).is_some(),

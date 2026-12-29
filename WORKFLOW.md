@@ -46,7 +46,7 @@ hooks:
       ln -s "${repository_root}/results" results
     fi
 
-    bash -lc '. scripts/server_env.sh && uv sync --python "${GWAS_ENGINE_PYTHON_VERSION:-3.14}" --group dev'
+    bash -lc '. tooling/server/server_env.sh && uv sync --python "${GWAS_ENGINE_PYTHON_VERSION:-3.15}" --group dev'
   before_remove: |
     set -eu
     repository_root="/mnt/beegfs/kirill/Projects/g"

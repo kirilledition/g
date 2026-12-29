@@ -279,7 +279,7 @@ def decompress_block(
         except ImportError as error:
             raise BgenProfileError(
                 "This Python build lacks optional stdlib compression.zstd; inspect zstandard inputs in a "
-                "Python 3.14 build with Zstandard support. The native engine supports Zstandard independently."
+                "Python build with Zstandard support. The native engine supports Zstandard independently."
             ) from error
         decompressor = compression.zstd.ZstdDecompressor(
             options={

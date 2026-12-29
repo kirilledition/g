@@ -403,11 +403,16 @@ def tensorqtl_setup_specs(arguments: BenchmarkArguments) -> list[tuple[str, tool
             if arguments.torch_package_index_url is not None
             else ""
         )
-        + f"{shlex.quote(arguments.torch_package)} "
+        + f"{shlex.quote(arguments.torch_package)}\n"
+        # The CUDA index shadows newer PyPI releases of tqdm required by pandas-plink.
+        "uv pip install "
+        f"--python {shlex.quote(str(venv_directory / 'bin' / 'python'))} "
+        f"{shlex.quote(arguments.torch_package)} "
         f"-e {shlex.quote(str(source_directory))} "
         f"{shlex.quote('pandas<3')} "
-        f"{shlex.quote('pandas-plink==2.2.9')} "
-        "pyarrow\n"
+        f"{shlex.quote('pandas-plink==2.3.2')} "
+        # PyArrow 26+ requires NumPy 2 at import, pandas-plink requires NumPy 1.
+        "pyarrow==25.0.1\n"
     )
     cuda_probe_script = (
         "import json\n"
@@ -1107,8 +1112,10 @@ def build_agent_summary(case_results: list[CaseResult]) -> dict[str, object]:
         "key_observations": key_observations,
         "risks": [
             "tensorQTL trans dense is nominal QTL-style linear association, not REGENIE Step 2 LOCO output.",
-            "tensorQTL first/repeat cases are process-lifecycle measurements with possible filesystem cache effects; "
-            "they do not claim a persistent application-cache state.",
+            (
+                "tensorQTL first/repeat cases are process-lifecycle measurements with possible filesystem "
+                "cache effects; they do not claim a persistent application-cache state."
+            ),
         ],
         "next_actions": [],
     }

@@ -233,8 +233,10 @@ def attach_deep_profiler_metadata(
                 note
                 for note in (
                     result.notes,
-                    "Profiler returned successfully, but its application did not produce valid completed output. "
-                    "The retained profiler artifact may contain only a partial run.",
+                    (
+                        "Profiler returned successfully, but its application did not produce valid completed output. "
+                        "The retained profiler artifact may contain only a partial run."
+                    ),
                 )
                 if note
             ),

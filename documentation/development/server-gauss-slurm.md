@@ -20,9 +20,12 @@ Install or make available on `PATH`:
 - `srun`
 - `zstd`
 
-The repo-local dev-bootstrap installs `just`, Mold, `cargo`, `rustc`, `plink`,
-`plink2`, and `regenie` into `.tools/`. Python itself does not need to be
-preinstalled globally if `uv python install` works in your account.
+The bootstrap installs version 1.60.0 of `just`, mold 3.1.0, Cargo, Rust, PLINK 1.9.2,
+PLINK 2.0.0-b.1.6 and REGENIE 4.1.3 into `.tools/`. Use the separate
+`regenie-4.1` executable to reproduce the existing parity references.
+Record the PLINK versions when
+comparing new benchmarks with older runs. You can install Python with
+`uv python install` in your account.
 
 ## Bootstrap
 
@@ -30,8 +33,8 @@ First-run setup before `just` is available:
 
 ```bash
 UV_CACHE_DIR=/tmp/g-uv-cache uv run --no-project \
-  --with 'hydra-core>=1.3.2' \
-  --with 'pooch>=1.8.2' \
+  --with 'hydra-core==1.3.8' \
+  --with 'pooch==1.9.0' \
   python -m tooling.cli.server --config-name server_bootstrap_tools
 source tooling/server/server_env.sh
 ```

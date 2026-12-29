@@ -43,9 +43,9 @@ Create a dedicated environment from the project root; do not replace the
 notebook's existing environment:
 
 ```bash
-uv python install 3.14.7
+uv python install 3.15.3
 UV_PROJECT_ENVIRONMENT=.venv-workbench uv sync \
-  --python 3.14.7 --locked --no-default-groups --group workbench --no-install-project
+  --python 3.15.3 --locked --no-default-groups --group workbench --no-install-project
 uv pip install --python .venv-workbench/bin/python --no-deps /approved/path/g-0.1.0-PORTABLE.whl
 export PYTHONPATH="$PWD"
 export PATH="$PWD/.venv-workbench/bin:$PATH"
@@ -54,7 +54,7 @@ export PATH="$PWD/.venv-workbench/bin:$PATH"
 ```
 
 Replace the illustrative wheel path with the actual artifact. This installs
-the lockfile's CUDA 12 dependencies, JAX 0.11.0 and nvCOMP 5.3.0.16, plus
+the lockfile's CUDA 12 dependencies, JAX 0.11.1 and nvCOMP 6.1.0.15, plus
 Hydra, OmegaConf and PyArrow. The Workbench group excludes the profiling,
 testing, linting and documentation dependency groups. GPU drivers are provided
 by the host, not installed by this environment. Use a GPU supported by the
@@ -79,7 +79,7 @@ docker run --rm g-workbench:reviewed --help
 docker run --rm --entrypoint g g-workbench:reviewed --help
 ```
 
-The multi-stage Dockerfile pins Python 3.14.7, Rust 1.97.1 and uv 0.11.14 by
+The multi-stage Dockerfile pins Python 3.15.3, Rust 1.101.0 and uv 0.14.0 by
 verified amd64 digest, uses a dated Debian package snapshot, builds with the
 Cargo and uv lockfiles and records their hashes in `/opt/g/build-locks.sha256`.
 Rust and C++ compilation explicitly target generic x86-64. There is no mold
@@ -165,7 +165,7 @@ execution. Both source and localized manifests are returned for provenance.
 Validate the workflow without executing it:
 
 ```bash
-uv tool run --python 3.12 --from miniwdl==1.15.0 miniwdl check \
+uv tool run --python 3.12 --from miniwdl==1.16.0 miniwdl check \
   deploy/workbench/all_of_us_step2.wdl
 ```
 

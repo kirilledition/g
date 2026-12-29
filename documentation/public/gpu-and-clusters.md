@@ -164,14 +164,14 @@ GPU runs that use packed8 for zlib-compressed BGEN blocks require the
 installed nvCOMP runtime. This includes mixed runs with eligible blocks.
 CPU runs and GPU groups using only host dosage or a non-zlib encoding
 skip nvCOMP initialization. A source installation must therefore preserve the locked
-`nvidia-libnvcomp-cu12` 5.3 dependency for Linux x86-64 GPU execution. This path
+`nvidia-libnvcomp-cu12` 6.1 dependency for Linux x86-64 GPU execution. This path
 requires an NVIDIA driver exposing CUDA driver API 12.2 or newer and a device
 with compute capability 7.0 or newer. An eligible zlib packed8 run fails with a
 specific initialization error when those requirements or nvCOMP are missing;
 it does not silently replace the requested device decode with host decode.
 
-The supported production runtime is exactly `jax==0.11.0` with
-`jaxlib==0.11.0`, and its GPU install deliberately uses the CUDA 12 extra on
+The supported production runtime is exactly `jax==0.11.1` with
+`jaxlib==0.11.1`, and its GPU install deliberately uses the CUDA 12 extra on
 gauss/landau. The node's V100 GPUs expose compute capability 7.0 through an
 R535 driver; JAX's CUDA 13 wheels require compute capability 7.5 and an
 R580-or-newer driver. Upgrade the cluster hardware and driver before changing

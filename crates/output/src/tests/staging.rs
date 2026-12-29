@@ -98,7 +98,7 @@ fn failed_part_publication_leaves_hidden_staging_outside_dataset_discovery() {
     assert_eq!(reader.metadata().file_metadata().num_rows(), 3);
     std::fs::remove_dir(final_path).expect("publication blocker is removed");
     directory.write(".part_000000003.parquet.tmp", b"incomplete Parquet stream");
-    assert!(read_dataset_identifiers(&directory.path).expect("hidden staging is ignored").is_empty());
+    assert_eq!(read_dataset_identifiers(&directory.path).expect("hidden staging is ignored"), Vec::<String>::new());
 }
 
 #[test]
@@ -133,7 +133,7 @@ fn resume_removes_crashed_tail_before_regrouping_chunks() {
             }
             let prior_dataset = read_dataset_identifiers(&parts_directory);
             if hidden_staging {
-                assert!(prior_dataset.expect("hidden staging is ignored").is_empty());
+                assert_eq!(prior_dataset.expect("hidden staging is ignored"), Vec::<String>::new());
             } else if complete_staging {
                 assert_eq!(prior_dataset.expect("legacy staging is accidentally discoverable"), ["rs0", "rs1", "rs2"]);
             } else {
@@ -219,10 +219,9 @@ fn staging_cleanup_matches_only_canonical_engine_file_names() {
     }
     assert_eq!(std::fs::read(&nested_staging).expect("nested file remains"), b"nested staging belongs to another run");
     assert!(std::fs::symlink_metadata(symlink_path).expect("unrelated symlink remains").is_symlink());
-    assert!(
-        resume::find_stale_chunk_staging_files(&directory.path.join("missing"))
-            .expect("missing parts are valid")
-            .is_empty()
+    assert_eq!(
+        resume::find_stale_chunk_staging_files(&directory.path.join("missing")).expect("missing parts are valid"),
+        Vec::<std::path::PathBuf>::new()
     );
 }
 
@@ -384,7 +383,7 @@ fn failed_stream_reports_worker_error_on_abort_and_finish() {
         assert!(result.unwrap_err().to_string().contains("correction code: 255"));
         assert_eq!(read_manifest(&run_directory)["status"], "running");
         let parts = run_directory.join("parts");
-        assert!(read_dataset_identifiers(&parts).unwrap().is_empty());
+        assert_eq!(read_dataset_identifiers(&parts).unwrap(), Vec::<String>::new());
         let resume_plan = run_plan(&directory, &inputs, &phenotype_names, true, 1);
         let resumed = initialize_manager(resume_plan, &inputs, &phenotype_names, &single_chunk_plan(0..1));
         assert_eq!(std::fs::read_dir(parts).unwrap().count(), 0);
@@ -439,7 +438,7 @@ fn assert_unpublished_after_failure<Writer: Write + Send>(
         .expect("a failed stream cannot publish commits");
     assert!(error.to_string().contains(expected_error), "{error}");
     assert!(!final_path.exists());
-    assert!(read_dataset_identifiers(&directory.path).unwrap().is_empty());
+    assert_eq!(read_dataset_identifiers(&directory.path).unwrap(), Vec::<String>::new());
 
     let staging = resume::find_stale_chunk_staging_files(&directory.path).unwrap();
     assert_eq!(staging, [staging_path]);

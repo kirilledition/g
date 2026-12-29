@@ -9,10 +9,17 @@ Use `uv` for dependency management and `just` for project commands. Run
 
 ## Local CPU setup on NixOS
 
-From a fresh checkout on x86-64 Linux, use the flake's Python 3.14 and Rust
+From a fresh checkout on x86-64 Linux, use the flake's Python 3.15 and Rust
 toolchain. The first build needs access to the pinned dependencies. The Python
 environment includes CUDA libraries even for CPU runs. The smoke test creates
 its own inputs and needs neither a GPU nor a dataset download.
+
+When upgrading an existing checkout, leave the old virtual environment and
+development shell before entering the updated flake. Run the frozen sync to
+rebuild the native module for the new JAX and nvCOMP interfaces. Keep any
+local additions to the old virtual environment in a separate backup. The
+project targets Python 3.15 for development and still supports 3.14 through
+the stable Python ABI. Rust 1.101.0 is the minimum for the workspace.
 
 ```bash
 nix develop --no-update-lock-file
@@ -32,6 +39,10 @@ server environment. It also provides the C++ runtime for Python wheels and
 the system headers for the pinned Clang-Tidy. Some prebuilt development
 tools expect the standard Linux ELF loader. The tested NixOS host provides
 it through `nix-ld`.
+
+The shell provides REGENIE 4.1.3 as `regenie`. Use `regenie-4.1` when
+reproducing the commands in `tests/parity/golden_metadata.json`. Keep
+the original qualification metadata with its original reference version.
 
 Run the CPU checks in the same shell. The checks and documentation build
 switch dependency groups, so restore the development environment afterwards.
@@ -102,7 +113,7 @@ just typecheck
 
 CI checks the README code-size summary but does not push refresh commits to
 protected `main`. After changing tracked files under `crates/`, `src/`, or
-`README.md`, run `scripts/update_readme_code_summary.py` with `cloc` 2.10 and
+`README.md`, run `scripts/update_readme_code_summary.py` with `cloc` 2.12 and
 commit the updated README in the same branch. The immutable source commit and
 checksum in `.github/workflows/readme-code-size.yml` are the canonical tool pin;
 pass a downloaded copy with `--cloc-command "perl /path/to/cloc"` when the

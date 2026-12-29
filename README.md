@@ -43,20 +43,20 @@ and cohort-scale performance still require qualification inside your workspace.
 ## Installation
 
 `g` is installed from a Git checkout because it is not published on PyPI.
-The primary supported path is Linux with Python 3.14, Rust 1.97.1, `uv`, a
+The primary supported path is Linux with Python 3.15, Rust 1.101.0, `uv`, a
 C/C++ compiler, and Mold. GPU execution additionally requires a compatible
 NVIDIA driver and node.
 
 ```bash
 git clone https://github.com/kirilledition/g.git
 cd g
-uv python install 3.14
-uv sync --python 3.14 --no-dev --frozen
+uv python install 3.15
+uv sync --python 3.15 --no-dev --frozen
 uv run g --help
 uv run g regenie --help
 ```
 
-The supported runtime is exactly `jax==0.11.0` with `jaxlib==0.11.0`; GPU
+The supported runtime is exactly `jax==0.11.1` with `jaxlib==0.11.1`; GPU
 installs use its CUDA 12 extra for the project's NVIDIA V100/R535 deployment.
 For CPU and GPU prerequisites, cluster installs, and development setup, use
 [Installation](documentation/public/installation.md).
@@ -183,14 +183,14 @@ Generated from Git-tracked files under `crates/` and `src/` using [`cloc`](https
 
 | Language | Files | Blank | Comment | Code |
 | --- | ---: | ---: | ---: | ---: |
-| Rust | 209 | 3,656 | 1,721 | 40,926 |
-| Python | 41 | 905 | 814 | 5,433 |
-| C++ | 2 | 163 | 41 | 1,674 |
-| CUDA | 2 | 64 | 44 | 1,086 |
-| Markdown | 13 | 186 | 0 | 918 |
+| Rust | 209 | 3,654 | 1,721 | 40,920 |
+| Python | 41 | 906 | 815 | 5,434 |
+| C++ | 2 | 163 | 41 | 1,675 |
+| CUDA | 2 | 64 | 46 | 1,086 |
+| Markdown | 13 | 187 | 0 | 922 |
 | TOML | 12 | 39 | 5 | 241 |
-| C/C++ Header | 1 | 12 | 3 | 56 |
-| **Total** | 280 | 5,025 | 2,628 | 50,334 |
+| C/C++ Header | 1 | 12 | 2 | 57 |
+| **Total** | 280 | 5,025 | 2,630 | 50,335 |
 
-`cloc` version: `2.10`.
+`cloc` version: `2.12`.
 <!-- code-size-summary:end -->

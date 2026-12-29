@@ -168,6 +168,13 @@ def read_direct_parquet_dataset(output_root: Path) -> pl.DataFrame:
 
 def read_parquet_parts(parquet_paths: tuple[Path, ...]) -> pl.DataFrame:
     """Read exactly the ordered parts selected for comparison."""
+    if len(parquet_paths) > 1:
+        # Multi-file reads can silently reorder columns, even in empty parts.
+        # Compare ordered schemas first and preserve the eager reader's errors on drift.
+        schemas = (pl.scan_parquet(path, glob=False).collect_schema() for path in parquet_paths)
+        first_schema = next(schemas)
+        if all(schema == first_schema for schema in schemas):
+            return pl.read_parquet(list(parquet_paths), glob=False)
     return pl.concat((pl.read_parquet(path, glob=False) for path in parquet_paths), how="vertical")
 
 

@@ -472,8 +472,10 @@ def test_dry_run_preflight_module_imports_no_jax_or_pyarrow() -> None:
         [
             sys.executable,
             "-c",
-            "import sys; import tooling.workbench.runner; "
-            "assert 'jax' not in sys.modules; assert 'pyarrow' not in sys.modules",
+            (
+                "import sys; import tooling.workbench.runner; "
+                "assert 'jax' not in sys.modules; assert 'pyarrow' not in sys.modules"
+            ),
         ],
         capture_output=True,
         text=True,

@@ -31,7 +31,9 @@ fn build_compatible_sample_group_drafts(
     let sample_array_indices = 0..sample_count;
     let mut complete_sample_array_indices = Vec::with_capacity(sample_count);
 
-    for phenotype_index in 0..phenotype_table.phenotype_count {
+    for (phenotype_index, phenotype_name) in
+        request.phenotype_names[..phenotype_table.phenotype_count].iter().enumerate()
+    {
         collect_complete_trait_sample_array_indices(
             sample_array_indices.clone(),
             phenotype_table,
@@ -41,8 +43,7 @@ fn build_compatible_sample_group_drafts(
         );
         if complete_sample_array_indices.is_empty() {
             return Err(format!(
-                "No aligned samples remain after joining phenotype '{}' and covariate tables.",
-                request.phenotype_names[phenotype_index]
+                "No aligned samples remain after joining phenotype '{phenotype_name}' and covariate tables."
             )
             .into());
         }

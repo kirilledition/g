@@ -54,8 +54,8 @@ extern "C" __global__ void build_nvcomp_descriptors(const unsigned char* compres
 }
 
 __device__ __forceinline__ unsigned int load_u32_little_endian(const unsigned char* bytes) {
-  return (unsigned int)bytes[0] | ((unsigned int)bytes[1] << 8) | ((unsigned int)bytes[2] << 16) |
-         ((unsigned int)bytes[3] << 24);
+  return (unsigned int)bytes[0] | ((unsigned int)bytes[1] << 8U) | ((unsigned int)bytes[2] << 16U) |
+         ((unsigned int)bytes[3] << 24U);
 }
 
 enum class Summary { SourceOnly, Moments, MomentsAndSparseCounts, PhysicalMoments };
@@ -181,7 +181,7 @@ __device__ __forceinline__ void finalize_packed8_row(const unsigned char* decomp
     if (load_u32_little_endian(header_bytes) != source_sample_count) {
       local_status |= STATUS_SAMPLE_COUNT;
     }
-    if (((unsigned int)header_bytes[4] | ((unsigned int)header_bytes[5] << 8)) != 2) {
+    if (((unsigned int)header_bytes[4] | ((unsigned int)header_bytes[5] << 8U)) != 2) {
       local_status |= STATUS_ALLELE_COUNT;
     }
     if (header_bytes[6] != 2 || header_bytes[7] != 2) {
@@ -236,9 +236,9 @@ __device__ __forceinline__ void finalize_packed8_row(const unsigned char* decomp
     if (identity_selection) {
       // Even row addresses permit one little-endian 16-bit store per pair.
       // memcpy keeps the byte buffer free of type-aliasing assumptions.
-      const unsigned short pair = (unsigned short)(first_probability | (second_probability << 8));
+      const unsigned short pair = (unsigned short)(first_probability | (second_probability << 8U));
       unsigned char* destination = probability_row + (unsigned long long)(2 * source_index);
-      if (((unsigned long long)probability_row & 1) == 0) {
+      if (((unsigned long long)probability_row & 1ULL) == 0) {
         memcpy(__builtin_assume_aligned(destination, 2), &pair, 2);
       } else {
         destination[0] = (unsigned char)first_probability;
@@ -368,7 +368,7 @@ __device__ __forceinline__ void finalize_packed8_row(const unsigned char* decomp
 
   const unsigned long long first_adler_sum = (1 + local_adler_sum) % adler_modulus;
   const unsigned long long second_adler_sum = (row_bytes + local_adler_weighted_sum) % adler_modulus;
-  const unsigned int observed_adler32 = ((unsigned int)second_adler_sum << 16) | (unsigned int)first_adler_sum;
+  const unsigned int observed_adler32 = ((unsigned int)second_adler_sum << 16U) | (unsigned int)first_adler_sum;
   if constexpr (physical_order) {
     observed_checksums[variant_index] = observed_adler32;
   } else if (observed_adler32 != compressed_metadata[variant_index * metadata_width + 2]) {

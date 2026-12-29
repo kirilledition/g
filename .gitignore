@@ -8,6 +8,7 @@
 .direnv/
 .venv/
 .venv-hail/
+.venv-hail-*/
 __pycache__/
 .pytest_cache/
 *.pyc

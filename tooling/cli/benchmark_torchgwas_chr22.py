@@ -418,9 +418,13 @@ def torchgwas_setup_specs(arguments: BenchmarkArguments) -> list[tuple[str, tool
             if arguments.torch_package_index_url is not None
             else ""
         )
-        + f"{shlex.quote(arguments.torch_package)} "
+        + f"{shlex.quote(arguments.torch_package)}\n"
+        # The CUDA index shadows newer PyPI releases of tqdm required by pandas-plink.
+        "uv pip install "
+        f"--python {shlex.quote(str(venv_directory / 'bin' / 'python'))} "
+        f"{shlex.quote(arguments.torch_package)} "
         f"-e "
-        f"{shlex.quote(str(source_directory))} pandas-plink\n"
+        f"{shlex.quote(str(source_directory))} pandas-plink==2.3.2\n"
     )
     cuda_probe_script = (
         "import json\n"
@@ -1072,8 +1076,10 @@ def build_markdown_report(arguments: BenchmarkArguments, case_results: list[Case
         f"- TorchGWAS commit: `{arguments.torchgwas_commit}`",
         f"- Chunk size: `{arguments.chunk_size}`",
         f"- `g` genotype input: `{arguments.bgen_path}` (`bgen`)",
-        "- TorchGWAS full genotype input: "
-        f"`{arguments.torchgwas_full_genotype_path}` (`{arguments.torchgwas_full_genotype_format.value}`)",
+        (
+            "- TorchGWAS full genotype input: "
+            f"`{arguments.torchgwas_full_genotype_path}` (`{arguments.torchgwas_full_genotype_format.value}`)"
+        ),
         "",
         "This is a workflow/runtime comparison, not strict statistical parity: `g` runs REGENIE Step 2 with LOCO",
         "predictions, while TorchGWAS runs covariate-adjusted quantitative linear GWAS.",

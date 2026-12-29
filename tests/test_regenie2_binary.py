@@ -523,7 +523,7 @@ def test_packed8_score_uses_exact_minor_dosage_numerators(sample_count: int) -> 
         native_dosage_numerator / genotype.EIGHT_BIT_PROBABILITY_DENOMINATOR,
         axis=1,
     ).astype(np.float32)
-    genotype_flip_mask = native_genotype_mean > 1.0
+    genotype_flip_mask = np.asarray(native_genotype_mean > 1.0)
     expected_score_dosage_numerator = np.where(
         genotype_flip_mask[:, None],
         genotype.ALLELE_COUNT_MULTIPLIER * probability_values[:, :, 0] + probability_values[:, :, 1],

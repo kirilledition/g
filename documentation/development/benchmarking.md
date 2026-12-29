@@ -118,6 +118,13 @@ BED files share the same prefix, and its PGEN reader fails on the local chr22
 multiallelic records. It is suitable for workflow/runtime comparison, not for
 claiming statistical parity with REGENIE Step 2.
 
+Both comparison environments install the pinned CUDA build of PyTorch first.
+The second installation uses PyPI for pandas-plink 2.3.2 and its dependencies
+because the PyTorch index also exposes an older, incompatible tqdm. These
+environments use NumPy 1 and pandas 2 as required by pandas-plink. The tensorQTL
+environment pins PyArrow 25.0.1 for Parquet output because PyArrow 26 and later
+require NumPy 2 at import time. These pins apply only to the comparison tools.
+
 Durable JSON artifacts used for comparison or migration decisions must include
 `schema_version` and should be written through `tooling.common.reports` so
 missing, unknown, or incompatible fields fail early.

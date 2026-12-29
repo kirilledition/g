@@ -18,9 +18,8 @@ struct NvcompProperties {
 };
 
 struct NvcompAlignmentRequirements {
-  // Official 5.2.0.13 and 5.3.0.16 runtimes report {input=4, output=1, temporary=1}
-  // for the CUDA DEFLATE backend. Rust passes its centralized member alignment
-  // during initialization, and the runtime boundary rejects an uncovered value.
+  // The CUDA DEFLATE backend reports these at runtime. Rust passes its
+  // member alignment at startup so we can reject incompatible layouts.
   std::size_t input;
   std::size_t output;
   std::size_t temporary;
@@ -34,8 +33,8 @@ struct NvcompDeflateDecompressOptions {
 
 inline constexpr NvcompStatus kNvcompSuccess = 0;
 inline constexpr std::int32_t kNvcompCudaBackend = 2;
-inline constexpr std::uint32_t kMinimumNvcompVersion = 5200;
-inline constexpr std::uint32_t kMaximumNvcompVersion = 6000;
+inline constexpr std::uint32_t kMinimumNvcompVersion = 6100;
+inline constexpr std::uint32_t kMaximumNvcompVersion = 7000;
 
 using NvcompGetProperties = NvcompStatus (*)(NvcompProperties* properties);
 using NvcompGetStatusString = const char* (*)(NvcompStatus status);
@@ -45,7 +44,8 @@ using NvcompDeflateGetTemporarySize = NvcompStatus (*)(std::size_t chunk_count,
                                                        std::size_t maximum_uncompressed_chunk_bytes,
                                                        NvcompDeflateDecompressOptions options,
                                                        std::size_t* temporary_bytes,
-                                                       std::size_t maximum_total_uncompressed_bytes);
+                                                       std::size_t maximum_total_uncompressed_bytes,
+                                                       CudaStream stream);
 using NvcompDeflateDecompress = NvcompStatus (*)(const void* const* device_compressed_chunk_pointers,
                                                  const std::size_t* device_compressed_chunk_bytes,
                                                  const std::size_t* device_uncompressed_buffer_bytes,

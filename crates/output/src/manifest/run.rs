@@ -478,7 +478,7 @@ mod tests {
         let header = json!({"schema_version": 0, "output_schema_version": 0, "execution_plan": {"name": "test"}});
         let identifiers = initialize_output_run(&directory.path, None, &header, None, run_metadata())
             .expect("new manifest initializes");
-        assert!(identifiers.is_empty());
+        assert_eq!(identifiers, Vec::<i64>::new());
         let running = read_manifest(&directory.path);
         assert_eq!(running["status"], "running");
         assert_eq!(running["command"], run_metadata().command);

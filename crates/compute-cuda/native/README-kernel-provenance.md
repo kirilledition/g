@@ -4,7 +4,7 @@
 `firth_components_kernel.compute_70.ptx` artifact. The frozen files have these
 hashes:
 
-- source: `sha256:7a638fa5a62baf4c299265269ee804cca14fc781c18f9ccb2d069d4306bd096d`
+- source: `sha256:596c2b599c1af0c1ff38714440c9e6f9732d715363a7250997ba9ff9978c7e91`
 - PTX: `sha256:fc1af67577847918fe5b095c1853b725bd2be12ad5f7cd277a979c6c865c9a46`
 
 The PTX was generated twice reproducibly with the official

@@ -275,7 +275,7 @@ mod tests {
                 .expect("exception with failing __str__");
             let failure = PythonRunHost::default().failed_event(&PyErr::from_value(exception));
             assert_eq!(failure.error_type, "UnprintableFailure");
-            assert!(failure.error_message.is_empty());
+            assert_eq!(failure.error_message, "");
         });
     }
 

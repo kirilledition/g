@@ -250,7 +250,7 @@ mod tests {
     fn empty_and_disjoint_pending_plans_are_valid_without_shared_work() {
         let left = [chunk(0, 4)];
         let right = [chunk(8, 12)];
-        assert!(merge_pending_chunks(&[], &[]).unwrap().is_empty());
+        assert_eq!(merge_pending_chunks(&[], &[]).unwrap(), Vec::<g_genotype::ChunkSpec>::new());
         assert_eq!(merge_pending_chunks(&left, &[]).unwrap(), left);
         assert_eq!(merge_pending_chunks(&[], &right).unwrap(), right);
         assert_eq!(merge_pending_chunks(&left, &right).unwrap(), vec![chunk(0, 4), chunk(8, 12)]);

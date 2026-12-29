@@ -173,12 +173,25 @@ JAX-heavy modules should stay behind explicit runtime boundaries when needed to
 preserve device/cache setup order.
 
 The native typed-XLA handlers are compiled against the vendored headers from
-`jaxlib==0.11.0`. Production therefore supports exactly `jax==0.11.0` and
-`jaxlib==0.11.0`. The project metadata pins JAX directly; JAX 0.11.0's own
+`jaxlib==0.11.1`. Production therefore supports exactly `jax==0.11.1` and
+`jaxlib==0.11.1`. The project metadata pins JAX directly; JAX 0.11.1's own
 package metadata constrains jaxlib to that exact release. Backend construction
 checks both observed versions before any project-owned FFI target is registered,
 so a manually drifted `--no-sync` environment fails instead of crossing an
 unqualified native ABI boundary.
+
+The JAX 0.11.1 wheel supplies XLA FFI 0.4. The CUDA translation units
+check the interface version, and both build scripts verify the vendored
+header hashes. To update the runtime, check the CPU suite and run
+`just test-gpu-local` with a freshly built native module. The latter compares
+all five Firth solver outputs against JAX, including stopping decisions.
+
+Keep the JAX and jaxlib pair at 0.11.1 until a newer pair passes both
+the CUDA stopping-decision checks and the CPU and GPU chr22 approximate-Firth
+benchmark. On a Ryzen 7 9800X3D with an RTX 4080 SUPER, the 0.12.2 pair
+increased hot scan time on both devices. Its GPU sigmoid also changed FP32
+rounding at the convergence boundary. See the
+[JAX release notes](https://github.com/jax-ml/jax/blob/jax-v0.12.2/CHANGELOG.md).
 
 GPU approximate Firth uses a private CUDA component reduction when the Linux
 CUDA driver reports API 12.2 or newer and the selected device has compute

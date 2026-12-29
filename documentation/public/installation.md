@@ -18,8 +18,8 @@ Install or load these tools before syncing the Python environment:
 | Tool | Needed for | Install page |
 | --- | --- | --- |
 | `git` | Clone the repository | [Git install guide](https://git-scm.com/book/en/v2/Getting-Started-Installing-Git) |
-| `uv` | Create the isolated Python environment and install Python `3.14` | [uv installation](https://docs.astral.sh/uv/getting-started/installation/) |
-| Rust 1.97.1/Cargo | Build the native extension from source | [rustup installation](https://rustup.rs/) |
+| `uv` | Create the isolated Python environment and install Python `3.15` | [uv installation](https://docs.astral.sh/uv/getting-started/installation/) |
+| Rust 1.101.0/Cargo | Build the native extension from source | [rustup installation](https://rustup.rs/) |
 | C/C++ build tools | Compile native dependencies used by Rust crates; Linux `cc` must accept `-fuse-ld=mold` (GCC 12.1+ or a compatible Clang driver) | [GCC binaries](https://gcc.gnu.org/install/binaries.html) or your cluster module guide |
 | Mold and `ld.mold` | Link Linux native builds | [Mold installation](https://github.com/rui314/mold#installation) |
 | NVIDIA driver and a CUDA-capable node | GPU runs only | [JAX installation](https://docs.jax.dev/en/latest/installation.html) |
@@ -29,7 +29,7 @@ Install or load these tools before syncing the Python environment:
 `just` is not required to run `g`; it is a development task runner for this repository.
 Linux source builds use the `cc` compiler driver with Mold by default. Cargo
 uses up to 30 build jobs unless `CARGO_BUILD_JOBS` or `--jobs` overrides it.
-Cargo 1.97's repository-level warning policy treats warnings from local Rust
+Cargo 1.101's repository-level warning policy treats warnings from local Rust
 packages as errors while leaving dependency warnings informational.
 Run `just doctor` to verify that the installed compiler driver can invoke Mold.
 
@@ -68,19 +68,19 @@ dependencies:
 ```bash
 git clone https://github.com/kirilledition/g.git
 cd g
-uv python install 3.14
-uv sync --python 3.14 --no-dev
+uv python install 3.15
+uv sync --python 3.15 --no-dev
 uv run g --help
 uv run g regenie --help
 ```
 
 `uv sync` creates `.venv/` inside the checkout and installs the local project there. Re-run
-`uv sync --python 3.14 --no-dev` after pulling a new commit.
+`uv sync --python 3.15 --no-dev` after pulling a new commit.
 
 Use `--frozen` when you want `uv` to enforce the checked-in lockfile without changing it:
 
 ```bash
-uv sync --python 3.14 --no-dev --frozen
+uv sync --python 3.15 --no-dev --frozen
 ```
 
 First checks after install:
@@ -98,13 +98,13 @@ is a base project dependency, so no separate GPU dependency group is required:
 ```bash
 git clone https://github.com/kirilledition/g.git
 cd g
-uv python install 3.14
-uv sync --python 3.14 --no-dev
+uv python install 3.15
+uv sync --python 3.15 --no-dev
 uv run python -c "import jax; print(jax.devices())"
 ```
 
-The supported production pair is exactly `jax==0.11.0` and `jaxlib==0.11.0`.
-The base environment pins JAX with its CUDA 12 extra; JAX 0.11.0 package
+The supported production pair is exactly `jax==0.11.1` and `jaxlib==0.11.1`.
+The base environment pins JAX with its CUDA 12 extra; JAX 0.11.1 package
 metadata constrains jaxlib and the CUDA plugin to the same release. CUDA 12 is
 intentional: it supports the V100 GPUs and R535 driver deployed on the primary
 gauss/landau path, while JAX's CUDA 13 wheels require an R580-or-newer driver
@@ -166,8 +166,8 @@ export UV_LINK_MODE=copy
 cd "${SCRATCH:-$HOME}/gwas-engine"
 git clone https://github.com/kirilledition/g.git
 cd g
-uv python install 3.14
-uv sync --python 3.14 --no-dev
+uv python install 3.15
+uv sync --python 3.15 --no-dev
 ```
 
 If your site provides environment modules, load `git`, Rust/Cargo, and GPU-driver-compatible CUDA

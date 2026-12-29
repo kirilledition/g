@@ -814,7 +814,7 @@ fn abort_leaves_completed_worker_part_for_strict_resume_repair() {
 
     let run_directory = directory.path.join("results").join("phenotype_0000_trait_alpha.regenie2_binary.run");
     assert!(run_directory.join("parts/part_000000000_000000007.parquet").is_file());
-    assert!(read_manifest(&run_directory)["committed_chunks"].as_array().expect("commits are a list").is_empty());
+    assert_eq!(read_manifest(&run_directory)["committed_chunks"], serde_json::json!([]));
 
     let resume_plan = run_plan(&directory, &inputs, &phenotype_names, true, 1);
     let resume_manager = initialize_manager(resume_plan, &inputs, &phenotype_names, &planned_chunk_ranges);

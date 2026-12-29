@@ -53,11 +53,19 @@ class ToolArchive:
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_TOOLS_DIRECTORY = REPOSITORY_ROOT / ".tools"
-JUST_VERSION = "1.51.0"
-MOLD_VERSION = "2.41.0"
-RUST_TOOLCHAIN_VERSION = "1.97.1"
-RUSTUP_INIT_SHA256 = "4acc9acc76d5079515b46346a485974457b5a79893cfb01112423c89aeb5aa10"
-RUSTUP_INIT_URL = "https://static.rust-lang.org/rustup/dist/x86_64-unknown-linux-gnu/rustup-init"
+JUST_VERSION = "1.60.0"
+MOLD_VERSION = "3.1.0"
+RUST_TOOLCHAIN_VERSION = "1.101.0"
+RUSTUP_INIT_SHA256 = "dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13"
+RUSTUP_INIT_URL = "https://static.rust-lang.org/rustup/archive/1.29.4/x86_64-unknown-linux-gnu/rustup-init"
+REGENIE_PARITY_ARCHIVE = ToolArchive(
+    tool_name="regenie-4.1",
+    download_url="https://github.com/rgcgithub/regenie/releases/download/v4.1/regenie_v4.1.gz_x86_64_Linux.zip",
+    archive_filename="regenie_v4.1.gz_x86_64_Linux.zip",
+    expected_sha256="8d5b64cebd7e33933c9b92dd97ccffedfcc727d7be68fe8a6bec1eb959d10963",
+    archive_format=ArchiveFormat.ZIP,
+    binary_members=(BinaryMember(archive_member_name="regenie_v4.1.gz_x86_64_Linux", installed_name="regenie-4.1"),),
+)
 TOOL_ARCHIVES = (
     ToolArchive(
         tool_name="just",
@@ -66,7 +74,7 @@ TOOL_ARCHIVES = (
             f"just-{JUST_VERSION}-x86_64-unknown-linux-musl.tar.gz"
         ),
         archive_filename=f"just-{JUST_VERSION}-x86_64-unknown-linux-musl.tar.gz",
-        expected_sha256="c8f085ca3e885723c341d06243fc291b5abfdc8bbe3b2c076b117de490387b59",
+        expected_sha256="c8f0c3c43a4ad4061857a491dce23427f2828f24cff2ebb6dd8d8024ba79a131",
         archive_format=ArchiveFormat.TAR_GZIP,
         binary_members=(BinaryMember(archive_member_name="just", installed_name="just"),),
     ),
@@ -76,7 +84,7 @@ TOOL_ARCHIVES = (
             f"https://github.com/rui314/mold/releases/download/v{MOLD_VERSION}/mold-{MOLD_VERSION}-x86_64-linux.tar.gz"
         ),
         archive_filename=f"mold-{MOLD_VERSION}-x86_64-linux.tar.gz",
-        expected_sha256="a3696680d99e692970590a178bc3a33d78d60d1c6dc9db7a11b557b02b751f5d",
+        expected_sha256="9254744b9abdc64614d3a1fdd9b651344f5e41d2519e1a17dc41ff65a37bd76d",
         archive_format=ArchiveFormat.TAR_GZIP,
         binary_members=(
             BinaryMember(
@@ -91,17 +99,17 @@ TOOL_ARCHIVES = (
     ),
     ToolArchive(
         tool_name="plink",
-        download_url="https://s3.amazonaws.com/plink1-assets/plink_linux_x86_64_20250819.zip",
-        archive_filename="plink_linux_x86_64_20250819.zip",
-        expected_sha256="0be346f0ffc5d68bc3ae0098ec3f997b470e7d75d9548e0d64a5f40f6bb8caa2",
+        download_url="https://github.com/chrchang/plink-ng/releases/download/v1.9.2/plink_linux_x86_64.zip",
+        archive_filename="plink_linux_x86_64_1.9.2.zip",
+        expected_sha256="490115fd8914c68ee8704cae19d23489767ec3a95460f5022408271a720a754b",
         archive_format=ArchiveFormat.ZIP,
         binary_members=(BinaryMember(archive_member_name="plink", installed_name="plink"),),
     ),
     ToolArchive(
         tool_name="plink2",
-        download_url="https://s3.amazonaws.com/plink2-assets/alpha6/plink2_linux_amd_avx2_20260228.zip",
-        archive_filename="plink2_linux_amd_avx2_20260228.zip",
-        expected_sha256="39d14618b163ca7fead4e048d8db7306b4dc91572fd24217cce3b4d4f1cacdcd",
+        download_url="https://github.com/chrchang/plink-ng/releases/download/v2.0.0-b.1.6/plink2_linux_amd_avx2.zip",
+        archive_filename="plink2_linux_amd_avx2_2.0.0-b.1.6.zip",
+        expected_sha256="9cfd8bbc780af69d4a2abc56a657b91f2232b7914317012f6ec14649a7e9eac8",
         archive_format=ArchiveFormat.ZIP,
         binary_members=(
             BinaryMember(archive_member_name="plink2", installed_name="plink2"),
@@ -110,17 +118,18 @@ TOOL_ARCHIVES = (
     ),
     ToolArchive(
         tool_name="regenie",
-        download_url="https://github.com/rgcgithub/regenie/releases/download/v4.1/regenie_v4.1.gz_x86_64_Linux.zip",
-        archive_filename="regenie_v4.1.gz_x86_64_Linux.zip",
-        expected_sha256="8d5b64cebd7e33933c9b92dd97ccffedfcc727d7be68fe8a6bec1eb959d10963",
+        download_url="https://github.com/rgcgithub/regenie/releases/download/v4.1.3/regenie_v4.1.3.gz_x86_64_Linux.zip",
+        archive_filename="regenie_v4.1.3.gz_x86_64_Linux.zip",
+        expected_sha256="6e271dbcbeee2326fbba67de6297a137b56e6b2661b1aa510a62c40dba286b10",
         archive_format=ArchiveFormat.ZIP,
         binary_members=(
             BinaryMember(
-                archive_member_name="regenie_v4.1.gz_x86_64_Linux",
+                archive_member_name="regenie_v4.1.3.gz_x86_64_Linux",
                 installed_name="regenie",
             ),
         ),
     ),
+    REGENIE_PARITY_ARCHIVE,
 )
 
 
@@ -246,14 +255,18 @@ def install_rust_toolchain(tools_directory: Path, downloads_directory: Path) -> 
     environment = os.environ.copy()
     environment["CARGO_HOME"] = str(cargo_home)
     environment["RUSTUP_HOME"] = str(rustup_home)
+    environment.pop("RUSTUP_TOOLCHAIN", None)
     if cargo_path.exists() and rustc_path.exists() and rustup_path.exists():
         current_version_process = subprocess.run(
             [str(rustc_path), "--version"],
-            check=True,
+            check=False,
             capture_output=True,
             text=True,
+            env=environment,
         )
-        if current_version_process.stdout.startswith(f"rustc {RUST_TOOLCHAIN_VERSION} "):
+        if current_version_process.returncode == 0 and current_version_process.stdout.startswith(
+            f"rustc {RUST_TOOLCHAIN_VERSION} "
+        ):
             print(f"Reusing Rust {RUST_TOOLCHAIN_VERSION} toolchain in {tools_directory / 'rust'}")
             return
         subprocess.run(
@@ -303,6 +316,7 @@ def install_rust_components(tools_directory: Path) -> None:
     environment = os.environ.copy()
     environment["CARGO_HOME"] = str(cargo_home)
     environment["RUSTUP_HOME"] = str(rustup_home)
+    environment["RUSTUP_TOOLCHAIN"] = RUST_TOOLCHAIN_VERSION
     subprocess.run(
         [
             str(rustup_path),
@@ -340,7 +354,7 @@ def run_tool(arguments: BootstrapToolsArguments) -> None:
     install_rust_toolchain(tools_directory, downloads_directory)
     install_rust_components(tools_directory)
 
-    for command_name in ("just", "mold", "ld.mold", "plink", "plink2", "regenie"):
+    for command_name in ("just", "mold", "ld.mold", "plink", "plink2", "regenie", "regenie-4.1"):
         ensure_installed_command(command_name, bin_directory)
     for command_name in ("cargo", "cargo-clippy", "cargo-fmt", "rustc", "rustfmt"):
         if shutil.which(command_name, path=str(tools_directory / "rust" / "cargo" / "bin")) is None:

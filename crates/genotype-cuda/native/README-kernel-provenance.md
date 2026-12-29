@@ -3,7 +3,7 @@
 `packed8_kernel.cu` is the maintained source for the embedded
 `packed8_kernel.compute_70.ptx` artifact. The frozen files have these hashes:
 
-- source: `sha256:196d2adced7267d89fe21feea0174b83d1ef280b15016a680612431c19e254e2`
+- source: `sha256:4ed8a8d45993cc0c58b4c36f641dc4049b49b9a83b0d8e5a9a474eb7ca246aa6`
 - PTX: `sha256:29d15fbe0fc4d8247937912232ee6e92625e4db0e44afb14a974467c391921a4`
 
 The crate build verifies both hashes before embedding the PTX. A source or PTX
@@ -15,6 +15,11 @@ The PTX was generated twice reproducibly with CUDA NVRTC 12.2.140 for
 tool only and is not a build-time or runtime dependency of this crate. Native
 initialization requires CUDA driver API version 12020 or newer because the
 embedded artifact uses the CUDA 12.2 PTX ISA.
+
+After making the bit-shift counts and alignment mask unsigned for
+Clang-Tidy 23, two local NVRTC 12.2.140 builds with
+`--gpu-architecture=compute_70 --std=c++17` reproduced the checked-in PTX
+byte for byte.
 
 Linear and binary score-only scans use `g.bgen.packed8_moments_deflate.v1`.
 Its four outputs are probability pairs, exact dosage sums, exact dosage-square

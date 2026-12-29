@@ -96,8 +96,10 @@ def build_profile_plan(
                 )
     notes = [
         "Dry run only: no workloads, profilers, or setup commands were executed.",
-        "Real runs generate summary.json, summary.md, preflight.json, subprocess logs, stage timings, "
-        "deep_profiles artifacts, logging perturbation results, and artifact_manifest.json.",
+        (
+            "Real runs generate summary.json, summary.md, preflight.json, subprocess logs, stage timings, "
+            "deep_profiles artifacts, logging perturbation results, and artifact_manifest.json."
+        ),
     ]
     if arguments.skip_deep_profiles:
         notes.append("Deep profiler captures are disabled by tool.skip_deep_profiles=true.")

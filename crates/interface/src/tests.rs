@@ -93,13 +93,13 @@ fn cli_help_version_and_errors_use_current_dispatch_contract() {
     let (empty_code, empty_stdout, empty_stderr) = exit_dispatch(&[]);
     assert_eq!(empty_code, 2);
     assert!(empty_stdout.contains("Usage: g <COMMAND> [OPTIONS]"));
-    assert!(empty_stderr.is_empty());
+    assert_eq!(empty_stderr, "");
 
     let (help_code, help_stdout, help_stderr) = exit_dispatch(&["--help"]);
     assert_eq!(help_code, 0);
     assert!(help_stdout.contains("regenie"));
     assert!(help_stdout.contains("batch"));
-    assert!(help_stderr.is_empty());
+    assert_eq!(help_stderr, "");
     let (regenie_help_code, regenie_help, _) = exit_dispatch(&["regenie", "--help"]);
     assert_eq!(regenie_help_code, 0);
     assert!(regenie_help.contains("--phenoCol"));
@@ -108,15 +108,15 @@ fn cli_help_version_and_errors_use_current_dispatch_contract() {
 
     let (version_code, version_stdout, version_stderr) = exit_dispatch(&["--version"]);
     assert_eq!(version_code, 2);
-    assert!(version_stdout.is_empty());
+    assert_eq!(version_stdout, "");
     assert_eq!(version_stderr, "No such command: --version\n");
     let (unknown_code, unknown_stdout, unknown_stderr) = exit_dispatch(&["unknown"]);
     assert_eq!(unknown_code, 2);
-    assert!(unknown_stdout.is_empty());
+    assert_eq!(unknown_stdout, "");
     assert_eq!(unknown_stderr, "No such command: unknown\n");
     let (parse_code, parse_stdout, parse_stderr) = exit_dispatch(&["regenie", "--unsupported"]);
     assert_eq!(parse_code, 1);
-    assert!(parse_stdout.is_empty());
+    assert_eq!(parse_stdout, "");
     assert!(parse_stderr.contains("unexpected argument '--unsupported'"));
 }
 
@@ -395,7 +395,7 @@ fn covariate_selection_is_validated_after_merging_toml_and_cli() {
     let arguments = fixture.valid_cli_arguments(&["trait-a"], "output");
     let intercept_only = one_compiled_run(&arguments);
     assert!(intercept_only.run_plan.input.covariate_path.is_none());
-    assert!(intercept_only.run_plan.input.covariate_names.is_empty());
+    assert_eq!(intercept_only.run_plan.input.covariate_names, Vec::<String>::new());
 
     let covariate_config = format!("[input]\ncovar_file = '{}'\n", covariate_path.display());
     let config_path = fixture.directory.write("covariates.toml", &covariate_config);

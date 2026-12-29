@@ -61,7 +61,7 @@ pub enum NvcompInitializationError {
     NvcompLibraryUnavailable { detail: String },
     /// A required stable C ABI symbol is missing from a loaded shared object.
     RequiredSymbolUnavailable { detail: String },
-    /// The loaded nvCOMP library is outside the supported 5.2 <= version < 6 range.
+    /// The loaded nvCOMP library is outside the supported 6.1 <= version < 7 range.
     UnsupportedNvcompVersion { version: u32, detail: String },
     /// A CUDA driver operation failed while validating the requested device.
     CudaDriverFailure { detail: String },
@@ -125,7 +125,7 @@ struct NativeCapability {
 
 /// Loads and validates the CUDA driver and nvCOMP runtime for one visible device.
 ///
-/// The official `nvidia-libnvcomp-cu12` loader must load `libnvcomp.so.5` before
+/// The official `nvidia-libnvcomp-cu12` loader must load `libnvcomp.so.6` before
 /// this call. No CUDA context is created and no module is loaded during validation.
 ///
 /// # Errors
@@ -251,8 +251,6 @@ unsafe extern "C" {
 
 #[cfg(test)]
 mod tests {
-    use std::error::Error as _;
-
     use super::*;
 
     struct DisplayCase {
@@ -321,10 +319,10 @@ mod tests {
             },
             DisplayCase {
                 error: NvcompInitializationError::UnsupportedNvcompVersion {
-                    version: 50_100,
-                    detail: "5.2 or newer is required".to_owned(),
+                    version: 6_000,
+                    detail: "6.1 or newer is required".to_owned(),
                 },
-                expected: "unsupported nvCOMP version 50100: 5.2 or newer is required",
+                expected: "unsupported nvCOMP version 6000: 6.1 or newer is required",
             },
             DisplayCase {
                 error: NvcompInitializationError::CudaDriverFailure { detail: "driver failure".to_owned() },
@@ -377,7 +375,7 @@ mod tests {
     #[test]
     fn every_native_failure_status_maps_to_the_public_error_taxonomy() {
         let native_capability = NativeCapability {
-            nvcomp_version: 50_300,
+            nvcomp_version: 6_000,
             nvcomp_cuda_runtime_version: 12_200,
             cuda_driver_version: 12_010,
             device_ordinal: 99,
@@ -402,7 +400,7 @@ mod tests {
             MappingCase {
                 status: NVCOMP_VERSION_UNSUPPORTED,
                 expected: NvcompInitializationError::UnsupportedNvcompVersion {
-                    version: 50_300,
+                    version: 6_000,
                     detail: "detail".to_owned(),
                 },
             },

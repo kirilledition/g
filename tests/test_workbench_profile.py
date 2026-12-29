@@ -295,7 +295,7 @@ def test_empty_file_inventory_is_not_a_fastpath_candidate(tmp_path: Path) -> Non
 
 def test_zstandard_unavailable_is_explicit_and_does_not_install_dependencies(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(sys.modules, "compression.zstd", None)
-    with pytest.raises(profile.BgenProfileError, match=r"Python 3\.14 build with Zstandard support"):
+    with pytest.raises(profile.BgenProfileError, match="Python build with Zstandard support"):
         profile.decompress_block(b"placeholder", profile.BgenCompression.ZSTANDARD, 1)
 
 

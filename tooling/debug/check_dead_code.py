@@ -182,8 +182,8 @@ def collect_module_scan(repository_root: Path) -> PythonModuleScan:
         ):
             empty_package_markers.add(module_name)
         references = imported_module_names(tree, module_name, package_marker=relative_path.name == "__init__.py")
-        graph[module_name] = references & modules.keys()
-    roots = external_module_roots(repository_root) & modules.keys()
+        graph[module_name] = references.intersection(modules)
+    roots = external_module_roots(repository_root).intersection(modules)
     reachable_modules = reachable_module_names(graph, roots)
     return PythonModuleScan(
         production_source_count=sum(path.parts[0] == "src" for path in modules.values()),

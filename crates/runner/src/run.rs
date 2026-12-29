@@ -720,13 +720,13 @@ mod tests {
         let output = run_cli(&["--help".to_string()], &mut host).expect("help dispatch should succeed");
         assert_eq!(output.exit_code, 0);
         assert!(output.stdout_chunks.concat().contains("Usage: g"));
-        assert!(output.stderr_chunks.is_empty());
-        assert!(host.calls.is_empty());
+        assert_eq!(output.stderr_chunks, Vec::<String>::new());
+        assert_eq!(host.calls, Vec::<&str>::new());
 
         let missing_command_output = run_cli(&[], &mut host).expect("missing command dispatch should succeed");
         assert_eq!(missing_command_output.exit_code, 2);
         assert!(missing_command_output.stdout_chunks.concat().contains("Usage: g"));
-        assert!(host.calls.is_empty());
+        assert_eq!(host.calls, Vec::<&str>::new());
     }
 
     #[test]
@@ -938,7 +938,7 @@ mod tests {
         let mut host = TestNativeRunHost::default();
         let mut skipped_session = JaxRuntimeSetupSession::new(false, &policy);
         configure_jax_runtime(&mut host, &mut skipped_session).expect("configured runtime should be reused");
-        assert!(host.calls.is_empty());
+        assert_eq!(host.calls, Vec::<&str>::new());
 
         let mut setup_session = JaxRuntimeSetupSession::new(true, &policy);
         configure_jax_runtime(&mut host, &mut setup_session).expect("CPU runtime should configure");
@@ -1007,7 +1007,7 @@ mod tests {
 
         assert_eq!(error.kind, TestErrorKind::Failure);
         assert!(error.message.contains("cannot see the NVIDIA driver"));
-        assert!(host.calls.is_empty());
+        assert_eq!(host.calls, Vec::<&str>::new());
     }
 
     #[test]

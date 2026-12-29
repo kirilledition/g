@@ -80,7 +80,7 @@ mod tests {
             CliRunResult::from_frontend_output(0, "help\n", ""),
             CliRunResult { exit_code: 0, stdout_chunks: vec!["help\n".to_string()], stderr_chunks: Vec::new() }
         );
-        assert!(non_empty_text_chunk("").is_empty());
+        assert_eq!(non_empty_text_chunk(""), Vec::<String>::new());
     }
 
     #[test]

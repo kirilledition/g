@@ -29,6 +29,41 @@ def variant_frame(*, beta_values: list[float], log10p_values: list[float]) -> pl
     )
 
 
+def test_parquet_parts_preserve_literal_paths_order_and_repetitions(tmp_path: Path) -> None:
+    first = tmp_path / "z[12].parquet"
+    second = tmp_path / "a.parquet"
+    pl.DataFrame({"GENPOS": [30, 10]}).write_parquet(first)
+    pl.DataFrame({"GENPOS": [20]}).write_parquet(second)
+    pl.DataFrame({"GENPOS": [99]}).write_parquet(tmp_path / "z1.parquet")
+
+    observed = tests.parity.harness.read_parquet_parts((first, second, first))
+
+    assert observed["GENPOS"].to_list() == [30, 10, 20, 30, 10]
+
+
+@pytest.mark.parametrize("row_count", [0, 1])
+def test_parquet_parts_reject_reordered_columns(tmp_path: Path, row_count: int) -> None:
+    first = tmp_path / "first.parquet"
+    second = tmp_path / "second.parquet"
+    frame = pl.DataFrame({"BETA": [0.25], "SE": [0.5]})
+    frame.write_parquet(first)
+    frame.select("SE", "BETA").head(row_count).write_parquet(second)
+
+    with pytest.raises(pl.exceptions.ShapeError):
+        tests.parity.harness.read_parquet_parts((first, second))
+
+
+def test_parquet_parts_reject_changed_column_type(tmp_path: Path) -> None:
+    first = tmp_path / "first.parquet"
+    second = tmp_path / "second.parquet"
+    frame = pl.DataFrame({"BETA": [0.25]})
+    frame.write_parquet(first)
+    frame.cast(pl.Float32).write_parquet(second)
+
+    with pytest.raises(pl.exceptions.SchemaError):
+        tests.parity.harness.read_parquet_parts((first, second))
+
+
 def test_golden_metadata_covers_only_required_external_workflows() -> None:
     metadata = tests.parity.harness.load_golden_metadata()
 

@@ -34,11 +34,12 @@ else:
 
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
-HAIL_ENVIRONMENT_DIRECTORY_NAME = ".venv-hail"
-HAIL_REQUIREMENT = "hail==0.2.137"
-HAIL_PYSPARK_REQUIREMENT = "pyspark==3.5.3"
-HAIL_PY4J_REQUIREMENT = "py4j==0.10.9.7"
-HAIL_HYDRA_REQUIREMENT = "hydra-core>=1.3.2"
+HAIL_VERSION = "0.2.140"
+HAIL_ENVIRONMENT_DIRECTORY_NAME = f".venv-hail-{HAIL_VERSION}"
+HAIL_REQUIREMENT = f"hail=={HAIL_VERSION}"
+HAIL_PYSPARK_REQUIREMENT = "pyspark==4.1.4"
+HAIL_PY4J_REQUIREMENT = "py4j==0.10.9.9"
+HAIL_HYDRA_REQUIREMENT = "hydra-core==1.3.8"
 HAIL_COVARIATE_NAMES = "age,sex"
 
 
@@ -291,18 +292,6 @@ def hail_log_path(baseline_paths: BaselinePaths, output_name: str) -> Path:
     return baseline_paths.baseline_directory / f"{output_name}.hail.log"
 
 
-def hail_python_has_expected_package(hail_python_executable: Path) -> bool:
-    """Return whether the managed Python can import the pinned Hail and Hydra packages."""
-    completed_process = subprocess.run(
-        [str(hail_python_executable), "-c", "import hail, hydra; print(hail.__version__)"],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    expected_version_prefix = HAIL_REQUIREMENT.split("==", maxsplit=1)[1]
-    return completed_process.returncode == 0 and completed_process.stdout.strip().startswith(expected_version_prefix)
-
-
 def ensure_hail_environment() -> str:
     """Create or reuse the managed Hail virtual environment."""
     overridden_hail_python_executable = os.environ.get("HAIL_PYTHON_BIN")
@@ -315,31 +304,23 @@ def ensure_hail_environment() -> str:
         return overridden_hail_python_executable
 
     managed_hail_python_path = hail_python_path()
-    if managed_hail_python_path.exists() and hail_python_has_expected_package(managed_hail_python_path):
-        return str(managed_hail_python_path)
-
-    bootstrap_python_executable = resolve_required_executable("HAIL_BOOTSTRAP_PYTHON", "python3.11")
-    environment_directory = hail_environment_directory()
     if not managed_hail_python_path.exists():
-        run_setup_command([bootstrap_python_executable, "-m", "venv", str(environment_directory)])
+        bootstrap_python = os.environ.get("HAIL_BOOTSTRAP_PYTHON", "3.14")
+        run_setup_command(["uv", "venv", "--python", bootstrap_python, str(hail_environment_directory())])
 
-    run_setup_command([str(managed_hail_python_path), "-m", "pip", "install", "--upgrade", "pip"])
     run_setup_command(
         [
-            str(managed_hail_python_path),
-            "-m",
+            "uv",
             "pip",
             "install",
+            "--python",
+            str(managed_hail_python_path),
             HAIL_REQUIREMENT,
             HAIL_PYSPARK_REQUIREMENT,
             HAIL_PY4J_REQUIREMENT,
             HAIL_HYDRA_REQUIREMENT,
         ]
     )
-    if not hail_python_has_expected_package(managed_hail_python_path):
-        raise RuntimeError(
-            f"Managed Hail environment at {managed_hail_python_path} does not import {HAIL_REQUIREMENT}."
-        )
     return str(managed_hail_python_path)
 
 
@@ -511,7 +492,7 @@ def build_hail_cache_prepare_command(
         f"tool.pheno={baseline_paths.continuous_phenotype_path}",
         "tool.pheno_name=phenotype_continuous",
         f"tool.covar={baseline_paths.covariate_path}",
-        f"tool.covar_names={HAIL_COVARIATE_NAMES}",
+        f"tool.covar_names={json.dumps(HAIL_COVARIATE_NAMES)}",
         "tool.glm=linear",
         f"tool.out={hail_output_path(baseline_paths, 'hail_cache_prepare')}",
         f"tool.log_path={hail_log_path(baseline_paths, 'hail_cache_prepare')}",
@@ -532,7 +513,7 @@ def build_hail_suite_command(
         f"tool.cache_mode={cache_mode}",
         f"tool.bfile={baseline_paths.bed_prefix}",
         f"tool.covar={baseline_paths.covariate_path}",
-        f"tool.covar_names={HAIL_COVARIATE_NAMES}",
+        f"tool.covar_names={json.dumps(HAIL_COVARIATE_NAMES)}",
         f"tool.continuous_pheno={baseline_paths.continuous_phenotype_path}",
         "tool.continuous_pheno_name=phenotype_continuous",
         f"tool.binary_pheno={baseline_paths.binary_phenotype_path}",
@@ -576,11 +557,9 @@ def run_tool(arguments: BaselineBenchmarkArguments) -> None:
     plink1_executable = resolve_required_executable("PLINK1_BIN", "plink")
     plink2_executable = resolve_required_executable("PLINK2_BIN", "plink2")
     regenie_executable = resolve_required_executable("REGENIE_BIN", "regenie")
-    hail_python_executable = ensure_hail_environment()
 
     baseline_paths = build_baseline_paths(arguments.data_directory)
     baseline_paths.baseline_directory.mkdir(parents=True, exist_ok=True)
-    baseline_paths.hail_directory.mkdir(parents=True, exist_ok=True)
     validate_input_files(baseline_paths)
 
     print("Gathering hardware specs...")
@@ -610,6 +589,8 @@ def run_tool(arguments: BaselineBenchmarkArguments) -> None:
 
     # Conditionally run Hail benchmarks (slow - ~10+ minutes for full chr22)
     if arguments.include_hail or os.environ.get("HAIL_INCLUDE"):
+        hail_python_executable = ensure_hail_environment()
+        baseline_paths.hail_directory.mkdir(parents=True, exist_ok=True)
         results_by_name["hail_matrix_table_prepare"] = run_command(
             "Hail MatrixTable Prepare",
             build_hail_cache_prepare_command(hail_python_executable, baseline_paths, cache_mode="refresh"),

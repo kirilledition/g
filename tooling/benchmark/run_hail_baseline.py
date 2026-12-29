@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import json
+import os
+import sys
 import time
 import typing
 from dataclasses import asdict, dataclass
@@ -21,6 +23,24 @@ if typing.TYPE_CHECKING:
 
 DEFAULT_HAIL_MASTER = "local[1]"
 DEFAULT_HAIL_DRIVER_MEMORY = "8g"
+
+
+def initialize_hail(log_path: Path) -> None:
+    """Start Spark with the Hail process's interpreter and optional dedicated JDK."""
+    if java_home := os.environ.get("HAIL_JAVA_HOME"):
+        os.environ["JAVA_HOME"] = java_home
+    if library_path := os.environ.get("HAIL_LD_LIBRARY_PATH"):
+        existing_path = os.environ.get("LD_LIBRARY_PATH")
+        os.environ["LD_LIBRARY_PATH"] = (
+            os.pathsep.join([library_path, existing_path]) if existing_path else library_path
+        )
+        os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+    os.environ.setdefault("PYSPARK_PYTHON", sys.executable)
+    hail_library.init(
+        log=str(log_path),
+        master=DEFAULT_HAIL_MASTER,
+        spark_conf={"spark.driver.memory": DEFAULT_HAIL_DRIVER_MEMORY},
+    )
 
 
 @dataclass(frozen=True)
@@ -340,11 +360,7 @@ def run_tool(arguments: HailBaselineArguments) -> None:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     log_path.parent.mkdir(parents=True, exist_ok=True)
 
-    hail_library.init(
-        log=str(log_path),
-        master=DEFAULT_HAIL_MASTER,
-        spark_conf={"spark.driver.memory": DEFAULT_HAIL_DRIVER_MEMORY},
-    )
+    initialize_hail(log_path)
     start_time = time.perf_counter()
     matrix_table_load_result = load_or_prepare_matrix_table(
         bed_prefix=bed_prefix,

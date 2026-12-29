@@ -386,7 +386,7 @@ def cache_active() -> bool:
 
 
 @contextlib.contextmanager
-def resident_packed8(*, maximum_bytes: int) -> collections.abc.Iterator[Packed8Cache]:
+def resident_packed8(*, maximum_bytes: int) -> collections.abc.Generator[Packed8Cache]:
     """Share decoded batches across sequential analyses in the current context.
 
     Args:

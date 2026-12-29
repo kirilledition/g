@@ -631,7 +631,7 @@ mod tests {
             &mut warnings,
         )
         .expect("converged models continue");
-        assert!(warnings.is_empty());
+        assert_eq!(warnings, Vec::<DeliveryWarning>::new());
     }
 
     #[test]
@@ -672,6 +672,6 @@ mod tests {
             DeliveryError::NullLogisticNonconvergence(message)
                 if message.contains("chromosome 1: trait-b")
         ));
-        assert!(warnings.is_empty());
+        assert_eq!(warnings, Vec::<DeliveryWarning>::new());
     }
 }

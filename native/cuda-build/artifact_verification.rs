@@ -4,9 +4,9 @@ use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
-const OPENXLA_API_HEADER_SHA256: &str = "7f76572a80ed2097e5924e6d02d84891c725300172280bd009c0a7c9ac7961eb";
-const OPENXLA_C_API_HEADER_SHA256: &str = "85fc385c2d3a6b539a05b9cf4c3535aa24b4b41040f9e111c1f2c11b0e2fa539";
-const OPENXLA_FFI_HEADER_SHA256: &str = "4e4a1d8f9825e88e15a2bcbb7c08eb6233f020b952cab5bbbb8510e3017515c5";
+const OPENXLA_API_HEADER_SHA256: &str = "1426ea8206a1b9f1824f460572ea731665eb7cb9def1f0fc166b13df4b955ad0";
+const OPENXLA_C_API_HEADER_SHA256: &str = "9847993912aa1aadb2dac4af16eeb9d8bae3f470905b519977d1d09b3f37eedf";
+const OPENXLA_FFI_HEADER_SHA256: &str = "0878473a1ee35fdd9ff15424d46a44602fb53019f0d0a9f5117abdb386c35129";
 
 pub(crate) fn verify_openxla_headers(openxla_directory: &Path) -> Result<(), String> {
     verify_sha256(

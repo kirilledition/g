@@ -16,7 +16,7 @@
 #include "cuda_driver.h"
 
 static_assert(XLA_FFI_API_MAJOR == 0);
-static_assert(XLA_FFI_API_MINOR == 3);
+static_assert(XLA_FFI_API_MINOR == 4);
 static_assert(sizeof(std::size_t) == sizeof(std::uint64_t));
 
 struct GComputeCudaCapability {

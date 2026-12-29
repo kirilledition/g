@@ -1010,7 +1010,7 @@ mod tests {
         let OwnedGenotypeBuffer::Dosage(empty_values) = empty_genotypes else {
             panic!("dosage decode should return f64 values");
         };
-        assert!(empty_values.is_empty());
+        assert_eq!(empty_values, Vec::<f64>::new());
         assert_eq!(empty_statistics.output.observation_count, vec![0]);
         assert_eq!(empty_statistics.compute.genotype_mean, vec![0.0]);
 

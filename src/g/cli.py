@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+# Python 3.15 can defer the annotation-only import until type hints are inspected.
+__lazy_modules__ = ("typing",)
+
 import sys
 import typing
 

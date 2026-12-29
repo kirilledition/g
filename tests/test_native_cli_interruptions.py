@@ -136,12 +136,12 @@ class StubJaxConfig:
 
 
 class StubJaxModule(types.ModuleType):
-    __version__ = "0.11.0"
+    __version__ = "0.11.1"
     config = StubJaxConfig()
 
 
 class StubJaxlibModule(types.ModuleType):
-    __version__ = "0.11.0"
+    __version__ = "0.11.1"
 
 
 class StubBackendModule(types.ModuleType):

@@ -180,7 +180,6 @@ impl VariantMetadataColumns {
             .expect("u32 metadata offset must fit usize")
     }
 
-    #[must_use]
     pub fn chromosomes(&self) -> impl ExactSizeIterator<Item = &str> {
         self.store.chromosome_codes[self.range.clone()].iter().map(|code| self.store.dictionary_value(*code))
     }
@@ -196,7 +195,6 @@ impl VariantMetadataColumns {
         self.store.text_dictionary.get(dictionary_index).map(Arc::clone)
     }
 
-    #[must_use]
     pub fn variant_identifiers(&self) -> impl ExactSizeIterator<Item = &str> {
         self.range.clone().map(|variant_index| self.store.variant_identifier(variant_index))
     }
@@ -206,12 +204,10 @@ impl VariantMetadataColumns {
         &self.store.position[self.range.clone()]
     }
 
-    #[must_use]
     pub fn allele_ones(&self) -> impl ExactSizeIterator<Item = &str> {
         self.store.allele_one_codes[self.range.clone()].iter().map(|code| self.store.dictionary_value(*code))
     }
 
-    #[must_use]
     pub fn allele_twos(&self) -> impl ExactSizeIterator<Item = &str> {
         self.store.allele_two_codes[self.range.clone()].iter().map(|code| self.store.dictionary_value(*code))
     }

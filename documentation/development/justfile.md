@@ -212,6 +212,19 @@ just legacy-baselines
 just legacy-baselines-full
 ```
 
+`legacy-baselines` skips Hail unless `HAIL_INCLUDE` is set. The full recipe
+uses uv to create `.venv-hail-0.2.140/` on first use. It leaves the project
+interpreter and the older `.venv-hail/` intact. The full run imports the PLINK
+dataset once and reads the cached MatrixTable for linear, Wald and Firth fits.
+
+Hail 0.2.140 uses Python 3.14, Spark 4.1.4, Py4J 0.10.9.9 and Java 17 in
+the Nix shell. Its JAR reports that it was built for Spark 4.1.2. Both patch
+versions are within the package's supported Spark range. The shell supplies
+`HAIL_BOOTSTRAP_PYTHON` for uv and `HAIL_JAVA_HOME` and `HAIL_LD_LIBRARY_PATH`
+for Spark. Only the Hail process adds BLAS and LAPACK to its library path.
+Outside Nix, supply a compatible JDK and Python or set `HAIL_PYTHON_BIN`
+to a prepared Hail interpreter.
+
 Use the TorchGWAS chr22 competitor benchmark through SLURM for real GPU
 evidence:
 

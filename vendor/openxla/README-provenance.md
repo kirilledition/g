@@ -1,16 +1,16 @@
 # Vendored OpenXLA FFI headers
 
 These three header-only external FFI files were copied byte-for-byte from the
-official `jaxlib==0.11.0` Linux wheel installed on 2026-07-20:
+official `jaxlib==0.11.1` Linux wheel installed on 2026-12-29:
 
 - `jaxlib/include/xla/ffi/api/api.h`
-  (`sha256:7f76572a80ed2097e5924e6d02d84891c725300172280bd009c0a7c9ac7961eb`)
+  (`sha256:1426ea8206a1b9f1824f460572ea731665eb7cb9def1f0fc166b13df4b955ad0`)
 - `jaxlib/include/xla/ffi/api/c_api.h`
-  (`sha256:85fc385c2d3a6b539a05b9cf4c3535aa24b4b41040f9e111c1f2c11b0e2fa539`)
+  (`sha256:9847993912aa1aadb2dac4af16eeb9d8bae3f470905b519977d1d09b3f37eedf`)
 - `jaxlib/include/xla/ffi/api/ffi.h`
-  (`sha256:4e4a1d8f9825e88e15a2bcbb7c08eb6233f020b952cab5bbbb8510e3017515c5`)
+  (`sha256:0878473a1ee35fdd9ff15424d46a44602fb53019f0d0a9f5117abdb386c35129`)
 
-The headers declare XLA FFI C API version 0.3 and state that this external
+The headers declare XLA FFI C API version 0.4 and state that this external
 interface is header-only with no dependencies beyond the C++ standard library.
 Every CUDA crate verifies all three header hashes at its build boundary before
 compiling a translation unit against them. The shared verifier keeps the frozen

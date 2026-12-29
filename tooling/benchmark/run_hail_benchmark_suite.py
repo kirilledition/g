@@ -127,11 +127,7 @@ def run_tool(arguments: HailSuiteArguments) -> None:
     for path in [linear_output_path, wald_output_path, firth_output_path, log_path, report_path]:
         path.parent.mkdir(parents=True, exist_ok=True)
 
-    hail_library.init(
-        log=str(log_path),
-        master=run_hail_baseline.DEFAULT_HAIL_MASTER,
-        spark_conf={"spark.driver.memory": run_hail_baseline.DEFAULT_HAIL_DRIVER_MEMORY},
-    )
+    run_hail_baseline.initialize_hail(log_path)
     suite_start_time = time.perf_counter()
     matrix_table_load_result = run_hail_baseline.load_or_prepare_matrix_table(
         bed_prefix=bed_prefix,

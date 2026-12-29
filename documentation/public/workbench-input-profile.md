@@ -88,8 +88,8 @@ file; a passing prefix never promises GPU decompression of that file.
 ## Bounds and malformed inputs
 
 The profiler supports BGEN Layout 2 with uncompressed or zlib blocks. Zstandard
-inspection uses Python 3.14's optional standard-library `compression.zstd`
-support; no additional package is silently installed. A Python build without
+inspection uses the optional standard-library `compression.zstd` module
+introduced in Python 3.14. A Python build without
 that support reports an actionable inspection error. The native engine's
 independent Zstandard support is unaffected.
 

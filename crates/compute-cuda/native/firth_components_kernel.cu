@@ -186,6 +186,8 @@ __device__ __forceinline__ Contribution evaluate_sample(Sample sample, float bet
   const float predictor = __fadd_rn(__fmul_rn(sample.genotype, beta), sample.offset);
   const float denominator = __fadd_rn(1.0F, expf(-predictor));
   float probability;
+  // The solver needs this exact PTX rounding mode for bitwise convergence checks.
+  // NOLINTNEXTLINE(portability-no-assembler)
   asm("rcp.approx.f32 %0, %1;" : "=f"(probability) : "f"(denominator));
   const float weight = probability * (1.0F - probability);
   // Preserve JAX's masking order, including nonfinite genotype times zero.

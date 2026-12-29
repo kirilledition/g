@@ -12,7 +12,7 @@ import typing
 import urllib.parse
 from pathlib import Path
 
-type JsonValue = None | bool | int | float | str | list[JsonValue] | dict[str, JsonValue]
+type JsonValue = bool | int | float | str | list[JsonValue] | dict[str, JsonValue] | None
 NAME_PATTERN = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,79}\Z")
 SHA256_PATTERN = re.compile(r"[0-9a-f]{64}\Z")
 

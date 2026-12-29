@@ -314,10 +314,14 @@ def build_campaign_budget(
     )
     guidance = (
         "Run a dry run first and inspect profile_plan.md for the section counts.",
-        "Reduce tool.workload_keys, tool.top_finalists, trial counts, Firth batch sizes, writer counts, "
-        "or Rayon thread counts to fit the budget.",
-        "For an intentional huge campaign, pass tool.allow_over_budget=true and keep the run on an appropriate "
-        "SLURM node.",
+        (
+            "Reduce tool.workload_keys, tool.top_finalists, trial counts, Firth batch sizes, writer counts, "
+            "or Rayon thread counts to fit the budget."
+        ),
+        (
+            "For an intentional huge campaign, pass tool.allow_over_budget=true and keep the run on an appropriate "
+            "SLURM node."
+        ),
     )
     return profile_deep_models.CampaignBudget(
         workload_keys=tuple(workload_key.value for workload_key in workload_keys),

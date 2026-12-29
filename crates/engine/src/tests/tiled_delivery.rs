@@ -650,7 +650,7 @@ fn second_selection_failure_joins_pending_materialization_before_source_release(
     assert_eq!(event_count(&events, "release_chromosome:"), 2, "{events:?}");
     assert_released_groups(&events, 2);
     for phenotype_name in ["trait-a", "trait-b"] {
-        assert!(fixture.manifest(phenotype_name)["committed_chunks"].as_array().expect("commit array").is_empty());
+        assert_eq!(fixture.manifest(phenotype_name)["committed_chunks"], serde_json::json!([]));
     }
 }
 
@@ -722,7 +722,7 @@ fn interruption_between_consumers_flushes_first_output_and_releases_device_owner
     );
     assert_released_groups(&events, 2);
     assert_eq!(fixture.manifest("trait-a")["committed_chunks"].as_array().expect("commit array").len(), 1);
-    assert!(fixture.manifest("trait-b")["committed_chunks"].as_array().expect("commit array").is_empty());
+    assert_eq!(fixture.manifest("trait-b")["committed_chunks"], serde_json::json!([]));
 
     let resumed_backend = Arc::new(SharedBackend::new(SharedFailure::None));
     let mut plan = shared_run_plan(&fixture);
@@ -1058,7 +1058,7 @@ fn packed8_columns_require_valid_summaries_and_fresh_trait_results() {
     for phenotype in &phenotype_names[..2] {
         assert_eq!(fixture.manifest(phenotype)["committed_chunks"].as_array().expect("commits").len(), 1);
     }
-    assert!(fixture.manifest("trait-b")["committed_chunks"].as_array().expect("commits").is_empty());
+    assert_eq!(fixture.manifest("trait-b")["committed_chunks"], serde_json::json!([]));
 }
 
 #[test]
@@ -1166,7 +1166,7 @@ fn mixed_resume_preserves_the_full_plan_when_only_one_payload_kind_is_pending_pe
     let backend = Arc::new(SharedBackend { allow_dosage: true, ..SharedBackend::new(SharedFailure::None) });
     let error = execute_shared(plan, &backend, None).expect_err("resume must explicitly allow mixed delivery");
     assert!(matches!(error, crate::EngineRunError::Failure { message } if message.contains("mixed_genotype_delivery")));
-    assert!(backend.events().is_empty());
+    assert_eq!(backend.events(), Vec::<String>::new());
     let mut plan = shared_run_plan(&fixture);
     plan.output.resume = true;
     plan.compute.mixed_genotype_delivery = true;

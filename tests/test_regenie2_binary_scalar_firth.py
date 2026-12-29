@@ -362,7 +362,7 @@ def test_sparse_dispatch_uses_uncapped_budget_at_compact_boundary() -> None:
             phenotype_vector=phenotype,
             genotype_vector=residuals[variant_index],
             offset_vector=offset,
-            active_sample_mask=active,
+            active_sample_mask=np.asarray(active),
             non_active_deviance=float(null_deviances[~active].sum()),
             beta=0.0,
         )

@@ -27,7 +27,7 @@ else
     export RUSTUP_HOME="${repo_rustup_home}"
   fi
 fi
-export PYO3_PYTHON="${PYO3_PYTHON:-python3.14}"
+export PYO3_PYTHON="${PYO3_PYTHON:-python3.15}"
 
 gwas_engine_is_positive_integer() {
   case "${1:-}" in

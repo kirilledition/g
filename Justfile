@@ -2,7 +2,7 @@
 
 set shell := ["bash", "-cu"]
 
-python_version := env_var_or_default('GWAS_ENGINE_PYTHON_VERSION', '3.14')
+python_version := env_var_or_default('GWAS_ENGINE_PYTHON_VERSION', '3.15')
 tools_dir := env_var_or_default('GWAS_ENGINE_TOOLS_DIR', '.tools')
 cuda_repository_url := env_var_or_default('GWAS_ENGINE_CUDA_REPOSITORY_URL', 'https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64')
 nsight_compute_cuda_version := env_var_or_default('GWAS_ENGINE_NSIGHT_COMPUTE_CUDA_VERSION', '12.2')
@@ -150,7 +150,7 @@ data-build-patched-regenie:
 
 # Install repo-local command-line tools for the Ubuntu SLURM server
 server-setup-tools:
-    UV_CACHE_DIR="${UV_CACHE_DIR:-/tmp/g-uv-cache}" UV_LINK_MODE="${UV_LINK_MODE:-copy}" uv run --no-project --with 'hydra-core>=1.3.2' --with 'pooch>=1.8.2' python -m tooling.cli.server --config-name server_bootstrap_tools
+    UV_CACHE_DIR="${UV_CACHE_DIR:-/tmp/g-uv-cache}" UV_LINK_MODE="${UV_LINK_MODE:-copy}" uv run --no-project --with 'hydra-core==1.3.8' --with 'pooch==1.9.0' python -m tooling.cli.server --config-name server_bootstrap_tools
 
 # Bootstrap a CPU-only development environment on the login node
 dev-bootstrap:
@@ -181,7 +181,7 @@ dev-install-profiling-tools:
     {{ server_env }} && uv tool install memray
     {{ server_env }} && uv tool install xprof
     {{ server_env }} && gwas_engine_configure_rust_build_environment && gwas_engine_log_rust_build_environment && cargo install --locked --version 0.13.1 samply
-    {{ server_env }} && gwas_engine_configure_rust_build_environment && gwas_engine_log_rust_build_environment && cargo install --locked --version 0.6.13 flamegraph
+    {{ server_env }} && gwas_engine_configure_rust_build_environment && gwas_engine_log_rust_build_environment && cargo install --locked --version 0.6.15 flamegraph
 
 # Install Nsight Systems and Nsight Compute into the repo-local tool directory
 dev-install-nsight-tools:
@@ -561,10 +561,11 @@ paper-open output_directory *matrix_options:
     from pathlib import Path
     from tooling.server import bootstrap_tools
 
-    archive = next(archive for archive in bootstrap_tools.TOOL_ARCHIVES if archive.tool_name == "regenie")
-    bootstrap_tools.install_tool_archive(archive, Path(".tools/downloads"), Path(".tools/paper/bin"))
+    bootstrap_tools.install_tool_archive(
+        bootstrap_tools.REGENIE_PARITY_ARCHIVE, Path(".tools/downloads"), Path(".tools/paper/bin")
+    )
     PY
-    regenie="$PWD/.tools/paper/bin/regenie"
+    regenie="$PWD/.tools/paper/bin/regenie-4.1"
     uv run --no-sync python -m tooling.benchmark.prepare_open \
         --regenie "$regenie" --out "$output_directory/inputs"
     uv run --no-sync python -m tooling.benchmark.paper_matrix \

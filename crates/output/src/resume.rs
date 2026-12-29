@@ -570,7 +570,7 @@ mod tests {
             "test-plan",
         )
         .expect("empty missing parts repair is valid");
-        assert!(repaired.is_empty());
+        assert_eq!(repaired, Vec::<RunManifestChunkCommit>::new());
     }
 
     #[test]
@@ -641,7 +641,7 @@ mod tests {
             );
             let commits = scan_committed_chunk_commits(&directory.path, &BTreeMap::new(), expected, None, "test-plan")
                 .expect("canonical empty part is accepted");
-            assert!(commits.is_empty());
+            assert_eq!(commits, Vec::<RunManifestChunkCommit>::new());
 
             write_empty_parquet_part(
                 &directory.path,

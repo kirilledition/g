@@ -16,7 +16,7 @@ pub(super) struct MemberSchedule {
 impl MemberSchedule {
     pub(super) fn build(&mut self, metadata: &[u32], slab: &[u8]) -> Result<(), BgenError> {
         let (members, remainder) = metadata.as_chunks::<MEMBER_METADATA_VALUE_COUNT>();
-        debug_assert!(remainder.is_empty());
+        debug_assert_eq!(remainder, []);
         self.rows.clear();
         if members.len() < MINIMUM_SCHEDULE_ROWS {
             return Ok(());
@@ -134,7 +134,7 @@ mod tests {
         let allocation = schedule.rows.as_ptr();
         assert_eq!(schedule.rows[0], [1, 2, 7, 1]);
         schedule.build(&metadata[0], &slab).unwrap();
-        assert!(schedule.rows.is_empty());
+        assert_eq!(schedule.rows, Vec::<[u32; 4]>::new());
 
         metadata.truncate(MINIMUM_SCHEDULE_ROWS);
         metadata.fill([0, 1, 7]);

@@ -27,10 +27,10 @@ permissions:
   contents: read
 
 env:
-  CLOC_COMMIT: eb5cef64db2b2d4380f501568cc584b7cab4ba50
-  CLOC_SHA256: bf59272455172108072a0a106379f7509fd4349bdcfd85203bac038ccd286d83
-  CLOC_VERSION: "2.10"
-  PYTHON_VERSION: "3.14"
+  CLOC_COMMIT: 59b2a2725fcd39c18e5680df419e862e7c699967
+  CLOC_SHA256: 621592d34f835ef178115a1643f15ebc8e73ec1d47b5484c46376fc15b78f03e
+  CLOC_VERSION: "2.12"
+  PYTHON_VERSION: "3.15"
 
 jobs:
   check:
@@ -38,11 +38,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ env.PYTHON_VERSION }}
 

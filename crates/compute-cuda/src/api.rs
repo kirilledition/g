@@ -195,8 +195,6 @@ unsafe extern "C" {
 
 #[cfg(test)]
 mod tests {
-    use std::error::Error as _;
-
     use super::*;
 
     struct DisplayCase {

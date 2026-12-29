@@ -22,7 +22,6 @@ from g.compute.common import compressed_genotype
 from g.compute.common import result as association_result
 
 if typing.TYPE_CHECKING:
-    from g.compute.regenie2_binary import result as regenie2_binary_result
     from g.compute.regenie2_binary import state as regenie2_binary_state
     from g.compute.regenie2_linear import state as regenie2_linear_state
 
@@ -1479,7 +1478,7 @@ def test_firth_backend_matches_independent_dense_and_sparse_oracles(*, packed8: 
         np.full((1, 2), types.BinaryCorrectionCode.FIRTH_SUCCESS.value, dtype=np.uint8),
     )
     tests.test_regenie2_binary_pipeline.assert_firth_association_matches_references(
-        typing.cast("regenie2_binary_result.Regenie2MultiBinaryScoreChunkResult", observed.association),
+        observed.association,
         references,
     )
 
