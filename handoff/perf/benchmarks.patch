@@ -1,0 +1,1630 @@
+diff --git a/results/perf-e2e952a6/bench.sh b/results/perf-e2e952a6/bench.sh
+new file mode 100755
+index 0000000000000000000000000000000000000000..42250c2cc6f98c301674f37ad3d787892dce9312
+--- /dev/null
++++ b/results/perf-e2e952a6/bench.sh
+@@ -0,0 +1,16 @@
++trial() {
++ local series="$1" device="$2" mode="$3" variant="$4" label="$5" count="$6"
++ shift 6
++ local folder="$out/$series/$device/$mode/$label" source="$out/variants/$variant"
++ mkdir -p "$(dirname "$folder")"
++ if test -f "$folder/stats.json"; then return; fi
++ test -f "$source/g/_core.abi3.so"
++ export PYTHONPATH="$source:$main" G_MEASURE_SOURCE="$source"
++ printf '%s %s %s %s %s %s ' "$(date -Iseconds)" "$device" "$mode" "$variant" "$label" "$count"
++ "$main/.venv/bin/python" "$out/run_case.py" "$folder" "$device" "$mode" --repeat "$count" "$@" > "$folder.log" 2>&1 || { tail -18 "$folder.log"; return 1; }
++ "$main/.venv/bin/python" -c 'import json,sys; d=json.load(open(sys.argv[1]));print(round(d["median"]*1000,2),"ms", round(d["cold"],3), "s first",round(d["peak_rss_kib"]/1024),"MiB")' "$folder/stats.json"
++}
++verify_series() {
++ "$main/.venv/bin/python" "$out/verify.py" "$1" > "$out/$1.verify.log" 2>&1 || { tail -13 "$out/$1.verify.log"; return 1; }
++ tail -4 "$out/$1.verify.log"
++}
+diff --git a/results/perf-e2e952a6/best-score.sh b/results/perf-e2e952a6/best-score.sh
+new file mode 100755
+index 0000000000000000000000000000000000000000..cf507582487f85687510b8ff944177a354e37307
+--- /dev/null
++++ b/results/perf-e2e952a6/best-score.sh
+@@ -0,0 +1,8 @@
++n=0
++for item in base-1536 final-1536 final-1280 final-512 final-512 final-1280 final-1536 base-1536;do
++ n=$((n+1))
++ trial best-score cpu bt_score "${item%-*}" "$n-$item" 7 --chunk "${item#*-}"
++done
++verify_series best-score
++"$main/.venv/bin/python" "$out/summarize.py" > "$out/measured.txt"
++"$main/.venv/bin/python" "$out/coalesce.py" best-score
+diff --git a/results/perf-e2e952a6/blocks.sh b/results/perf-e2e952a6/blocks.sh
+new file mode 100755
+index 0000000000000000000000000000000000000000..b0a280cb51ca4b517a5ec30502d73cfc497607e5
+--- /dev/null
++++ b/results/perf-e2e952a6/blocks.sh
+@@ -0,0 +1,6 @@
++n=0
++for number in 16384 8192 4096 4096 8192 16384;do
++ n=$((n+1))
++ trial memory-tuning cpu bt_score final "$n-$number" 4 --chunk "$number"
++done
++verify_series memory-tuning
+diff --git a/results/perf-e2e952a6/cache-bench.sh b/results/perf-e2e952a6/cache-bench.sh
+new file mode 100755
+index 0000000000000000000000000000000000000000..71ec9dd0d0b428a4b4af78611a259cb214664f4e
+--- /dev/null
++++ b/results/perf-e2e952a6/cache-bench.sh
+@@ -0,0 +1,16 @@
++trial() {
++ local series="$1" device="$2" mode="$3" variant="$4" label="$5" count="$6"
++ shift 6
++ local folder="$out/$series/$device/$mode/$label" source="$out/variants/$variant"
++ mkdir -p "$(dirname "$folder")"
++ if test -f "$folder/stats.json"; then return; fi
++ test -f "$source/g/_core.abi3.so"
++ export PYTHONPATH="$source:$main" G_MEASURE_SOURCE="$source"
++ printf '%s %s %s %s %s %s ' "$(date -Iseconds)" "$device" "$mode" "$variant" "$label" "$count"
++ "$main/.venv/bin/python" "$out/cache_case.py" "$folder" "$device" "$mode" --repeat "$count" "$@" > "$folder.log" 2>&1 || { tail -18 "$folder.log"; return 1; }
++ "$main/.venv/bin/python" -c 'import json,sys; d=json.load(open(sys.argv[1]));print(round(d["median"]*1000,2),"ms", round(d["cold"],3), "s first",round(d["peak_rss_kib"]/1024),"MiB")' "$folder/stats.json"
++}
++verify_series() {
++ "$main/.venv/bin/python" "$out/verify.py" "$1" > "$out/$1.verify.log" 2>&1 || { tail -13 "$out/$1.verify.log"; return 1; }
++ tail -4 "$out/$1.verify.log"
++}
+diff --git a/results/perf-e2e952a6/cache_case.py b/results/perf-e2e952a6/cache_case.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..72f2d4b1ca460145e08e4c7a1302df6dc9262d9f
+--- /dev/null
++++ b/results/perf-e2e952a6/cache_case.py
+@@ -0,0 +1,7 @@
++"""Measure the existing opt-in cache over full consecutive scans."""
++import run_case
++from g.backend import packed8_cache
++
++with packed8_cache.resident_packed8(maximum_bytes=4*1024**3) as cache:
++    run_case.main()
++    print("CACHE",cache.hits,cache.prepared_hits,cache.misses,cache.resident_bytes)
+diff --git a/results/perf-e2e952a6/check-report.py b/results/perf-e2e952a6/check-report.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..61a4a2472e5e5c8f45cc5d2a2b81fccc34a66b2c
+--- /dev/null
++++ b/results/perf-e2e952a6/check-report.py
+@@ -0,0 +1,33 @@
++"""Validate report links, the two source snapshots, and measured outcomes."""
++from pathlib import Path
++import re
++import json
++import subprocess
++import hashlib
++
++root=Path(__file__).resolve().parent
++readme=(root / "RESULTS.md").read_text()
++links = re.findall(r"\]\(([^)]+)\)",readme)
++for link in links:
++    if "://" not in link:
++        assert (root / link.split("#")[0]).exists(),link
++print("links OK",len(links))
++for name,commit,signature in [
++    ("base","e2e952a6","0640e93560b505d2ae46f3dea82bd377c87b280000d140e17e78680d56b7c71d"),
++    ("final","b4910a77","2da91cdaa941d323031a809d782adaf5ee0a794c93fdb56919387e42dfb5776f"),
++]:
++    source = root/"variants"/name
++    listing = subprocess.check_output(["git","ls-tree","-r","--name-only",commit,"src/g"],text=True).splitlines()
++    for item in listing:
++        assert (source / item[4:]).read_bytes() == subprocess.check_output(["git","show",f"{commit}:{item}"]),item
++    assert hashlib.sha256((source / "g/_core.abi3.so").read_bytes()).hexdigest()==signature
++    print(name, len(listing), "source files and library OK")
++all_runs = json.loads((root/"integrated/verified.json").read_text())
++assert len(all_runs)==12 and sum(item["checked"] for item in all_runs.values())==208
++for name in ["cpu", "gpu"]:
++    for mode in ["bt_firth","qt","bt_score"]:
++        item=json.loads((root / f"external/{name}/{mode}.json").read_text())
++        assert item["status"]=="passed" and not item["issues"]
++        assert item["rows"]["upstream"]==item["rows"]["native"]==418943
++        assert all(statistic.get("outside_tolerance",0)==0 for statistic in item["statistics"].values())
++print("208 runs checked, 6 external comparisons passed")
+diff --git a/results/perf-e2e952a6/compact-score.sh b/results/perf-e2e952a6/compact-score.sh
+new file mode 100755
+index 0000000000000000000000000000000000000000..25a33002b1058f0e1afd56dc8808ff28e5ed2a29
+--- /dev/null
++++ b/results/perf-e2e952a6/compact-score.sh
+@@ -0,0 +1,8 @@
++n=0
++for item in base-2048 final-2048 final-1024 final-1536 final-1536 final-1024 final-2048 base-2048;do
++ n=$((n+1))
++ trial compact-score cpu bt_score "${item%-*}" "$n-$item" 7 --chunk "${item#*-}"
++done
++verify_series compact-score
++"$main/.venv/bin/python" "$out/summarize.py" > "$out/measured.txt"
++"$main/.venv/bin/python" "$out/coalesce.py" compact-score
+diff --git a/results/perf-e2e952a6/compare.sh b/results/perf-e2e952a6/compare.sh
+new file mode 100755
+index 0000000000000000000000000000000000000000..65eed01c356f7ce60a435179c1b91fdd5cb46a47
+--- /dev/null
++++ b/results/perf-e2e952a6/compare.sh
+@@ -0,0 +1,28 @@
++
++sha256sum "$out"/variants/{base,final}/g/_core.abi3.so
++n=0
++for name in base final final base;do
++  n=$((n+1))
++  for mode in qt bt_firth;do trial integrated gpu "$mode" "$name" "$n-$name" 22;done
++  trial integrated cpu bt_score "$name" "$n-$name" 5
++done
++verify_series integrated
++trial sanity cpu qt final stable 2
++trial sanity cpu bt_firth final stable 2
++trial sanity gpu bt_score final stable 15
++verify_series sanity
++for name in final;do
++ source="$out/variants/$name"; export PYTHONPATH="$source:$main"
++ echo "$(date -Iseconds) $name"
++ folder="$out/panel/$name"
++ mkdir -p "$out/panel"
++ "$main/.venv/bin/python" -c 'import g.cli;print(g.cli.__file__)'
++ "$main/.venv/bin/python" -m tooling.cli.benchmark --config-name benchmark_linear_startup machine=local tool.device=gpu tool.cpu_threads=8 tool.diagnostic_run_count=0 tool.hot_run_count=5 tool.multi_phenotype_count=8 tool.include_fresh_process=false tool.output_dir="$folder" > "$folder.log" 2>&1 || { tail -16 "$folder.log";exit 1; }
++ "$main/.venv/bin/python" -c 'import json,sys;print(json.load(open(sys.argv[1]))["headline"])' "$folder/summary.json"
++done
++"$main/.venv/bin/python" "$out/panel_check.py" > "$out/panel-final.log"
++tail -6 "$out/panel-final.log"
++source "$out/cache-bench.sh"
++for mode in qt bt_firth bt_score;do trial resident gpu "$mode" final cached 22;done
++verify_series resident
++grep -h ^CACHE "$out"/resident/gpu/*/*.log
+diff --git a/results/perf-e2e952a6/cpu-score.sh b/results/perf-e2e952a6/cpu-score.sh
+new file mode 100755
+index 0000000000000000000000000000000000000000..8158570469d3a10150457e521704d3ba87293ae4
+--- /dev/null
++++ b/results/perf-e2e952a6/cpu-score.sh
+@@ -0,0 +1,22 @@
++#!/usr/bin/env bash
++# Run one local chr22 binary score analysis, keeping every result separate.
++set -euo pipefail
++project_directory="$(git rev-parse --show-toplevel)"
++cd "$project_directory"
++results_directory="$project_directory/results/perf-e2e952a6"
++template="$results_directory/small/cpu/bt_score/4-final-2048/hot_01.toml"
++block_size="${1:-1536}"
++case "$block_size" in
++    1536|2048|4096|8192|16384) ;;
++    *) printf 'Choose 1536, 2048, 4096, 8192 or 16384 variants per block.\n' >&2; exit 2 ;;
++esac
++run_directory="$(mktemp -d "$results_directory/local-score.XXXXXXXX")"
++export RAYON_NUM_THREADS=8 POLARS_MAX_THREADS=4 JAX_ENABLE_X64=true
++unset JAX_PLATFORMS JAX_PLATFORM_NAME OPENBLAS_NUM_THREADS
++sed -e "s|^bsize = .*|bsize = $block_size|" \
++    -e "s|^jax_cache_dir = .*|jax_cache_dir = \"$results_directory/local-cache\"|" \
++    -e "s|^out = .*|out = \"$run_directory/scan\"|" \
++    -e "s|^output_run_directory = .*|output_run_directory = \"$run_directory/scan\"|" \
++    "$template" > "$run_directory/score.toml"
++printf 'Configuration and output in %s\n' "$run_directory"
++.venv/bin/g regenie --config "$run_directory/score.toml"
+diff --git a/results/perf-e2e952a6/direct.py b/results/perf-e2e952a6/direct.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..b0ef81191f8ee822cdba1117edbd46af92bbb8bd
+--- /dev/null
++++ b/results/perf-e2e952a6/direct.py
+@@ -0,0 +1,18 @@
++"""Compare A and B runs to the first hot scan of the local A control."""
++import json
++from pathlib import Path
++import verify
++root = Path(__file__).resolve().parent / "integrated"
++direct = {}
++for directory in sorted(root.glob("*/*")):
++    reference = verify.dataset(directory / "1-base/hot_01")
++    for filename in sorted(directory.glob("*/stats.json")):
++        folder = filename.parent
++        values = {}
++        scans = [folder / "cold", *sorted(folder.glob("hot_*[0-9]"))]
++        for scan in scans:
++            for key, delta in verify.compare(reference,verify.dataset(scan)).items():
++                values[key] = max(delta,values.get(key,0.0))
++        direct[str(folder.relative_to(root))] = {"tables":len(scans),"deltas":values}
++print(json.dumps(direct,indent=2))
++(root / "paired-deltas.json").write_text(json.dumps(direct,indent=2)+"\n")
+diff --git a/results/perf-e2e952a6/docsmem.py b/results/perf-e2e952a6/docsmem.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..0a12f3dd478b330c18e4827763427306fc742e1c
+--- /dev/null
++++ b/results/perf-e2e952a6/docsmem.py
+@@ -0,0 +1,19 @@
++from pathlib import Path
++path=Path("documentation/public/performance-guide.md")
++text=path.read_text()
++needle="For packed8 binary input, approximate Firth retains"
++assert text.count(needle)==1
++text=text.replace(needle,"""For CPU score-only runs on BGEN dosages, the decoder computes statistics
++and imputes missing calls before rounding the matrix to the same binary32
++values consumed by JAX. Each queued block owns its result. The decoder
++retains a private binary64 workspace across blocks. Faster production can
++raise peak host memory because more blocks overlap. On a Ryzen 7 9800X3D
++with 2,504 samples and 16,384 variants per block, process peak RSS rose
++from about 1.7 GiB to 2.3–2.5 GiB. Check the allocation and reduce `bsize`
++when memory is tight. CPU approximate Firth retains its previous conversion
++path, and quantitative association keeps binary64 dosages.
++
++"""+needle)
++path.write_text(text)
++path=Path("crates/genotype/PUBLIC_API.md")
++path.write_text(path.read_text().replace("and supplies the observed mean for binary32 conversion after imputation.","and supplies the observed mean for binary32 conversion at transfer."))
+diff --git a/results/perf-e2e952a6/edit.py b/results/perf-e2e952a6/edit.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..0a87ebc8ef84f07f18f13a3b668f87cbc6592f1f
+--- /dev/null
++++ b/results/perf-e2e952a6/edit.py
+@@ -0,0 +1,44 @@
++"""Prepare the measured production candidate and an exhaustive byte-pair regression."""
++from pathlib import Path
++import os
++
++root = Path(__file__).parent
++worktree = Path(os.environ["tree"])
++module = "g/compute/common/genotype.py"
++score = "g/compute/regenie2_linear/score.py"
++text = (root / "variants/lookup4" / module).read_text()
++text = text.replace("PACKED8_LINEAR_DOSAGES = tuple(", """# The byte pair indexes 2 * first + second. Include the entire byte
++# domain so the lookup preserves the previous arithmetic even for pairs
++# outside the probability simplex. Divide once in binary64 on the host.
++PACKED8_LINEAR_DOSAGES = tuple(""")
++start = text.index("    pairs =", text.index("def decode_packed8_linear_dosage"))
++text = text[:start]+"""    if not jax.config.x64_enabled:
++        raise RuntimeError("Packed8 statistics require JAX x64.")
++"""+text[start:]
++(worktree / "src" / module).write_text(text)
++text = (root / "variants/lookup4" / score).read_text()
++text = text.replace("CUDA_TRAIT_TILE_SIZE = 4", """# Keep one projection geometry across panel widths. Four trait rows plus
++# the intercept and two covariates fit in an eight-row matrix tile.
++CUDA_TRAIT_TILE_SIZE = 4""")
++(worktree / "src" / score).write_text(text)
++path = worktree / "tests/test_compressed_genotype.py"
++text = path.read_text()
++start = text.index("def test_compiled_linear_dosage_preserves_every_packed8_numerator")
++end = text.index("@pytest.mark.parametrize",start)
++text = text[:start]+'''def test_compiled_linear_dosage_preserves_every_packed8_numerator() -> None:
++    """Match binary64 division bit for bit across the entire pair of input bytes."""
++    byte_values = np.arange(256, dtype=np.uint8)
++    pairs = np.stack(np.meshgrid(byte_values, byte_values, indexing="ij"), axis=-1)
++    decoded = jax.jit(genotype.decode_packed8_linear_dosage)(jnp.asarray(pairs))
++    expected = (510 - 2 * pairs[:, :, 0].astype(np.int32) - pairs[:, :, 1]).astype(np.float64) / 255
++    np.testing.assert_array_equal(np.asarray(decoded).view(np.uint64), expected.view(np.uint64), strict=True)
++
++
++def test_linear_dosage_rejects_disabled_double_precision() -> None:
++    """Prevent silent truncation of the dosage table in an FP32 process."""
++    with jax.enable_x64(False), pytest.raises(RuntimeError, match="require JAX x64"):
++        genotype.decode_packed8_linear_dosage(jnp.zeros((1, 1, 2), dtype=jnp.uint8))
++
++
++'''+text[end:]
++path.write_text(text)
+diff --git a/results/perf-e2e952a6/external_check.py b/results/perf-e2e952a6/external_check.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..0008e6221436fcef1df780eb6a15fe40d2a529ee
+--- /dev/null
++++ b/results/perf-e2e952a6/external_check.py
+@@ -0,0 +1,82 @@
++from __future__ import annotations
++
++import hashlib
++import json
++import math
++import os
++import pathlib
++import sys
++
++import numpy as np
++import tests.parity.harness as parity
++import tooling.benchmark.paper_parity as comparison
++
++
++def digest(path: pathlib.Path) -> str:
++    """Return SHA-256 of a local input or reference file."""
++    with path.open("rb") as stream:
++        return hashlib.file_digest(stream, "sha256").hexdigest()
++
++
++def main() -> None:
++    """Check external results and paired scans on the same machine."""
++    root = pathlib.Path(__file__).resolve().parent
++    scan = root / sys.argv[1]
++    data = root.parents[1] / "data"
++    metadata = json.loads(pathlib.Path("tests/parity/golden_metadata.json").read_text())
++    workflows = {entry["identifier"]: entry for entry in metadata["workflows"]}
++    score = root / "../upgrade-c2aa48c/reference-4.1.3/regenie_step2_score_only_phenotype_binary.regenie"
++    checks: dict[str, object] = {}
++    for mode, identifier in comparison.WORKFLOWS.items():
++        expected = workflows[identifier]
++        source = root / "../upgrade-c2aa48c/reference-4.1.3"
++        reference = source / pathlib.Path(expected["expected_output_relative_path"]).name
++        log = source / pathlib.Path(expected["expected_log_relative_path"]).name
++        hashes = {"table": digest(reference) == expected["expected_output_sha256"],
++                  "log": digest(log) == expected["expected_log_sha256"]}
++        for field, checksum in expected["input_sha256"].items():
++            hashes[field] = digest(data / expected["g_cli_options"][field]) == checksum
++        for path, checksum in expected["prediction_file_sha256"].items():
++            hashes[path] = digest(data / path) == checksum
++        print(mode, "hash checks", hashes, flush=True)
++        assert not {name for name, match in hashes.items() if not match} - {"log", "prediction_list", "phenotype_file"}
++        if not hashes["phenotype_file"]:
++            assert mode == "qt" and digest(data / "pheno_cont.txt") == os.environ["GWAS_ENGINE_QT_SHA256"]
++        for device in ["gpu", "cpu"]:
++            report = comparison.compare_outputs(
++                mode=mode, upstream_table=reference, upstream_log=log,
++                native_output_root=scan / device / mode,
++                upstream_score_table=score if mode == "bt_firth" else None,
++            )
++            (scan / device / f"{mode}.json").write_text(json.dumps(report, indent=2) + "\n")
++            print(mode, device, report["status"], report.get("issues"), flush=True)
++        gpu = parity.read_direct_parquet_dataset(scan / "gpu" / mode)
++        cpu = parity.read_direct_parquet_dataset(scan / "cpu" / mode)
++        print(gpu.shape, gpu.columns, flush=True)
++        assert gpu.height == cpu.height == expected["expected_row_count"]
++        columns = ["CHROM","GENPOS","ID","ALLELE0","ALLELE1","INFO","N","CORRECTION_METHOD","CORRECTION_STATUS"]
++        exact = {column: gpu[column].equals(cpu[column]) for column in columns}
++        assert all(exact.values()), exact
++        differences: dict[str, float] = {}
++        for column in ["A1FREQ","BETA","SE","CHISQ","LOG10P"]:
++            first, second = gpu[column].to_numpy(), cpu[column].to_numpy()
++            for mask in [np.isnan, np.isposinf, np.isneginf]:
++                assert np.array_equal(mask(first), mask(second))
++            finite = np.isfinite(first)
++            differences[column] = float(np.max(np.abs(first[finite] - second[finite])))
++        significance = {str(threshold): int(((gpu["LOG10P"] > -math.log10(threshold)) !=
++                        (cpu["LOG10P"] > -math.log10(threshold))).sum())
++                        for threshold in parity.SIGNIFICANCE_P_VALUE_THRESHOLDS}
++        assert not any(significance.values())
++        assert np.array_equal(np.sign(gpu["BETA"].to_numpy()), np.sign(cpu["BETA"].to_numpy()))
++        checks[mode] = {"hashes_match": hashes, "rows":gpu.height,"identical_columns": exact,
++                        "max_abs_difference": differences,"significance_mismatches":significance}
++        print(differences, significance, flush=True)
++    (scan / "gpu-vs-cpu.json").write_text(json.dumps(checks, indent=2) + "\n")
++    for device in ["gpu", "cpu"]:
++        for mode in comparison.WORKFLOWS:
++            assert json.loads((scan / device / f"{mode}.json").read_text())["status"] == "passed"
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/results/perf-e2e952a6/extra.sh b/results/perf-e2e952a6/extra.sh
+new file mode 100755
+index 0000000000000000000000000000000000000000..719ef9882570dffbae96fd3e946d95337f3a548c
+--- /dev/null
++++ b/results/perf-e2e952a6/extra.sh
+@@ -0,0 +1,21 @@
++source "$out/bench.sh"
++n=0
++for name in final order order final;do
++ n=$((n+1))
++ trial order gpu bt_firth "$name" "$n-$name" 20
++done
++verify_series order
++n=0
++for name in final cpupair cpupair final;do
++ n=$((n+1))
++ trial cpu-paired cpu bt_firth "$name" "$n-$name" 3
++done
++verify_series cpu-paired
++source "$out/thread-bench.sh"
++n=0
++for number in 8 4 12 12 4 8;do
++ n=$((n+1))
++ export RAYON_NUM_THREADS="$number"
++ trial threads cpu bt_score final "$n-$number" 4
++done
++verify_series threads
+diff --git a/results/perf-e2e952a6/ftest.py b/results/perf-e2e952a6/ftest.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..afb82730dfc33932b7fdc530f3342ef786564173
+--- /dev/null
++++ b/results/perf-e2e952a6/ftest.py
+@@ -0,0 +1,51 @@
++"""Exercise both compact eligibility and dense fallback in the existing pipeline test."""
++from pathlib import Path
++import os
++import shutil
++
++out = Path(__file__).resolve().parent
++tree = Path(os.environ["tree"])
++module = Path("g/compute/regenie2_binary/firth/batch/compute.py")
++shutil.copyfile(out/"variants/paired"/module, tree/"src"/module)
++path = tree/"tests/test_regenie2_binary_pipeline.py"
++text=path.read_text()
++end=text.index("    config = build_binary_kernel_config(candidate_capacity=len(carrier_counts)")
++start=text.rindex("@pytest.mark.parametrize",0,end)
++old=text[start:end]
++print(old[:330])
++prefix="""@pytest.mark.parametrize(
++    ("carrier_counts", "sparse_candidates"),
++    [
++        ((64, 65, 63, 66, 62, 67), (True, False, True, False, True, False)),
++        ((64, 64, 63, 63), (True, False, True, False)),
++        ((64, 65, 63, 66, 62, 67), None),
++        ((65, 64, 66, 63, 62), None),
++        ((65, 64, 66, 67, 68), None),
++        ((64, 65, 63, 62, 61), None),
++        ((65, 66, 64, 67, 68, 69, 70, 71), None),
++        ((64, 63, 65, 62, 61, 60, 59, 58), None),
++    ],
++    ids=[
++        "paired-full-streams",
++        "paired-padded-streams",
++        "masked-full-streams",
++        "masked-padded-streams",
++        "second-dense-batch",
++        "second-compact-batch",
++        "third-dense-batch",
++        "third-compact-batch",
++    ],
++)
++def test_interleaved_firth_candidates_keep_original_variant_order(
++    carrier_counts: tuple[int, ...], sparse_candidates: tuple[bool, ...] | None
++) -> None:
++    \"\"\"Check paired dense fits, masked overflow, padding and either stream spilling.\"\"\"
++"""
++body=old[old.index("    fixture = build_sparse_capacity_fixture"):]
++body=body.replace("sparse_candidate_mask=np.ones(len(carrier_counts), dtype=np.bool_),", """sparse_candidate_mask=(
++            np.ones(len(carrier_counts), dtype=np.bool_)
++            if sparse_candidates is None
++            else np.asarray(sparse_candidates, dtype=np.bool_)
++        ),""")
++assert "else np.asarray(sparse_candidates" in body
++path.write_text(text[:start]+prefix+body+text[end:])
+diff --git a/results/perf-e2e952a6/inflate/build.sh b/results/perf-e2e952a6/inflate/build.sh
+new file mode 100755
+index 0000000000000000000000000000000000000000..e7cb212a1dd7f0a08a1417e95caeff87ff8d7a95
+--- /dev/null
++++ b/results/perf-e2e952a6/inflate/build.sh
+@@ -0,0 +1,26 @@
++#!/usr/bin/env bash
++set -euo pipefail
++directory=$(cd -- "$(dirname -- "$0")" && pwd)
++root=$(cd -- "$directory/../../.." && pwd)
++cd "$root"
++
++native=crates/genotype-cuda/native
++printf '%s\n' \
++  "29d15fbe0fc4d8247937912232ee6e92625e4db0e44afb14a974467c391921a4  $native/packed8_kernel.compute_70.ptx" \
++  "4ed8a8d45993cc0c58b4c36f641dc4049b49b9a83b0d8e5a9a474eb7ca246aa6  $native/packed8_kernel.cu" |
++  sha256sum --check
++
++# Match write_embedded_ptx from crates/genotype-cuda/build.rs. The target
++# directory can contain several incompatible copies from previous builds.
++{
++  printf 'R"g_cuda_ptx(\n'
++  cat "$native/packed8_kernel.compute_70.ptx"
++  printf '\n)g_cuda_ptx"\n'
++} > "$directory/packed8_kernel_ptx.inc"
++
++TMPDIR="$directory" "${CXX:-c++}" -std=c++20 -O3 -DNDEBUG -fPIC -shared -Wall -Wextra \
++  -I"$native" -Inative/cuda-driver -isystem vendor/openxla \
++  "$directory/packed8_deflate_ffi.cc" -ldl -Wl,-z,defs -Wl,-Bsymbolic-functions \
++  -o "$directory/libinflate.so.new"
++mv "$directory/libinflate.so.new" "$directory/libinflate.so"
++JAX_PLATFORMS=cpu PYTHONDONTWRITEBYTECODE=1 "$root/.venv/bin/python" "$directory/run.py" --self-check
+diff --git a/results/perf-e2e952a6/inflate/run.py b/results/perf-e2e952a6/inflate/run.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..3d1158fdaba97668aa58d7fcececa37e34f4f3f9
+--- /dev/null
++++ b/results/perf-e2e952a6/inflate/run.py
+@@ -0,0 +1,94 @@
++"""Substitute only the three packed8 CUDA registrations in one G process."""
++
++from __future__ import annotations
++
++import ctypes
++import os
++import runpy
++import sys
++import unittest.mock
++from pathlib import Path
++
++import jax
++import jaxlib
++import jaxlib.xla_client
++
++SYMBOLS = {
++    "g.bgen.packed8_deflate.v2": "g_nvcomp_decode_packed8_ffi",
++    "g.bgen.packed8_moments_deflate.v1": "g_nvcomp_decode_packed8_moments_ffi",
++    "g.bgen.packed8_source_deflate.v1": "g_nvcomp_decode_packed8_source_ffi",
++}
++LIBRARY = ctypes.CDLL(str(Path(__file__).with_name("libinflate.so")), mode=ctypes.RTLD_LOCAL)
++ORIGINAL_REGISTER = jax.ffi.register_ffi_target
++REGISTERED: set[str] = set()
++
++
++def selected_handler(name: str, original: object, platform: str, api_version: int) -> object:
++    """Return the experimental entry point only for the expected CUDA ABI."""
++    if name not in SYMBOLS:
++        return original
++    if platform != "CUDA" or api_version != 1:
++        raise RuntimeError(f"Unexpected ABI for {name}, {platform=}, {api_version=}")
++    return jax.ffi.pycapsule(getattr(LIBRARY, SYMBOLS[name]))
++
++
++def register(name: str, fn: object, platform: str = "cpu", api_version: int = 1, **options: object) -> None:
++    """Keep the Rust nvCOMP loader, runtime checks and JAX registration order."""
++    handler = selected_handler(name, fn, platform, api_version)
++    ORIGINAL_REGISTER(name, handler, platform=platform, api_version=api_version, **options)
++    if name in SYMBOLS:
++        REGISTERED.add(name)
++
++
++def self_check() -> None:
++    """Check all capsule addresses without initializing a GPU backend."""
++    get_pointer = ctypes.pythonapi.PyCapsule_GetPointer
++    get_pointer.argtypes = [ctypes.py_object, ctypes.c_char_p]
++    get_pointer.restype = ctypes.c_void_p
++    original = object()
++    with unittest.mock.patch.object(jaxlib.xla_client, "register_custom_call_target") as sink:
++        for name, symbol in SYMBOLS.items():
++            jax.ffi.register_ffi_target(name, original, platform="CUDA", api_version=1)
++            replacement = sink.call_args.args[1]
++            expected = ctypes.cast(getattr(LIBRARY, symbol), ctypes.c_void_p).value
++            if expected is None or get_pointer(replacement, None) != expected:
++                raise RuntimeError(f"Bad replacement for {name}")
++            print(f"{name} -> {symbol} OK")
++        jax.ffi.register_ffi_target("unrelated", original, platform="CUDA", api_version=1)
++        sink.assert_called_with("unrelated", original, "CUDA", 1)
++        if sink.call_count != len(SYMBOLS) + 1:
++            raise RuntimeError("Duplicate FFI registration")
++
++
++def main() -> None:
++    """Run a Python script or module with an isolated inflate configuration."""
++    if (jax.__version__, jaxlib.__version__) != ("0.11.1", "0.11.1"):
++        raise RuntimeError("The e2e952a6 experiment requires JAX and jaxlib 0.11.1")
++    if sys.argv[1:] == ["--self-check"]:
++        self_check()
++        return
++    if os.environ.get("G_NVCOMP_INFLATE_FIRST") not in {"4096", "8192", "16384"}:
++        raise RuntimeError("Select G_NVCOMP_INFLATE_FIRST=4096, 8192 or 16384")
++    if "g._core" in sys.modules:
++        raise RuntimeError("The experiment must precede the first G import")
++    if len(sys.argv) < 2 or (sys.argv[1] == "-m" and len(sys.argv) < 3):
++        raise RuntimeError("Provide a Python script or -m MODULE")
++    sys.argv = sys.argv[1:]
++    try:
++        if sys.argv[0] == "-m":
++            sys.argv = sys.argv[1:]
++            sys.path[0] = str(Path.cwd())
++            runpy.run_module(sys.argv[0], run_name="__main__", alter_sys=True)
++        else:
++            sys.path[0] = str(Path(sys.argv[0]).resolve().parent)
++            runpy.run_path(sys.argv[0], run_name="__main__")
++    except SystemExit as exception:
++        if exception.code not in (0, None):
++            raise
++    if SYMBOLS.keys() != REGISTERED:
++        raise RuntimeError(f"Missing experimental registrations: {SYMBOLS.keys() - REGISTERED}")
++
++
++if __name__ == "__main__":
++    with unittest.mock.patch.object(jax.ffi, "register_ffi_target", new=register):
++        main()
+diff --git a/results/perf-e2e952a6/inflate-bench.sh b/results/perf-e2e952a6/inflate-bench.sh
+new file mode 100755
+index 0000000000000000000000000000000000000000..77511c8b4c13a3b323bb41c04a79bb2994fab3b9
+--- /dev/null
++++ b/results/perf-e2e952a6/inflate-bench.sh
+@@ -0,0 +1,16 @@
++trial() {
++ local series="$1" device="$2" mode="$3" variant="$4" label="$5" count="$6"
++ shift 6
++ local folder="$out/$series/$device/$mode/$label" source="$out/variants/$variant"
++ mkdir -p "$(dirname "$folder")"
++ if test -f "$folder/stats.json"; then return; fi
++ test -f "$source/g/_core.abi3.so"
++ export PYTHONPATH="$source:$main" G_MEASURE_SOURCE="$source"
++ printf '%s %s %s %s %s %s ' "$(date -Iseconds)" "$device" "$mode" "$variant" "$label" "$count"
++ "$main/.venv/bin/python" "$out/inflate/run.py" "$out/run_case.py" "$folder" "$device" "$mode" --repeat "$count" "$@" > "$folder.log" 2>&1 || { tail -18 "$folder.log"; return 1; }
++ "$main/.venv/bin/python" -c 'import json,sys; d=json.load(open(sys.argv[1]));print(round(d["median"]*1000,2),"ms", round(d["cold"],3), "s first",round(d["peak_rss_kib"]/1024),"MiB")' "$folder/stats.json"
++}
++verify_series() {
++ "$main/.venv/bin/python" "$out/verify.py" "$1" > "$out/$1.verify.log" 2>&1 || { tail -13 "$out/$1.verify.log"; return 1; }
++ tail -4 "$out/$1.verify.log"
++}
+diff --git a/results/perf-e2e952a6/newtiles.py b/results/perf-e2e952a6/newtiles.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..791324d08885f278f5c2d142682dcae03a046c3c
+--- /dev/null
++++ b/results/perf-e2e952a6/newtiles.py
+@@ -0,0 +1,31 @@
++"""Compare FP64 evaluation strategies across panel sizes."""
++from pathlib import Path
++import shutil
++root=Path(__file__).parent/"variants"
++for name in ("min2","outside","barrier","nocombine","unroll"):
++ target=root/name
++ shutil.copytree(root/"lookup4",target,symlinks=True)
++ path=target/"g/compute/regenie2_linear/score.py"
++ text=path.read_text()
++ if name=="min2":
++    text=text.replace("        estimates = jax.lax.map(evaluate_tile, tiles)", """        if tiles[0].shape[0] == 1:
++            tiles = jax.tree.map(lambda field: jnp.concatenate((field, field)), tiles)
++        estimates = jax.lax.map(evaluate_tile, tiles)""")
++ if name=="barrier":
++    text=text.replace("    response_coordinates = chromosome_state.", """    genotype_residual_sum_squares_inverse = jax.lax.optimization_barrier(genotype_residual_sum_squares_inverse)
++    response_coordinates = chromosome_state.""").replace("            covariance - correction,", "            jax.lax.optimization_barrier(covariance - correction),")
++ if name=="outside":
++    start=text.index("        # Keep the tile")
++    end=text.index("    return jax.lax.platform_dependent(cuda=cuda_panel",start)
++    text=text[:start]+"""        rows = fixed_height_rows(response_coordinates, CUDA_TRAIT_TILE_SIZE)
++        correction = jax.lax.map(lambda tile: jax.lax.optimization_barrier(tile @ covariate_projection_coordinates),rows)
++        correction = correction.reshape(-1, raw_covariance_with_phenotype.shape[1])[:response_coordinates.shape[0]]
++        return evaluate_panel(raw_covariance_with_phenotype, jax.lax.optimization_barrier(correction), adjusted_squares)
++
++"""+text[end:]
++ if name=="nocombine":
++    text=text.replace("jax.lax.optimization_barrier(coordinates @ covariate_projection_coordinates)", """jnp.sum(jax.lax.optimization_barrier(coordinates[:, :, None] * covariate_projection_coordinates[None, :, :]),axis=1)""")
++ if name=="unroll":
++    text=text.replace("        estimates = jax.lax.map(evaluate_tile, tiles)", """        pieces = [evaluate_tile(tuple(field[index] for field in tiles)) for index in range(tiles[0].shape[0])]
++        estimates = jax.tree.map(lambda *fields: jnp.stack(fields), *pieces)""")
++ path.write_text(text)
+diff --git a/results/perf-e2e952a6/outside.py b/results/perf-e2e952a6/outside.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..c90f1f286971ace42ee3c779a36beb74a2497709
+--- /dev/null
++++ b/results/perf-e2e952a6/outside.py
+@@ -0,0 +1,19 @@
++"""Keep the correction product on fixed-height tiles while evaluating statistics together."""
++from pathlib import Path
++path=Path("src/g/compute/regenie2_linear/score.py")
++text=path.read_text()
++start=text.index("        # Keep the tile")
++end=text.index("    return jax.lax.platform_dependent(cuda=cuda_panel",start)
++text=text[:start]+"""        # Keep the contraction height fixed, then evaluate all traits together.
++        # With statistics inside the map, XLA can fuse a one-tile panel
++        # differently and change low bits when a fifth trait is added.
++        tiles = fixed_height_rows(response_coordinates, CUDA_TRAIT_TILE_SIZE)
++        products = jax.lax.map(
++            lambda tile: jax.lax.optimization_barrier(tile @ covariate_projection_coordinates), tiles
++        )
++        trait_count, variant_count = raw_covariance_with_phenotype.shape
++        correction = products.reshape(-1, variant_count)[:trait_count]
++        return evaluate_panel(raw_covariance_with_phenotype, jax.lax.optimization_barrier(correction), adjusted_squares)
++
++"""+text[end:]
++path.write_text(text)
+diff --git a/results/perf-e2e952a6/paired.py b/results/perf-e2e952a6/paired.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..94c243a34baa269173ad29790d6a710810987ef4
+--- /dev/null
++++ b/results/perf-e2e952a6/paired.py
+@@ -0,0 +1,25 @@
++"""Build a minimal equivalent using a static all-dense mask in the existing initializer."""
++from pathlib import Path
++import shutil
++
++root = Path(__file__).resolve().parent
++path = Path("g/compute/regenie2_binary/firth/batch/compute.py")
++shutil.copytree(root/"variants/base",root/"variants/paired",symlinks=True)
++text = (root/"variants/base"/path).read_text()
++prototype = (root/"variants/firth"/path).read_text()
++start = "        # A common two-batch plan"
++text = text[:text.index(start)] + prototype[prototype.index(start):]
++initial = """                sparse_correction_mask=jnp.take(
++                    candidate_inputs.sparse_correction_mask,
++                    dense_stream_plan.lane_indices,
++                    axis=0,
++                ),"""
++new = """                # A static dense mask lets XLA remove the inactive-sample
++                # null deviance reduction. Preserve masked fits on overflow.
++                sparse_correction_mask=(
++                    jnp.zeros_like(dense_stream_plan.active_mask)
++                    if paired
++                    else jnp.take(candidate_inputs.sparse_correction_mask, dense_stream_plan.lane_indices, axis=0)
++                ),"""
++assert initial in text
++(root/"variants/paired"/path).write_text(text.replace(initial,new))
+diff --git a/results/perf-e2e952a6/panel_check.py b/results/perf-e2e952a6/panel_check.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..6b20f0328ccb18cfc571a6e9267c7b4fcf6ce410
+--- /dev/null
++++ b/results/perf-e2e952a6/panel_check.py
+@@ -0,0 +1,23 @@
++"""Check all rows of each cloned phenotype in a full 8-trait run against the unmodified binary."""
++import json
++import pathlib
++import polars as pl
++import verify
++
++root = pathlib.Path(__file__).resolve().parent / "panel"
++report: dict[str, dict[str, float]] = {}
++for folder in sorted(root.glob("*/runs/*.g")):
++    values: dict[str, float] = {}
++    traits = sorted(folder.glob("*.run"))
++    assert len(traits) == 8
++    for trait in traits:
++        files = sorted(trait.glob("parts/*.parquet"))
++        control = root / "base/runs/hot_05.g" / trait.name
++        expected = pl.read_parquet(sorted(control.glob("parts/*.parquet")),glob=False)
++        measured = pl.read_parquet(files,glob=False)
++        assert measured.height == 418943
++        for field, difference in verify.compare(expected, measured).items():
++            values[field] = max(values.get(field,0.0),difference)
++    report[str(folder.relative_to(root))] = values
++    print(folder.parent.parent.name,folder.name,values)
++(root / "verified.json").write_text(json.dumps(report,indent=2)+"\n")
+diff --git a/results/perf-e2e952a6/panelprobe.py b/results/perf-e2e952a6/panelprobe.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..a3105536d78bddef211eb679f95d5d4b6f8bfe98
+--- /dev/null
++++ b/results/perf-e2e952a6/panelprobe.py
+@@ -0,0 +1,13 @@
++"""Track exact differences by result field in the published panel-width test."""
++import os
++from pathlib import Path
++
++tree=Path(os.environ["tree"])
++report=(tree/"tests/test_regenie2_linear.py").read_text()
++report=report[:report.index("        for observed, expected in zip(evaluate(order), single")]+"""        measured=evaluate(order)
++        print(len(order),order.index(0),[int(np.count_nonzero(a!=b)) for a,b in zip(measured,single,strict=True)],flush=True)
++
++print(regenie2_linear_score.__file__,jax.devices())
++test_linear_panel_width_preserves_single_trait_bits()
++"""
++exec(compile(report,str(tree/"tests/test_regenie2_linear.py"),"exec"))
+diff --git a/results/perf-e2e952a6/qt.py b/results/perf-e2e952a6/qt.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..36d75c01f1b53d2ee0eea5f6bf83d20b77a15c26
+--- /dev/null
++++ b/results/perf-e2e952a6/qt.py
+@@ -0,0 +1,51 @@
++"""Generate independent copies of candidate modules to keep the control unchanged."""
++import pathlib
++import shutil
++
++root = pathlib.Path(__file__).resolve().parent
++variants = root / "variants"
++original = variants / "base"
++genotype_path = pathlib.Path("g/compute/common/genotype.py")
++score_path = pathlib.Path("g/compute/regenie2_linear/score.py")
++for name in ("lookup","tile1","lookup1","lookup2","lookup4","reduce","tiled"):
++    directory = variants / name
++    shutil.copytree(original, directory, symlinks=True)
++    if name.startswith("lookup") or name in ("reduce", "tiled"):
++        path = directory / genotype_path
++        text = path.read_text()
++        initial = """    numerator = PACKED8_DIPLOID_NUMERATOR - 2 * pairs[:, :, 0] - pairs[:, :, 1]
++    return divide_packed8_values(numerator, EIGHT_BIT_PROBABILITY_DENOMINATOR)"""
++        replacement = """    reference_numerator = 2 * pairs[:, :, 0] + pairs[:, :, 1]
++    lookup = jnp.asarray(PACKED8_LINEAR_DOSAGES, dtype=jnp.float64)
++    return lookup[reference_numerator]"""
++        assert initial in text
++        text = text.replace(initial, replacement).replace("PACKED8_DIPLOID_NUMERATOR = 510", """PACKED8_DIPLOID_NUMERATOR = 510
++PACKED8_LINEAR_DOSAGES = tuple(
++    (PACKED8_DIPLOID_NUMERATOR - numerator) / EIGHT_BIT_PROBABILITY_DENOMINATOR
++    for numerator in range(3 * EIGHT_BIT_PROBABILITY_DENOMINATOR + 1)
++)""")
++        path.write_text(text)
++    path = directory / score_path
++    text = path.read_text()
++    if name[-1].isdigit():
++        text = text.replace("CUDA_TRAIT_TILE_SIZE = 8", "CUDA_TRAIT_TILE_SIZE = " + name[-1])
++    if name=="reduce":
++        start=text.index("    shifted_sum_squares =")
++        end=text.index("    genotype_sum_squares_compute =",start)
++        text=text[:start]+"""    shifted_sum_squares = jnp.sum(jnp.square(normalized_genotype_matrix_by_variant),axis=1)
++"""+text[end:]
++    if name=="tiled":
++        start=text.index("    genotype_matrix_by_variant = genotype.decode")
++        end=text.index("\n\ncompute_multi_linear_chunk_packed8 =",start)
++        block=text[start:end].strip()
++        block=block.replace("decode_packed8_linear_dosage(packed_probability_pairs_by_variant)","decode_packed8_linear_dosage(tile)").replace("native_genotype_mean=native_genotype_mean,", "native_genotype_mean=means,").replace("genotype_imputed_dosage_square_sum=genotype_imputed_dosage_square_sum,", "genotype_imputed_dosage_square_sum=moments,")
++        text=text[:start]+"""    width = 2048 if packed_probability_pairs_by_variant.shape[0] % 2048 == 0 else packed_probability_pairs_by_variant.shape[0]
++    def evaluate(inputs: tuple[jax.Array,jax.Array,jax.Array]) -> Regenie2MultiLinearChunkResult:
++        tile, means,moments = inputs
++        """+block.replace("\n","\n    ")+"""
++    inputs = (packed_probability_pairs_by_variant.reshape(-1,width,*packed_probability_pairs_by_variant.shape[1:]),native_genotype_mean.reshape(-1,width),genotype_imputed_dosage_square_sum.reshape(-1,width))
++    result=jax.lax.map(evaluate,inputs)
++    return jax.tree.map(lambda field: field.swapaxes(0,1).reshape(field.shape[1],-1), result)
++
++"""+text[end:]
++    path.write_text(text)
+diff --git a/results/perf-e2e952a6/recheck.sh b/results/perf-e2e952a6/recheck.sh
+new file mode 100755
+index 0000000000000000000000000000000000000000..494269e99dc187d8cf9124540a926196604bbc6f
+--- /dev/null
++++ b/results/perf-e2e952a6/recheck.sh
+@@ -0,0 +1,20 @@
++#!/usr/bin/env bash
++set -euo pipefail
++main="$(git rev-parse --show-toplevel)"
++export main
++export out="$main/results/perf-e2e952a6"
++export GWAS_ENGINE_DATA_DIR="$main/data" UV_FROZEN=1 JAX_ENABLE_X64=true XLA_PYTHON_CLIENT_PREALLOCATE=false RAYON_NUM_THREADS=8 POLARS_MAX_THREADS=4
++unset JAX_PLATFORM_NAME JAX_PLATFORMS OPENBLAS_NUM_THREADS
++export PYTHONDONTWRITEBYTECODE=1
++source "$out/bench.sh"
++
++cd "$main"
++series="recheck-$(date +%Y%m%d-%H%M%S)"
++mkdir "$out/$series"
++n=0
++for name in base final final base; do
++ n=$((n+1))
++ for mode in qt bt_firth; do trial "$series" gpu "$mode" "$name" "$n-$name" 22; done
++ trial "$series" cpu bt_score "$name" "$n-$name" 5
++done
++verify_series "$series"
+diff --git a/results/perf-e2e952a6/repeat.sh b/results/perf-e2e952a6/repeat.sh
+new file mode 100755
+index 0000000000000000000000000000000000000000..5f2ae001096d3b69416fa2aab872d3f6044c702a
+--- /dev/null
++++ b/results/perf-e2e952a6/repeat.sh
+@@ -0,0 +1,21 @@
++source "$out/inflate-bench.sh"
++for mode in bt_score qt bt_firth;do
++ variant=final
++
++ n=0
++ for first in 16384 8192 4096 4096 8192 16384;do
++   export G_NVCOMP_INFLATE_FIRST="$first"
++   n=$((n+1))
++   trial inflate-repeat gpu "$mode" "$variant" "$n-$first" 21
++   grep -Fm1 "nvCOMP experiment: scheduled slots $first +" "$out/inflate-repeat/gpu/$mode/$n-$first.log"
++ done
++done
++verify_series inflate-repeat
++unset G_NVCOMP_INFLATE_FIRST
++for mode in bt_score qt bt_firth;do
++  source "$out/cache-bench.sh"
++  trial cache-check gpu "$mode" final cached 22
++  source "$out/bench.sh"
++  trial cache-check gpu "$mode" final regular 22
++done
++verify_series cache-check
+diff --git a/results/perf-e2e952a6/run_case.py b/results/perf-e2e952a6/run_case.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..1bf6072bee5ff650a680ab5126dd874c1cb6dce3
+--- /dev/null
++++ b/results/perf-e2e952a6/run_case.py
+@@ -0,0 +1,120 @@
++"""Measure the published G CLI with isolated outputs and a shared per-case JIT cache."""
++
++from __future__ import annotations
++
++import argparse
++import ctypes
++import json
++import os
++from pathlib import Path
++import re
++import resource
++import statistics
++import sys
++import time
++
++import g.cli
++
++ROOT = Path(__file__).resolve().parent
++
++
++def configuration(directory: Path, device: str, mode: str, writers: int, batch: int, chunk: int, capacity: int) -> str:
++    """Derive workload inputs from the checked production regression suite."""
++    template = ROOT.parent / "upgrade-c2aa48c/selected-chr22" / device / f"{mode}.toml"
++    text = template.read_text()
++    text = re.sub(r"^(out|output_run_directory|jax_cache_dir) = .*$", "", text, flags=re.MULTILINE)
++    text = text.replace("writer_threads = 8", f"writer_threads = {writers}").replace(
++        "bsize = 16384", f"bsize = {chunk}"
++    )
++    text = text.replace("firth_batch_size = 512", f"firth_batch_size = {batch}")
++    text = text.replace("firth_candidate_capacity = 1024", f"firth_candidate_capacity = {capacity}")
++    text = text.replace("[compute]", f'[compute]\ncpu_threads = 8\njax_cache_dir = "{directory}/cache"')
++    return text
++
++
++def run_scan(directory: Path, name: str, template: str, diagnostics: bool) -> float:
++    """Run a full analysis and wait for output and result validation."""
++    output = directory / name
++    config = directory / f"{name}.toml"
++    text = template.replace("[output]", f'[output]\nout = "{output}"\noutput_run_directory = "{output}"')
++    if diagnostics:
++        text = text.replace('telemetry = "off"', 'telemetry = "profile"')
++    config.write_text(text)
++    started = time.perf_counter()
++    code = g.cli.run(["regenie", "--config", str(config)])
++    elapsed = time.perf_counter() - started
++    if code != 0 or len(list(output.glob("*.run/run_manifest.json"))) != 1:
++        raise RuntimeError(f"{config} returned {code}")
++    return elapsed
++
++
++def main() -> None:
++    """Use a fresh Python process per device, mode and parameter combination."""
++    parser = argparse.ArgumentParser()
++    parser.add_argument("folder", type=Path)
++    parser.add_argument("device", choices=["cpu", "gpu"])
++    parser.add_argument("mode", choices=["qt", "bt_score", "bt_firth"])
++    parser.add_argument("--repeat", type=int, default=7)
++    parser.add_argument("--writers", type=int, default=8)
++    parser.add_argument("--batch", type=int, default=512)
++    parser.add_argument("--capacity", type=int, default=1024)
++    parser.add_argument("--chunk", type=int, default=16384)
++    parser.add_argument("--nsys", action="store_true")
++    parser.add_argument("--diagnostics", action="store_true")
++    options = parser.parse_args()
++    folder = options.folder.resolve()
++    folder.relative_to(ROOT)
++    folder.mkdir(parents=True, exist_ok=False)
++    assert Path(g.cli.__file__).resolve().is_relative_to(Path(os.environ["G_MEASURE_SOURCE"]).resolve()), g.cli.__file__
++    base = configuration(
++        folder, options.device, options.mode, options.writers, options.batch, options.chunk, options.capacity
++    )
++    cold = run_scan(folder, "cold", base, False)
++    runtime = None
++    if options.nsys:
++        library = next(Path(sys.prefix).glob("lib/python*/site-packages/nvidia/cuda_runtime/lib/libcudart.so.12"))
++        runtime = ctypes.CDLL(str(library))
++        if runtime.cudaProfilerStart() != 0:
++            raise RuntimeError("cudaProfilerStart failed")
++    monotonic_start = time.monotonic_ns()
++    epoch_start = time.time_ns()
++    system_before = Path("/proc/stat").read_text().splitlines()[0]
++    started = time.process_time()
++    trials = [run_scan(folder, f"hot_{number:02d}", base, False) for number in range(1, options.repeat + 1)]
++    cpu_seconds = time.process_time() - started
++    system_after = Path("/proc/stat").read_text().splitlines()[0]
++    epoch_end = time.time_ns()
++    monotonic_end = time.monotonic_ns()
++    if runtime is not None and runtime.cudaProfilerStop() != 0:
++        raise RuntimeError("cudaProfilerStop failed")
++    memory = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
++    details = run_scan(folder, "profile", base, True) if options.diagnostics else None
++    report = {
++        "device": options.device,
++        "mode": options.mode,
++        "batch": options.batch,
++        "writers": options.writers,
++        "capacity": options.capacity,
++        "chunk": options.chunk,
++        "rayon": os.getenv("RAYON_NUM_THREADS"),
++        "cold": cold,
++        "monotonic_start": monotonic_start,
++        "monotonic_end": monotonic_end,
++        "epoch_start": epoch_start,
++        "epoch_end": epoch_end,
++        "seconds": trials,
++        "median": statistics.median(trials),
++        "user_system_seconds": cpu_seconds,
++        "system_before": system_before,
++        "system_after": system_after,
++        "clock_ticks": os.sysconf("SC_CLK_TCK"),
++        "effective_cores": cpu_seconds / sum(trials),
++        "peak_rss_kib": memory,
++        "diagnostic_seconds": details,
++    }
++    (folder / "stats.json").write_text(json.dumps(report, indent=2) + "\n")
++    print(folder.name, json.dumps(report))
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/results/perf-e2e952a6/small/cpu/bt_score/4-final-2048/hot_01.toml b/results/perf-e2e952a6/small/cpu/bt_score/4-final-2048/hot_01.toml
+new file mode 100644
+index 0000000000000000000000000000000000000000..17e7092c90c216715f70209b9df652897505a8a1
+--- /dev/null
++++ b/results/perf-e2e952a6/small/cpu/bt_score/4-final-2048/hot_01.toml
+@@ -0,0 +1,35 @@
++[input]
++bgen = "data/1kg_chr22_full.bgen"
++sample = "data/1kg_chr22_full.sample"
++pheno_file = "data/pheno_bin.txt"
++pheno_columns = ["phenotype_binary"]
++covar_file = "data/covariates.txt"
++covar_columns = ["age", "sex"]
++pred = "data/baselines/regenie_step1_pred.list"
++
++[trait]
++trait_type = "binary"
++bsize = 2048
++
++[binary]
++fallback_method = "score_only"
++firth_se = false
++
++[compute]
++cpu_threads = 8
++jax_cache_dir = "results/perf-e2e952a6/small/cpu/bt_score/4-final-2048/cache"
++device = "cpu"
++firth_batch_size = 512
++firth_candidate_capacity = 1024
++
++
++[output]
++out = "results/perf-e2e952a6/small/cpu/bt_score/4-final-2048/hot_01"
++output_run_directory = "results/perf-e2e952a6/small/cpu/bt_score/4-final-2048/hot_01"
++
++
++writer_threads = 8
++resume = false
++
++[diagnostics]
++telemetry = "off"
+diff --git a/results/perf-e2e952a6/smaller.sh b/results/perf-e2e952a6/smaller.sh
+new file mode 100755
+index 0000000000000000000000000000000000000000..635ee672f58ce8ef8b1729332f9105a84f95166e
+--- /dev/null
++++ b/results/perf-e2e952a6/smaller.sh
+@@ -0,0 +1,14 @@
++n=0
++for item in base-4096 final-4096 final-2048 final-2048 final-4096 base-4096;do
++ n=$((n+1))
++ trial small cpu bt_score "${item%-*}" "$n-$item" 4 --chunk "${item#*-}"
++done
++verify_series small
++for mode in qt bt_firth;do
++ n=0
++ for block in 16384 4096 4096 16384;do
++  n=$((n+1))
++  trial cpu-blocks cpu "$mode" final "$n-$block" 3 --chunk "$block"
++ done
++done
++verify_series cpu-blocks
+diff --git a/results/perf-e2e952a6/split.py b/results/perf-e2e952a6/split.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..e62721401a72822ae5ffc89ac561fe96b9c1b0e2
+--- /dev/null
++++ b/results/perf-e2e952a6/split.py
+@@ -0,0 +1,10 @@
++from pathlib import Path
++import shutil
++root=Path(__file__).parent/"variants"
++for projection,correction in [(4,8),(8,4),(4,1),(4,2)]:
++ name=f"p{projection}c{correction}"
++ target=root/name
++ shutil.copytree(root/"lookup",target,symlinks=True)
++ path=target/"g/compute/regenie2_linear/score.py"
++ text=path.read_text().replace("covariate_count + CUDA_TRAIT_TILE_SIZE",f"covariate_count + {projection}").replace("CUDA_TRAIT_TILE_SIZE = 8",f"CUDA_TRAIT_TILE_SIZE = {correction}")
++ path.write_text(text)
+diff --git a/results/perf-e2e952a6/startup/batch.py b/results/perf-e2e952a6/startup/batch.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..b23a50445d326d6142d25e6c79a4e91f0156c053
+--- /dev/null
++++ b/results/perf-e2e952a6/startup/batch.py
+@@ -0,0 +1,165 @@
++"""Time complete, serial G subprocesses with a common disk cache, then verify every output."""
++
++from __future__ import annotations
++
++import argparse
++import dataclasses
++import json
++import os
++import re
++import statistics
++import subprocess
++import sys
++import time
++import tomllib
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parent
++REPOSITORY = ROOT.parents[2]
++REFERENCE = REPOSITORY / "results/upgrade-c2aa48c/selected-chr22"
++EXECUTABLE = REPOSITORY / ".venv/bin/g"
++
++
++@dataclasses.dataclass(frozen=True)
++class Scan:
++    """One complete scan on an exclusive destination."""
++
++    mode: str
++    config: Path
++    output: Path
++
++
++@dataclasses.dataclass(frozen=True)
++class Trial:
++    """A group of individual launches or one batch in the same order."""
++
++    label: str
++    scans: list[Scan]
++    commands: list[list[str]]
++
++
++def prepare(directory: Path, device: str, modes: list[str], label: str) -> Trial:
++    """Keep scientific settings identical to the saved reference."""
++    folder = directory / label
++    folder.mkdir()
++    scans: list[Scan] = []
++    for index, mode in enumerate(modes):
++        config = folder / f"{index:02d}-{mode}.toml"
++        output = config.with_suffix("")
++        original = (REFERENCE / device / f"{mode}.toml").read_text()
++        clean = re.sub(r"^(out|output_run_directory|jax_cache_dir|cpu_threads) = .*$", "", original, flags=re.MULTILINE)
++        clean = clean.replace("[compute]", f'[compute]\ncpu_threads = 8\njax_cache_dir = "{directory}/cache"')
++        clean = clean.replace("[output]", f'[output]\nout = "{output}"\noutput_run_directory = "{output}"')
++        decoded = tomllib.loads(clean)
++        assert decoded["compute"]["device"] == device
++        assert decoded["compute"]["jax_cache_dir"] == str(directory / "cache")
++        assert not decoded["output"]["resume"] and decoded["output"]["output_run_directory"] == str(output)
++        assert decoded["diagnostics"]["telemetry"] == "off" and decoded["trait"]["bsize"] == 16384
++        config.write_text(clean)
++        scans.append(Scan(mode, config, output))
++    commands = [[str(EXECUTABLE), "regenie", "--config", str(scan.config)] for scan in scans]
++    if label.endswith("B"):
++        commands = [[str(EXECUTABLE), "batch", *(token for scan in scans for token in ("--config", str(scan.config)))]]
++    return Trial(label, scans, commands)
++
++
++def measure(trial: Trial, device: str, environment: dict[str, str]) -> float:
++    """Include process creation, initialization, durable output, and process exit."""
++    elapsed = []
++    folder = trial.scans[0].config.parent
++    platform = "cuda" if device == "gpu" else "cpu"
++    for index, command in enumerate(trial.commands):
++        log_path = folder / f"process-{index:02d}.log"
++        with log_path.open("wb") as log:
++            started = time.perf_counter_ns()
++            result = subprocess.run(command, env=environment, cwd=REPOSITORY, stdout=log, stderr=subprocess.STDOUT)
++            elapsed.append((time.perf_counter_ns() - started) / 1e9)
++        if result.returncode or f"Selected JAX platform {platform}" not in log_path.read_text():
++            raise RuntimeError(f"CLI failed or wrong device in {log_path}")
++    (folder / "seconds.json").write_text(json.dumps(elapsed) + "\n")
++    print(trial.label, sum(elapsed), elapsed, flush=True)
++    return sum(elapsed)
++
++
++def verify_results(trials: list[Trial], device: str) -> dict[str, float]:
++    """Apply the campaign's parity and classification checks after timing."""
++    sys.path.insert(0, str(ROOT.parent))
++    import verify
++
++    if not __debug__:
++        raise RuntimeError("Verification requires enabled assertions")
++    reference = {mode: verify.dataset(REFERENCE / device / mode) for mode in {s.mode for s in trials[0].scans}}
++    limits = {mode: json.loads((REFERENCE / device / f"{mode}.json").read_text())["statistics"] for mode in reference}
++    changes: dict[str, float] = {}
++    for trial in trials:
++        for scan in trial.scans:
++            manifests = list(scan.output.glob("*.run/run_manifest.json"))
++            assert len(manifests) == 1, scan
++            manifest = json.loads(manifests[0].read_text())
++            assert sum(chunk["row_count"] for chunk in manifest["committed_chunks"]) == 418943, scan
++            plan = manifest["execution_plan"]
++            assert plan["association_backend"]["kind"] == ("jax_packed8" if device == "gpu" else "jax_dosage"), scan
++            assert plan["jax_policy"]["device"] == device and plan["jax_policy"]["enable_x64"], scan
++            deltas = verify.compare(reference[scan.mode], verify.dataset(scan.output))
++            for column, difference in deltas.items():
++                assert difference < limits[scan.mode][column]["exclusive_absolute_tolerance"], (
++                    scan,
++                    column,
++                    difference,
++                )
++                key = f"{scan.mode}/{column}"
++                changes[key] = max(changes.get(key, 0.0), difference)
++    return changes
++
++
++def main() -> None:
++    """Prepare unique configs, prime the cache, then interleave comparison arms."""
++    parser = argparse.ArgumentParser()
++    parser.add_argument("device", choices=["cpu", "gpu"])
++    parser.add_argument("name")
++    parser.add_argument("--modes", nargs="+", choices=["qt", "bt_score", "bt_firth"], default=["qt"] * 3)
++    parser.add_argument("--order", default="ABBA")
++    parser.add_argument("--variant", default="base")
++    parser.add_argument("--prepare-only", action="store_true")
++    options = parser.parse_args()
++    assert len(options.modes) >= 2
++    assert set(options.order) == {"A", "B"} and options.order.count("A") == options.order.count("B")
++    directory = (ROOT / options.device / options.name).resolve()
++    directory.relative_to(ROOT / options.device)
++    source = (ROOT.parent / "variants" / options.variant).resolve()
++    source.relative_to(ROOT.parent / "variants")
++    assert (source / "g/_core.abi3.so").is_file() and EXECUTABLE.is_file()
++    directory.mkdir(parents=True, exist_ok=False)
++    labels = ["warmup", *(f"{index:02d}-{arm}" for index, arm in enumerate(options.order))]
++    trials = [prepare(directory, options.device, options.modes, label) for label in labels]
++    environment = os.environ.copy()
++    environment["PYTHONPATH"] = os.pathsep.join([str(source), str(REPOSITORY)])
++    environment["G_MEASURE_SOURCE"] = str(source)
++    environment.pop("JAX_PLATFORMS", None)
++    environment.pop("JAX_PLATFORM_NAME", None)
++    (directory / "commands.json").write_text(json.dumps([trial.commands for trial in trials], indent=2) + "\n")
++    if options.prepare_only:
++        print("Prepared only", directory)
++        return
++    identity = "import g.cli,g._core; print(g.cli.__file__,g._core.__file__,sep='\\n')"
++    actual = subprocess.check_output([sys.executable, "-c", identity], env=environment, cwd=REPOSITORY, text=True)
++    entry, extension = actual.splitlines()
++    assert Path(entry).samefile(source / "g/cli.py") and Path(extension).samefile(source / "g/_core.abi3.so")
++    results = {trial.label: measure(trial, options.device, environment) for trial in trials}
++    medians = {arm: statistics.median(value for key, value in results.items() if key.endswith(arm)) for arm in "AB"}
++    summary = {
++        "device": options.device,
++        "source": str(source),
++        "modes": options.modes,
++        "seconds": results,
++        "medians": medians,
++        "speedup": medians["A"] / medians["B"],
++        "checked": len(trials) * len(options.modes),
++        "max_abs_differences": verify_results(trials, options.device),
++    }
++    (directory / "stats.json").write_text(json.dumps(summary, indent=2) + "\n")
++    print(json.dumps(summary), flush=True)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/results/perf-e2e952a6/summarize.py b/results/perf-e2e952a6/summarize.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..b48ef67b757bba71eb0aa6ff7fa43c7506ac7db4
+--- /dev/null
++++ b/results/perf-e2e952a6/summarize.py
+@@ -0,0 +1,34 @@
++"""Build the raw timing table and summarize warm distributions of repeated scans."""
++import csv
++import json
++import statistics
++from pathlib import Path
++
++root = Path(__file__).resolve().parent
++with (root / "measurements.csv").open("w") as stream:
++    writer = csv.writer(stream)
++    writer.writerow(["series", "device", "mode", "process", "iteration", "milliseconds", "process_peak_RSS_MiB"])
++    for report in sorted(root.glob("*/verified.json")):
++        series = report.parent.name
++        if series == "panel":
++            continue
++        groups = {}
++        for label, entry in json.loads(report.read_text()).items():
++            device, mode, process = label.split("/")
++            suffix = process.split("-",1)[1] if process.split("-")[0].isdigit() else process
++            values = groups.setdefault((device,mode,suffix), [])
++            values.append(entry)
++            for index, seconds in enumerate([entry["cold"], *entry["seconds"]]):
++                writer.writerow([series,device,mode,process,index,seconds*1000,entry["peak_rss_kib"]/1024])
++        for (device,mode,suffix), segments in groups.items():
++            samples = [1000 * value for entry in segments for value in entry["seconds"]]
++            quartiles = statistics.quantiles(samples,n=4,method="inclusive") if len(samples)>1 else samples
++            delta = {}
++            for entry in segments:
++                for key,value in entry["changes"].items():
++                    delta[key] = max(delta.get(key,0.0),value)
++            print(series,device,mode,suffix,len(samples),"/".join(f"{q:.2f}" for q in quartiles),
++                  "RSS", [round(entry["peak_rss_kib"]/1024) for entry in segments],
++                  "med", [round(entry["median"]*1000,2) for entry in segments],
++                  "cold", [round(entry["cold"],3) for entry in segments],
++                  "max", {k:f"{v:.3g}" for k,v in delta.items()})
+diff --git a/results/perf-e2e952a6/thread-bench.sh b/results/perf-e2e952a6/thread-bench.sh
+new file mode 100755
+index 0000000000000000000000000000000000000000..df31ee3db474d3f9642e7fb0a44eb3c046f5d506
+--- /dev/null
++++ b/results/perf-e2e952a6/thread-bench.sh
+@@ -0,0 +1,16 @@
++trial() {
++ local series="$1" device="$2" mode="$3" variant="$4" label="$5" count="$6"
++ shift 6
++ local folder="$out/$series/$device/$mode/$label" source="$out/variants/$variant"
++ mkdir -p "$(dirname "$folder")"
++ if test -f "$folder/stats.json"; then return; fi
++ test -f "$source/g/_core.abi3.so"
++ export PYTHONPATH="$source:$main" G_MEASURE_SOURCE="$source"
++ printf '%s %s %s %s %s %s ' "$(date -Iseconds)" "$device" "$mode" "$variant" "$label" "$count"
++ "$main/.venv/bin/python" "$out/thread_case.py" "$folder" "$device" "$mode" --repeat "$count" "$@" > "$folder.log" 2>&1 || { tail -18 "$folder.log"; return 1; }
++ "$main/.venv/bin/python" -c 'import json,sys; d=json.load(open(sys.argv[1]));print(round(d["median"]*1000,2),"ms", round(d["cold"],3), "s first",round(d["peak_rss_kib"]/1024),"MiB")' "$folder/stats.json"
++}
++verify_series() {
++ "$main/.venv/bin/python" "$out/verify.py" "$1" > "$out/$1.verify.log" 2>&1 || { tail -13 "$out/$1.verify.log"; return 1; }
++ tail -4 "$out/$1.verify.log"
++}
+diff --git a/results/perf-e2e952a6/thread_case.py b/results/perf-e2e952a6/thread_case.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..8273dae64801eea9879b4be3d8c40922509a8150
+--- /dev/null
++++ b/results/perf-e2e952a6/thread_case.py
+@@ -0,0 +1,120 @@
++"""Measure the published G CLI with isolated outputs and a shared per-case JIT cache."""
++
++from __future__ import annotations
++
++import argparse
++import ctypes
++import json
++import os
++from pathlib import Path
++import re
++import resource
++import statistics
++import sys
++import time
++
++import g.cli
++
++ROOT = Path(__file__).resolve().parent
++
++
++def configuration(directory: Path, device: str, mode: str, writers: int, batch: int, chunk: int, capacity: int) -> str:
++    """Derive workload inputs from the checked production regression suite."""
++    template = ROOT.parent / "upgrade-c2aa48c/selected-chr22" / device / f"{mode}.toml"
++    text = template.read_text()
++    text = re.sub(r"^(out|output_run_directory|jax_cache_dir) = .*$", "", text, flags=re.MULTILINE)
++    text = text.replace("writer_threads = 8", f"writer_threads = {writers}").replace(
++        "bsize = 16384", f"bsize = {chunk}"
++    )
++    text = text.replace("firth_batch_size = 512", f"firth_batch_size = {batch}")
++    text = text.replace("firth_candidate_capacity = 1024", f"firth_candidate_capacity = {capacity}")
++    text = text.replace("[compute]", f'[compute]\ncpu_threads = {os.environ["RAYON_NUM_THREADS"]}\njax_cache_dir = "{directory}/cache"')
++    return text
++
++
++def run_scan(directory: Path, name: str, template: str, diagnostics: bool) -> float:
++    """Run a full analysis and wait for output and result validation."""
++    output = directory / name
++    config = directory / f"{name}.toml"
++    text = template.replace("[output]", f'[output]\nout = "{output}"\noutput_run_directory = "{output}"')
++    if diagnostics:
++        text = text.replace('telemetry = "off"', 'telemetry = "profile"')
++    config.write_text(text)
++    started = time.perf_counter()
++    code = g.cli.run(["regenie", "--config", str(config)])
++    elapsed = time.perf_counter() - started
++    if code != 0 or len(list(output.glob("*.run/run_manifest.json"))) != 1:
++        raise RuntimeError(f"{config} returned {code}")
++    return elapsed
++
++
++def main() -> None:
++    """Use a fresh Python process per device, mode and parameter combination."""
++    parser = argparse.ArgumentParser()
++    parser.add_argument("folder", type=Path)
++    parser.add_argument("device", choices=["cpu", "gpu"])
++    parser.add_argument("mode", choices=["qt", "bt_score", "bt_firth"])
++    parser.add_argument("--repeat", type=int, default=7)
++    parser.add_argument("--writers", type=int, default=8)
++    parser.add_argument("--batch", type=int, default=512)
++    parser.add_argument("--capacity", type=int, default=1024)
++    parser.add_argument("--chunk", type=int, default=16384)
++    parser.add_argument("--nsys", action="store_true")
++    parser.add_argument("--diagnostics", action="store_true")
++    options = parser.parse_args()
++    folder = options.folder.resolve()
++    folder.relative_to(ROOT)
++    folder.mkdir(parents=True, exist_ok=False)
++    assert Path(g.cli.__file__).resolve().is_relative_to(Path(os.environ["G_MEASURE_SOURCE"]).resolve()), g.cli.__file__
++    base = configuration(
++        folder, options.device, options.mode, options.writers, options.batch, options.chunk, options.capacity
++    )
++    cold = run_scan(folder, "cold", base, False)
++    runtime = None
++    if options.nsys:
++        library = next(Path(sys.prefix).glob("lib/python*/site-packages/nvidia/cuda_runtime/lib/libcudart.so.12"))
++        runtime = ctypes.CDLL(str(library))
++        if runtime.cudaProfilerStart() != 0:
++            raise RuntimeError("cudaProfilerStart failed")
++    monotonic_start = time.monotonic_ns()
++    epoch_start = time.time_ns()
++    system_before = Path("/proc/stat").read_text().splitlines()[0]
++    started = time.process_time()
++    trials = [run_scan(folder, f"hot_{number:02d}", base, False) for number in range(1, options.repeat + 1)]
++    cpu_seconds = time.process_time() - started
++    system_after = Path("/proc/stat").read_text().splitlines()[0]
++    epoch_end = time.time_ns()
++    monotonic_end = time.monotonic_ns()
++    if runtime is not None and runtime.cudaProfilerStop() != 0:
++        raise RuntimeError("cudaProfilerStop failed")
++    memory = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
++    details = run_scan(folder, "profile", base, True) if options.diagnostics else None
++    report = {
++        "device": options.device,
++        "mode": options.mode,
++        "batch": options.batch,
++        "writers": options.writers,
++        "capacity": options.capacity,
++        "chunk": options.chunk,
++        "rayon": os.getenv("RAYON_NUM_THREADS"),
++        "cold": cold,
++        "monotonic_start": monotonic_start,
++        "monotonic_end": monotonic_end,
++        "epoch_start": epoch_start,
++        "epoch_end": epoch_end,
++        "seconds": trials,
++        "median": statistics.median(trials),
++        "user_system_seconds": cpu_seconds,
++        "system_before": system_before,
++        "system_after": system_after,
++        "clock_ticks": os.sysconf("SC_CLK_TCK"),
++        "effective_cores": cpu_seconds / sum(trials),
++        "peak_rss_kib": memory,
++        "diagnostic_seconds": details,
++    }
++    (folder / "stats.json").write_text(json.dumps(report, indent=2) + "\n")
++    print(folder.name, json.dumps(report))
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/results/perf-e2e952a6/update.py b/results/perf-e2e952a6/update.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..d071f06cb67e4e8551ef872420f7de4972401150
+--- /dev/null
++++ b/results/perf-e2e952a6/update.py
+@@ -0,0 +1,75 @@
++"""Synchronize the CUDA reduction geometry, regression tests and documentation."""
++import os
++from pathlib import Path
++
++tree = Path(os.environ["tree"])
++
++
++def update(target: str, initial: str, replacement: str) -> None:
++    """Require one exact source segment."""
++    path = tree / target
++    text = path.read_text()
++    assert text.count(initial) == 1, target
++    path.write_text(text.replace(initial, replacement))
++
++
++update("tests/test_regenie2_linear.py","        [7, 6, 5, 4, 0, 3, 2, 1],", """        [1, 2, 3, 4, 0],
++        [7, 6, 5, 4, 0, 3, 2, 1],""")
++update("Justfile", "      tests/test_qt_precision.py::test_native_qt_precision_and_resume", """      tests/test_compressed_genotype.py::test_compiled_linear_dosage_preserves_every_packed8_numerator \\
++      tests/test_regenie2_linear.py::test_linear_panel_width_preserves_single_trait_bits \\
++      tests/test_qt_precision.py::test_native_qt_precision_and_resume""")
++update("crates/output/src/manifest/header.rs", '            jax_policy["linear_reduction_policy"] = json!("independent_trait_reductions_v2");', '''            // A different CUDA projection height can change the FP64 reduction order.
++            jax_policy["linear_reduction_policy"] = json!(match run_plan.compute.device {
++                g_plan::Device::Cpu => "independent_trait_reductions_v2",
++                g_plan::Device::Gpu => "independent_trait_reductions_cuda4_v3",
++            });''')
++update("crates/output/src/tests/precision.rs", '"independent_trait_reductions_v2"', '"independent_trait_reductions_cuda4_v3"')
++update("crates/output/src/tests/precision.rs", "#[test]\nfn linear_reordered_resume", '''#[test]
++fn cpu_linear_reduction_policy_is_unchanged() {
++    let directory = TestDirectory::new("linear-cpu-policy");
++    let names = [PRIMARY_PHENOTYPE];
++    let inputs = test_inputs(&directory, &names);
++    let mut plan = linear_plan(&directory, &inputs, &names, false);
++    Arc::get_mut(&mut plan).expect("test plan has one owner").compute.device = g_plan::Device::Cpu;
++    let run_directory = planned_run_directories(&plan).remove(0);
++    let manager = initialize_manager(plan, &inputs, &names, &single_chunk_plan(0..1));
++    manager.finish_interrupted("SIGTERM").expect("partial output persisted");
++    let manifest = read_manifest(&run_directory);
++    assert_eq!(manifest["execution_plan"]["jax_policy"]["linear_reduction_policy"], "independent_trait_reductions_v2");
++}
++
++#[test]
++fn linear_reordered_resume''')
++update("documentation/public/algorithm.md", "count plus eight rows, and the correction uses eight rows.", "count plus four rows, and the correction uses four rows.")
++update("documentation/public/resume-and-manifest.md","| Quantitative | `linear_reduction_policy` | `independent_trait_reductions_v2` | CUDA uses fixed matrix heights across trait panels. |", """| Quantitative on CPU | `linear_reduction_policy` | `independent_trait_reductions_v2` | The CPU reduction order is unchanged. |
++| Quantitative on GPU | `linear_reduction_policy` | `independent_trait_reductions_cuda4_v3` | Fixed groups of four trait rows can change the order of FP64 additions. Start a fresh output directory for an older eight-row GPU run. |""")
++update("crates/output/PUBLIC_API.md","and `linear_tail_policy`. The variance policy", """and `linear_tail_policy`. CUDA quantitative runs use
++`independent_trait_reductions_cuda4_v3` for four-row trait tiles. CPU
++quantitative runs retain `independent_trait_reductions_v2`. The variance policy""")
++guide = "documentation/public/performance-guide.md"
++update(guide,"CPU and GPU Step 2 implementation as of 2026-12-23","CPU and GPU Step 2 implementation as of 2026-12-29")
++update(guide,"Unshifted variants continue to use the supplied native sums of squares.", """Unshifted variants continue to use the supplied native sums of squares.
++
++For quantitative packed8 data the decoder looks up one binary64 dosage for
++each weighted byte sum. The table uses the same division by 255 as the
++scalar calculation. CUDA projects four trait rows at a time, keeping
++the same matrix height when a panel gains or loses traits. The previous
++eight-row CUDA policy can round matrix products differently. Finish a
++partial quantitative GPU run with its original build or choose a fresh
++output directory. CPU quantitative runs retain their previous resume policy.""")
++update(guide,"each fit one nonempty batch, the GPU path dispatches both together.\nLarger streams use the usual spill handling.", """each fit one nonempty batch, the GPU path dispatches both together if
++every sparse fit fits the compact carrier limit. All samples then participate
++in each dense fit, so the excluded samples contribute exactly zero deviance.
++A sparse fit above the limit still uses the full-width masked calculation.
++Larger streams use the usual spill handling.""")
++update(guide, "every sparse fit fits the compact carrier limit.", "every sparse fit stays within the compact carrier limit.")
++update(guide,"Approximate-Firth chunk executables specialize", """On one RTX 4080 SUPER with the 1KG chromosome 22 fixture (2,504 samples,
++418,943 variants), three quantitative scans took 3.10 s as separate
++processes and 1.32 s as one batch. A quantitative scan, a binary score scan
++and a binary approximate-Firth scan took 3.64 s and 2.24 s respectively.
++These are local medians of two groups per method in A–B–B–A order after
++warming a shared disk cache. They include process startup, output and exit.
++Each scan used its own output directory. The optional resident cache was
++disabled. Measure the entire series when deciding whether to use batch mode.
++
++Approximate-Firth chunk executables specialize""")
+diff --git a/results/perf-e2e952a6/verify.py b/results/perf-e2e952a6/verify.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..0982ef1c8b7b7cc20b24673f848a2ac7ff02f31a
+--- /dev/null
++++ b/results/perf-e2e952a6/verify.py
+@@ -0,0 +1,84 @@
++"""Compare every completed scan with the selected release baseline on its own device."""
++
++from __future__ import annotations
++
++import json
++import math
++import pathlib
++import statistics
++import sys
++
++import numpy as np
++import polars as pl
++
++ROOT = pathlib.Path(__file__).resolve().parent
++REFERENCE = ROOT.parent / "upgrade-c2aa48c" / "selected-chr22"
++SERIES = sys.argv[1] if len(sys.argv) > 1 else "controlled"
++
++
++def dataset(directory: pathlib.Path) -> pl.DataFrame:
++    """Read each part in order so changed row order is observable."""
++    files = sorted(directory.glob("*.run/parts/*.parquet"))
++    result = pl.read_parquet(files, glob=False)
++    assert result.height == 418943 and result["N"].unique().to_list() == [2504], directory
++    return result
++
++
++def compare(reference: pl.DataFrame, current: pl.DataFrame) -> dict[str, float]:
++    """Require identical structure, classifications and decisions at both thresholds."""
++    assert reference.schema == current.schema
++    changes: dict[str, float] = {}
++    for column in current.columns:
++        if reference[column].equals(current[column]):
++            continue
++        assert current[column].dtype.is_float(), column
++        assert reference[column].is_null().equals(current[column].is_null())
++        baseline = reference[column].to_numpy()
++        measured = current[column].to_numpy()
++        valid = np.isfinite(baseline)
++        assert np.array_equal(np.isfinite(measured), valid)
++        assert np.array_equal(baseline[~valid], measured[~valid], equal_nan=True)
++        if column == "BETA":
++            assert np.array_equal(np.sign(baseline[valid]), np.sign(measured[valid]))
++        if column == "LOG10P":
++            for threshold in [0.05, 5e-8]:
++                assert np.array_equal(baseline > -math.log10(threshold), measured > -math.log10(threshold))
++        changes[column] = float(np.max(np.abs(baseline[valid] - measured[valid]), initial=0.0))
++    return changes
++
++
++def main() -> None:
++    """Summarize complete wall times, resource use and result parity."""
++    results: dict[str, dict[str, object]] = {}
++    for directory in sorted((ROOT / SERIES).glob("*/*")):
++        device, mode = directory.parts[-2:]
++        reference = dataset(REFERENCE / device / mode)
++        platform = "cuda" if device == "gpu" else "cpu"
++        backend = "jax_packed8" if device == "gpu" else "jax_dosage"
++        if mode == "bt_firth":
++            print(device, reference.group_by(["CORRECTION_METHOD", "CORRECTION_STATUS"]).len().to_dicts())
++        for record in sorted(directory.glob("*/stats.json")):
++            details = json.loads(record.read_text())
++            folder = record.parent
++            assert "Selected JAX platform " + platform in folder.with_suffix(".log").read_text()
++            scans = [folder / "cold", *sorted(folder.glob("hot_*[0-9]"))]
++            assert len(scans) == len(details["seconds"]) + 1
++            changes: dict[str, float] = {}
++            for scan in scans:
++                manifest = next(scan.glob("*.run/run_manifest.json"))
++                assert f'"kind": "{backend}"' in manifest.read_text(), scan
++                deltas = compare(reference, dataset(scan))
++                for column, delta in deltas.items():
++                    changes[column] = max(delta, changes.get(column, 0.0))
++            key = str(folder.relative_to(ROOT / SERIES))
++            details.update(
++                {"changes": changes, "checked": len(scans), "rows": reference.height, "columns": reference.columns}
++            )
++            results[key] = details
++            print(key, len(scans), changes, round(statistics.median(details["seconds"]) * 1000, 3), flush=True)
++    assert len(results) > 0
++    (ROOT / SERIES / "verified.json").write_text(json.dumps(results, indent=2) + "\n")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/results/perf-e2e952a6/wide.py b/results/perf-e2e952a6/wide.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..52d28e14daa86563262d76ee43e5fcecbe0f229c
+--- /dev/null
++++ b/results/perf-e2e952a6/wide.py
+@@ -0,0 +1,17 @@
++"""Track exact differences by result field in the published panel-width test."""
++import os
++from pathlib import Path
++
++tree=Path(os.environ["tree"])
++report=(tree/"tests/test_regenie2_linear.py").read_text()
++report=report[:report.index("        for observed, expected in zip(evaluate(order), single")]+"""        measured=evaluate(order)
++        print(len(order),order.index(0),[int(np.count_nonzero(a!=b)) for a,b in zip(measured,single,strict=True)],flush=True)
++
++print(regenie2_linear_score.__file__,jax.devices())
++test_linear_panel_width_preserves_single_trait_bits()
++"""
++import sys
++start=report.index("def test_linear_panel_width_preserves_single_trait_bits()")
++tail=report[start:].replace("sample_count = 3840", "sample_count = "+sys.argv[1]).replace("(sample_count, 3)", "(sample_count, "+sys.argv[2]+")").replace("(400, sample_count)", "("+sys.argv[3]+", sample_count)")
++report=report[:start]+tail
++exec(compile(report,str(tree/"tests/test_regenie2_linear.py"),"exec"))

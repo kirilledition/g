@@ -1,0 +1,158 @@
+diff --git a/src/g/compute/common/genotype.py b/src/g/compute/common/genotype.py
+index b5c0a736..8f066c7f 100644
+--- a/src/g/compute/common/genotype.py
++++ b/src/g/compute/common/genotype.py
+@@ -8,10 +8,17 @@ import jax
+ import jax.numpy as jnp
+
+ ALLELE_COUNT_MULTIPLIER = 2.0
+ EIGHT_BIT_PROBABILITY_DENOMINATOR = 255
+ PACKED8_DIPLOID_NUMERATOR = 510
++# The byte pair indexes 2 * first + second. Include the entire byte
++# domain so the lookup preserves the previous arithmetic even for pairs
++# outside the probability simplex. Divide once in binary64 on the host.
++PACKED8_LINEAR_DOSAGES = tuple(
++    (PACKED8_DIPLOID_NUMERATOR - numerator) / EIGHT_BIT_PROBABILITY_DENOMINATOR
++    for numerator in range(3 * EIGHT_BIT_PROBABILITY_DENOMINATOR + 1)
++)
+
+
+ @jax.tree_util.register_dataclass
+ @dataclass(frozen=True)
+ class RegenieGenotypeFlipResult:
+@@ -38,13 +45,16 @@ def divide_packed8_values(values: jax.Array, scale: int) -> jax.Array:
+     return values.astype(jnp.float64) / divisor
+
+
+ def decode_packed8_linear_dosage(packed_probability_pairs_by_variant: jax.Array) -> jax.Array:
+     """Decode both packed8 bytes to quantitative dosages without a float32 intermediate."""
++    if not jax.config.x64_enabled:
++        raise RuntimeError("Packed8 statistics require JAX x64.")
+     pairs = jnp.asarray(packed_probability_pairs_by_variant, dtype=jnp.int32)
+-    numerator = PACKED8_DIPLOID_NUMERATOR - 2 * pairs[:, :, 0] - pairs[:, :, 1]
+-    return divide_packed8_values(numerator, EIGHT_BIT_PROBABILITY_DENOMINATOR)
++    reference_numerator = 2 * pairs[:, :, 0] + pairs[:, :, 1]
++    lookup = jnp.asarray(PACKED8_LINEAR_DOSAGES, dtype=jnp.float64)
++    return lookup[reference_numerator]
+
+
+ def decode_packed8_firth_genotypes(
+     packed_probability_pairs_by_variant: jax.Array,
+     native_genotype_mean: jax.Array,
+diff --git a/src/g/compute/regenie2_binary/firth/batch/compute.py b/src/g/compute/regenie2_binary/firth/batch/compute.py
+index 2f21fdfb..0b379a16 100644
+--- a/src/g/compute/regenie2_binary/firth/batch/compute.py
++++ b/src/g/compute/regenie2_binary/firth/batch/compute.py
+@@ -415,14 +415,16 @@ def compute_scalar_firth_multi_variantwise_fixed_batches(
+                     candidate_inputs.full_null_deviance,
+                     dense_stream_plan.lane_indices,
+                     axis=0,
+                 ),
+                 active_mask=dense_stream_plan.active_mask,
+-                sparse_correction_mask=jnp.take(
+-                    candidate_inputs.sparse_correction_mask,
+-                    dense_stream_plan.lane_indices,
+-                    axis=0,
++                # A static dense mask lets XLA remove the inactive-sample
++                # null deviance reduction. Preserve masked fits on overflow.
++                sparse_correction_mask=(
++                    jnp.zeros_like(dense_stream_plan.active_mask)
++                    if paired
++                    else jnp.take(candidate_inputs.sparse_correction_mask, dense_stream_plan.lane_indices, axis=0)
+                 ),
+                 fallback_count=dense_stream_plan.active_count,
+                 firth_batch_size=firth_batch_size,
+                 null_failed_mask=jnp.take(
+                     candidate_inputs.null_failed_mask,
+@@ -507,14 +509,17 @@ def compute_scalar_firth_multi_variantwise_fixed_batches(
+     def compute_unsplit_path(_: None) -> regenie2_binary_firth_types.FirthVariantResult:
+         return jax.lax.cond(fallback_count > 0, compute_without_sparse_compaction, lambda _: empty_result, None)
+
+     if kernel_config.approximate_firth.use_cuda_components and active_mask.shape[0] == 2 * firth_batch_size:
+         # A common two-batch plan contains one nonempty batch of each kind.
+-        # A single dispatch replaces separate tests for a dense stream and
+-        # for each second batch. Keep the full-width plan when either spills.
+-        paired = (jnp.minimum(compact_count, dense_count) > 0) & (
+-            jnp.maximum(compact_count, dense_count) <= firth_batch_size
++        # A sparse correction above the carrier limit needs a masked
++        # full-width fit. Keep it on the general path in the same dispatch.
++        masked_dense = active_mask & candidate_inputs.sparse_correction_mask & ~compact_sparse_lane_mask
++        paired = (
++            (jnp.minimum(compact_count, dense_count) > 0)
++            & (jnp.maximum(compact_count, dense_count) <= firth_batch_size)
++            & ~jnp.any(masked_dense)
+         )
+         path = jnp.where(paired, jnp.int32(2), (compact_count > 0).astype(jnp.int32))
+         return jax.lax.switch(
+             path,
+             (
+diff --git a/src/g/compute/regenie2_binary/variant_major_correction/fixed_capacity.py b/src/g/compute/regenie2_binary/variant_major_correction/fixed_capacity.py
+index a32545fe..4ba413f5 100644
+--- a/src/g/compute/regenie2_binary/variant_major_correction/fixed_capacity.py
++++ b/src/g/compute/regenie2_binary/variant_major_correction/fixed_capacity.py
+@@ -89,11 +89,11 @@ def compute_static_capacity_corrections_multi_firth_variant_major(
+         sparse_candidate_mask=sparse_candidate_mask,
+         # With up to two CUDA batches, keep selection order and avoid
+         # classifying and permuting the entire padded genotype matrix.
+         # Larger plans still group difficult dense solves to limit long tails.
+         order_candidates=candidate_capacity
+-        > firth_batch_size * (2 if kernel_config.approximate_firth.use_cuda_components else 1),
++        > firth_batch_size,
+         kernel_config=kernel_config,
+     )
+     firth_result = regenie2_binary_firth_batch_compute.compute_scalar_firth_multi_variantwise_fixed_batches(
+         candidate_inputs=candidate_inputs,
+         fallback_count=selected_rows.candidate_count,
+diff --git a/src/g/compute/regenie2_linear/score.py b/src/g/compute/regenie2_linear/score.py
+index 2386bcee..c8238c26 100644
+--- a/src/g/compute/regenie2_linear/score.py
++++ b/src/g/compute/regenie2_linear/score.py
+@@ -10,11 +10,13 @@ from g.compute.common import result as association_result
+ from g.compute.regenie2_linear import state as regenie2_linear_state
+
+ type Regenie2MultiLinearChunkResult = association_result.AssociationResult[jax.Array, None]
+
+
+-CUDA_TRAIT_TILE_SIZE = 8
++# Keep one projection geometry across panel widths. Four trait rows plus
++# the intercept and two covariates fit in an eight-row matrix tile.
++CUDA_TRAIT_TILE_SIZE = 4
+ LINEAR_STATIC_ARGUMENTS = ("linear_minimum_variance", "linear_relative_variance_tolerance")
+
+
+ def compute_multi_linear_chunk_packed8_core(
+     chromosome_state: regenie2_linear_state.Regenie2MultiLinearChromosomeState,
+@@ -215,25 +217,20 @@ def compute_regenie2_linear_chunk_trait_major_variant_major_core(
+     def standard_panel() -> Regenie2MultiLinearChunkResult:
+         correction = project_score_rows(response_coordinates, covariate_projection_coordinates.T)
+         return evaluate_panel(raw_covariance_with_phenotype, correction, adjusted_squares)
+
+     def cuda_panel() -> Regenie2MultiLinearChunkResult:
+-        # Keep the tile through the final statistics. Slicing earlier lets
+-        # XLA fuse the one-trait correction differently from a wider panel.
+-        def evaluate_tile(inputs: tuple[jax.Array, jax.Array, jax.Array]) -> Regenie2MultiLinearChunkResult:
+-            covariance, coordinates, sum_squares = inputs
+-            correction = jax.lax.optimization_barrier(coordinates @ covariate_projection_coordinates)
+-            return jax.lax.optimization_barrier(evaluate_panel(covariance, correction, sum_squares))
+-
+-        tiles = (
+-            fixed_height_rows(raw_covariance_with_phenotype, CUDA_TRAIT_TILE_SIZE),
+-            fixed_height_rows(response_coordinates, CUDA_TRAIT_TILE_SIZE),
+-            fixed_height_rows(adjusted_squares, CUDA_TRAIT_TILE_SIZE),
++        # Keep the contraction height fixed, then evaluate all traits together.
++        # With statistics inside the map, XLA can fuse a one-tile panel
++        # differently and change low bits when a fifth trait is added.
++        tiles = fixed_height_rows(response_coordinates, CUDA_TRAIT_TILE_SIZE)
++        products = jax.lax.map(
++            lambda tile: jax.lax.optimization_barrier(tile @ covariate_projection_coordinates), tiles
+         )
+-        estimates = jax.lax.map(evaluate_tile, tiles)
+         trait_count, variant_count = raw_covariance_with_phenotype.shape
+-        return jax.tree.map(lambda field: field.reshape(-1, variant_count)[:trait_count], estimates)
++        correction = products.reshape(-1, variant_count)[:trait_count]
++        return evaluate_panel(raw_covariance_with_phenotype, jax.lax.optimization_barrier(correction), adjusted_squares)
+
+     return jax.lax.platform_dependent(cuda=cuda_panel, default=standard_panel)
+
+
+ def compute_linear_statistics(

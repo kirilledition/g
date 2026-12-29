@@ -1,0 +1,49 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 5f5719a..e0086b1 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -747,6 +747,7 @@ dependencies = [
+  "numpy",
+  "pyo3",
+  "pyo3-pylogger",
++ "rayon",
+ ]
+
+ [[package]]
+diff --git a/Cargo.toml b/Cargo.toml
+index fd44a17..4cca0d1 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -90,6 +90,7 @@ unreachable_pub = "deny"
+ # "abi3-py314" tells pyo3 (and maturin) to build using the stable ABI with minimum Python version 3.14.
+ pyo3 = { workspace = true }
+ numpy = { workspace = true }
++rayon = { workspace = true }
+ g-compute-cuda = { workspace = true }
+ g-engine = { workspace = true }
+ g-genotype = { workspace = true }
+diff --git a/src/binding/engine/array_conversion.rs b/src/binding/engine/array_conversion.rs
+index e562232..743ca0b 100644
+--- a/src/binding/engine/array_conversion.rs
++++ b/src/binding/engine/array_conversion.rs
+@@ -9,6 +9,7 @@ use numpy::{
+ };
+ use pyo3::exceptions::PyValueError;
+ use pyo3::prelude::*;
++use rayon::prelude::*;
+
+ use g_engine as native_engine;
+ use g_genotype as native_genotype;
+@@ -30,7 +31,11 @@ pub(super) fn numeric_input(
+         }
+         BackendKind::BinaryScore | BackendKind::BinaryFirth => {
+             #[expect(clippy::cast_possible_truncation, reason = "Binary association uses float32 input arrays.")]
+-            let binary_values = values.into_iter().map(|value| value as f32).collect();
++            let binary_values = if values.len() >= 2 * 65_536 {
++                py.detach(move || values.par_iter().with_min_len(65_536).map(|&value| value as f32).collect())
++            } else {
++                values.into_iter().map(|value| value as f32).collect()
++            };
+             Array::from_shape_vec(dimensions, binary_values).map(|array| array.into_pyarray(py).as_untyped().clone())
+         }
+     };

@@ -1,0 +1,73 @@
+diff --git a/src/g/compute/regenie2_linear/score.py b/src/g/compute/regenie2_linear/score.py
+index 2386bce..4215d53 100644
+--- a/src/g/compute/regenie2_linear/score.py
++++ b/src/g/compute/regenie2_linear/score.py
+@@ -116,6 +116,14 @@ def project_score_rows(score_rows: jax.Array, variant_rows: jax.Array) -> jax.Ar
+     return score_rows @ variant_rows.T
+
+
++def project_cpu_variant_rows(score_rows: jax.Array, variant_rows: jax.Array) -> jax.Array:
++    """Project variant-major rows before transposing the smaller result."""
++    if variant_rows.shape[0] < 8:
++        return project_score_rows(score_rows, variant_rows)
++    products = jax.lax.optimization_barrier(variant_rows @ score_rows.T)
++    return products.T
++
++
+ def fixed_height_rows(rows: jax.Array, height: int) -> jax.Array:
+     """Pad the leading dimension and group independent score rows into tiles."""
+     padding = (-rows.shape[0]) % height
+@@ -155,19 +163,43 @@ def compute_regenie2_linear_chunk_trait_major_variant_major_core(
+     # quantities proportional to the cohort size and can erase rare alleles.
+     # Reduce the shifted dosages directly; raw native squares remain safe to
+     # reuse when no allele shift is needed.
+-    shifted_sum_squares = jnp.einsum(
+-        "ij,ij->i",
+-        normalized_genotype_matrix_by_variant,
+-        normalized_genotype_matrix_by_variant,
+-    )
+-    genotype_sum_squares_compute = jnp.where(
+-        genotype_offset == 0.0,
+-        jnp.asarray(genotype_imputed_dosage_square_sum, dtype=jnp.float64),
+-        shifted_sum_squares,
+-    )
++    native_sum_squares = jnp.asarray(genotype_imputed_dosage_square_sum, dtype=jnp.float64)
++
++    def dense_sum_squares() -> jax.Array:
++        shifted_sum_squares = jnp.einsum(
++            "ij,ij->i",
++            normalized_genotype_matrix_by_variant,
++            normalized_genotype_matrix_by_variant,
++        )
++        return jnp.where(genotype_offset == 0.0, native_sum_squares, shifted_sum_squares)
++
++    def cpu_sum_squares() -> jax.Array:
++        # Keep a fixed-size gather under JIT. The limit affects work only:
++        # use the original full calculation whenever the rows do not fit.
++        variant_count = normalized_genotype_matrix_by_variant.shape[0]
++        if variant_count < 128:
++            return dense_sum_squares()
++        capacity = variant_count // 8
++        shifted_count = jnp.count_nonzero(shift_dosage)
++
++        def compact_sum_squares() -> jax.Array:
++            selected = jnp.nonzero(shift_dosage, size=capacity, fill_value=variant_count)[0]
++            # Read a valid row for every padded lane and discard its update.
++            selected_rows = normalized_genotype_matrix_by_variant[jnp.minimum(selected, variant_count - 1)]
++            shifted_sum_squares = jnp.einsum("ij,ij->i", selected_rows, selected_rows)
++            return native_sum_squares.at[selected].set(shifted_sum_squares, mode="drop")
++
++        return jax.lax.cond(
++            shifted_count == 0,
++            lambda: native_sum_squares,
++            lambda: jax.lax.cond(shifted_count <= capacity, compact_sum_squares, dense_sum_squares),
++        )
++
++    genotype_sum_squares_compute = jax.lax.platform_dependent(cpu=cpu_sum_squares, default=dense_sum_squares)
+     covariate_count = chromosome_state.adjusted_residual_projection_coordinate_matrix.shape[1]
+     score_rows = chromosome_state.score_left_hand_matrix
+     stacked_projection_product = jax.lax.platform_dependent(
++        cpu=lambda: project_cpu_variant_rows(score_rows, normalized_genotype_matrix_by_variant),
+         cuda=lambda: project_cuda_score_rows(score_rows, normalized_genotype_matrix_by_variant, covariate_count),
+         default=lambda: project_score_rows(score_rows, normalized_genotype_matrix_by_variant),
+     )

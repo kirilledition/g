@@ -1,0 +1,308 @@
+diff --git a/crates/engine/PUBLIC_API.md b/crates/engine/PUBLIC_API.md
+index fd531f6..53fb30e 100644
+--- a/crates/engine/PUBLIC_API.md
++++ b/crates/engine/PUBLIC_API.md
+@@ -24,6 +24,11 @@ per-phenotype timing report failed. An interrupted run with the same
+ diagnostic failure retains its typed interruption after a successful flush.
+ A failed flush remains an execution failure.
+
++`AssociationBackend::supports_binary_dosage_storage` defaults to false.
++A backend that opts in can receive independently owned binary32 dosage
++arrays for binary traits on the host dosage path. Linear deliveries still
++use binary64 dosages. Packed inputs retain their original representation.
++
+ The backend receives aligned phenotype, covariate and chromosome prediction
+ matrices as binary64 buffers. Quantitative preflight and computation preserve
+ this precision. For binary traits the input values were parsed as binary32
+diff --git a/crates/engine/src/association_scheduler.rs b/crates/engine/src/association_scheduler.rs
+index 1111d87..5ae241a 100644
+--- a/crates/engine/src/association_scheduler.rs
++++ b/crates/engine/src/association_scheduler.rs
+@@ -924,7 +924,7 @@ fn validate_decoded_batch<BackendError>(
+         SchedulerError::InvalidBatch { message: "variant and sample counts overflow the host index width".to_string() }
+     })?;
+     let expected_genotype_value_count = match genotypes {
+-        OwnedGenotypeBuffer::Dosage(_) => genotype_value_count,
++        OwnedGenotypeBuffer::Dosage(_) | OwnedGenotypeBuffer::BinaryDosage(_) => genotype_value_count,
+         OwnedGenotypeBuffer::Packed8(_) => {
+             genotype_value_count.checked_mul(2).ok_or_else(|| SchedulerError::InvalidBatch {
+                 message: "packed8 genotype dimensions overflow the host index width".to_string(),
+@@ -933,6 +933,7 @@ fn validate_decoded_batch<BackendError>(
+     };
+     let observed_genotype_value_count = match genotypes {
+         OwnedGenotypeBuffer::Dosage(values) => values.len(),
++        OwnedGenotypeBuffer::BinaryDosage(values) => values.len(),
+         OwnedGenotypeBuffer::Packed8(values) => values.len(),
+     };
+     if observed_genotype_value_count != expected_genotype_value_count {
+diff --git a/crates/engine/src/backend.rs b/crates/engine/src/backend.rs
+index c94bf0a..6f4d10e 100644
+--- a/crates/engine/src/backend.rs
++++ b/crates/engine/src/backend.rs
+@@ -86,6 +86,11 @@ pub trait AssociationBackend: Send + Sync {
+     /// Return the genotype delivery modes supported by this backend instance.
+     fn genotype_delivery_capability(&self) -> GenotypeDeliveryCapability;
+
++    /// Accept host-decoded binary-trait dosages rounded to binary32 after imputation.
++    fn supports_binary_dosage_storage(&self) -> bool {
++        false
++    }
++
+     /// Accept prepared two-bit calls for an identity selection without a resident GPU cache.
+     fn supports_prepared_hardcalls(&self) -> bool {
+         false
+diff --git a/crates/engine/src/delivery_execution.rs b/crates/engine/src/delivery_execution.rs
+index a78e569..1380540 100644
+--- a/crates/engine/src/delivery_execution.rs
++++ b/crates/engine/src/delivery_execution.rs
+@@ -117,7 +117,13 @@ where
+     let backend = backend.ok_or_else(|| {
+         DeliveryError::InvalidInput("Pending association chunks require an initialized backend.".to_string())
+     })?;
+-    let read_session = genotype_input.reader.read_session(&request.group.sample_indices)?;
++    let mut read_session = genotype_input.reader.read_session(&request.group.sample_indices)?;
++    if request.settings.gpu_genotype_format == g_plan::GpuGenotypeFormat::Dosage
++        && !request.settings.statistics_policy.retain_imputed_dosage_square_sum
++        && backend.supports_binary_dosage_storage()
++    {
++        read_session = read_session.with_binary_dosage_storage();
++    }
+     let delivery_result = run_prepared_association_delivery(
+         genotype_input,
+         &read_session,
+diff --git a/crates/genotype/PUBLIC_API.md b/crates/genotype/PUBLIC_API.md
+index 753268a..1dc2f51 100644
+--- a/crates/genotype/PUBLIC_API.md
++++ b/crates/genotype/PUBLIC_API.md
+@@ -26,6 +26,10 @@ output-facing metadata and columns are owned by `g-genotype-contracts` and are
+ not re-exported here.
+
+ `OwnedGenotypeBuffer::Dosage` stores variant-major `f64` values.
++`BgenReadSession::with_binary_dosage_storage` enables
++`OwnedGenotypeBuffer::BinaryDosage` for binary traits only. The reader
++rounds imputed values to `f32` before returning the batch and recycles
++the private `f64` allocation. Each result owns its own `f32` storage.
+ `ChunkComputeStatistics` retains genotype means and optional imputed
+ dosage square sums in `f64`. With `retain_imputed_dosage_square_sum` enabled,
+ linear tests decode probabilities to binary64 before imputation. The
+@@ -34,7 +38,7 @@ and phased inputs form the unscaled dosage numerator before division
+ and accumulate both moments with compensated binary64 summation.
+ For binary tests the policy omits the square sums, preserves the
+ existing unphased eight-bit binary32 reciprocal multiplication
+-and supplies the observed mean for binary32 conversion at transfer.
++and supplies the observed mean for binary32 conversion after imputation.
+ Packed genotype pairs remain bytes. Output frequency and INFO retain
+ binary32 storage and refer to observed calls.
+
+diff --git a/crates/genotype/src/bgen/reader/variant_major.rs b/crates/genotype/src/bgen/reader/variant_major.rs
+index c7c0138..077334a 100644
+--- a/crates/genotype/src/bgen/reader/variant_major.rs
++++ b/crates/genotype/src/bgen/reader/variant_major.rs
+@@ -251,7 +251,11 @@ impl BgenReadSession<'_> {
+         let compute_output_value_count = compute_variant_count
+             .checked_mul(read_shape.selected_sample_count)
+             .ok_or_else(|| BgenError::Range("Integer overflow while sizing compute dosage BGEN output.".to_string()))?;
+-        let mut output_values = Vec::<f64>::with_capacity(compute_output_value_count);
++        let scratch_pool =
++            self.binary_dosage_scratch.as_ref().filter(|_| !statistics_policy.retain_imputed_dosage_square_sum);
++        let mut output_values = scratch_pool
++            .and_then(|pool| pool.take_matching(|values| values.capacity() >= compute_output_value_count))
++            .unwrap_or_else(|| Vec::with_capacity(compute_output_value_count));
+         let statistics = {
+             let uninitialized_output = &mut output_values.spare_capacity_mut()[..compute_output_value_count];
+             let (logical_output, compute_tail) = uninitialized_output.split_at_mut(logical_output_value_count);
+@@ -273,7 +277,18 @@ impl BgenReadSession<'_> {
+             // compute allocation before success is published.
+             output_values.set_len(compute_output_value_count);
+         }
+-        Ok(OwnedVariantMajorDecode { genotypes: OwnedGenotypeBuffer::Dosage(output_values), statistics })
++        let genotypes = if let Some(pool) = scratch_pool {
++            // Round only the final imputed values. Each queued batch owns its
++            // binary32 output independently of this session's decoder scratch.
++            #[expect(clippy::cast_possible_truncation, reason = "Binary association uses binary32 input arrays.")]
++            let binary_values = output_values.par_iter().map(|&value| value as f32).collect();
++            output_values.clear();
++            pool.release(output_values);
++            OwnedGenotypeBuffer::BinaryDosage(binary_values)
++        } else {
++            OwnedGenotypeBuffer::Dosage(output_values)
++        };
++        Ok(OwnedVariantMajorDecode { genotypes, statistics })
+     }
+
+     fn decode_owned_packed8_batch(
+diff --git a/crates/genotype/src/bgen/reader.rs b/crates/genotype/src/bgen/reader.rs
+index 5eff903..6edddec 100644
+--- a/crates/genotype/src/bgen/reader.rs
++++ b/crates/genotype/src/bgen/reader.rs
+@@ -45,6 +45,7 @@ pub struct BgenReadSession<'reader> {
+     pub(super) reader: &'reader BgenReaderCore,
+     pub(super) sample_selection: SampleSelection,
+     info_selection: OnceLock<super::decode::InfoSelection>,
++    binary_dosage_scratch: Option<crate::common::SessionBufferPool<Vec<f64>>>,
+     pub(super) packed8_buffer_pool: Arc<Packed8BufferPool>,
+     pub(super) compressed_packed8_state: OnceLock<super::raw_deflate::CompressedPacked8SessionState>,
+ }
+@@ -227,6 +228,7 @@ impl BgenReaderCore {
+             reader: self,
+             sample_selection,
+             info_selection: OnceLock::new(),
++            binary_dosage_scratch: None,
+             packed8_buffer_pool: Arc::new(Packed8BufferPool::default()),
+             compressed_packed8_state: OnceLock::new(),
+         })
+@@ -366,6 +368,16 @@ impl BgenReaderCore {
+ }
+
+ impl BgenReadSession<'_> {
++    /// Store binary-trait dosages as binary32 after computing statistics and imputation.
++    ///
++    /// Linear batches retain binary64 storage. The session recycles only private
++    /// decoder scratch, never the output buffers transferred to consumers.
++    #[must_use]
++    pub fn with_binary_dosage_storage(mut self) -> Self {
++        self.binary_dosage_scratch = Some(crate::common::SessionBufferPool::default());
++        self
++    }
++
+     /// Close a delivery session after verifying that its mapped source stayed stable.
+     ///
+     /// # Errors
+@@ -1037,6 +1049,68 @@ mod tests {
+         let _ = fs::remove_file(path);
+     }
+
++    #[test]
++    fn binary_dosage_storage_preserves_live_batches_and_reuses_only_decoder_scratch() {
++        let path = temporary_bgen_path("binary-dosage-storage");
++        let mut bytes = minimal_bgen_header_bytes(2, 3, 2 << 2);
++        for pairs in [[200, 0, 0, 0, 55, 1], [55, 0, 0, 0, 199, 1]] {
++            let mut block = trusted_probability_block(&pairs);
++            block[9] = 0x82;
++            bytes.extend(variant_payload(&block));
++        }
++        fs::write(&path, bytes).expect("fractional BGEN fixture should be written");
++        let reader = BgenReaderCore::open(&path).expect("BGEN reader should open");
++        let reference = reader.read_session(&[2, 1, 0]).expect("selection should build");
++        let compact = reader.read_session(&[2, 1, 0]).expect("selection should build").with_binary_dosage_storage();
++        let pool = compact.binary_dosage_scratch.as_ref().expect("compact delivery should enable pooling");
++        let policy =
++            ChunkStatisticsPolicy { retain_imputed_dosage_square_sum: false, collect_sparse_candidate_mask: true };
++        let mut live_batches = Vec::new();
++        let mut previous_address = None;
++        for start in 0..2 {
++            live_batches
++                .push(compact.decode_variant_major_batch(start, start + 1, 2, false, policy).expect("binary decode"));
++            let scratch = pool.take_matching(|_| true).expect("scratch should already have returned");
++            assert!(scratch.is_empty());
++            assert!(scratch.capacity() >= 6);
++            if let Some(address) = previous_address {
++                assert_eq!(scratch.as_ptr(), address);
++            }
++            previous_address = Some(scratch.as_ptr());
++            pool.release(scratch);
++        }
++        for (start, batch) in live_batches.into_iter().enumerate() {
++            let expected =
++                reference.decode_variant_major_batch(start, start + 1, 2, false, policy).expect("reference decode");
++            let GenotypeBatchPayload::Decoded { genotypes: OwnedGenotypeBuffer::Dosage(wide), statistics: summaries } =
++                expected.payload
++            else {
++                panic!("the default session should keep binary64 storage");
++            };
++            let GenotypeBatchPayload::Decoded { genotypes: OwnedGenotypeBuffer::BinaryDosage(values), statistics } =
++                batch.payload
++            else {
++                panic!("binary delivery should use binary32 storage");
++            };
++            assert_eq!(statistics, summaries);
++            assert_eq!(values.len(), wide.len());
++            for (value, expected_value) in values.into_iter().zip(wide) {
++                #[expect(clippy::cast_possible_truncation, reason = "Match the original binary backend conversion.")]
++                let rounded = expected_value as f32;
++                assert_eq!(value.to_bits(), rounded.to_bits());
++            }
++        }
++        let linear =
++            ChunkStatisticsPolicy { retain_imputed_dosage_square_sum: true, collect_sparse_candidate_mask: false };
++        assert_same_dosage_batch(
++            &compact.decode_variant_major_batch(0, 2, 3, false, linear).expect("linear decode"),
++            &reference.decode_variant_major_batch(0, 2, 3, false, linear).expect("reference decode"),
++        );
++        reference.finish().expect("reference source should remain stable");
++        compact.finish().expect("compact source should remain stable");
++        let _ = fs::remove_file(path);
++    }
++
+     #[test]
+     fn read_session_retains_double_dosages_and_imputed_moments_in_both_orientations() {
+         let path = temporary_bgen_path("dosage-precision");
+diff --git a/crates/genotype/src/common.rs b/crates/genotype/src/common.rs
+index 1bf43da..5dd8548 100644
+--- a/crates/genotype/src/common.rs
++++ b/crates/genotype/src/common.rs
+@@ -151,6 +151,8 @@ pub enum OwnedGenotypeBuffer {
+     /// Dosage values with shape `variants x samples`. Binary-trait inputs retain
+     /// the original binary32 rounding contract before transfer to the backend.
+     Dosage(Vec<f64>),
++    /// Binary-trait dosages with shape `variants x samples`, rounded after imputation.
++    BinaryDosage(Vec<f32>),
+     /// BGEN probability pairs with shape `variants x samples x 2`.
+     Packed8(PooledPacked8Buffer),
+ }
+diff --git a/documentation/development/binding-layer-policy.md b/documentation/development/binding-layer-policy.md
+index 1a8aba7..ebd05ae 100644
+--- a/documentation/development/binding-layer-policy.md
++++ b/documentation/development/binding-layer-policy.md
+@@ -366,6 +366,14 @@ binding. The same rule applies to telemetry lifecycle: only Python thread-name
+ lookup belongs here. Prefer deletion or a direct owner-type import over a
+ forwarding adapter.
+
++## CPU Binary Dosage Ownership
++
++The CPU JAX adapter opts into binary32 dosage batches for binary score and
++Firth runs. The reader converts imputed dosages on the existing Rayon pool
++before queueing them. It recycles only private binary64 scratch. NumPy
++takes ownership of each binary32 allocation, so a later decode cannot
++overwrite a queued batch. Linear dosage batches keep binary64 storage.
++
+ ## Materialized Result Ownership
+
+ Materialized association columns are copied once from NumPy into Rust-owned
+diff --git a/src/binding/engine/array_conversion.rs b/src/binding/engine/array_conversion.rs
+index e562232..0983a0f 100644
+--- a/src/binding/engine/array_conversion.rs
++++ b/src/binding/engine/array_conversion.rs
+@@ -155,6 +155,16 @@ pub(super) fn into_python_genotype_batch(
+         native_genotype::OwnedGenotypeBuffer::Dosage(values) => {
+             Ok(numeric_input(py, kind, (variant_count, sample_count), values)?.into_any().unbind())
+         }
++        native_genotype::OwnedGenotypeBuffer::BinaryDosage(values) => {
++            if matches!(kind, BackendKind::Linear) {
++                return Err(PyJaxBackendError::InvalidInput(
++                    "Linear association requires binary64 dosages.".to_string(),
++                ));
++            }
++            let array = Array::from_shape_vec((variant_count, sample_count), values)
++                .map_err(|error| PyJaxBackendError::InvalidInput(format!("Invalid backend input shape: {error}")))?;
++            Ok(array.into_pyarray(py).into_any().unbind())
++        }
+         native_genotype::OwnedGenotypeBuffer::Packed8(values) => {
+             let owner = Bound::new(py, Packed8ArrayOwner { values }).map_err(PyJaxBackendError::Python)?;
+             let array_view = ArrayView3::from_shape((variant_count, sample_count, 2), &owner.get().values[..])
+diff --git a/src/binding/engine.rs b/src/binding/engine.rs
+index f41079d..454c5a4 100644
+--- a/src/binding/engine.rs
++++ b/src/binding/engine.rs
+@@ -235,6 +235,11 @@ impl native_engine::AssociationBackend for PyJaxBackend {
+         self.genotype_delivery_capability
+     }
+
++    fn supports_binary_dosage_storage(&self) -> bool {
++        self.genotype_delivery_capability == native_engine::GenotypeDeliveryCapability::HostOnly
++            && matches!(self.kind, BackendKind::BinaryScore | BackendKind::BinaryFirth)
++    }
++
+     fn supports_prepared_hardcalls(&self) -> bool {
+         !self.resident_packed8
+             && self.genotype_delivery_capability == native_engine::GenotypeDeliveryCapability::RawDeflatePacked8

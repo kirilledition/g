@@ -1,0 +1,22 @@
+diff --git a/scripts/benchmark_bgen_reader.py b/scripts/benchmark_bgen_reader.py
+index 0979760d825e1f3a79fbdb0f936730ffeb381f15..398604a9caaa1bec4c8fb8e37cd1a400b5487421 100644
+--- a/scripts/benchmark_bgen_reader.py
++++ b/scripts/benchmark_bgen_reader.py
+@@ -195,8 +195,16 @@ def run_native_rust_read_float32_into_prepared(
+         for variant_start in range(0, variant_limit, chunk_size):
+             variant_stop = min(variant_limit, variant_start + chunk_size)
+             selected_variant_count = variant_stop - variant_start
++            if selected_variant_count == chunk_size:
++                selected_output_array = output_array
++            else:
++                selected_output_array = np.empty(
++                    (sample_index_array.size, selected_variant_count),
++                    dtype=np.float32,
++                    order="C",
++                )
+             genotype_matrix = bgen_reader.read_float32_into_prepared(
+-                output_array[:, :selected_variant_count],
++                selected_output_array,
+                 variant_start,
+                 variant_stop,
+             )

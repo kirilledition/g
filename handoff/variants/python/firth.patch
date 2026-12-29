@@ -1,0 +1,72 @@
+diff --git a/src/g/compute/regenie2_binary/firth/batch/compute.py b/src/g/compute/regenie2_binary/firth/batch/compute.py
+index 2f21fdf..7f16706 100644
+--- a/src/g/compute/regenie2_binary/firth/batch/compute.py
++++ b/src/g/compute/regenie2_binary/firth/batch/compute.py
+@@ -344,6 +344,36 @@ def compute_scalar_firth_multi_variantwise_fixed_batches_without_sparse_compacti
+     )
+
+
++def compute_paired_dense_batch(
++    *,
++    candidate_inputs: regenie2_binary_candidate_planning.ScalarFirthCandidateBatchInputs,
++    stream_plan: FirthLaneStreamPlan,
++    kernel_config: regenie2_binary_config.BinaryChunkConfig,
++) -> regenie2_binary_firth_types.FirthVariantResult:
++    """Initialize a single dense batch when every sparse correction fits the compact stream."""
++    parameters = regenie2_binary_firth_scalar_approx.build_scalar_approximate_firth_solver_parameters(kernel_config)
++
++    def initialize_lane(lane: jax.Array) -> regenie2_binary_firth_types.ScalarApproximateFirthInitialState:
++        trait = candidate_inputs.lanes.flat_trait_indices[lane]
++        phenotype = candidate_inputs.lanes.phenotype_matrix[trait]
++        # Every sample is active in these fits. The inactive deviance is
++        # exactly zero, so no per-lane logistic null reduction is needed.
++        return regenie2_binary_firth_scalar_approx.initialize_scalar_approximate_firth_with_active_samples(
++            phenotype_vector=phenotype,
++            genotype_vector=candidate_inputs.genotype_matrix_by_variant[lane],
++            offset_vector=candidate_inputs.null_firth_offset_matrix[trait],
++            active_sample_mask=jnp.ones_like(phenotype, dtype=jnp.bool_),
++            full_null_deviance=candidate_inputs.full_null_deviance[lane],
++            non_active_deviance=jnp.asarray(0.0, dtype=jnp.float64),
++            solver_parameters=parameters,
++        )
++
++    return resolve_initialized_scalar_firth_batch(
++        initial_states=jax.vmap(initialize_lane)(stream_plan.lane_indices),
++        solver_active_mask=stream_plan.active_mask & ~candidate_inputs.null_failed_mask[stream_plan.lane_indices],
++    )
++
++
+ def compute_scalar_firth_multi_variantwise_fixed_batches(
+     *,
+     candidate_inputs: regenie2_binary_candidate_planning.ScalarFirthCandidateBatchInputs,
+@@ -433,7 +463,11 @@ def compute_scalar_firth_multi_variantwise_fixed_batches(
+             )
+
+         if paired:
+-            dense_result = compute_dense_stream(None)
++            dense_result = compute_paired_dense_batch(
++                candidate_inputs=candidate_inputs,
++                stream_plan=dense_stream_plan,
++                kernel_config=kernel_config,
++            )
+         else:
+             dense_result = jax.lax.cond(
+                 dense_stream_plan.active_count > 0,
+@@ -509,10 +543,13 @@ def compute_scalar_firth_multi_variantwise_fixed_batches(
+
+     if kernel_config.approximate_firth.use_cuda_components and active_mask.shape[0] == 2 * firth_batch_size:
+         # A common two-batch plan contains one nonempty batch of each kind.
+-        # A single dispatch replaces separate tests for a dense stream and
+-        # for each second batch. Keep the full-width plan when either spills.
+-        paired = (jnp.minimum(compact_count, dense_count) > 0) & (
+-            jnp.maximum(compact_count, dense_count) <= firth_batch_size
++        # A sparse correction above the carrier limit needs a masked
++        # full-width fit. Keep it on the general path in the same dispatch.
++        masked_dense = active_mask & candidate_inputs.sparse_correction_mask & ~compact_sparse_lane_mask
++        paired = (
++            (jnp.minimum(compact_count, dense_count) > 0)
++            & (jnp.maximum(compact_count, dense_count) <= firth_batch_size)
++            & ~jnp.any(masked_dense)
+         )
+         path = jnp.where(paired, jnp.int32(2), (compact_count > 0).astype(jnp.int32))
+         return jax.lax.switch(

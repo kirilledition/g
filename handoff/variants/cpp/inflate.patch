@@ -1,0 +1,67 @@
+diff --git a/crates/genotype-cuda/native/packed8_deflate_ffi.cc b/crates/genotype-cuda/native/packed8_deflate_ffi.cc
+index d5f092d..5974456 100644
+--- a/crates/genotype-cuda/native/packed8_deflate_ffi.cc
++++ b/crates/genotype-cuda/native/packed8_deflate_ffi.cc
+@@ -5,6 +5,8 @@
+ #include <bit>
+ #include <cstddef>
+ #include <cstdint>
++#include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ #include <limits>
+ #include <memory>
+@@ -130,6 +132,26 @@ class HandlerFailure final : public std::runtime_error {
+
+ [[noreturn]] void fail_runtime(const std::string& detail) { fail_handler(ErrorCode::kInternal, detail); }
+
++[[nodiscard]] std::size_t scheduled_first_count() {
++  // One setting per benchmark process. Report the first actual full batch so
++  // the driver can detect runs which never exercised the experimental path.
++  static const std::size_t first_count = [] {
++    const char* setting = std::getenv("G_NVCOMP_INFLATE_FIRST");
++    const std::string_view value = setting == nullptr ? "4096" : setting;
++    std::size_t count = kScheduledBatchSize / 4;
++    if (value == "8192") {
++      count = kScheduledBatchSize / 2;
++    } else if (value == "16384") {
++      count = kScheduledBatchSize;
++    } else if (value != "4096") {
++      fail_handler(ErrorCode::kInvalidArgument, "G_NVCOMP_INFLATE_FIRST must be 4096, 8192 or 16384");
++    }
++    std::fprintf(stderr, "nvCOMP experiment: scheduled slots %zu + %zu\n", count, kScheduledBatchSize - count);
++    return count;
++  }();
++  return first_count;
++}
++
+ struct CudaErrorFactory {
+   static InitializationFailure initialization_failure(InitializationStatus status, const std::string& detail) {
+     return InitializationFailure(status, detail);
+@@ -953,11 +975,11 @@ Error decode_packed8_members(BufferR1<DataType::U8> compressed_slab,
+     }
+     const std::size_t compute_variant_count = static_cast<std::size_t>(probability_dimensions[0]);
+     const std::size_t selected_sample_count = static_cast<std::size_t>(probability_dimensions[1]);
+-    const bool split_batch = metadata_width == 4 && logical_variant_count == kScheduledBatchSize;
++    const bool full_scheduled_batch = metadata_width == 4 && logical_variant_count == kScheduledBatchSize;
+     // The moments target accepts one compact geometry. Only pairs and moments
+     // use physical slots. The validation result still covers every logical row.
+     const bool physical_order =
+-        split_batch && moments && !sparse_counts && compute_variant_count == kPhysicalMomentRows;
++        full_scheduled_batch && moments && !sparse_counts && compute_variant_count == kPhysicalMomentRows;
+     if (compute_variant_count < logical_variant_count && !physical_order) {
+       return Error::InvalidArgument("compute variant count must cover all logical variants");
+     }
+@@ -1012,10 +1034,8 @@ Error decode_packed8_members(BufferR1<DataType::U8> compressed_slab,
+     }
+
+     const std::size_t decompressed_byte_count = logical_variant_count * output_stride;
+-    // Scheduled descriptors are sorted by decreasing compressed size.
+-    // On full 16K batches, isolate the long members in the first quarter
+-    // from the short streams and empty slots. Keep other shapes in one launch.
+-    const std::size_t first_count = split_batch ? logical_variant_count / 4 : logical_variant_count;
++    // Preserve descriptor order and handle tails and unscheduled inputs in one launch.
++    const std::size_t first_count = full_scheduled_batch ? scheduled_first_count() : logical_variant_count;
+     const std::array batch_counts = {first_count, logical_variant_count - first_count};
+     std::size_t temporary_bytes = 0;
+     for (const std::size_t count : batch_counts) {

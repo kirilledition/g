@@ -1,0 +1,15 @@
+diff --git a/src/g/compute/regenie2_linear/score.py b/src/g/compute/regenie2_linear/score.py
+index 2386bcee..0fbeea47 100644
+--- a/src/g/compute/regenie2_linear/score.py
++++ b/src/g/compute/regenie2_linear/score.py
+@@ -11,9 +11,9 @@ from g.compute.regenie2_linear import state as regenie2_linear_state
+
+ type Regenie2MultiLinearChunkResult = association_result.AssociationResult[jax.Array, None]
+
+
+-CUDA_TRAIT_TILE_SIZE = 8
++CUDA_TRAIT_TILE_SIZE = 1
+ LINEAR_STATIC_ARGUMENTS = ("linear_minimum_variance", "linear_relative_variance_tolerance")
+
+
+ def compute_multi_linear_chunk_packed8_core(

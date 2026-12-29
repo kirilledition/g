@@ -1,0 +1,27 @@
+diff --git a/src/g/compute/regenie2_linear/score.py b/src/g/compute/regenie2_linear/score.py
+index 2386bce..bdbcbc7 100644
+--- a/src/g/compute/regenie2_linear/score.py
++++ b/src/g/compute/regenie2_linear/score.py
+@@ -116,6 +116,14 @@ def project_score_rows(score_rows: jax.Array, variant_rows: jax.Array) -> jax.Ar
+     return score_rows @ variant_rows.T
+
+
++def project_cpu_variant_rows(score_rows: jax.Array, variant_rows: jax.Array) -> jax.Array:
++    """Project variant-major rows before transposing the smaller result."""
++    if variant_rows.shape[0] < 8:
++        return project_score_rows(score_rows, variant_rows)
++    products = jax.lax.optimization_barrier(variant_rows @ score_rows.T)
++    return products.T
++
++
+ def fixed_height_rows(rows: jax.Array, height: int) -> jax.Array:
+     """Pad the leading dimension and group independent score rows into tiles."""
+     padding = (-rows.shape[0]) % height
+@@ -168,6 +176,7 @@ def compute_regenie2_linear_chunk_trait_major_variant_major_core(
+     covariate_count = chromosome_state.adjusted_residual_projection_coordinate_matrix.shape[1]
+     score_rows = chromosome_state.score_left_hand_matrix
+     stacked_projection_product = jax.lax.platform_dependent(
++        cpu=lambda: project_cpu_variant_rows(score_rows, normalized_genotype_matrix_by_variant),
+         cuda=lambda: project_cuda_score_rows(score_rows, normalized_genotype_matrix_by_variant, covariate_count),
+         default=lambda: project_score_rows(score_rows, normalized_genotype_matrix_by_variant),
+     )

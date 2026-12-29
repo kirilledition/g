@@ -1,0 +1,27 @@
+diff --git a/src/g/compute/common/genotype.py b/src/g/compute/common/genotype.py
+index b5c0a73..faf746a 100644
+--- a/src/g/compute/common/genotype.py
++++ b/src/g/compute/common/genotype.py
+@@ -10,6 +10,10 @@ import jax.numpy as jnp
+ ALLELE_COUNT_MULTIPLIER = 2.0
+ EIGHT_BIT_PROBABILITY_DENOMINATOR = 255
+ PACKED8_DIPLOID_NUMERATOR = 510
++PACKED8_LINEAR_DOSAGES = tuple(
++    (PACKED8_DIPLOID_NUMERATOR - numerator) / EIGHT_BIT_PROBABILITY_DENOMINATOR
++    for numerator in range(3 * EIGHT_BIT_PROBABILITY_DENOMINATOR + 1)
++)
+
+
+ @jax.tree_util.register_dataclass
+@@ -41,8 +45,9 @@ def divide_packed8_values(values: jax.Array, scale: int) -> jax.Array:
+ def decode_packed8_linear_dosage(packed_probability_pairs_by_variant: jax.Array) -> jax.Array:
+     """Decode both packed8 bytes to quantitative dosages without a float32 intermediate."""
+     pairs = jnp.asarray(packed_probability_pairs_by_variant, dtype=jnp.int32)
+-    numerator = PACKED8_DIPLOID_NUMERATOR - 2 * pairs[:, :, 0] - pairs[:, :, 1]
+-    return divide_packed8_values(numerator, EIGHT_BIT_PROBABILITY_DENOMINATOR)
++    reference_numerator = 2 * pairs[:, :, 0] + pairs[:, :, 1]
++    lookup = jnp.asarray(PACKED8_LINEAR_DOSAGES, dtype=jnp.float64)
++    return lookup[reference_numerator]
+
+
+ def decode_packed8_firth_genotypes(

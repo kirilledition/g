@@ -1,0 +1,1820 @@
+diff --git a/results/benchmark-9fe5dd1f/report.md b/results/benchmark-9fe5dd1f/report.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..aeb61cc38fef478dd73030e8961e072f2896460e
+--- /dev/null
++++ b/results/benchmark-9fe5dd1f/report.md
+@@ -0,0 +1,85 @@
++# Скорость G на рабочей станции
++
++**29 декабря 2026 · `main` · `9fe5dd1f` · release**
++AMD Ryzen 7 9800X3D, 8 ядер и 16 потоков · NVIDIA GeForce RTX 4080 SUPER, 16 ГБ · NixOS · драйвер 620.85.02 · Python 3.14.2 · JAX 0.11.0 · Rust 1.97.1.
++
++На полной chr22 при тех же размерах блока и пакета Firth, что в июне, прогретый бинарный анализ ускорился в **3,33 раза на GPU** и **1,50 раза на CPU**. С текущими настройками бенчмарка он занимает **0,267 с на GPU** и **1,577 с на CPU**. Для разового запуска из терминала полезнее ориентироваться на **5,68 с с пустым кэшем JAX** и **2,10 с при повторном запуске** на GPU.
++
++## Бинарный анализ с коррекцией Firth
++
++REGENIE Step 2, один признак, 418 943 варианта, 2 504 образца, ковариаты `age` и `sex`, approximate Firth при пороге 0,05. Предсказания Step 1 уже готовы. Время включает чтение BGEN, вычисления и запись Parquet. Все времена в секундах. Ускорение равно прежнему времени, делённому на текущее.
++
++| Дата и версия | Устройство | Блок | Пакет Firth | Раньше, с | Сейчас, с | Ускорение | Изменение времени |
++|---|---|---:|---:|---:|---:|---:|---:|
++| 19 мая · `f0aca19d` | GPU | 8 192 | 64 | 3,524 | 0,770 | 4,58× | −78,1% |
++| 19 мая · `f8589184` | GPU | 8 192 | 64 | 3,513 | 0,770 | 4,56× | −78,1% |
++| 30 июня · `6ff24455` | GPU | 8 192 | 64 | 2,453 | 0,770 | 3,18× | −68,6% |
++| 30 июня · `6ff24455` | GPU | 16 384 | 64 | 2,399 | 0,721 | 3,33× | −70,0% |
++| 30 июня · `6ff24455` | CPU | 16 384 | 64 | 9,923 | 6,626 | 1,50× | −33,2% |
++| 30 июня · `6ff24455` | CPU | 16 384 | 2 048 | 38,715 | 9,842 | 3,93× | −74,6% |
++
++Каждая историческая точка — один прогретый запуск с записью Parquet на рабочей станции. Сейчас приведена медиана пяти прогретых запусков в одном процессе. Размер блока и пакета Firth совпадает попарно. В июне и в повторениях этих настроек лимит кандидатов равен 16 384. Для майских версий этот параметр отдельно не зафиксирован.
++
++**Что изменилось в условиях.** В мае G создавал единый файл Parquet, в июне и сейчас пишет набор частей. В июне GPU использовал `dosage`, текущий G выбрал `packed8`. Изменились сжатие, программное окружение и способ измерения. Прежде измеряли вызов Python API с таймингами этапов, сегодня — нативный вызов G с выключенной телеметрией. JAX обновился с 0.10.0 в мае и 0.10.1 в июне до 0.11.0. В июне менялись локальные файлы Nix, Justfile и тесты. Сравнение отражает изменение времени всей задачи на этом компьютере. Выделить вклад отдельных изменений по этим данным нельзя.
++
++## Текущая версия после прогрева
++
++| Задача | Блок | Пакет / лимит Firth | Медиана, с | Мин.–макс., с | Вариантов/с |
++|---|---:|---:|---:|---:|---:|
++| Бинарный · GPU | 16 384 | 512 / 1 024 | 0,267 | 0,258–0,284 | 1 566 803 |
++| Бинарный · CPU | 16 384 | 512 / 1 024 | 1,577 | 1,540–1,621 | 265 726 |
++| Бинарный · GPU | 16 384 | 64 / 16 384 | 0,721 | 0,716–0,774 | 581 245 |
++| Бинарный · CPU | 16 384 | 64 / 16 384 | 6,626 | 6,611–6,658 | 63 229 |
++| Бинарный · CPU | 16 384 | 2 048 / 16 384 | 9,842 | 9,765–9,949 | 42 566 |
++| Бинарный · GPU | 8 192 | 64 / 16 384 | 0,770 | 0,743–0,818 | 543 935 |
++| Линейный · GPU | 16 384 | — | 0,139 | 0,138–0,140 | 3 016 118 |
++| Линейный · CPU | 16 384 | — | 0,947 | 0,934–0,991 | 442 343 |
++| Линейный · GPU¹ | 8 192 | — | 0,135 | 0,131–0,136 | 3 112 928 |
++
++¹ Для блока 8 192 в линейном анализе использован один поток записи. В остальных строках их восемь. В каждой серии один прогрев с пустым кэшем JAX исключён из медианы, затем проведено пять полных запусков в одном процессе. Серии запускались последовательно.
++
++Изменение настроек Firth с 64 / 16 384 на 512 / 1 024 **внутри текущей версии** дополнительно ускорило бинарный тест с блоком 16 384 в 2,70 раза на GPU и 4,20 раза на CPU. Это параметры штатного бенчмарка с Firth. Их эффект зависит от данных и числа кандидатов.
++
++## Отдельный процесс
++
++Время команды `uv run --no-sync g regenie --config ...` измерено от старта до завершения процесса. Для каждого режима один запуск с пустым кэшем JAX и пять запусков с заполненным. Сборка и вход в Nix-окружение не включены.
++
++| Бинарный анализ на GPU | Пустой кэш, с | Заполненный кэш, медиана, с | Диапазон, с |
++|---|---:|---:|---:|
++| Блок 16 384, Firth 512 / 1 024 | 5,68 | 2,10 | 2,09–2,12 |
++| Блок 8 192, Firth 64 / 16 384 | 5,61 | 2,43 | 2,40–2,44 |
++
++Июньский запуск из терминала с блоком 8 192, пакетом Firth 64 и заполненным кэшем занял 9,93 с. Тогда дополнительно включались профилирование и финализация единого Parquet. Поэтому этот результат приведён отдельно.
++
++### Линейная регрессия на GPU
++
++Здесь каждый повтор выполнялся в отдельном процессе. Таймер охватывает вызов G после импорта библиотек. Блок 8 192, один количественный признак, первый процесс для прогрева исключён. В мае было три замера с одним потоком записи и два с восемью, сейчас по три.
++
++| Потоки записи | 19 мая, с | Сейчас, с | Ускорение | Изменение времени |
++|---:|---:|---:|---:|---:|
++| 1 | 2,881 | 0,603 | 4,78× | −79,1% |
++| 8 | 3,008 | 0,582 | 5,17× | −80,7% |
++
++Майские линейные отчёты сохранены локально рядом с бинарными результатами за 19 мая. Время файлов и история локальной ветки указывают на `f0aca19d`, но сами линейные отчёты не содержат хеш коммита и имя хоста. Эти сравнения менее надёжны. В мае также выполнялась финализация единого Parquet.
++
++## Проверка результатов
++
++- Во всех девяти сериях совпали хеши Parquet пяти прогретых повторов внутри каждой серии. Штатный инструмент проверил схему, число строк и стабильность кэша JAX. Во всех 12 отдельных запусках из терминала проверены статус завершения и число строк Parquet.
++- По сравнению с июнем совпали хеши файлов образцов, бинарного признака, ковариат, списка предсказаний и LOCO. У июньского BGEN зафиксированы путь, размер и время изменения. Они совпали, старой контрольной суммы BGEN нет.
++- В сравнении текущего GPU с июньским GPU для блока 16 384 совпали порядок, координаты, идентификаторы, аллели и число образцов по всем вариантам. Совпало и назначение методов по строкам. Для 401 005 вариантов применён score-тест, для 17 938 — Firth. Все 418 943 строки получили статус `success`.
++- Значения `LOG10P` между версиями различаются. У 99% вариантов абсолютная разница не превосходит 0,00000388. У четырёх она больше 0,001, максимум 0,03917. Это проверка объёма работы и повторяемости, полная проверка статистической эквивалентности не проводилась.
++
++## Повторение на рабочей станции
++
++Из корня проекта запустить команду в отдельном окружении с уже собранным G. Для каждой новой серии нужен новый каталог вывода.
++
++```bash
++nix develop --command env UV_PROJECT_ENVIRONMENT="$PWD/.cache/benchmark-9fe5dd1f" \
++  uv run --no-sync python -m tooling.cli.benchmark_regenie2_binary_hot \
++  --config-name bench_binary_hot_gpu tool.device=gpu tool.chunk_size=16384 \
++  tool.firth_batch_size=64 tool.firth_candidate_capacity=16384 \
++  tool.include_fresh_process=false tool.hot_run_count=5 \
++  tool.output_dir="results/benchmark-repeat-$(date +%s)"
++```
++
++Для текущих параметров бенчмарка заменить 64 и 16384 в параметрах Firth на 512 и 1024. Для CPU выставить `tool.device=cpu` и передать через `env` переменные `CUDA_VISIBLE_DEVICES="" JAX_PLATFORM_NAME=cpu XLA_FLAGS=--xla_force_host_platform_device_count=16`. В линейном режиме использован модуль `tooling.benchmark.linear_startup` с конфигурацией `benchmark_linear_startup`.
+diff --git a/results/nixos-2a053b97/RESULTS.md b/results/nixos-2a053b97/RESULTS.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..5bee5d3255debabf42c250b67a9371b69f1c9f81
+--- /dev/null
++++ b/results/nixos-2a053b97/RESULTS.md
+@@ -0,0 +1,57 @@
++# G на NixOS · проверка 29 декабря 2026
++
++- База `2a053b977eed3c1846cb30be56a896d23fa7fdc2`.
++- Ветка `fix/nixos-2a053b97`. Локальный коммит `fac8bc9787860d2cda17fc13534e6ca9552019b4`.
++- Проверенный патч от базы содержит только `flake.nix`, `tooling/server/server_env.sh` и `documentation/development/index.md`. Контрольные суммы трёх lock-файлов совпали до и после работы.
++
++## Компьютер и окружение
++
++NixOS 27.05 (Axolotl), Nix 2.35.6+1 · x86_64 · Ryzen 7 9800X3D, 16 логических CPU, AVX2. Python 3.14.4, uv 0.11.25, Rust 1.97.1, GCC 15.2.0, mold 2.41.0, JAX 0.11.0 на CPU с x64. На машине уже есть загрузчик `nix-ld` для готовых Linux-программ из Python-пакетов.
++
++## Диагностика и исправления
++
++1. Первый запуск выполнил короткий тест, но `uv sync --frozen --group dev` вывел `Using CPython 3.14.2`, хотя flake предоставляет 3.14.4. При подключении `server_env.sh` первым становился пользовательский Python 3.14. Теперь uv и PyO3 получают абсолютный путь к Python из flake. Для рецептов с явным `--python 3.14` uv выбирает системные интерпретаторы из окружения Nix. В Nix рецепты сохраняют приоритет инструментов и кэш uv. Вне Nix проверено прежнее поведение.
++2. В проверке без системных путей `ldd` для `jaxlib/libjax_common.so` показал `libstdc++.so.6 => not found`. В flake добавлены библиотеки C++ и zlib из закреплённого nixpkgs. Импорт JAX и нативного модуля без унаследованных путей прошёл.
++3. Исходный запуск `just cuda-lint` завершился сообщениями `error: 'climits' file not found` и `error: 'algorithm' file not found`. Закреплённый Clang-Tidy из wheel запускается вне Nix-обёртки компилятора. На Linux flake передаёт системные каталоги libstdc++ и glibc. Все четыре единицы трансляции и два заголовка прошли без отключения проверок.
++4. В разделе разработки добавлен локальный сценарий CPU. Математика, точность, тесты, форматы результатов, версии пакетов и файлы фиксации остались прежними.
++
++## Результаты
++
++| Проверка | Результат |
++|---|---|
++| Чистое применение патча и повторная сборка | Успешно. Новый каталог без `.venv` и `target`, сброшены входные `LD_LIBRARY_PATH` и `NIX_LD_LIBRARY_PATH`. Кэши скачанных зависимостей доступны. |
++| Запуск после коммита | PyO3 загружается, JAX выбрал CPU и x64, работают `g --help` и `g regenie --help`. Тест точности, Parquet и возобновления прошёл за 2,73 с. |
++| just check | Пройден, побочных изменений форматирования нет. |
++| just rust-test · сверка списка | Из 545 отдельных тестов 543 прошли, 2 пропущены. Ещё 7 успешных вложенных запусков дают 550 с их учётом. |
++| just test | 940 прошли, 34 пропущены, 11 исключены фильтром. 13 предупреждений JAX о повторном использовании буферов. |
++| just docs-build | Сборка успешна. Страница NixOS присутствует в HTML. Восстановлена dev-группа. |
++| Инструменты | PLINK 1.9.0-b.7.11, PLINK 2.0.0-a.6.33 AVX2 AMD и REGENIE 4.1.gz запускаются. Линковка mold подтверждена секцией `.comment`. |
++
++Пропуски Rust — два явно отключённых бенчмарка chr22 и LOCO. Python пропускает сценарии с зарегистрированными CUDA FFI, а рецепт исключает `phase0_data` и `phase1_parity`. Большие данные, GPU, Slurm и `just test-full` не запускались. Нерешённых ошибок в заданном CPU-сценарии нет.
++
++## Запуск в подготовленной копии
++
++```bash
++nix develop --no-update-lock-file
++export UV_FROZEN=1 UV_PYTHON_DOWNLOADS=never
++export JAX_PLATFORMS=cpu JAX_ENABLE_X64=true
++export CARGO_BUILD_JOBS=4 GWAS_ENGINE_PYTEST_WORKERS=1
++uv sync --frozen --group dev
++uv run --no-sync python -c 'import g._core, jax; print(g._core.__file__, jax.__version__, jax.devices()); assert jax.config.x64_enabled and jax.default_backend() == "cpu"'
++uv run --no-sync g --help
++uv run --no-sync g regenie --help
++uv run --no-sync pytest -q tests/test_qt_precision.py::test_native_qt_precision_and_resume
++```
++
++Для полной проверки в той же оболочке выполнить команды ниже. Восстановление группы dev после проверок и сборки документации возвращает CLI в окружение.
++
++```bash
++just check
++uv sync --frozen --group dev
++just rust-test
++PYTEST_ADDOPTS=-rs just test
++just docs-build
++git diff --check
++git diff HEAD -- flake.lock uv.lock Cargo.lock
++uv sync --frozen --group dev
++```
+diff --git a/results/nixos-gpu-fac8bc9/RESULTS.md b/results/nixos-gpu-fac8bc9/RESULTS.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..dde4f2eb456191297a5bf8ff87a0c16d5b4dd9fe
+--- /dev/null
++++ b/results/nixos-gpu-fac8bc9/RESULTS.md
+@@ -0,0 +1,70 @@
++# Проверка G на RTX 4080 SUPER в NixOS
++
++На рабочей станции программа выполняет все три режима Step 2 через CUDA без Slurm. В трёх сериях прогонов все три режима прошли сравнение с REGENIE на обоих устройствах. Отказов расчёта, пропавших вариантов и расхождений в решениях о значимости нет.
++
++## Версия и условия
++
++- База из архива `2a053b977eed3c1846cb30be56a896d23fa7fdc2`, первая локальная правка Nix `fac8bc9787860d2cda17fc13534e6ca9552019b4`, итоговый коммит `c2aa48c648812e955957f585e73c43a9b62ff97e` в ветке `fix/nixos-2a053b97`.
++- NixOS 27.05 (Axolotl), Ryzen 7 9800X3D, Python 3.14.4, Rust 1.97.1. Проверка устройства и библиотек зафиксировала RTX 4080 SUPER с 16 ГиБ памяти, compute capability 8.9, драйвер 620.85.02, JAX, jaxlib и CUDA-плагины 0.11.0, CUDA Runtime 12.9.79, nvCOMP 5.3.0.16.
++- Данные 1KG chr22 уже были на диске. Использованы 2 504 человека, 418 943 варианта, два признака, ковариаты возраста и пола и готовые прогнозы LOCO. Данные читались из `data/`. Результаты сохранены отдельно от входных файлов.
++- Вычислительный код, точность, версии зависимостей и контрольные суммы lock-файлов сохранены.
++
++## Что проверено
++
++Проверка JAX включала фактическое матричное умножение в float64 на `cuda:0`. Нативные тесты проверили расположение массивов на GPU, чтение сжатых генотипов, вычисления Firth, границы размеров, запись Parquet и возобновление. Прогоны CLI выполнялись без принудительной установки платформы JAX. Параметр `[compute].device` выбирал целевое устройство. В манифестах GPU указан `jax_packed8`, CPU использовал `jax_dosage`.
++
++| Режим | Сравнение с REGENIE | Максимум ∣Δ LOG10P∣ GPU и CPU | Разные решения |
++| --- | --- | ---: | ---: |
++| Количественный признак | GPU · CPU | 2,495 × 10⁻¹² | 0 |
++| Бинарный, только score | GPU · CPU | 0,000199914 | 0 |
++| Бинарный с approximate Firth | GPU · CPU | 0,000199914 | 0 |
++
++Для каждого запуска проектная проверка охватила все строки, ключи и аллели, число наблюдений, частоты аллелей, BETA, SE, CHISQ и LOG10P. Все значения уложились в действующие допуски относительно REGENIE. Знаки эффектов и решения при p < 0,05 и p < 5 × 10⁻⁸ совпали. У REGENIE и G совпал выбор всех 17 938 кандидатов Firth, ни одна поправка не завершилась ошибкой.
++
++Прямое сравнение GPU и CPU показало совпадение порядка вариантов, методов и статусов. Числа с плавающей точкой немного различаются. При повторении после пересборки максимальное изменение на GPU составило 9,095 × 10⁻¹³ по CHISQ в режиме Firth. На CPU все 14 столбцов в обоих запусках совпали.
++
++**Граница проверки.** Локальные выходные таблицы REGENIE 4.1 по SHA-256 совпали с тремя эталонами в `tests/parity/golden_metadata.json`. Совпали также файлы BGEN, sample, ковариат, бинарного признака и прогнозов LOCO. У файла количественного признака, списков путей к прогнозам и журналов REGENIE контрольные суммы отличаются. Для проверки пересчитаны все три таблицы REGENIE на этих же локальных входах. Использована штатная функция `compare_outputs` и отдельное сопоставление CPU/GPU. Полная сертификация `test-parity-required` требует точных исходных файлов и журналов, её результат здесь не заявлен.
++
++## Найденная проблема и исправления
++
++При `CUDA_VISIBLE_DEVICES=""` оригинальный CLI вернул ошибку и советовал установить группу `gpu`. Попытка выполнить рекомендованную команду в режиме предварительной проверки дала ошибку ``error: Group `gpu` is not defined in the project's `dependency-groups` table``. CUDA входит в основные зависимости проекта.
++
++После пересборки повторная проверка подтвердила код возврата 1 и отсутствие вывода расчёта при скрытой GPU. CLI указывает на драйвер, права доступа и `CUDA_VISIBLE_DEVICES`. Команда восстановления `uv sync --frozen` проверена. Добавлены проверка текста в Rust, команда `just test-gpu-local` и инструкции для рабочей станции.
++
++## Повторение проверки
++
++В чистой оболочке из подготовленного рабочего каталога выполнить
++
++```bash
++nix develop --no-update-lock-file
++export UV_FROZEN=1 UV_PYTHON_DOWNLOADS=never CARGO_BUILD_JOBS=4
++uv sync --frozen --group dev
++nvidia-smi
++just doctor-jax
++just test-gpu-local
++```
++
++Последняя команда создаёт собственные тестовые входы. Запуск возможен и после экспорта `JAX_PLATFORMS=cpu`. Настройки CUDA действуют только для её процесса. Тесты симметрии аллелей вызывают нативный CLI в процессе pytest и регистрируют обработчики CUDA, нужные остальным тестам.
++
++Для запуска на собственных данных задать `device = "gpu"` в секции `[compute]` полного TOML, указать новый каталог вывода и выполнить `uv run --no-sync g regenie --config gpu.toml`. В журнале должны быть `Selected JAX platform cuda` и `JAX GPU validation succeeded`.
++
++Для повторения всех шести расчётов на этом компьютере в той же оболочке запустить
++
++```bash
++bash results/nixos-gpu-fac8bc9/check-chr22.sh
++```
++
++[Сценарий](check-chr22.sh) создаёт отдельный каталог для каждого набора запусков. [Проверка результатов](compare.py) использует сохранённые эталонные таблицы в `upstream/`. Для неё нужны локальные файлы 1KG и LOCO в исходном каталоге.
++
++## Контрольные проверки
++
++| Проверка | Результат |
++| --- | --- |
++| just doctor-jax | Все три режима прошли. Два запуска показали `cuda:0`, принудительный CPU показал `cpu:0`. |
++| just test-gpu-local | 48 прошли, 0 пропусков за 20,24 с в свежей оболочке. Запуск из CPU-оболочки также прошёл, после выхода CPU оставался выбранным. |
++| just check | Успешно, в том числе линтер CUDA и проверка Justfile. |
++| just rust-test | 543 отдельных теста прошли, 2 бенчмарка помечены ignored. С 7 повторными вложенными запусками получаем 550. |
++| just test | 940 прошли, 34 CUDA-теста пропущены на CPU и пройдены на GPU, 11 исключены штатным фильтром. 13 предупреждений JAX о буферах. |
++| just docs-build | Сборка успешна. Проверено наличие новой инструкции в HTML. |
++| Окружение после проверок | Группа dev восстановлена, CLI и CPU-тест возобновления работают. Проверка README с cloc 2.10 и сверка трёх lock-файлов пройдены. |
++| Повтор после коммита | Сохранённый сценарий прошёл все шесть сравнений. |
+diff --git a/results/nixos-gpu-fac8bc9/check-chr22.sh b/results/nixos-gpu-fac8bc9/check-chr22.sh
+new file mode 100644
+index 0000000000000000000000000000000000000000..6a953e76a7b703db886899fef333372d27a5590a
+--- /dev/null
++++ b/results/nixos-gpu-fac8bc9/check-chr22.sh
+@@ -0,0 +1,39 @@
++#!/usr/bin/env bash
++# Run from nix develop in the NixOS checkout.
++set -euo pipefail
++out="$(cd -- "$(dirname -- "$0")" && pwd -P)"
++cd "$out/../.."
++export UV_FROZEN=1 UV_PYTHON_DOWNLOADS=never CARGO_BUILD_JOBS=4
++uv sync --frozen --group dev
++export GWAS_ENGINE_DATA_DIR="$PWD/data"
++report="$(mktemp -d "$out/chr22-repeat.XXXXXXXX")"
++export report
++echo "Run directory $report"
++unset JAX_PLATFORMS JAX_PLATFORM_NAME JAX_ENABLE_X64
++uv run --no-sync python - <<'PY'
++import os
++from pathlib import Path
++import tests.test_regenie2_parity as parity
++for device in ["gpu","cpu"]:
++    os.environ["G_REGENIE_PARITY_DEVICE"]=device
++    folder=Path(os.environ["report"])/device
++    folder.mkdir()
++    for mode,workflow in {"qt":parity.QUANTITATIVE_WORKFLOW,"bt_score":parity.BINARY_SCORE_ONLY_WORKFLOW,"bt_firth":parity.BINARY_APPROXIMATE_FIRTH_WORKFLOW}.items():
++        print(parity.write_native_cli_config(workflow,output_root=folder/mode,jax_cache_directory=folder/"jax-cache"))
++PY
++for device in gpu cpu; do
++  for workflow in qt bt_score bt_firth; do
++    path="$report/$device/$workflow"
++    echo "$device $workflow"
++    uv run --no-sync g regenie --config "$path.toml" > "$path.log" 2>&1 || { tail -20 "$path.log"; exit 1; }
++    if [[ "$device" == gpu ]]; then
++      grep -q 'JAX GPU validation succeeded' "$path.log"
++      grep -q 'Selected JAX platform cuda' "$path.log"
++    else
++      grep -q 'Selected JAX platform cpu' "$path.log"
++    fi
++    grep '^Success' "$path.log"
++  done
++done
++PYTHONPATH=. uv run --no-sync python "$out/compare.py" "$report"
++echo "Results saved to $report"
+diff --git a/results/nixos-gpu-fac8bc9/compare.py b/results/nixos-gpu-fac8bc9/compare.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..27720499435b6bb12e76a4c3f0e543d417645b29
+--- /dev/null
++++ b/results/nixos-gpu-fac8bc9/compare.py
+@@ -0,0 +1,82 @@
++from __future__ import annotations
++
++import hashlib
++import json
++import math
++import os
++import pathlib
++import sys
++
++import numpy as np
++import tests.parity.harness as parity
++import tooling.benchmark.paper_parity as comparison
++
++
++def digest(path: pathlib.Path) -> str:
++    """Return SHA-256 of a local input or reference file."""
++    with path.open("rb") as stream:
++        return hashlib.file_digest(stream, "sha256").hexdigest()
++
++
++def main() -> None:
++    """Check external results and paired scans on the same machine."""
++    root = pathlib.Path(__file__).resolve().parent
++    scan = root / sys.argv[1]
++    data = root.parents[1] / "data"
++    metadata = json.loads(pathlib.Path("tests/parity/golden_metadata.json").read_text())
++    workflows = {entry["identifier"]: entry for entry in metadata["workflows"]}
++    score = root / "upstream/regenie_step2_score_only_phenotype_binary.regenie"
++    checks: dict[str, object] = {}
++    for mode, identifier in comparison.WORKFLOWS.items():
++        expected = workflows[identifier]
++        source = root / "upstream"
++        reference = source / pathlib.Path(expected["expected_output_relative_path"]).name
++        log = source / pathlib.Path(expected["expected_log_relative_path"]).name
++        hashes = {"table": digest(reference) == expected["expected_output_sha256"],
++                  "log": digest(log) == expected["expected_log_sha256"]}
++        for field, checksum in expected["input_sha256"].items():
++            hashes[field] = digest(data / expected["g_cli_options"][field]) == checksum
++        for path, checksum in expected["prediction_file_sha256"].items():
++            hashes[path] = digest(data / path) == checksum
++        print(mode, "hash checks", hashes, flush=True)
++        assert not {name for name, match in hashes.items() if not match} - {"log", "prediction_list", "phenotype_file"}
++        if not hashes["phenotype_file"]:
++            assert mode == "qt" and digest(data / "pheno_cont.txt") == os.environ["GWAS_ENGINE_QT_SHA256"]
++        for device in ["gpu", "cpu"]:
++            report = comparison.compare_outputs(
++                mode=mode, upstream_table=reference, upstream_log=log,
++                native_output_root=scan / device / mode,
++                upstream_score_table=score if mode == "bt_firth" else None,
++            )
++            (scan / device / f"{mode}.json").write_text(json.dumps(report, indent=2) + "\n")
++            print(mode, device, report["status"], report.get("issues"), flush=True)
++        gpu = parity.read_direct_parquet_dataset(scan / "gpu" / mode)
++        cpu = parity.read_direct_parquet_dataset(scan / "cpu" / mode)
++        print(gpu.shape, gpu.columns, flush=True)
++        assert gpu.height == cpu.height == expected["expected_row_count"]
++        columns = ["CHROM","GENPOS","ID","ALLELE0","ALLELE1","INFO","N","CORRECTION_METHOD","CORRECTION_STATUS"]
++        exact = {column: gpu[column].equals(cpu[column]) for column in columns}
++        assert all(exact.values()), exact
++        differences: dict[str, float] = {}
++        for column in ["A1FREQ","BETA","SE","CHISQ","LOG10P"]:
++            first, second = gpu[column].to_numpy(), cpu[column].to_numpy()
++            for mask in [np.isnan, np.isposinf, np.isneginf]:
++                assert np.array_equal(mask(first), mask(second))
++            finite = np.isfinite(first)
++            differences[column] = float(np.max(np.abs(first[finite] - second[finite])))
++        significance = {str(threshold): int(((gpu["LOG10P"] > -math.log10(threshold)) !=
++                        (cpu["LOG10P"] > -math.log10(threshold))).sum())
++                        for threshold in parity.SIGNIFICANCE_P_VALUE_THRESHOLDS}
++        assert not any(significance.values())
++        assert np.array_equal(np.sign(gpu["BETA"].to_numpy()), np.sign(cpu["BETA"].to_numpy()))
++        checks[mode] = {"hashes_match": hashes, "rows":gpu.height,"identical_columns": exact,
++                        "max_abs_difference": differences,"significance_mismatches":significance}
++        print(differences, significance, flush=True)
++    (scan / "gpu-vs-cpu.json").write_text(json.dumps(checks, indent=2) + "\n")
++    for device in ["gpu", "cpu"]:
++        for mode in comparison.WORKFLOWS:
++            assert json.loads((scan / device / f"{mode}.json").read_text())["status"] == "passed"
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/results/nixos-gpu-fac8bc9/repeat.py b/results/nixos-gpu-fac8bc9/repeat.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..7c107a642eb4ea1121a0bcdcd0b118295e35f73e
+--- /dev/null
++++ b/results/nixos-gpu-fac8bc9/repeat.py
+@@ -0,0 +1,46 @@
++import json
++import pathlib
++
++import numpy as np
++import polars as pl
++
++
++def dataset(path: pathlib.Path) -> pl.DataFrame:
++    """Load ordered production result parts for one workflow."""
++    files = sorted(path.glob("*.run/parts/*.parquet"))
++    return pl.concat(pl.read_parquet(file) for file in files)
++
++
++def main() -> None:
++    """Check repeated runs, computation backend, and statistical decisions."""
++    root = pathlib.Path(__file__).resolve().parent
++    results: dict[str, object] = {}
++    for mode in ["qt", "bt_score", "bt_firth"]:
++        for device in ["gpu", "cpu"]:
++            folder = root / "final-chr22" / device / mode
++            before = dataset(root / "chr22" / device / mode)
++            after = dataset(folder)
++            manifest = json.loads(next(folder.glob("*.run/run_manifest.json")).read_text())
++            backend = "jax_packed8" if device == "gpu" else "jax_dosage"
++            platform = "cuda" if device == "gpu" else "cpu"
++            assert f'"kind": "{backend}"' in json.dumps(manifest)
++            assert "Selected JAX platform " + platform in folder.with_suffix(".log").read_text()
++            assert before.columns == after.columns and before.height == after.height == 418943
++            changes: dict[str, float] = {}
++            for column in after.columns:
++                if not before[column].equals(after[column]):
++                    first, second = before[column].to_numpy(), after[column].to_numpy()
++                    assert before[column].dtype.is_float()
++                    assert np.array_equal(np.isfinite(first), np.isfinite(second))
++                    changes[column] = float(np.nanmax(np.abs(first - second)))
++            results[device + "/" + mode] = {"backend": backend, "columns": after.width, "rows": after.height,
++                                          "samples": after["N"].unique().to_list(), "changes": changes}
++            print(device, mode, results[device + "/" + mode])
++        other = dataset(root / "final-chr22" / "gpu" / mode)
++        assert other["INFO"].equals(after["INFO"])
++        assert np.array_equal(np.sign(other["BETA"].to_numpy()), np.sign(after["BETA"].to_numpy()))
++    (root / "repeat.json").write_text(json.dumps(results, indent=2) + "\n")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/results/profile-b048d2cb/REPRODUCE.md b/results/profile-b048d2cb/REPRODUCE.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..85bd9f31704edb55bf67d56343fec1ec86628e6e
+--- /dev/null
++++ b/results/profile-b048d2cb/REPRODUCE.md
+@@ -0,0 +1,163 @@
++# Повторение на рабочей станции
++
++Рабочий каталог — корень проекта на b048d2cb или e2e952a6 с тем же движком. Нужны локальная сборка release из `.venv`, драйвер CUDA, набор `data/` и эталоны `results/upgrade-c2aa48c/selected-chr22/` для конкретного компьютера. Для повторной серии стоит оставить минимум 9 ГиБ свободного места. Дополнительные прогоны создают отдельные файлы Parquet. Эталон и замеры лежат за пределами Git.
++
++## Повторить основную серию
++
++```bash
++nix develop --no-update-lock-file --command bash results/profile-b048d2cb/replay.sh
++```
++
++[Сценарий](replay.sh) создаёт уникальный каталог под `results/`, повторяет контрольную серию CPU и GPU, перебор размеров Firth, длинные серии и сверку результатов, сохраняет CSV и штатное сравнение. Не запускать во время тестов или сборки. Отсутствие чужого pytest само по себе не гарантирует свободную машину. Оценка числа посторонних активных ядер в CSV приблизительна из-за разной дискретности системных и процессных часов.
++
++## Повторить отдельные профили
++
++Открыть `nix develop --no-update-lock-file`, затем Bash из корня репозитория. Общая подготовка для всех блоков ниже использует уже установленные локальные CLI. Каждый блок выполнять в отдельной подоболочке, чтобы не смешивать переменные окружения и режимы. Внутри каждого блока должен использоваться новый каталог выходов. Профилирование замедляет программу. Для сравнения скорости применяем сценарий выше.
++
++```bash
++set -eo pipefail
++source_dir="$PWD/results/profile-b048d2cb"
++out=$(mktemp -d "$PWD/results/profile-tools-XXXXXXXX")
++echo "$out"
++cp "$source_dir"/{run_case,summarize_gpu}.py "$out/"
++ln -s "$source_dir/nsight-tools" "$out/nsight-tools"
++mkdir -p "$out/tools" "$out/perf"
++if compgen -G "$source_dir/tools/*.path" >/dev/null; then cp "$source_dir"/tools/*.path "$out/tools/"; fi
++export GWAS_ENGINE_DATA_DIR="$PWD/data" PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" UV_FROZEN=1 JAX_ENABLE_X64=true XLA_PYTHON_CLIENT_PREALLOCATE=false
++unset JAX_PLATFORM_NAME JAX_PLATFORMS
++export RAYON_NUM_THREADS=8
++for f in "$out"/tools/*.path;do if [[ -s "$f" ]];then export PATH="$(tail -1 "$f")/bin:$PATH";fi;done
++export PATH="$PWD/.venv/bin:$PATH"
++export UV_PYTHON_DOWNLOADS=never
++```
++
++### Запуск с пустым и готовым кешем
++
++```bash
++(
++for device in gpu cpu; do
++ echo "$(date -Iseconds) $device"
++ mkdir -p "$out/hot/$device"
++ uv run --no-sync python -m tooling.cli.benchmark_regenie2_binary_hot --config-name bench_binary_hot_gpu machine=local tool.device="$device" tool.diagnostic_run_count=2 tool.hot_run_count=7 tool.output_dir="$out/hot/$device/firth" tool.summary_path="$out/hot/$device/firth/summary.json" > "$out/hot/$device/firth.log" 2>&1 || { tail -16 "$out/hot/$device/firth.log"; exit 1; }
++ uv run --no-sync python -m tooling.cli.benchmark --config-name benchmark_linear_startup machine=local tool.device="$device" tool.cpu_threads=8 tool.diagnostic_run_count=2 tool.hot_run_count=7 tool.output_dir="$out/hot/$device/qt" > "$out/hot/$device/qt.log" 2>&1 || { tail -15 "$out/hot/$device/qt.log"; exit 1; }
++done
++)
++```
++
++### Полный набор локальных профилей, включая журналы
++
++```bash
++(
++for f in "$out"/tools/*.path;do if [[ -s "$f" ]];then export PATH="$(tail -1 "$f")/bin:$PATH";fi;done
++export PATH="$PWD/.venv/bin:$PATH"
++mkdir -p "$out/tools/bounded"
++cat > "$out/tools/bounded/perf" <<'EOF'
++#!/usr/bin/env bash
++set -euo pipefail
++if [ "$1" = "record" ]; then
++  shift
++  exec "$PERF_EXECUTABLE" record -m 32 --user-callchains -F 149 -e cycles:u "$@"
++fi
++exec "$PERF_EXECUTABLE" "$@"
++EOF
++chmod +x "$out/tools/bounded/perf"
++export PERF_EXECUTABLE="$(command -v perf)"
++export PATH="$out/tools/bounded:$PATH"
++export MALLOC_ARENA_MAX=8
++uv run --no-sync python -m tooling.cli.profile_regenie2_deep --config-name profile_chr22_binary_gpu_full machine=local 'tool.workload_keys=[all]' tool.enable_nsight_systems=false tool.enable_nsight_compute=false tool.enable_logging_perturbation=true tool.output_dir="$out/deep"
++)
++```
++
++### Тёплые окна CPU и импорт в Samply
++
++```bash
++(
++for f in "$out"/tools/*.path;do if [[ -s "$f" ]];then export PATH="$(tail -1 "$f")/bin:$PATH";fi;done
++export PATH="$PWD/.venv/bin:$PATH"
++mkdir -p "$out/perf"
++for mode in bt_firth qt bt_score;do
++ folder="$out/perf/$mode"
++ echo "$(date -Iseconds) $mode"
++ perf record -m 32 -k mono --user-callchains -F 199 -e cycles:u --call-graph dwarf,8192 -o "$folder.data" -- "$PWD/.venv/bin/python" "$out/run_case.py" "$folder" cpu "$mode" --repeat 3 > "$folder.log" 2>&1 || { tail -14 "$folder.log";exit 1; }
++ range=$(python -c 'import json,sys; row=json.load(open(sys.argv[1]));print("%.9f,%.9f"%(row["monotonic_start"]/1e9,row["monotonic_end"]/1e9))' "$folder/stats.json")
++ echo "$range"
++ perf report -i "$folder.data" --stdio -n --time "$range" -g none --no-children -s dso,symbol --percent-limit 0.12 > "$folder.report.txt" 2>"$folder.report.log" || cat "$folder.report.log"
++ perf report -i "$folder.data" --stdio -n --time "$range" -g none --children -s dso,symbol --percent-limit 0.45 > "$folder.parents.txt" 2>"$folder.parents.log" || cat "$folder.parents.log"
++done
++flamegraph --perfdata "$out/perf/bt_firth.data" -o "$out/perf/binary.svg" > "$out/perf/flame.log" 2>&1 || head -9 "$out/perf/flame.log"
++samply import --save-only --output "$out/perf/binary.json.gz" "$out/perf/bt_firth.data"
++)
++```
++
++### CPU с однопоточным OpenBLAS
++
++```bash
++(
++for f in "$out"/tools/*.path;do if [[ -s "$f" ]];then export PATH="$(tail -1 "$f")/bin:$PATH";fi;done
++export PATH="$PWD/.venv/bin:$PATH"
++mkdir -p "$out/perf"
++export OPENBLAS_NUM_THREADS=1
++for mode in bt_firth;do
++ folder="$out/perf/single"
++ echo "$(date -Iseconds) $mode"
++ perf record -m 32 -k mono --user-callchains -F 199 -e cycles:u --call-graph dwarf,8192 -o "$folder.data" -- "$PWD/.venv/bin/python" "$out/run_case.py" "$folder" cpu "$mode" --repeat 3 > "$folder.log" 2>&1 || { tail -14 "$folder.log";exit 1; }
++ range=$(python -c 'import json,sys; row=json.load(open(sys.argv[1]));print("%.9f,%.9f"%(row["monotonic_start"]/1e9,row["monotonic_end"]/1e9))' "$folder/stats.json")
++ echo "$range"
++ perf report -i "$folder.data" --stdio -n --time "$range" -g none --no-children -s dso,symbol --percent-limit 0.12 > "$folder.report.txt" 2>"$folder.report.log" || cat "$folder.report.log"
++ perf report -i "$folder.data" --stdio -n --time "$range" -g none --children -s dso,symbol --percent-limit 0.45 > "$folder.parents.txt" 2>"$folder.parents.log" || cat "$folder.parents.log"
++done
++)
++```
++
++### Тёплые окна CUDA в Nsight Systems
++
++```bash
++(
++export PATH="$out/nsight-tools/bin:$PATH"
++export JAX_PLATFORMS=cuda
++mkdir -p "$out/nsys"
++for mode in bt_firth bt_score qt; do
++  path="$out/nsys/full-$mode"
++  echo "$(date -Iseconds) $mode"
++  nsys profile --trace=cuda,nvtx,cublas,cudnn --sample=none --cpuctxsw=none --cuda-graph-trace=node --export=sqlite --output="$path" "$PWD/.venv/bin/python" "$out/run_case.py" "$path" gpu "$mode" --repeat 4 > "$path.log" 2>&1 || { tail -20 "$path.log" |cut -c1-180; exit 1; }
++  test -s "$path.sqlite" || { tail -14 "$path.log";exit 1; }
++  nsys stats --report cuda_api_sum,cuda_gpu_kern_sum,cuda_gpu_mem_time_sum,cuda_kern_exec_sum --format csv --output "$path" "$path.sqlite" > "$path.stats.log" 2>&1 || { tail -12 "$path.stats.log"; true; }
++done
++.venv/bin/python "$out/summarize_gpu.py"
++)
++```
++
++### Изолированный Firth и диагностика Nsight Compute
++
++```bash
++(
++export PATH="$out/nsight-tools/bin:$PATH"
++export JAX_PLATFORMS=cuda
++mkdir -p "$out/nsys"
++mkdir -p "$out/ncu" "$out/isolated"
++ncu --target-processes all --kernel-name 'regex:inflate_kernel' --launch-count 1 --set basic --export "$out/ncu/inflate" "$PWD/.venv/bin/python" "$out/run_case.py" "$out/ncu/score" gpu bt_score --repeat 1 > "$out/ncu/probe.log" 2>&1 || true
++grep -E 'ERR_|ERROR|Profiling|Warning|WARNING' "$out/ncu/probe.log" |cut -c1-159 |tail -5 || true
++uv run --no-sync python -m tooling.cli.benchmark_firth_compute --config-name benchmark_firth_compute machine=local tool.device=gpu tool.output_dir="$out/isolated/firth" tool.jax_cache_dir="$out/isolated/cache" > "$out/isolated/measure.log" 2>&1 || { tail -10 "$out/isolated/measure.log"; exit 1; }
++tail -3 "$out/isolated/measure.log"
++)
++```
++
++### Профили Criterion для Rust
++
++```bash
++(
++export GWAS_ENGINE_BGEN_BENCHMARK_PATH="$PWD/data/1kg_chr22_full.bgen" CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=8
++export CRITERION_HOME="$out/criterion"
++mkdir -p "$CRITERION_HOME"
++for f in "$out"/tools/*.path;do if [[ -s "$f" ]];then export PATH="$(tail -1 "$f")/bin:$PATH";fi;done
++export PATH="$PWD/.venv/bin:$PATH"
++arguments=(--sample-size 10 --warm-up-time 1 --measurement-time 2 --noplot)
++cargo bench --locked -p g-genotype --bench bgen_read -- '^(bgen_open_and_index/(sequential_index|cached_reopen)|bgen_variant_major_dosage_(full_samples|strided_half)/16384|bgen_gpu_host_delivery_full_samples/raw_deflate_pack(_fresh_storage|_tail)?/16384)$' "${arguments[@]}" > "$out/criterion/reader.log" 2>&1 || { tail -10 "$out/criterion/reader.log";exit 1; }
++cargo bench --locked -p g-output --bench writer -- '^binary_parquet_writer/(score_only_chr22|firth_success_chr22)/writers_(1|4|8)$' "${arguments[@]}" > "$out/criterion/writer.log" 2>&1 || { tail -10 "$out/criterion/writer.log";exit 1; }
++cargo bench --locked -p g-engine --bench scheduler -- '^association_scheduler_group_lifecycles/26_batches_per_group/(1|8)$' "${arguments[@]}" > "$out/criterion/scheduler.log" 2>&1 || { tail -10 "$out/criterion/scheduler.log";exit 1; }
++grep -h 'time:' "$out"/criterion/*.log
++touch "$out/criterion/done"
++)
++```
++
++В блоке глубокого профилирования выше для perf уже проставлены параметры дочернего процесса, с которыми прошла дополнительная серия. Исходный профилировщик пропустил одну задачу. Отдельная запись perf с временны́м фильтром остаётся источником значений в отчёте. На текущем драйвере ncu выдаёт ERR_NVGPUCTRPERM. Для воспроизведения отчёта доступ к аппаратным счётчикам не требуется.
+diff --git a/results/profile-b048d2cb/RESULTS.md b/results/profile-b048d2cb/RESULTS.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..dbdf19a70b16dde88f1d39bd37dc1caddfa1b2a9
+--- /dev/null
++++ b/results/profile-b048d2cb/RESULTS.md
+@@ -0,0 +1,112 @@
++# G на рабочей станции · профилирование опубликованного main
++
++29 декабря 2026 · b048d2cb
++
++Профилирование начато на опубликованной версии b048d2cb. Пока шёл заключительный тест, ветка перешла на e2e952a6. Изменились инструменты разработки. Проверены неизменность src, crates, Cargo.lock, uv.lock и SHA-256 сборки `_core`. Проверки GitHub для b048d2cb прошли, включая ci и coverage.
++
++**Для серий запусков первым делом стоит использовать уже доступный `g batch`. Для ускорения самих вычислений первый эксперимент — проекция и нормализация количественного признака на GPU.** Затем стоит проверить разбиение распаковки BGEN во всех трёх режимах и стоимость обработки активных кандидатов Firth. На CPU главные цели — раскладка матриц QT и декодирование BGEN.
++
++Интерактивные замеры · Все серии в CSV · [Повторить на этой машине](REPRODUCE.md) · Граф стеков CPU
++
++## Полный проход с записью Parquet
++
++Время от вызова `g.cli.run` до возврата управления в том же процессе. Первый проход каждого процесса вынесен за пределы измерений. В таблице медиана и межквартильный интервал. Сравниваются CPU и GPU одного коммита. Разница между версиями G здесь не измерялась.
++
++| Режим | CPU, мс · 20 повторов | GPU, мс · 80 повторов | Ускорение на GPU |
++|---|---:|---:|---:|
++| Бинарный без коррекции | 1920,8 (1895,7–1935,2) | 98,6 (98,2–99,0) | 19,49× |
++| Бинарный с Firth | 2480,1 (2400,4–2544,9) | 155,5 (147,3–169,7) | 15,95× |
++| Количественный | 1977,2 (1953,5–2006,3) | 207,2 (202,6–219,6) | 9,54× |
++
++Два отдельных процесса на каждую комбинацию, по 10 прогретых проходов на CPU или 40 на GPU. Порядок режимов CPU разворачивался во второй серии. Время включает подготовку анализа, чтение и декодирование BGEN, статистику, ожидание результата и запись. Создание интерпретатора и генерация TOML в интервал не входят. Каждый раз использован новый каталог вывода. Файловый кеш ОС не очищался. Для GPU через каждые 150 мс записаны частоты и загрузка через `nvidia-smi`. Это обычный рабочий компьютер с графической сессией, без фиксации частот.
++
++Медианы отдельных процессов GPU различаются. Бинарный без коррекции — 98,5 и 98,6 мс. Бинарный с Firth — 168,2 и 147,2 мс. Количественный — 218,0 и 202,5 мс. Это особенно заметно для Firth. Сравнивать небольшие изменения по одному процессу ненадёжно.
++
++В короткой серии измерено 124,90 мс для бинарного score на GPU. Продление до 40 повторов дало 98,51 и 98,57 мс. В первой десятке второго процесса медиана была 128,81 мс, в последней 98,58 мс. При этом SM работали на 2820 МГц во всех отсчётах тёплого окна второго процесса. Причину изменения по одной частоте установить нельзя. Для повторного сравнения стоит сохранять все времена и сравнивать несколько процессов.
++
++## Запуск, кеш и серии
++
++| На RTX 4080 SUPER | С пустым кешем JAX | Новый процесс с кешем | Полностью запущенный процесс |
++|---|---:|---:|---:|
++| Бинарный с Firth | 4,209 с | 1,398 с | 0,145 с |
++| Количественный | 2,714 с | 0,849 с | 0,199 с |
++
++Отдельные штатные стартовые тесты, первые два столбца по одному наблюдению, последний по семи. Для второго столбца с учётом старта и завершения интерпретатора получилось 1,569 с и 1,000 с. Само конфигурирование JAX при диагностическом старте занимает 352 и 342 мс. Инициализация бэкенда добавляет 28 и 12 мс, подготовка задания — 40 и 38 мс. Остальная работа включает исполнение, восстановление исполняемого кода и возможную компиляцию. Приписывать весь остаток JIT нельзя.
++
++**Стратегия для практического использования.** Объединять совместимые конфигурации в `g batch`, сохранять `jax_cache_dir` и группировать одинаковые размеры блоков, типы признаков и формы массивов. Проверять общую длительность серии из 1, 5 и 20 заданий с отдельными корнями вывода и общей политикой журналирования. Сравнить повтор одного BGEN и смену хромосом. Кеширование должно учитывать идентичность входов. Времена выше характеризуют потенциал повторного использования процесса. Отдельный замер пропускной способности `g batch` в эту таблицу не входит.
++
++## Горячие участки на GPU
++
++JAX для Firth и JAX для QT показывают по одному прогретому проходу. В Nsight Systems использовано по четыре с исключением первого запуска. Учитывается объединение интервалов во времени. Затраты ядра могут перекрываться с переносами, вычислениями CPU и работой других ядер. Поэтому числа из разных профилей не складываются и не служат прогнозом ускорения.
++
++| Nsight Systems, мс за проход | Все ядра | Только переносы и заполнение памяти вне ядер | Промежутки без работы GPU внутри активного интервала | Распаковка внутри времени ядер |
++|---|---:|---:|---:|---:|
++| Бинарный score | 71,93 | 0,64 | 16,07 | 35,88 |
++| С Firth | 124,31 | 0,70 | 24,00 | 35,18 |
++| Количественный | 176,33 | 2,03 | 20,79 | 32,70 |
++
++### 1. Количественный анализ, нормализация и матричная проекция
++
++В трассе JAX редукция со сдвигом занимает 63,36 мс, матричные произведения 42,47 мс. В независимом профиле Nsight соответствующие суммы составили 64,69 и 43,14 мс. Это около 61% времени работы ядер QT. Один блок 16 384 × 2 504 в FP64 занимает 313 МиБ. В трассе также видны полноразмерные промежуточные массивы.
++
++* В score.py проверить обработку плитками с переиспользованием нормализованных значений для обеих операций. Отдельно оценить обработку только строк со сдвигом. Сначала измерить их долю и стоимость отбора. Для строк без сдвига уже используются готовые моменты.
++* Сохранить прямое суммирование квадратов после сдвига, FP64 и защиту редких вариантов. Восстановление через разность больших исходных моментов может потерять сигнал. Проверить тесты точности QT, константные строки, редкие аллели и признаки с разным числом ковариат.
++* В декодере отдельно проверить замену полноразмерного делителя таблицей из 511 значений для возможных числителей от 0 до 510. Потребовать побитового совпадения всех значений деления на 255, дополнительно проверить пропуски. Замерить расход памяти и число проходов через матрицу. Умножение на округлённое обратное число меняет округление.
++
++### 2. Распаковка BGEN и передача данных
++
++`inflate_kernel` вызывается 51 раз за проход. Это примерно половина активного времени ядер в режиме без Firth. На CPU подготовка блока со сжатыми данными для GPU занимает всего 0,250 мс по Criterion. Повторное выделение буфера меняет это до 0,267 мс. В Firth из 5,74 мс операций с памятью 5,04 мс перекрыты ядрами.
++
++* Проверить на Ada и nvCOMP 6.1 разбиение полного блока в одном потоке CUDA. Сравнить текущие 4096 + 12 288 с 8192 + 8192 и единым вызовом. Измерить хвост, ожидание готовности, полную длительность и временную память во всех режимах. Сохранить обработку ошибок, границы потоков, длины и порядок строк.
++* Для повторных фенотипов одного набора оценить уже имеющиеся механизмы повторного использования декодированных блоков. Ограничить объём памяти, проверить ключи набора, маски образцов и аллели. Отдельный поток CUDA имеет низкий приоритет с учётом прежней регрессии на V100.
++* Промежутки между ядрами под Nsight больше, чем в отдельной JAX-трассе, где на них приходится 7,91 мс для Firth и 7,23 мс для QT. Для выяснения причин добавить в будущий эксперимент интервалы ожидания готовности по каждому из 26 блоков. Сначала проверить задержку подачи данных и синхронизацию хоста. Замена PCIe-транспорта имеет низкий приоритет.
++
++### 3. Бинарный анализ с коррекцией Firth
++
++В JAX-трассе коррекция заняла 52,80 мс, распаковка и подготовка packed8 — 41,97 мс, score — 26,02 мс. Nsight отводит 19,44 мс на `solve_dense_pseudo_firth` и 8,40 мс на `compute_firth_components`. Уменьшать число итераций Ньютона ради скорости рискованно. В этой трассе его собственная стоимость около 0,4 мс.
++
++Распределение кандидатов по блокам в порядке выходных строк даёт от 500 до 959 поправок. В 25 из 26 блоков их больше 512. На всём наборе 17 938 успешных поправок и 401 005 результатов score. В изолированном тесте для 400, 900 и 1024 активных кандидатов медианы 30 повторов составили 2,40, 4,41 и 7,51 мс. Это синтетическая нагрузка.
++
++| Размер пакета Firth | Процесс 1 | Процесс 2 | Общая медиана из 18 проходов | Относительно 512 |
++|---|---:|---:|---:|---:|
++| 256 | 174,30 | 176,39 | 176,05 мс | +12,8% |
++| **512** | 152,79 | 158,00 | **156,01 мс** | База |
++| 1024 | 168,50 | 167,99 | 168,27 мс | +7,9% |
++
++Порядок процессов 512 → 256 → 1024 → 1024 → 256 → 512. Лимит кандидатов 1024. Сверка шести процессов. **Оставить 512.** Дальше проверить распределение работы внутри пакетов фиксированной ёмкости. Использовать существующее разделение плотных и компактных кандидатов. Измерить заполненность, число активных строк после каждого этапа и разброс итераций. Проверить группировку похожих строк и обратную перестановку на устройстве без синхронизации с CPU. Сохранить одновременный запуск двух потоков кандидатов там, где он уже есть, порядок выдачи, пределы и критерии сходимости.
++
++## CPU, память и вывод
++
++Доли ниже — собственные процессорные циклы в пользовательском пространстве, суммарно по потокам. Величина в процентах не предсказывает эквивалентное сокращение времени ожидания.
++
++| Участок | Наблюдение | Что пробовать первым |
++|---|---|---|
++| Количественный | Транспонирование и упаковка FP64 в libjax_common 23,00%, сумма квадратов 19,49%, memmove 8,85% | В project_score_rows сопоставить две ориентации произведения и обработку блоками. Проверить итоговый HLO и perf, поскольку компилятор может привести оба выражения к одной форме. Сохранить порядок редукции для коротких блоков. |
++| Декомпрессия BGEN | Три функции libdeflate вместе занимают 32,21% в score, 19,22% в QT и 11,23% в Firth | В чтении по вариантам сравнить размеры порций и разделение потоков между Rayon и XLA. Декодер уже переиспользует ресурсы на поток. Сохранить проверки контрольной суммы и длины. |
++| Логарифм в Firth | В обычном запуске 7,17% на `__ieee754_log_fma`, с одним потоком BLAS 10,50% | Профилировать точки вызова и повторное вычисление одинаковых аргументов в итерациях. Убрать только доказанно повторяющиеся операции, сохранить защиту экстремальных вероятностей и точность. |
++| CPU и RAM | Memray учёл 4064 МиБ у QT и 2002 МиБ у Firth. В QT видны шесть массивов FP64 общим объёмом около 1,83 ГиБ. В Firth два массива f32 и один f64 занимают в сумме около 626 МиБ | Проверить глубину очереди 1, 2 и текущую с измерением RSS, ожидания потребителя и времени. Начать с QT. Для бинарного пути проверить возврат буфера f32 только после гарантированного освобождения его JAX. |
++| Запись Parquet | Синтетическая запись Firth целиком стоит 68,8 / 29,7 / 23,4 мс при 1 / 4 / 8 потоках. В полном анализе те же настройки дают 155,55 / 156,54 / 155,63 мс | Сохранить текущие настройки. В отдельных GPU-диагностиках окончание вывода занимает 7–12 мс, постановка в очередь около 0,05 мс. Дальше проверять на большем числе фенотипов или медленном диске. |
++
++**OpenBLAS.** В исходной записи Firth на `blas_thread_server` библиотеки SciPy пришлось 31,28% циклов, в score — 16,25%. В повторной записи с `OPENBLAS_NUM_THREADS=1` служебная функция исчезла из списка с порогом 0,12%. При последовательности A–B–B–A по 5 повторов измерено следующее.
++
++| Режим | Медианы обычный → один поток BLAS | Среднее процессорное время за проход |
++|---|---:|---:|
++| Firth | 2608,64 → 2532,17 мс | 15,11 → 13,69 ядро·с |
++| Score | 1978,47 → 1942,98 мс | 7,87 → 7,11 ядро·с |
++
++Наиболее убедителен выигрыш в потреблении CPU, около 9–10% в этой серии. Эффект по времени меньше и чувствителен к фоновой активности. Первый контроль Firth занял 2915 мс, последний 2554 мс. Глобально менять OpenBLAS преждевременно. Проверить одновременный запуск нескольких анализов и матрицы с большим числом ковариат. Для проверки одного процесса можно передать переменную окружения непосредственно при запуске G.
++
++**Граница Rust и Python.** В [двух синтетических сериях](conversion/RESULTS.md) повторное использование уже выделенного буфера сократило время преобразования f64 → f32 примерно на 43%. Сами преобразования дали лишь 1,31% циклов в Firth и 2,68% в score. Дополнительная сложность владения памятью оправданна только после сквозного теста. В [профилях Python](python-review/RESULTS.md) значительная часть времени приходится на нативные вызовы, XLA и ожидание. Данных в пользу масштабной переписи Python пока нет.
++
++**Что отложить.** По Criterion для считывания построение индекса занимает 27,08 мс, повторное открытие с кешем — 9,60 мкс. Полный блок дозировок обходится в 25,51 мс, отбор половины образцов с шагом — в 16,93 мс. Планирование 26 блоков одной группы стоит 64 мкс. Вывод на восьми потоках работает достаточно быстро для этого диска. Изолированные тесты используют по 10 выборок, секундный прогрев и целевое время измерения 2 с. Автоматически умножать их результаты на 26 для прогноза задержки конвейера нельзя.
++
++## Границы проверки и дальнейшие критерии
++
++* NixOS, Ryzen 7 9800X3D, 8 физических ядер, 16 аппаратных потоков. RTX 4080 SUPER, драйвер 620.85.02. Python 3.15.3, JAX 0.11.1, Rust 1.101.0.
++* 1KG chr22, 418 943 варианта, 2504 образца, один моделируемый признак, возраст и пол, прогнозы шага 1. Блок 16 384, 26 блоков, восемь потоков CPU и вывода, Rayon 8, x64, телеметрия отключена в замерах. Диагностика запускалась отдельно, поскольку настройки журналирования общие для процесса. Результаты специфичны для этого компьютера и набора.
++* [Сверка](verify.py) всех 608 таблиц пяти серий с результатами предыдущей проверки выбранной сборки на том же устройстве и в том же режиме. Всюду совпали 418 943 строки, схема, идентификаторы и порядок, число образцов, маски пропусков, статусы и методы коррекции. Знаки BETA, решения при p < 0,05 и p < 5·10⁻⁸ совпали. Максимальные абсолютные отклонения составили 1,33·10⁻¹⁵ для BETA, 6,66·10⁻¹⁶ для SE, 9,10·10⁻¹³ для CHISQ и 2,33·10⁻¹³ для LOG10P. Это проверка воспроизводимости, отдельной сверки с оригинальным REGENIE в этом раунде не было.
++* Основной профилировщик завершил 55 из 56 заданий. Все процессы запущены локально. Пропущенный perf CPU снят отдельно с ограниченной записью пользовательских стеков. Использованы perf, граф стеков, py-spy, cProfile, Memray, Scalene, JAX Trace и XPlane, снимки памяти, Nsight Systems, Criterion, тест изолированного Firth, штатные тесты запуска, сравнение и smoke. Одиночные сравнения режимов журналирования в глубоком профиле слишком шумны для вывода.
++* В perf есть нераспознанные кадры, до 14,41% в QT, и до пяти потерянных сэмплов в трёх исходных записях. Граф стеков и профиль Samply включают первый запуск. Проценты в тексте взяты из отдельных тёплых окон. Прямая запись Samply ограничена настройкой ядра, поэтому в него импортирован perf. Nsight Compute вернул `ERR_NVGPUCTRPERM`. Политика системы не менялась. Выводов о числе одновременно активных варпов на SM, аппаратных промахах кеша и предельной пропускной способности памяти нет. Снимки JAX получены после прохода, Memray учитывает большие виртуальные отображения, точный пик VRAM не определён.
++* Первую серию с посторонней нагрузкой исключили из сравнения времени, сохранили для сверки результатов. В контрольной серии A/B также заметен разброс, особенно в первом процессе Firth. Основная таблица даёт все повторы длинных серий, без удаления выбросов.
++
++**Критерий следующего раунда.** Одна гипотеза на изменение. Сравнивать соседние пары A/B и B/A на одной сборке или чередуемых сборках, сохранять квантили и пики памяти. Считать эффект подтверждённым, когда он воспроизводится между процессами и сохраняется на полном проходе. До интеграции проверять действующие тесты точности, сложные варианты, пропуски, разреженные и плотные кандидаты, несколько фенотипов и второй набор данных. Исходный код G и параметры по умолчанию этим профилированием не изменены.
+diff --git a/results/profile-b048d2cb/batches.sh b/results/profile-b048d2cb/batches.sh
+new file mode 100644
+index 0000000000000000000000000000000000000000..45cdbe999f4dc4fdf6d9d036fdb95b36a7a16d37
+--- /dev/null
++++ b/results/profile-b048d2cb/batches.sh
+@@ -0,0 +1,17 @@
++set -euo pipefail
++out="$PWD/results/profile-b048d2cb"
++case "$(git rev-parse HEAD)" in
++  b048d2cb709232147fb6acb994da6ba0a1094be0|e2e952a6617723a4c1128aa4bf0d8c987f1913ba) ;;
++  *) echo "Expected the measured G revision or its development-only successor" >&2; exit 1 ;;
++esac
++unset OPENBLAS_NUM_THREADS JAX_PLATFORMS JAX_PLATFORM_NAME
++export RAYON_NUM_THREADS=8
++directory="$out/batches/gpu/bt_firth"
++mkdir -p "$directory"
++for label in 512a 256a 1024a 1024b 256b 512b; do
++  if test -e "$directory/$label/stats.json"; then continue; fi
++  echo "$(date -Iseconds) $label"
++  .venv/bin/python "$out/run_case.py" "$directory/$label" gpu bt_firth --batch "${label%?}" --repeat 9 > "$directory/$label.log" 2>&1 || { tail -15 "$directory/$label.log"|cut -c1-120;exit 1; }
++  grep -F '"median":' "$directory/$label/stats.json"
++done
++POLARS_MAX_THREADS=4 .venv/bin/python "$out/verify.py" batches >"$out/batches.verify.log" 2>&1 || { tail -8 "$out/batches.verify.log";exit 1; }
+diff --git a/results/profile-b048d2cb/clock.sh b/results/profile-b048d2cb/clock.sh
+new file mode 100644
+index 0000000000000000000000000000000000000000..ea6f0219a24cb03d8a404d974bd44e8f73e86669
+--- /dev/null
++++ b/results/profile-b048d2cb/clock.sh
+@@ -0,0 +1,23 @@
++set -euo pipefail
++out="$PWD/results/profile-b048d2cb"
++case "$(git rev-parse HEAD)" in
++  b048d2cb709232147fb6acb994da6ba0a1094be0|e2e952a6617723a4c1128aa4bf0d8c987f1913ba) ;;
++  *) echo "Expected the measured G revision or its development-only successor" >&2; exit 1 ;;
++esac
++unset OPENBLAS_NUM_THREADS JAX_PLATFORMS JAX_PLATFORM_NAME
++export RAYON_NUM_THREADS=8
++directory="$out/clock/gpu/bt_score"
++mkdir -p "$directory"
++for label in first second; do
++  if test -s "$directory/$label/stats.json"; then continue; fi
++  echo "$(date -Iseconds) $label"
++  nvidia-smi --query-gpu=timestamp,pstate,clocks.sm,clocks.mem,power.draw,utilization.gpu,memory.used --format=csv,noheader,nounits --loop-ms=150 > "$directory/$label.csv" &
++  monitor=$!
++  trap 'kill "$monitor" 2>/dev/null || true' EXIT
++  .venv/bin/python "$out/run_case.py" "$directory/$label" gpu bt_score --repeat 40 > "$directory/$label.log" 2>&1
++  kill "$monitor" 2>/dev/null || true
++  wait "$monitor" || true
++  trap - EXIT
++  grep -F '"median":' "$directory/$label/stats.json"
++done
++POLARS_MAX_THREADS=4 .venv/bin/python "$out/verify.py" clock >"$out/clock.verify.log" 2>&1 || { tail -8 "$out/clock.verify.log";exit 1; }
+diff --git a/results/profile-b048d2cb/controlled.sh b/results/profile-b048d2cb/controlled.sh
+new file mode 100644
+index 0000000000000000000000000000000000000000..ae669d3d6aa603cfc84f45e17e092f9b0d9d92fd
+--- /dev/null
++++ b/results/profile-b048d2cb/controlled.sh
+@@ -0,0 +1,30 @@
++set -euo pipefail
++out="$PWD/results/profile-b048d2cb"
++export GWAS_ENGINE_DATA_DIR="$PWD/data" JAX_ENABLE_X64=true XLA_PYTHON_CLIENT_PREALLOCATE=false RAYON_NUM_THREADS=8
++unset JAX_PLATFORMS JAX_PLATFORM_NAME
++case "$(git rev-parse HEAD)" in
++  b048d2cb709232147fb6acb994da6ba0a1094be0|e2e952a6617723a4c1128aa4bf0d8c987f1913ba) ;;
++  *) echo "Expected the measured G revision or its development-only successor" >&2; exit 1 ;;
++esac
++measure_g() {
++  local device=$1 mode=$2 label=$3 threads=$4 writers=$5 repeats=$6
++  local directory="$out/controlled/$device/$mode"
++  mkdir -p "$directory"
++  if [[ "$threads" == default ]];then unset OPENBLAS_NUM_THREADS; else export OPENBLAS_NUM_THREADS="$threads"; fi
++  printf '%s %s %s %s %s %s\n' "$(date -Iseconds)" "$device" "$mode" "$label" "$threads" "$writers"
++  .venv/bin/python "$out/run_case.py" "$directory/$label" "$device" "$mode" --repeat "$repeats" --writers "$writers" > "$directory/$label.log" 2>&1 || { tail -12 "$directory/$label.log" |cut -c1-144; exit 1; }
++  python -c 'import json, sys; record=json.load(open(sys.argv[1])); print(round(record["median"],5),round(record["effective_cores"],2),round(record["peak_rss_kib"]/1024))' "$directory/$label/stats.json"
++}
++measure_g cpu bt_firth base1 default 8 5
++measure_g cpu bt_firth single1 1 8 5
++measure_g cpu bt_firth single2 1 8 5
++measure_g cpu bt_firth base2 default 8 5
++measure_g cpu bt_score base1 default 8 5
++measure_g cpu bt_score single1 1 8 5
++measure_g cpu qt base1 default 8 5
++measure_g gpu bt_firth base1 default 8 9
++measure_g gpu bt_firth writers4 default 4 9
++measure_g gpu bt_score base1 default 8 9
++measure_g gpu qt base1 default 8 9
++measure_g gpu bt_firth writers1 default 1 9
++measure_g gpu bt_firth base2 default 8 9
+diff --git a/results/profile-b048d2cb/conversion/RESULTS.md b/results/profile-b048d2cb/conversion/RESULTS.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..253137ba1b71ca069bc323d3779f28452e753eb3
+--- /dev/null
++++ b/results/profile-b048d2cb/conversion/RESULTS.md
+@@ -0,0 +1,26 @@
++# Приведение бинарных входов f64 → f32 на CPU
++
++Локальный диагностический замер на версии b048d2cb. Воспроизведено выражение `values.into_iter().map(|value| value as f32).collect()` из `src/binding/engine/array_conversion.rs`. Программа Rust собрана независимо от проекта с rustc 1.101.0, opt-level 3, fat LTO, одним модулем генерации кода и target-cpu=native. Один поток на логическом CPU 15. Одновременно на машине работали другие задачи.
++
++Две серии в разных процессах. В каждой форме один прогрев и 12 повторов на синтетических значениях дозировки 0…2 с шагом 1/255. Порядок трёх реализаций менялся. На прогреве выполнена побитовая сверка с приведением к f32 по каждому элементу. Подготовка очередного входа и уничтожение выходного массива за пределами интервала. Измерение включает освобождение исходного Vec при преобразовании. В прогретых альтернативах буфер результата заранее выделен и уже использован. Вывод трактуется как оценка возможности экономии на аллокациях и первичном заполнении страниц.
++
++| Метод | Серия 1, мс/блок | Серия 2, мс/блок | Оценка на 418 943 строк, с, серии 1 / 2 |
++|---|---:|---:|---:|
++| Move, передача владения без преобразования | 0,00038 | 0,00043 | 0,000010 / 0,000011 |
++| Current, текущий collect | 41,47 | 89,52 | 1,067 / 2,286 |
++| Recycled, clear и extend на прежнем Vec f32 | 21,47 | 39,51 | 0,552 / 1,017 |
++| Chunked, zip по 4 096 элементов на прежнем Vec f32 | 27,82 | 45,47 | 0,716 / 1,167 |
++
++Медиана по блокам 16 384 × 2 504 значений. Оценка на скан равна 25 медианам полных блоков плюс отдельная медиана блока 9 343 × 2 504. Если хвост полностью дополнен, то для Current получаем 1,078 / 2,328 с. Межквартильный интервал текущего варианта для полного блока составил 33,08–58,47 и 41,59–112,54 мс. Абсолютные значения нестабильны. Измеренный минимум полного блока составил 32,76 мс.
++
++При полном блоке у Recycled медиана сокращения времени по парам была 43,34% и 42,94%, по 11 выигранных пар из 12 в каждой серии. У Chunked 41,23% и 44,33%. Адрес результата Current ни разу не совпал с адресом входного Vec f64. У обеих альтернатив адрес выделенного Vec f32 повторно использован во всех измерениях. Один полный блок содержит 313 МиБ входа и 156,5 МиБ выхода.
++
++Оценки получены вне JAX, PyO3, декодера и планировщика. Скорость полного приложения зависит от параллельной работы потоков, NUMA, обработки хвоста и фактического времени удержания буфера. Повторное использование возможно только после освобождения предыдущего владельца. Показатель нельзя вычитать из времени полного скана на свободной машине. Для выбора изменения нужен сквозной A/B.
++
++[Исходник](conversion.rs), [сборка и запуск](run.sh), первый CSV, повтор, разброс по сериям, повторная сводка.
++
++Для повторения из корня исходной копии команда ниже перезаписывает первый CSV. При сохранении предыдущих результатов следует сначала скопировать каталог в новое место.
++
++```bash
++taskset -c 15 nix develop --no-update-lock-file --command taskset -c 15 bash results/profile-b048d2cb/conversion/run.sh
++```
+diff --git a/results/profile-b048d2cb/conversion/conversion.rs b/results/profile-b048d2cb/conversion/conversion.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..271b0c3d149b0146b9a489592619230debb7c6a9
+--- /dev/null
++++ b/results/profile-b048d2cb/conversion/conversion.rs
+@@ -0,0 +1,83 @@
++use std::hint::black_box;
++use std::time::Instant;
++
++#[derive(Clone, Copy, Debug)]
++enum Method {
++    Move,
++    Current,
++    Recycled,
++    Chunked,
++}
++
++fn synthetic(size: usize) -> Vec<f64> {
++    (0..size).map(|index| ((index * 137) % 511) as f64 / 255.0).collect()
++}
++
++fn convert(values: Vec<f64>) -> Vec<f32> {
++    values.into_iter().map(|value| value as f32).collect()
++}
++
++fn trial(method: Method, rows: usize, round: usize, template: &[f64], destination: &mut Vec<f32>) {
++    let values = black_box(template.to_vec());
++    let original = values.as_ptr() as usize;
++    let prior = destination.as_ptr() as usize;
++    let started = Instant::now();
++    let output = match method {
++        Method::Move => {
++            let moved = black_box(values);
++            let elapsed = started.elapsed().as_secs_f64();
++            assert_eq!(moved.as_ptr() as usize, original);
++            println!("{rows},{round},{method:?},{elapsed:.9},true,false,{}", moved.capacity());
++            return;
++        }
++        Method::Current => convert(values),
++        Method::Recycled => {
++            destination.clear();
++            destination.extend(values.into_iter().map(|value| value as f32));
++            std::mem::take(destination)
++        }
++        Method::Chunked => {
++            for (input, output) in values.chunks(4096).zip(destination.chunks_mut(4096)) {
++                for (value, converted) in input.iter().zip(output) {
++                    *converted = *value as f32;
++                }
++            }
++            drop(values);
++            std::mem::take(destination)
++        }
++    };
++    let output = black_box(output);
++    let elapsed = started.elapsed().as_secs_f64();
++    assert_eq!(output.len(), template.len());
++    let pointer = output.as_ptr() as usize;
++    if round == 0 {
++        assert!(
++            template.iter().zip(&output).all(|(source, converted)| (*source as f32).to_bits() == converted.to_bits())
++        );
++    }
++    println!(
++        "{rows},{round},{method:?},{elapsed:.9},{},{},{}",
++        pointer == original,
++        pointer == prior,
++        output.capacity()
++    );
++    if !matches!(method, Method::Current) {
++        *destination = output;
++    }
++}
++
++fn main() {
++    println!("rows,round,method,seconds,input_reused,output_reused,output_capacity");
++    for rows in [16384, 9343] {
++        let template = synthetic(rows * 2504);
++        let mut destination = vec![1.0f32; template.len()];
++        for round in 0..=12 {
++            let methods = [Method::Current, Method::Recycled, Method::Chunked];
++            trial(Method::Move, rows, round, &template, &mut destination);
++            for index in 0..3 {
++                let offset = if round % 2 == 0 { (round + index) % 3 } else { (round + 3 - index) % 3 };
++                trial(methods[offset], rows, round, &template, &mut destination);
++            }
++        }
++    }
++}
+diff --git a/results/profile-b048d2cb/conversion/run.sh b/results/profile-b048d2cb/conversion/run.sh
+new file mode 100644
+index 0000000000000000000000000000000000000000..026c85d901f1add19968c38e7101ef0ddac5b894
+--- /dev/null
++++ b/results/profile-b048d2cb/conversion/run.sh
+@@ -0,0 +1,9 @@
++#!/usr/bin/env bash
++set -euo pipefail
++cd "$(dirname "$0")"
++taskset -pc $$
++rustc --version
++rustfmt --edition 2024 conversion.rs
++rustc --edition 2024 --allow=non-local-definitions -Ctarget-cpu=native -Clinker=cc -Clink-arg=-fuse-ld=mold -Copt-level=3 -Ccodegen-units=1 -Cdebuginfo=line-tables-only -Clto=fat -Cstrip=none conversion.rs -o conversion
++./conversion > measurements.csv
++wc -l measurements.csv
+diff --git a/results/profile-b048d2cb/conversion/summary.py b/results/profile-b048d2cb/conversion/summary.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..9fd3633707ec55d742c35cc24a262167a520fe41
+--- /dev/null
++++ b/results/profile-b048d2cb/conversion/summary.py
+@@ -0,0 +1,28 @@
++"""Summarize paired synthetic conversion costs and possible padding."""
++import csv
++import pathlib
++import statistics
++import sys
++
++def main() -> None:
++    """Compute medians after discarding a single warmup per shape."""
++    records = list(csv.DictReader(pathlib.Path(__file__).with_name(sys.argv[1] if len(sys.argv)>1 else "measurements.csv").read_text().splitlines()))
++    assert len(records) == 2 * 13 * 4
++    for method in ["Move", "Current", "Recycled", "Chunked"]:
++        print(method)
++        total = 0.
++        for rows, occurrences in [(16384, 25), (9343, 1)]:
++            trials = [entry for entry in records if int(entry["rows"]) == rows and int(entry["round"]) and entry["method"] == method]
++            seconds = [float(entry["seconds"]) for entry in trials]
++            assert len(seconds) == 12
++            median = statistics.median(seconds)
++            total += occurrences * median
++            print("rows", rows, "min, Q1, median, Q3, max (ms)", [round(item * 1000, 6) for item in [min(seconds), *statistics.quantiles(seconds,n=4),max(seconds)]],
++                  "input reuse",sum(item["input_reused"]=="true" for item in trials),
++                  "output reuse",sum(item["output_reused"]=="true" for item in trials))
++            if rows == 16384:
++                print("Padded time for 26 full blocks (s)",round(median*26,8))
++        print("Amortized seconds for 418943 rows",round(total,8))
++
++if __name__ == "__main__":
++    main()
+diff --git a/results/profile-b048d2cb/metrics.py b/results/profile-b048d2cb/metrics.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..7fa0258246f0c58f7800b47991083565ad60209a
+--- /dev/null
++++ b/results/profile-b048d2cb/metrics.py
+@@ -0,0 +1,77 @@
++"""Collect per-series measurements and export project comparison inputs."""
++
++from __future__ import annotations
++
++import csv
++import json
++import pathlib
++import statistics
++import sys
++
++import polars as pl
++
++ROOT = pathlib.Path(__file__).resolve().parent
++
++
++def main() -> None:
++    """Calculate elapsed times, host load, and per-chunk density of Firth corrections."""
++    runs: dict[str, list[float]] = {}
++    rows: list[dict[str, object]] = []
++    for series in sys.argv[1:]:
++        records = json.loads((ROOT / series / "verified.json").read_text())
++        for key, record in records.items():
++            seconds: list[float] = record["seconds"]
++            device, mode, label = key.split("/")
++            if series in {"steady", "clock"}:
++                runs.setdefault(f"{device}/{mode}", []).extend(seconds)
++            background: float | None = None
++            if "system_after" in record:
++                active = sum(int(value) for value in record["system_after"].split()[1:4])
++                previous = sum(int(value) for value in record["system_before"].split()[1:4])
++                background = (active - previous) / record["clock_ticks"] / sum(seconds) - record["effective_cores"]
++            rows.append(
++                {
++                    "series": series,
++                    "device": device,
++                    "mode": mode,
++                    "label": label,
++                    "writers": record["writers"],
++                    "firth_batch": record["batch"],
++                    "cold_s": record["cold"],
++                    "warm_n": len(seconds),
++                    "median_ms": statistics.median(seconds) * 1000,
++                    "min_ms": min(seconds) * 1000,
++                    "max_ms": max(seconds) * 1000,
++                    "effective_cores": record["effective_cores"],
++                    "background_cores_estimate": background,
++                    "cpu_seconds_per_scan": record["user_system_seconds"] / len(seconds),
++                    "rss_mib": record["peak_rss_kib"] / 1024,
++                    "checked": record["checked"],
++                    "largest_abs_change": max(record["changes"].values(), default=0.0),
++                }
++            )
++    with (ROOT / "measurements.csv").open("w") as output:
++        writer = csv.DictWriter(output, fieldnames=list(rows[0]))
++        writer.writeheader()
++        writer.writerows(rows)
++    for device in ["cpu", "gpu"]:
++        headline = {
++            mode: {"median_elapsed_seconds": statistics.median(runs[f"{device}/{mode}"])}
++            for mode in ["bt_firth", "bt_score", "qt"]
++        }
++        (ROOT / f"long-{device}.json").write_text(json.dumps({"headline_by_case": headline}, indent=2) + "\n")
++    directory = ROOT / "quiet/gpu/bt_firth/base1/hot_01"
++    corrections = pl.read_parquet(
++        sorted(directory.glob("*.run/parts/*.parquet")), glob=False, columns=["CORRECTION_METHOD"]
++    )
++    counts = [
++        (corrections.slice(start, 16384)["CORRECTION_METHOD"] == "firth_approximate").sum()
++        for start in range(0, corrections.height, 16384)
++    ]
++    assert len(counts) == 26 and sum(counts) == 17938
++    (ROOT / "candidates.json").write_text(json.dumps(counts) + "\n")
++    print("Firth candidate counts by block", counts)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/results/profile-b048d2cb/python-review/RESULTS.md b/results/profile-b048d2cb/python-review/RESULTS.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..71d2150bb43403620b51991ee39f11267087115a
+--- /dev/null
++++ b/results/profile-b048d2cb/python-review/RESULTS.md
+@@ -0,0 +1,47 @@
++# Профили Python и нативного кода G
++
++Сборка `b048d2cb` на рабочей станции. Все 16 вызовов четырёх профилировщиков завершились успешно. Это дополнительные запуски с инструментами наблюдения. Их длительности и расход памяти зависят от перехватчиков. Для сравнения скорости нужны отдельные запуски без профилировщиков.
++
++## cProfile, секунды
++
++| Профиль | Всего | Собственное src/g | Доля src/g, % | _core без потомков | _core с потомками | Импорты | pjit.cache_miss | array._value без потомков |
++| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
++| binary_cpu | 6,437 | 0,169 | 2,618 | 0,289 | 6,285 | 1,072 | 2,520 | 2,410 |
++| binary_gpu | 2,296 | 0,025 | 1,088 | 0,057 | 2,165 | 0,455 | 1,423 | 0,030 |
++| quantitative_cpu | 2,925 | 0,326 | 11,135 | 0,528 | 2,806 | 0,568 | 0,450 | 0,476 |
++| quantitative_gpu | 1,267 | 0,153 | 12,093 | 0,057 | 1,161 | 0,398 | 0,464 | 0,004 |
++
++Собственное время src/g — сумма tottime функций из каталога. Вызов `g._core.cli.run` передаёт управление в Rust и обратно в JAX. Нативный код может ждать завершения работы в других потоках. Время импорта по `importlib._find_and_load` и входы в `pjit.cache_miss` включают потомков и пересекаются с другими измерениями. Кэш JAX на диске включён. Вход в cache_miss включает трассировку и поиск исполняемой программы, а число вызовов не показывает число полных компиляций.
++
++На количественном GPU из 0,153 с в src/g 0,151 с приходится на 26 вызовов `src/g/jax_backend.py:152 compute_batch`, включая отнесённые на эту строку нативные операции. На бинарном CPU 26 вызовов `src/g/backend/materialization.py:52` заняли 0,147 с без потомков. JAX `array._value` включает ожидание готовности и получение данных. Ускорение одного участка через перенос синхронизации может лишь переместить ожидание. Для проверки нужен замер от входа до получения всех результатов.
++
++## Scalene и py-spy
++
++| Профиль | Python, % | Нативный, % | Системный, % | Scalene max_footprint_mb | Стеков py-spy |
++| --- | ---: | ---: | ---: | ---: | ---: |
++| binary_cpu | 16,0 | 77,0 | 5,7 | 5264,2 | 41 |
++| binary_gpu | 14,3 | 77,3 | 6,5 | 2539,1 | 30 |
++| quantitative_cpu | 18,0 | 75,6 | 4,6 | 7462,9 | 15 |
++| quantitative_gpu | 17,4 | 74,1 | 3,9 | 1644,4 | 8 |
++
++Сложены проценты Scalene из записанных строк, без повторного учёта функций. Сумма может отличаться от 100%. Методы оценивания и процессы различаются у Scalene и cProfile. Обобщённый вызов `threading.py` или `cli.py` может скрывать работу C++, Rust и ожидание. В py-spy использовано 10 Гц с нативными стеками по потокам. Выборки редкие, их количество не переводится в точные доли времени.
++
++В `binary_cpu.speedscope.json` 16 стеков заканчиваются записью `write<f32>` при упаковке вектора на пути `src/binding/engine/array_conversion.rs::numeric_input`. Это указывает на потенциальную стоимость отдельного преобразования бинарных входов f64 → f32. Убирать f64 из расчёта статистик на основании профиля нельзя.
++
++## Memray, МиБ в момент общего максимума
++
++| Профиль | Учтено | Из них MMAP | Другие аллокаторы |
++| --- | ---: | ---: | ---: |
++| binary_cpu | 2001,7 | 224,5 | 1777,2 |
++| binary_gpu | 37602,0 | 37291,5 | 310,5 |
++| quantitative_cpu | 4063,9 | 208,9 | 3855,0 |
++| quantitative_gpu | 38267,3 | 38020,7 | 246,6 |
++
++Использованы агрегированные записи с нативными стеками. Разделение по аллокаторам сделано в один и тот же момент. Другие аллокаторы здесь не означают самостоятельный максимум кучи. MMAP может резервировать адреса, не занимая физическую память. Полученные числа не измеряют резидентную память процесса или VRAM.
++
++- Бинарный CPU. Из нативных стеков 313,1 МиБ относятся к упаковке f64 → f32 и 313 МиБ к `variant_major.rs:254 decode_owned_dosage_batch`. Отдельная классификация по вершине стека даёт 971,7 МиБ в `tsl::port::AlignedMalloc`. Не следует складывать способы классификации.
++- Бинарный GPU. Один диапазон MMAP в `cuMemPoolCreate` при создании Packed8Kernels занимает 33 520 877 568 байт адресов. Второй в `cuInit` занимает 4 297 064 448 байт. В количественном режиме GPU виден такой же диапазон пула. Считать это превышением физической памяти видеокарты было бы ошибкой.
++
++- Количественный CPU. В записях пика 1 969 225 728 байт относятся к шести выделениям по 313 МиБ для `crates/genotype/src/bgen/reader/variant_major.rs:254`. Ещё 1 641 300 554 байта связаны с вызовом `transfer_genotype_batch` из `src/binding/engine.rs:591`. Возможный тест — измерить максимум памяти и время при ограничении числа одновременно подготовленных блоков.
++
++В каталоге находятся компактные JSON по каждому инструменту. Сценарии `cpu.py`, `scalene_read.py`, `alloc.py`, `sizes.py` и `report.py` выполняют только чтение профилей и запись сводок.
+diff --git a/results/profile-b048d2cb/python-review/alloc.py b/results/profile-b048d2cb/python-review/alloc.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..1f5d15b1ca69b1547079889ded4b6e20bd90b68d
+--- /dev/null
++++ b/results/profile-b048d2cb/python-review/alloc.py
+@@ -0,0 +1,37 @@
++"""Summarize peak live allocations, grouped by native allocation site."""
++import collections
++import json
++from pathlib import Path
++import memray
++
++for path in sorted(Path("../deep/deep_profiles").glob("*.memray.bin")):
++    output=Path(path.name+".summary.json")
++    if not path.stat().st_size or output.exists():continue
++    with memray.FileReader(path) as reader:
++        stats=reader.metadata
++        peak:collections.Counter[str]=collections.Counter()
++        python:collections.Counter[str]=collections.Counter()
++        rust:collections.Counter[str]=collections.Counter()
++        total=0
++        for record in reader.get_high_watermark_allocation_records():
++            total+=record.size
++            native=record.native_stack_trace()
++            stack=record.stack_trace()
++            if stack:
++                symbol,file,line=stack[0]
++                python[f"{file.split('/')[-1]}:{line}:{symbol}"]+=record.size
++            else:
++                python["<no python frame>"]+=record.size
++            if native:
++                symbol,file,line=native[0]
++                peak[f"{file.split('/')[-1]}:{line}:{symbol[:130]}"]+=record.size
++            else:
++                peak["<no native frame>"]+=record.size
++            for symbol,file,line in native:
++                if "crates/" in file or "/binding/" in file or "_core::binding" in symbol or symbol.startswith(("g_genotype::","g_runner::","g_output::","g_engine::")):
++                    rust[f"{file.split('/')[-1]}:{line}:{symbol[:115]}"]+=record.size
++                    break
++        report={"file":path.name,"peak_bytes":stats.peak_memory,"total":total,"records":stats.total_allocations,
++                "native":stats.has_native_traces, "peak_by_site":peak.most_common(12),"python":python.most_common(10),"g_frames":rust.most_common(10),"g_total":sum(rust.values())}
++        output.write_text(json.dumps(report,indent=2)+"\n")
++        print(path.name,stats.peak_memory,total,peak.most_common(4),python.most_common(3),rust.most_common(4))
+diff --git a/results/profile-b048d2cb/python-review/cpu.py b/results/profile-b048d2cb/python-review/cpu.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..ae6b1e90e3167bbd7cec52b05227af2a01697d41
+--- /dev/null
++++ b/results/profile-b048d2cb/python-review/cpu.py
+@@ -0,0 +1,66 @@
++"""Offline analysis of launcher CPU-time attribution and native allocation peaks."""
++from __future__ import annotations
++
++import collections
++import json
++import pstats
++import sys
++from pathlib import Path
++
++SOURCE = Path("../deep/deep_profiles")
++
++def profile(path: Path) -> dict[str, object]:
++    """Collect non-additive timings and self-time totals for the launcher."""
++    stats = pstats.Stats(str(path))
++    totals: collections.Counter[str] = collections.Counter()
++    counters: dict[str, object] = {}
++    ranked: list[dict[str, object]] = []
++    for (file, line, name), (_, count, own, cum, _) in sorted(stats.stats.items(), key=lambda row: -row[1][2]):
++        category = "other"
++        if "/src/g/" in file:
++            category = "g_python"
++            if len(ranked)<8:
++                ranked.append({"name": f"{file.split('/src/g/')[-1]}:{line}:{name}", "self":own,"cum":cum,"calls":count})
++        elif "/jax/" in file or "/jaxlib/" in file:
++            category = "jax"
++        elif file == "~":
++            category = "native_and_builtins"
++        elif "importlib" in file:
++            category = "importlib"
++        totals[category] += own
++        if name in {"_find_and_load", "<built-in method g._core.cli.run>", "cache_miss", "_value", "transfer_batch", "compute_batch", "materialize_batch", "_device_get", "device_put", "_read_from_persistent_cache", "_compile_and_write_cache", "backend_compile_and_load"} and cum > 0.0005:
++            counters[f"{file.split('/')[-1]}:{line}:{name}"]={"calls":count,"own":own,"cum":cum}
++    return {"file":path.name,"total":stats.total_tt,"calls":stats.total_calls,"categories":totals,"hot_g":ranked,"timings":counters}
++
++
++def spy(path: Path) -> dict[str, object]:
++    """Count sampled stacks with an import frame or Python project frame."""
++    source=json.loads(path.read_text())
++    frames=source["shared"]["frames"]
++    counters:collections.Counter[str]=collections.Counter()
++    thread_counts: dict[str,int]={}
++    leaves:collections.Counter[str]=collections.Counter()
++    for thread in source["profiles"]:
++        thread_counts[thread["name"]]=len(thread["samples"])
++        for sample in thread["samples"]:
++            records=[frames[index] for index in sample]
++            if not records:
++                counters["empty"]+=1
++                continue
++            names=[frame.get("name") or "" for frame in records]
++            files=[frame.get("file") or "" for frame in records]
++            if "_find_and_load" in names: counters["import"]+=1
++            if any("/src/g/" in file for file in files): counters["project_stack"]+=1
++            leaf=records[-1]
++            leaves[f"{Path(leaf.get('file') or '').name}:{leaf.get('line')}:{leaf.get('name')}"]+=1
++    return {"file":path.name, "threads":thread_counts, "samples":sum(thread_counts.values()),"categories":counters,"leaves":leaves.most_common(8)}
++
++
++for suffix, visitor in [(".cprofile",profile),(".speedscope.json",spy)]:
++    for path in sorted(SOURCE.glob("*"+suffix)):
++        output=Path(path.name+".summary.json")
++        if output.exists():
++            continue
++        result=visitor(path)
++        output.write_text(json.dumps(result,indent=2,ensure_ascii=False)+"\n")
++        print(path.name, str(result)[:300])
+diff --git a/results/profile-b048d2cb/python-review/report.py b/results/profile-b048d2cb/python-review/report.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..d7107e67d504402908073330c1d220c08d2f90b7
+--- /dev/null
++++ b/results/profile-b048d2cb/python-review/report.py
+@@ -0,0 +1,75 @@
++"""Write a concise host profiler summary in Russian from completed captures."""
++import json
++from pathlib import Path
++
++def load(prefix: str, suffix: str) -> dict[str, object]:
++    """Read one completed offline summary if present."""
++    path=Path(f"{prefix}.{suffix}.json")
++    return json.loads(path.read_text()) if path.exists() else {}
++
++def number(value: float, digits: int=3) -> str:
++    """Print a decimal number in Russian notation."""
++    return f"{value:.{digits}f}".replace(".",",")
++
++cprofiles=[]
++memory=[]
++sampling=[]
++for key in ["binary_cpu","binary_gpu","quantitative_cpu","quantitative_gpu"]:
++    profile=load(key,"cprofile.summary")
++    if profile:
++        timings={label.split(":")[-1]:data for label,data in profile["timings"].items()}
++        engine=timings["<built-in method g._core.cli.run>"]
++        own=profile["categories"]["g_python"]
++        row=[profile["total"],own,100*own/profile["total"],engine["own"],engine["cum"],timings["_find_and_load"]["cum"],timings["cache_miss"]["cum"],timings.get("_value",{}).get("own",0)]
++        cprofiles.append(f"| [{key}](../deep/deep_profiles/{key}.cprofile.txt) | "+" | ".join(number(entry) for entry in row)+" |")
++    sizes=load(key,"memray.bin.sizes")
++    if sizes:
++        total=sum(sizes["sites"].values())
++        mapped=sizes["sites"].get("MMAP",0)
++        memory.append(f"| [{key}]({key}.memray.bin.sizes.json) | {number(total/2**20,1)} | {number(mapped/2**20,1)} | {number((total-mapped)/2**20,1)} |")
++    scale=load(key,"scalene.json.summary")
++    spy=load(key,"speedscope.json.summary")
++    if scale:
++        totals=scale["totals"]
++        sampling.append(f"| [{key}]({key}.scalene.json.summary.json) | "+ " | ".join(number(totals[entry],1) for entry in ["n_cpu_percent_python","n_cpu_percent_c","n_sys_percent"])+f" | {number(scale['max_footprint_mb'],1)} | [{spy['samples']}]({key}.speedscope.json.summary.json) |")
++
++report = """# Профили Python и нативного кода G
++
++Сборка `b048d2cb` на рабочей станции. [Все 16 вызовов четырёх профилировщиков](../deep-run.log) завершились успешно. Это дополнительные запуски с инструментами наблюдения. Их длительности и расход памяти зависят от перехватчиков. Для сравнения скорости нужны отдельные запуски без профилировщиков.
++
++## cProfile, секунды
++
++| Профиль | Всего | Собственное src/g | Доля src/g, % | _core без потомков | _core с потомками | Импорты | pjit.cache_miss | array._value без потомков |
++| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
++"""+"\n".join(cprofiles)+"""
++
++Собственное время src/g — сумма tottime функций из каталога. Вызов `g._core.cli.run` передаёт управление в Rust и обратно в JAX. Нативный код может ждать завершения работы в других потоках. Время импорта по `importlib._find_and_load` и входы в `pjit.cache_miss` включают потомков и пересекаются с другими измерениями. Кэш JAX на диске включён. Вход в cache_miss включает трассировку и поиск исполняемой программы, а число вызовов не показывает число полных компиляций.
++
++На количественном GPU из 0,153 с в src/g 0,151 с приходится на 26 вызовов `src/g/jax_backend.py:152 compute_batch`, включая отнесённые на эту строку нативные операции. На бинарном CPU 26 вызовов `src/g/backend/materialization.py:52` заняли 0,147 с без потомков. JAX `array._value` включает ожидание готовности и получение данных. Ускорение одного участка через перенос синхронизации может лишь переместить ожидание. Для проверки нужен замер от входа до получения всех результатов.
++
++## Scalene и py-spy
++
++| Профиль | Python, % | Нативный, % | Системный, % | Scalene max_footprint_mb | Стеков py-spy |
++| --- | ---: | ---: | ---: | ---: | ---: |
++"""+"\n".join(sampling)+"""
++
++Сложены проценты Scalene из записанных строк, без повторного учёта функций. Сумма может отличаться от 100%. Методы оценивания и процессы различаются у Scalene и cProfile. Обобщённый вызов `threading.py` или `cli.py` может скрывать работу C++, Rust и ожидание. В py-spy использовано 10 Гц с нативными стеками по потокам. Выборки редкие, их количество не переводится в точные доли времени.
++
++В `binary_cpu.speedscope.json` 16 стеков заканчиваются записью `write<f32>` при упаковке вектора на пути `src/binding/engine/array_conversion.rs::numeric_input`. Это указывает на потенциальную стоимость отдельного преобразования бинарных входов f64 → f32. Убирать f64 из расчёта статистик на основании профиля нельзя.
++
++## Memray, МиБ в момент общего максимума
++
++| Профиль | Учтено | Из них MMAP | Другие аллокаторы |
++| --- | ---: | ---: | ---: |
++"""+"\n".join(memory)+"""
++
++Использованы агрегированные записи с нативными стеками. Разделение по аллокаторам сделано в один и тот же момент. Другие аллокаторы здесь не означают самостоятельный максимум кучи. MMAP может резервировать адреса, не занимая физическую память. Полученные числа не измеряют резидентную память процесса или VRAM.
++
++- Бинарный CPU. Из [нативных стеков](binary_cpu.memray.bin.summary.json) 313,1 МиБ относятся к упаковке f64 → f32 и 313 МиБ к `variant_major.rs:254 decode_owned_dosage_batch`. Отдельная классификация по вершине стека даёт 971,7 МиБ в `tsl::port::AlignedMalloc`. Не следует складывать способы классификации.
++- Бинарный GPU. [Один диапазон MMAP](binary_gpu.memray.bin.sizes.json) в `cuMemPoolCreate` при создании Packed8Kernels занимает 33 520 877 568 байт адресов. Второй в `cuInit` занимает 4 297 064 448 байт. В [количественном режиме GPU](quantitative_gpu.memray.bin.sizes.json) виден такой же диапазон пула. Считать это превышением физической памяти видеокарты было бы ошибкой.
++
++- Количественный CPU. В [записях пика](quantitative_cpu.memray.bin.summary.json) 1 969 225 728 байт относятся к шести выделениям по 313 МиБ для `crates/genotype/src/bgen/reader/variant_major.rs:254`. Ещё 1 641 300 554 байта связаны с вызовом `transfer_genotype_batch` из `src/binding/engine.rs:591`. Возможный тест — измерить максимум памяти и время при ограничении числа одновременно подготовленных блоков.
++
++В каталоге находятся компактные JSON по каждому инструменту. Сценарии `cpu.py`, `scalene_read.py`, `alloc.py`, `sizes.py` и `report.py` выполняют только чтение профилей и запись сводок.
++"""
++Path("RESULTS.md").write_text(report)
+diff --git a/results/profile-b048d2cb/python-review/scalene_read.py b/results/profile-b048d2cb/python-review/scalene_read.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..b498a95fd558d0dbdbeeb0a796e1be3dab46b411
+--- /dev/null
++++ b/results/profile-b048d2cb/python-review/scalene_read.py
+@@ -0,0 +1,46 @@
++"""Read per-file line-level Scalene totals sequentially without retaining source text."""
++import collections
++import json
++from pathlib import Path
++
++def summarize(source: Path) -> dict[str,object]:
++    """Read Scalene JSON one module at a time."""
++    fields=["n_cpu_percent_python","n_cpu_percent_c","n_sys_percent","n_malloc_mb"]
++    totals:collections.Counter[str]=collections.Counter()
++    project:collections.Counter[str]=collections.Counter()
++    index={}
++    output={}
++    with source.open("rb") as stream:
++        for line in stream:
++            if line.startswith(b'    "') and not line.startswith(b'     '):
++                name=line.split(b'"')[1].decode()
++                if name in {"max_footprint_mb","max_footprint_lineno","max_footprint_fname","elapsed_time_sec","max_footprint_python_fraction","alloc_samples"}:
++                    output[name]=json.loads(line.split(b": ",1)[1].rstrip(b",\n"))
++            if line.startswith(b'        "/') and line.endswith(b': {\n'):
++                name=json.loads(line.rstrip(b': {\n'))
++                stream_lines=[b"{\n"]
++                for part in stream:
++                    if part in {b"        },\n",b"        }\n"}:
++                        stream_lines.append(b"}")
++                        break
++                    stream_lines.append(part)
++                value=json.loads(b"".join(stream_lines))
++                for row in value.get("lines",[]):
++                    scores={field: row.get(field,0) or 0 for field in fields}
++                    if not sum(scores.values()): continue
++                    totals.update(scores)
++                    if "/src/g/" in name: project.update(scores)
++                    key=f"{name.split('/site-packages/')[-1].split(str(Path(__file__).resolve().parents[3]) + '/')[-1]}:{row['lineno']}"
++                    index[key]=scores
++    output["totals"]=totals
++    output["project"]=project
++    for field in fields:
++        output[field]=sorted(((k,v[field]) for k,v in index.items()), key=lambda v:-v[1])[:5]
++    return output
++
++for path in sorted(Path("../deep/deep_profiles").glob("*.scalene.json")):
++    output=Path(path.name+".summary.json")
++    if output.exists() or not path.stat().st_size: continue
++    report=summarize(path)
++    output.write_text(json.dumps(report,indent=2)+"\n")
++    print(path.name, str(report)[:810])
+diff --git a/results/profile-b048d2cb/python-review/sizes.py b/results/profile-b048d2cb/python-review/sizes.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..9c19c5e04bd3d2955a175fc5057b3764219bdfc3
+--- /dev/null
++++ b/results/profile-b048d2cb/python-review/sizes.py
+@@ -0,0 +1,20 @@
++"""Split memory-mapped capacity and other allocations at the tracked high watermark."""
++import collections
++import json
++from pathlib import Path
++import memray
++
++for path in sorted(Path("../deep/deep_profiles").glob("*.memray.bin")):
++    output=Path(path.name+".sizes.json")
++    if not path.stat().st_size or output.exists():continue
++    with memray.FileReader(path) as reader:
++        sizes:collections.Counter[str]=collections.Counter()
++        blocks=[]
++        for allocation in reader.get_high_watermark_allocation_records():
++            kind=memray.AllocatorType(allocation.allocator).name
++            sizes[kind]+=allocation.size
++            if allocation.size>25*1024**2:
++                stack=[str(item[0])[:92] for item in allocation.native_stack_trace()[:9]]
++                blocks.append(dict(allocator=kind,bytes=allocation.size,count=allocation.n_allocations,stack=stack))
++        output.write_text(json.dumps({"sites":sizes,"blocks":sorted(blocks,key=lambda x:-x["bytes"])},indent=2)+"\n")
++        print(path.name,sizes)
+diff --git a/results/profile-b048d2cb/quiet.sh b/results/profile-b048d2cb/quiet.sh
+new file mode 100644
+index 0000000000000000000000000000000000000000..a53c3b899f77790a5d9264c0ad438e7b79e0faad
+--- /dev/null
++++ b/results/profile-b048d2cb/quiet.sh
+@@ -0,0 +1,36 @@
++set -euo pipefail
++out="$PWD/results/profile-b048d2cb"
++export GWAS_ENGINE_DATA_DIR="$PWD/data" JAX_ENABLE_X64=true XLA_PYTHON_CLIENT_PREALLOCATE=false RAYON_NUM_THREADS=8
++unset JAX_PLATFORMS JAX_PLATFORM_NAME
++case "$(git rev-parse HEAD)" in
++  b048d2cb709232147fb6acb994da6ba0a1094be0|e2e952a6617723a4c1128aa4bf0d8c987f1913ba) ;;
++  *) echo "Expected the measured G revision or its development-only successor" >&2; exit 1 ;;
++esac
++measure_g() {
++  local device=$1 mode=$2 label=$3 threads=$4 writers=$5 repeats=$6
++  local directory="$out/quiet/$device/$mode"
++  mkdir -p "$directory"
++  if [[ "$threads" == default ]];then unset OPENBLAS_NUM_THREADS; else export OPENBLAS_NUM_THREADS="$threads"; fi
++  if ps -C pytest -o pid= | grep -q "[[:digit:]]"; then echo "Waiting for other tests"; for step in $(seq 1 90); do sleep 2; if ! ps -C pytest -o pid= | grep -q "[[:digit:]]"; then break; fi; done; fi
++  if test -f "$directory/$label/stats.json"; then return; fi
++  printf '%s %s %s %s %s %s\n' "$(date -Iseconds)" "$device" "$mode" "$label" "$threads" "$writers"
++  .venv/bin/python "$out/run_case.py" "$directory/$label" "$device" "$mode" --repeat "$repeats" --writers "$writers" > "$directory/$label.log" 2>&1 || { tail -12 "$directory/$label.log" |cut -c1-144; exit 1; }
++  python -c 'import json, sys; record=json.load(open(sys.argv[1])); print(round(record["median"],5),round(record["effective_cores"],2),round(record["peak_rss_kib"]/1024))' "$directory/$label/stats.json"
++}
++measure_g cpu bt_firth base1 default 8 5
++measure_g cpu bt_firth single1 1 8 5
++measure_g cpu bt_firth single2 1 8 5
++measure_g cpu bt_firth base2 default 8 5
++measure_g cpu bt_score base1 default 8 5
++measure_g cpu bt_score single1 1 8 5
++measure_g cpu bt_score single2 1 8 5
++measure_g cpu bt_score base2 default 8 5
++measure_g cpu qt base1 default 8 5
++measure_g gpu bt_firth base1 default 8 9
++measure_g gpu bt_firth writers4 default 4 9
++measure_g gpu bt_score base1 default 8 9
++measure_g gpu qt base1 default 8 9
++measure_g gpu bt_firth writers1 default 1 9
++measure_g gpu bt_firth writers1b default 1 9
++measure_g gpu bt_firth writers4b default 4 9
++measure_g gpu bt_firth base2 default 8 9
+diff --git a/results/profile-b048d2cb/replay.sh b/results/profile-b048d2cb/replay.sh
+new file mode 100644
+index 0000000000000000000000000000000000000000..d9250c3d07c4c25f0fa8eb6d987f2ca0da97e4f6
+--- /dev/null
++++ b/results/profile-b048d2cb/replay.sh
+@@ -0,0 +1,30 @@
++#!/usr/bin/env bash
++# Invoke inside the project's existing Nix dev shell, from the repository root.
++set -euo pipefail
++case "$(git rev-parse HEAD)" in
++  b048d2cb709232147fb6acb994da6ba0a1094be0|e2e952a6617723a4c1128aa4bf0d8c987f1913ba) ;;
++  *) echo "Expected the measured G revision or its development-only successor" >&2; exit 1 ;;
++esac
++source_dir="$PWD/results/profile-b048d2cb"
++test -s "$source_dir/run_case.py"
++test -s "$PWD/results/upgrade-c2aa48c/selected-chr22/cpu/qt.toml"
++test -s "$PWD/data/1kg_chr22_full.bgen"
++out=$(mktemp -d "$PWD/results/profile-replay-XXXXXXXX")
++echo "$out"
++export GWAS_ENGINE_DATA_DIR="$PWD/data" PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" UV_FROZEN=1 JAX_ENABLE_X64=true XLA_PYTHON_CLIENT_PREALLOCATE=false
++unset JAX_PLATFORM_NAME JAX_PLATFORMS
++export RAYON_NUM_THREADS=8
++
++cp "$source_dir"/{run_case,verify,metrics,summarize_gpu}.py "$out/"
++for suite in quiet batches clock steady; do
++  sed "s@results/profile-b048d2cb@results/${out##*/}@g" "$source_dir/$suite.sh" > "$out/$suite.sh"
++done
++export UV_PYTHON_DOWNLOADS=never
++bash "$out/quiet.sh"
++POLARS_MAX_THREADS=4 .venv/bin/python "$out/verify.py" quiet
++bash "$out/batches.sh"
++bash "$out/clock.sh"
++bash "$out/steady.sh"
++POLARS_MAX_THREADS=4 .venv/bin/python "$out/metrics.py" quiet batches clock steady
++uv run --no-sync python -m tooling.cli.performance --config-name performance_compare tool.baseline_json="$out/long-cpu.json" tool.new_json="$out/long-gpu.json" tool.output_dir="$out/compare"
++echo "Completed. See $out/measurements.csv"
+diff --git a/results/profile-b048d2cb/run_case.py b/results/profile-b048d2cb/run_case.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..9a8cfca90166eef27a40a80a12a126aa99c2420d
+--- /dev/null
++++ b/results/profile-b048d2cb/run_case.py
+@@ -0,0 +1,119 @@
++"""Measure the published G CLI with isolated outputs and a shared per-case JIT cache."""
++
++from __future__ import annotations
++
++import argparse
++import ctypes
++import json
++import os
++from pathlib import Path
++import re
++import resource
++import statistics
++import sys
++import time
++
++import g.cli
++
++ROOT = Path(__file__).resolve().parent
++
++
++def configuration(directory: Path, device: str, mode: str, writers: int, batch: int, chunk: int, capacity: int) -> str:
++    """Derive workload inputs from the checked production regression suite."""
++    template = ROOT.parent / "upgrade-c2aa48c/selected-chr22" / device / f"{mode}.toml"
++    text = template.read_text()
++    text = re.sub(r"^(out|output_run_directory|jax_cache_dir) = .*$", "", text, flags=re.MULTILINE)
++    text = text.replace("writer_threads = 8", f"writer_threads = {writers}").replace(
++        "bsize = 16384", f"bsize = {chunk}"
++    )
++    text = text.replace("firth_batch_size = 512", f"firth_batch_size = {batch}")
++    text = text.replace("firth_candidate_capacity = 1024", f"firth_candidate_capacity = {capacity}")
++    text = text.replace("[compute]", f'[compute]\ncpu_threads = 8\njax_cache_dir = "{directory}/cache"')
++    return text
++
++
++def run_scan(directory: Path, name: str, template: str, diagnostics: bool) -> float:
++    """Run a full analysis and wait for output and result validation."""
++    output = directory / name
++    config = directory / f"{name}.toml"
++    text = template.replace("[output]", f'[output]\nout = "{output}"\noutput_run_directory = "{output}"')
++    if diagnostics:
++        text = text.replace('telemetry = "off"', 'telemetry = "profile"')
++    config.write_text(text)
++    started = time.perf_counter()
++    code = g.cli.run(["regenie", "--config", str(config)])
++    elapsed = time.perf_counter() - started
++    if code != 0 or len(list(output.glob("*.run/run_manifest.json"))) != 1:
++        raise RuntimeError(f"{config} returned {code}")
++    return elapsed
++
++
++def main() -> None:
++    """Use a fresh Python process per device, mode and parameter combination."""
++    parser = argparse.ArgumentParser()
++    parser.add_argument("folder", type=Path)
++    parser.add_argument("device", choices=["cpu", "gpu"])
++    parser.add_argument("mode", choices=["qt", "bt_score", "bt_firth"])
++    parser.add_argument("--repeat", type=int, default=7)
++    parser.add_argument("--writers", type=int, default=8)
++    parser.add_argument("--batch", type=int, default=512)
++    parser.add_argument("--capacity", type=int, default=1024)
++    parser.add_argument("--chunk", type=int, default=16384)
++    parser.add_argument("--nsys", action="store_true")
++    parser.add_argument("--diagnostics", action="store_true")
++    options = parser.parse_args()
++    folder = options.folder.resolve()
++    folder.relative_to(ROOT)
++    folder.mkdir(parents=True, exist_ok=False)
++    base = configuration(
++        folder, options.device, options.mode, options.writers, options.batch, options.chunk, options.capacity
++    )
++    cold = run_scan(folder, "cold", base, False)
++    runtime = None
++    if options.nsys:
++        library = next(Path(sys.prefix).glob("lib/python*/site-packages/nvidia/cuda_runtime/lib/libcudart.so.12"))
++        runtime = ctypes.CDLL(str(library))
++        if runtime.cudaProfilerStart() != 0:
++            raise RuntimeError("cudaProfilerStart failed")
++    monotonic_start = time.monotonic_ns()
++    epoch_start = time.time_ns()
++    system_before = Path("/proc/stat").read_text().splitlines()[0]
++    started = time.process_time()
++    trials = [run_scan(folder, f"hot_{number:02d}", base, False) for number in range(1, options.repeat + 1)]
++    cpu_seconds = time.process_time() - started
++    system_after = Path("/proc/stat").read_text().splitlines()[0]
++    epoch_end = time.time_ns()
++    monotonic_end = time.monotonic_ns()
++    if runtime is not None and runtime.cudaProfilerStop() != 0:
++        raise RuntimeError("cudaProfilerStop failed")
++    memory = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
++    details = run_scan(folder, "profile", base, True) if options.diagnostics else None
++    report = {
++        "device": options.device,
++        "mode": options.mode,
++        "batch": options.batch,
++        "writers": options.writers,
++        "capacity": options.capacity,
++        "chunk": options.chunk,
++        "rayon": os.getenv("RAYON_NUM_THREADS"),
++        "cold": cold,
++        "monotonic_start": monotonic_start,
++        "monotonic_end": monotonic_end,
++        "epoch_start": epoch_start,
++        "epoch_end": epoch_end,
++        "seconds": trials,
++        "median": statistics.median(trials),
++        "user_system_seconds": cpu_seconds,
++        "system_before": system_before,
++        "system_after": system_after,
++        "clock_ticks": os.sysconf("SC_CLK_TCK"),
++        "effective_cores": cpu_seconds / sum(trials),
++        "peak_rss_kib": memory,
++        "diagnostic_seconds": details,
++    }
++    (folder / "stats.json").write_text(json.dumps(report, indent=2) + "\n")
++    print(folder.name, json.dumps(report))
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/results/profile-b048d2cb/steady.sh b/results/profile-b048d2cb/steady.sh
+new file mode 100644
+index 0000000000000000000000000000000000000000..423ccb8972795c16f2d1f5120009e287f21eb460
+--- /dev/null
++++ b/results/profile-b048d2cb/steady.sh
+@@ -0,0 +1,35 @@
++set -euo pipefail
++out="$PWD/results/profile-b048d2cb"
++case "$(git rev-parse HEAD)" in
++  b048d2cb709232147fb6acb994da6ba0a1094be0|e2e952a6617723a4c1128aa4bf0d8c987f1913ba) ;;
++  *) echo "Expected the measured G revision or its development-only successor" >&2; exit 1 ;;
++esac
++unset OPENBLAS_NUM_THREADS JAX_PLATFORMS JAX_PLATFORM_NAME
++export RAYON_NUM_THREADS=8
++for label in first second; do
++  if [[ "$label" = first ]]; then modes=(bt_firth qt bt_score); else modes=(bt_score qt bt_firth); fi
++  for device in gpu cpu; do
++    repeats=10
++    if [[ "$device" = gpu ]]; then repeats=40; fi
++    for mode in "${modes[@]}"; do
++      if [[ "$mode" = bt_score && "$device" = gpu ]]; then continue; fi
++      directory="$out/steady/$device/$mode"
++      mkdir -p "$directory"
++      if test -s "$directory/$label/stats.json"; then continue; fi
++      echo "$(date -Iseconds) $device $mode $label"
++      if [[ "$device" = gpu ]]; then
++        nvidia-smi --query-gpu=timestamp,pstate,clocks.sm,clocks.mem,power.draw,utilization.gpu,memory.used --format=csv,noheader,nounits --loop-ms=150 > "$directory/$label.csv" &
++        monitor=$!
++        trap 'kill "$monitor" 2>/dev/null || true' EXIT
++      fi
++      .venv/bin/python "$out/run_case.py" "$directory/$label" "$device" "$mode" --repeat "$repeats" > "$directory/$label.log" 2>&1
++      if [[ "$device" = gpu ]]; then
++        kill "$monitor" 2>/dev/null || true
++        wait "$monitor" || true
++        trap - EXIT
++      fi
++      grep -F '"median":' "$directory/$label/stats.json"
++    done
++  done
++done
++POLARS_MAX_THREADS=4 .venv/bin/python "$out/verify.py" steady >"$out/steady.verify.log" 2>&1 || { tail -8 "$out/steady.verify.log";exit 1; }
+diff --git a/results/profile-b048d2cb/summarize_gpu.py b/results/profile-b048d2cb/summarize_gpu.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..f4d4528ac93bc81774f79808cd2805d2d62cea26
+--- /dev/null
++++ b/results/profile-b048d2cb/summarize_gpu.py
+@@ -0,0 +1,110 @@
++"""Aggregate only warm activity intervals from Nsight Systems SQLite exports."""
++
++from __future__ import annotations
++
++import collections
++import json
++import sqlite3
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parent
++type Intervals = list[tuple[int, int]]
++
++
++def duration(intervals: Intervals) -> int:
++    """Return the length of the union in nanoseconds."""
++    previous = 0
++    total = 0
++    for start, end in sorted(intervals):
++        if end > previous:
++            total += end - max(start, previous)
++            previous = end
++    return total
++
++
++def summarize(path: Path) -> dict[str, object]:
++    """Compare the interval recorded by the application and the corresponding device activity."""
++    stats = json.loads((path.with_suffix("") / "stats.json").read_text())
++    connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
++    epoch, clock = connection.execute("SELECT utcEpochNs,systemClockNs FROM TARGET_INFO_SESSION_START_TIME").fetchone()
++    lower = stats["epoch_start"] - epoch
++    upper = stats["epoch_end"] - epoch
++    assert abs(lower - (stats["monotonic_start"] - clock)) < 100_000
++    assert abs(upper - (stats["monotonic_end"] - clock)) < 100_000
++    repeats = len(stats["seconds"])
++    kernels: Intervals = []
++    copies: Intervals = []
++    names: dict[str, Intervals] = collections.defaultdict(list)
++    for start, end, name in connection.execute(
++        """
++        SELECT k.start,k.end,s.value FROM CUPTI_ACTIVITY_KIND_KERNEL k
++        JOIN StringIds s ON k.shortName=s.id WHERE k.end > ? AND k.start < ?
++    """,
++        (lower, upper),
++    ):
++        assert lower <= start <= end <= upper
++        kernels.append((start, end))
++        names[name].append((start, end))
++    transfer_bytes: collections.Counter[int] = collections.Counter()
++    transfer_calls: collections.Counter[int] = collections.Counter()
++    for start, end, kind, size in connection.execute(
++        """
++        SELECT start,end,copyKind,bytes FROM CUPTI_ACTIVITY_KIND_MEMCPY WHERE end>? AND start<?
++    """,
++        (lower, upper),
++    ):
++        copies.append((max(start, lower), min(end, upper)))
++        transfer_bytes[kind] += size
++        transfer_calls[kind] += 1
++    for start, end in connection.execute(
++        """
++        SELECT start,end FROM CUPTI_ACTIVITY_KIND_MEMSET WHERE end>? AND start<?
++    """,
++        (lower, upper),
++    ):
++        copies.append((max(start, lower), min(end, upper)))
++    combined = kernels + copies
++    span = max(end for _, end in combined) - min(start for start, _ in combined)
++    device = duration(combined)
++    work = duration(kernels)
++    memory = duration(copies)
++    factor = 1e-6 / repeats
++    breakdown = {name: {"calls": len(group) / repeats, "ms": duration(group) * factor} for name, group in names.items()}
++    assert len(names["inflate_kernel"]) == 51 * repeats
++    return {
++        "scans": repeats,
++        "average_scan_ms": (upper - lower) * factor,
++        "gpu_span_ms": span * factor,
++        "kernels_ms": work * factor,
++        "memory_ms": memory * factor,
++        "memory_only_ms": (device - work) * factor,
++        "overlap_ms": (memory + work - device) * factor,
++        "idle_inside_span_ms": (span - device) * factor,
++        "outside_span_ms": (upper - lower - span) * factor,
++        "kernel_calls": len(kernels) / repeats,
++        "transfer_calls": {key: value / repeats for key, value in transfer_calls.items()},
++        "transfer_bytes": {key: value / repeats for key, value in transfer_bytes.items()},
++        "kernels": dict(sorted(breakdown.items(), key=lambda item: item[1]["ms"], reverse=True)),
++    }
++
++
++def main() -> None:
++    """Save per-kernel evidence for each model."""
++    evidence = {
++        path.stem.removeprefix("full-"): summarize(path) for path in sorted((ROOT / "nsys").glob("full-*.sqlite"))
++    }
++    assert len(evidence) == 3
++    (ROOT / "nsys/warm.json").write_text(json.dumps(evidence, indent=2) + "\n")
++    for model, record in evidence.items():
++        print(
++            model,
++            {
++                key: round(value, 3) if isinstance(value, float) else value
++                for key, value in record.items()
++                if key != "kernels"
++            },
++        )
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/results/profile-b048d2cb/verify.py b/results/profile-b048d2cb/verify.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..2daafab4a04cb5144a6a7ed33ef407431517e101
+--- /dev/null
++++ b/results/profile-b048d2cb/verify.py
+@@ -0,0 +1,84 @@
++"""Compare every completed scan with the selected release baseline on its own device."""
++
++from __future__ import annotations
++
++import json
++import math
++import pathlib
++import statistics
++import sys
++
++import numpy as np
++import polars as pl
++
++ROOT = pathlib.Path(__file__).resolve().parent
++REFERENCE = ROOT.parent / "upgrade-c2aa48c" / "selected-chr22"
++SERIES = sys.argv[1] if len(sys.argv) > 1 else "controlled"
++
++
++def dataset(directory: pathlib.Path) -> pl.DataFrame:
++    """Read each part in order so changed row order is observable."""
++    files = sorted(directory.glob("*.run/parts/*.parquet"))
++    result = pl.read_parquet(files, glob=False)
++    assert result.height == 418943 and result["N"].unique().to_list() == [2504], directory
++    return result
++
++
++def compare(reference: pl.DataFrame, current: pl.DataFrame) -> dict[str, float]:
++    """Require identical structure, classifications and decisions at both thresholds."""
++    assert reference.schema == current.schema
++    changes: dict[str, float] = {}
++    for column in current.columns:
++        if reference[column].equals(current[column]):
++            continue
++        assert current[column].dtype.is_float(), column
++        assert reference[column].is_null().equals(current[column].is_null())
++        baseline = reference[column].to_numpy()
++        measured = current[column].to_numpy()
++        valid = np.isfinite(baseline)
++        assert np.array_equal(np.isfinite(measured), valid)
++        assert np.array_equal(baseline[~valid], measured[~valid], equal_nan=True)
++        if column == "BETA":
++            assert np.array_equal(np.sign(baseline[valid]), np.sign(measured[valid]))
++        if column == "LOG10P":
++            for threshold in [0.05, 5e-8]:
++                assert np.array_equal(baseline > -math.log10(threshold), measured > -math.log10(threshold))
++        changes[column] = float(np.max(np.abs(baseline[valid] - measured[valid]), initial=0.0))
++    return changes
++
++
++def main() -> None:
++    """Summarize complete wall times, resource use and result parity."""
++    results: dict[str, dict[str, object]] = {}
++    for directory in sorted((ROOT / SERIES).glob("*/*")):
++        device, mode = directory.parts[-2:]
++        reference = dataset(REFERENCE / device / mode)
++        platform = "cuda" if device == "gpu" else "cpu"
++        backend = "jax_packed8" if device == "gpu" else "jax_dosage"
++        if mode == "bt_firth":
++            print(device, reference.group_by(["CORRECTION_METHOD", "CORRECTION_STATUS"]).len().to_dicts())
++        for record in sorted(directory.glob("*/stats.json")):
++            details = json.loads(record.read_text())
++            folder = record.parent
++            assert "Selected JAX platform " + platform in folder.with_suffix(".log").read_text()
++            scans = [folder / "cold", *sorted(folder.glob("hot_*[0-9]"))]
++            assert len(scans) == len(details["seconds"]) + 1
++            changes: dict[str, float] = {}
++            for scan in scans:
++                manifest = next(scan.glob("*.run/run_manifest.json"))
++                assert f'"kind": "{backend}"' in manifest.read_text(), scan
++                deltas = compare(reference, dataset(scan))
++                for column, delta in deltas.items():
++                    changes[column] = max(delta, changes.get(column, 0.0))
++            key = str(folder.relative_to(ROOT / SERIES))
++            details.update(
++                {"changes": changes, "checked": len(scans), "rows": reference.height, "columns": reference.columns}
++            )
++            results[key] = details
++            print(key, len(scans), changes, round(statistics.median(details["seconds"]) * 1000, 3), flush=True)
++    assert len(results) == {"batches": 6, "controlled": 13, "quiet": 17, "clock": 2, "steady": 10}[SERIES]
++    (ROOT / SERIES / "verified.json").write_text(json.dumps(results, indent=2) + "\n")
++
++
++if __name__ == "__main__":
++    main()

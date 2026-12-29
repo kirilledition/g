@@ -1,0 +1,56 @@
+diff --git a/src/output/writer.rs b/src/output/writer.rs
+index ba5f73707bcb684322279657d776b79e365531e6..eb8ee7c6259c6ca8e5f1ab79470964e327b92c9b 100644
+--- a/src/output/writer.rs
++++ b/src/output/writer.rs
+@@ -590,7 +590,8 @@ fn build_extra_string_array(extra_code: Vec<Option<i32>>) -> Result<StringArray,
+     for maybe_extra_code_value in extra_code {
+         match maybe_extra_code_value {
+             None | Some(0) => values.push(None),
+-            Some(0..=2) => values.push(None),
++            Some(1) => values.push(Some("FIRTH")),
++            Some(2) => values.push(Some("SPA")),
+             Some(3) => values.push(Some("TEST_FAIL")),
+             Some(extra_code_value) => return Err(format!("Unsupported REGENIE step 2 extra code: {extra_code_value}")),
+         }
+@@ -865,11 +866,15 @@ mod tests {
+     }
+
+     #[test]
+-    fn binary_record_batch_maps_failure_extra_code_with_same_schema() {
++    fn binary_record_batch_maps_extra_codes_with_same_schema() {
+         let linear_record_batch = build_regenie_step2_record_batch(build_test_batch(vec![build_test_chunk(0, None)]))
+             .expect("linear record batch should build");
+         let binary_record_batch =
+-            build_regenie_step2_record_batch(build_test_batch(vec![build_test_chunk(1, Some(vec![3]))]))
++            build_regenie_step2_record_batch(build_test_batch(vec![
++                build_test_chunk(1, Some(vec![1])),
++                build_test_chunk(2, Some(vec![2])),
++                build_test_chunk(3, Some(vec![3])),
++            ]))
+                 .expect("binary record batch should build");
+
+         assert_eq!(linear_record_batch.schema(), binary_record_batch.schema());
+@@ -879,7 +884,9 @@ mod tests {
+             .as_any()
+             .downcast_ref::<StringArray>()
+             .expect("EXTRA column should be a string array");
+-        assert_eq!(extra_array.value(0), "TEST_FAIL");
++        assert_eq!(extra_array.value(0), "FIRTH");
++        assert_eq!(extra_array.value(1), "SPA");
++        assert_eq!(extra_array.value(2), "TEST_FAIL");
+     }
+
+     #[test]
+diff --git a/tests/test_io_output.py b/tests/test_io_output.py
+index c9ecec3de20408b2f3cc4f143b968d9874b00415..9b1bf5e01c35dfd3786f172c51f97b9f2dbd08d4 100644
+--- a/tests/test_io_output.py
++++ b/tests/test_io_output.py
+@@ -143,7 +143,7 @@ def test_native_binary_writer_maps_extra_code_to_label(tmp_path: Path) -> None:
+
+     frame = pl.read_ipc(output.iter_sorted_chunk_file_paths(tmp_path)[0])
+     assert frame.columns == EXPECTED_CHUNK_COLUMNS
+-    assert frame.get_column("EXTRA").to_list() == [None, None, None, None]
++    assert frame.get_column("EXTRA").to_list() == ["FIRTH", "FIRTH", "FIRTH", "FIRTH"]
+
+
+ def test_native_binary_writer_maps_test_fail_extra_code_to_label(tmp_path: Path) -> None:

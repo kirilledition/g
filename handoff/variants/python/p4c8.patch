@@ -1,0 +1,52 @@
+diff --git a/src/g/compute/common/genotype.py b/src/g/compute/common/genotype.py
+index b5c0a736..faf746ab 100644
+--- a/src/g/compute/common/genotype.py
++++ b/src/g/compute/common/genotype.py
+@@ -8,10 +8,14 @@ import jax
+ import jax.numpy as jnp
+
+ ALLELE_COUNT_MULTIPLIER = 2.0
+ EIGHT_BIT_PROBABILITY_DENOMINATOR = 255
+ PACKED8_DIPLOID_NUMERATOR = 510
++PACKED8_LINEAR_DOSAGES = tuple(
++    (PACKED8_DIPLOID_NUMERATOR - numerator) / EIGHT_BIT_PROBABILITY_DENOMINATOR
++    for numerator in range(3 * EIGHT_BIT_PROBABILITY_DENOMINATOR + 1)
++)
+
+
+ @jax.tree_util.register_dataclass
+ @dataclass(frozen=True)
+ class RegenieGenotypeFlipResult:
+@@ -39,12 +43,13 @@ def divide_packed8_values(values: jax.Array, scale: int) -> jax.Array:
+
+
+ def decode_packed8_linear_dosage(packed_probability_pairs_by_variant: jax.Array) -> jax.Array:
+     """Decode both packed8 bytes to quantitative dosages without a float32 intermediate."""
+     pairs = jnp.asarray(packed_probability_pairs_by_variant, dtype=jnp.int32)
+-    numerator = PACKED8_DIPLOID_NUMERATOR - 2 * pairs[:, :, 0] - pairs[:, :, 1]
+-    return divide_packed8_values(numerator, EIGHT_BIT_PROBABILITY_DENOMINATOR)
++    reference_numerator = 2 * pairs[:, :, 0] + pairs[:, :, 1]
++    lookup = jnp.asarray(PACKED8_LINEAR_DOSAGES, dtype=jnp.float64)
++    return lookup[reference_numerator]
+
+
+ def decode_packed8_firth_genotypes(
+     packed_probability_pairs_by_variant: jax.Array,
+     native_genotype_mean: jax.Array,
+diff --git a/src/g/compute/regenie2_linear/score.py b/src/g/compute/regenie2_linear/score.py
+index 2386bcee..c50519fa 100644
+--- a/src/g/compute/regenie2_linear/score.py
++++ b/src/g/compute/regenie2_linear/score.py
+@@ -126,11 +126,11 @@ def fixed_height_rows(rows: jax.Array, height: int) -> jax.Array:
+
+ def project_cuda_score_rows(score_rows: jax.Array, variant_rows: jax.Array, covariate_count: int) -> jax.Array:
+     """Keep shared covariate and phenotype contractions independent of panel size."""
+     # The first tile includes all covariates. Reuse their projection for the
+     # entire panel and leave the variant and participant dimensions intact.
+-    tiles = fixed_height_rows(score_rows, covariate_count + CUDA_TRAIT_TILE_SIZE)
++    tiles = fixed_height_rows(score_rows, covariate_count + 4)
+     products = jax.lax.map(lambda tile: jax.lax.optimization_barrier(tile @ variant_rows.T), tiles)
+     return products.reshape(-1, variant_rows.shape[0])[: score_rows.shape[0]]
+
+
+ def compute_regenie2_linear_chunk_trait_major_variant_major_core(
