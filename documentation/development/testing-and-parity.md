@@ -25,6 +25,12 @@ on a login node. GitHub-hosted CI runs the active non-data tests and the
 login-safe parity harness. It does not claim to run the protected full chr22
 fixture.
 
+The Linux CI and monthly checks set Rust's CPU target to the x86-64 baseline
+because cached dependencies, build scripts and procedural macros can move
+between runners with different CPU features. Local builds still use the
+host CPU. Measure performance on the intended machine with its own build
+directory.
+
 ## Correctness Oracle
 
 The parity harness records the inputs, prediction files, reference files and

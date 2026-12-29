@@ -68,10 +68,11 @@ nix develop --command ctx7 library Context7 "How do I query documentation?"
 nix develop --command ctx7 docs /upstash/context7 "How do I query documentation?"
 ```
 
-In a trusted checkout, Codex uses the project’s `find-docs` skill and
-disables the `context7-mcp` skill. User-configured MCP servers remain
-available. Documentation queries require network access. Keep credentials
-and private data out of the repository and the query text.
+In a trusted checkout, the project instructions select the local `find-docs`
+skill. Codex can still list a user-level `context7-mcp` skill and its MCP
+server. The project leaves both user settings unchanged. Documentation
+queries require network access. Keep credentials and private data out of
+the repository and the query text.
 
 ## Local GPU check on NixOS
 
