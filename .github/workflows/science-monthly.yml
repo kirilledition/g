@@ -10,6 +10,8 @@ permissions:
 
 env:
   CARGO_BUILD_JOBS: "4"
+  # GitHub-hosted runners can restore Rust artifacts built on a different CPU.
+  RUSTFLAGS: "--allow=non-local-definitions -Ctarget-cpu=x86-64 -Clink-arg=-fuse-ld=mold"
   PYTHON_VERSION: "3.15"
   RUST_VERSION: "1.101.0"
 
