@@ -417,10 +417,12 @@ def compute_scalar_firth_multi_variantwise_fixed_batches(
                     axis=0,
                 ),
                 active_mask=dense_stream_plan.active_mask,
-                sparse_correction_mask=jnp.take(
-                    candidate_inputs.sparse_correction_mask,
-                    dense_stream_plan.lane_indices,
-                    axis=0,
+                # A static dense mask lets XLA remove the inactive-sample
+                # null deviance reduction. Preserve masked fits on overflow.
+                sparse_correction_mask=(
+                    jnp.zeros_like(dense_stream_plan.active_mask)
+                    if paired
+                    else jnp.take(candidate_inputs.sparse_correction_mask, dense_stream_plan.lane_indices, axis=0)
                 ),
                 fallback_count=dense_stream_plan.active_count,
                 firth_batch_size=firth_batch_size,
@@ -509,10 +511,13 @@ def compute_scalar_firth_multi_variantwise_fixed_batches(
 
     if kernel_config.approximate_firth.use_cuda_components and active_mask.shape[0] == 2 * firth_batch_size:
         # A common two-batch plan contains one nonempty batch of each kind.
-        # A single dispatch replaces separate tests for a dense stream and
-        # for each second batch. Keep the full-width plan when either spills.
-        paired = (jnp.minimum(compact_count, dense_count) > 0) & (
-            jnp.maximum(compact_count, dense_count) <= firth_batch_size
+        # A sparse correction above the carrier limit needs a masked
+        # full-width fit. Keep it on the general path in the same dispatch.
+        masked_dense = active_mask & candidate_inputs.sparse_correction_mask & ~compact_sparse_lane_mask
+        paired = (
+            (jnp.minimum(compact_count, dense_count) > 0)
+            & (jnp.maximum(compact_count, dense_count) <= firth_batch_size)
+            & ~jnp.any(masked_dense)
         )
         path = jnp.where(paired, jnp.int32(2), (compact_count > 0).astype(jnp.int32))
         return jax.lax.switch(

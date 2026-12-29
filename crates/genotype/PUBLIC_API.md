@@ -26,6 +26,10 @@ output-facing metadata and columns are owned by `g-genotype-contracts` and are
 not re-exported here.
 
 `OwnedGenotypeBuffer::Dosage` stores variant-major `f64` values.
+`BgenReadSession::with_binary_dosage_storage` enables
+`OwnedGenotypeBuffer::BinaryDosage` for binary traits only. The reader
+rounds imputed values to `f32` before returning the batch and recycles
+the private `f64` allocation. Each result owns its own `f32` storage.
 `ChunkComputeStatistics` retains genotype means and optional imputed
 dosage square sums in `f64`. With `retain_imputed_dosage_square_sum` enabled,
 linear tests decode probabilities to binary64 before imputation. The

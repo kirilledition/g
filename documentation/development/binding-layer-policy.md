@@ -366,6 +366,14 @@ binding. The same rule applies to telemetry lifecycle: only Python thread-name
 lookup belongs here. Prefer deletion or a direct owner-type import over a
 forwarding adapter.
 
+## CPU Binary Dosage Ownership
+
+The CPU JAX adapter opts into binary32 dosage batches for binary score-only
+runs. The reader converts imputed dosages on the existing Rayon pool
+before queueing them. It recycles only private binary64 scratch. NumPy
+takes ownership of each binary32 allocation, so a later decode cannot
+overwrite a queued batch. Linear dosage batches keep binary64 storage.
+
 ## Materialized Result Ownership
 
 Materialized association columns are copied once from NumPy into Rust-owned

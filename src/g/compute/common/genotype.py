@@ -10,6 +10,13 @@ import jax.numpy as jnp
 ALLELE_COUNT_MULTIPLIER = 2.0
 EIGHT_BIT_PROBABILITY_DENOMINATOR = 255
 PACKED8_DIPLOID_NUMERATOR = 510
+# The byte pair indexes 2 * first + second. Include the entire byte
+# domain so the lookup preserves the previous arithmetic even for pairs
+# outside the probability simplex. Divide once in binary64 on the host.
+PACKED8_LINEAR_DOSAGES = tuple(
+    (PACKED8_DIPLOID_NUMERATOR - numerator) / EIGHT_BIT_PROBABILITY_DENOMINATOR
+    for numerator in range(3 * EIGHT_BIT_PROBABILITY_DENOMINATOR + 1)
+)
 
 
 @jax.tree_util.register_dataclass
@@ -40,9 +47,12 @@ def divide_packed8_values(values: jax.Array, scale: int) -> jax.Array:
 
 def decode_packed8_linear_dosage(packed_probability_pairs_by_variant: jax.Array) -> jax.Array:
     """Decode both packed8 bytes to quantitative dosages without a float32 intermediate."""
+    if not jax.config.x64_enabled:
+        raise RuntimeError("Packed8 statistics require JAX x64.")
     pairs = jnp.asarray(packed_probability_pairs_by_variant, dtype=jnp.int32)
-    numerator = PACKED8_DIPLOID_NUMERATOR - 2 * pairs[:, :, 0] - pairs[:, :, 1]
-    return divide_packed8_values(numerator, EIGHT_BIT_PROBABILITY_DENOMINATOR)
+    reference_numerator = 2 * pairs[:, :, 0] + pairs[:, :, 1]
+    lookup = jnp.asarray(PACKED8_LINEAR_DOSAGES, dtype=jnp.float64)
+    return lookup[reference_numerator]
 
 
 def decode_packed8_firth_genotypes(

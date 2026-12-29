@@ -117,7 +117,13 @@ where
     let backend = backend.ok_or_else(|| {
         DeliveryError::InvalidInput("Pending association chunks require an initialized backend.".to_string())
     })?;
-    let read_session = genotype_input.reader.read_session(&request.group.sample_indices)?;
+    let mut read_session = genotype_input.reader.read_session(&request.group.sample_indices)?;
+    if request.settings.gpu_genotype_format == g_plan::GpuGenotypeFormat::Dosage
+        && !request.settings.statistics_policy.retain_imputed_dosage_square_sum
+        && backend.supports_binary_dosage_storage()
+    {
+        read_session = read_session.with_binary_dosage_storage();
+    }
     let delivery_result = run_prepared_association_delivery(
         genotype_input,
         &read_session,

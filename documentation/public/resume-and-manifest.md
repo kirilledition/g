@@ -259,7 +259,8 @@ The execution plan hash also covers the following entries in
 
 | Analysis | Key | Required value | Computation |
 | --- | --- | --- | --- |
-| Quantitative | `linear_reduction_policy` | `independent_trait_reductions_v2` | CUDA uses fixed matrix heights across trait panels. |
+| Quantitative on CPU | `linear_reduction_policy` | `independent_trait_reductions_v2` | The CPU reduction order is unchanged. |
+| Quantitative on GPU | `linear_reduction_policy` | `independent_trait_reductions_cuda4_v3` | Fixed groups of four trait rows can change the order of FP64 additions. Start a fresh output directory for an older eight-row GPU run. |
 | Quantitative | `linear_variance_policy` | `explicit_residual_constant_intercept_v3` | Explicit residuals preserve low bits near the cutoff. An intercept absorbs constant dosages exactly. |
 | Quantitative | `linear_score_status_policy` | `invalid_score_failed_f64_v1` | The writer validates all four binary64 score statistics before assigning a status. |
 | Quantitative | `linear_tail_policy` | `uniform_chisq_logtaileval_v2` | Short blocks use row contractions on CPU and fixed-height products on CUDA. The log normal tail uses order eight. |

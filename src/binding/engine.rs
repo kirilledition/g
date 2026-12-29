@@ -235,6 +235,11 @@ impl native_engine::AssociationBackend for PyJaxBackend {
         self.genotype_delivery_capability
     }
 
+    fn supports_binary_dosage_storage(&self) -> bool {
+        self.genotype_delivery_capability == native_engine::GenotypeDeliveryCapability::HostOnly
+            && matches!(self.kind, BackendKind::BinaryScore)
+    }
+
     fn supports_prepared_hardcalls(&self) -> bool {
         !self.resident_packed8
             && self.genotype_delivery_capability == native_engine::GenotypeDeliveryCapability::RawDeflatePacked8

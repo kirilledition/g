@@ -34,6 +34,20 @@ pub(super) fn linear_batch(values: &[f64]) -> Regenie2StatisticBatch {
 }
 
 #[test]
+fn cpu_linear_reduction_policy_is_unchanged() {
+    let directory = TestDirectory::new("linear-cpu-policy");
+    let names = [PRIMARY_PHENOTYPE];
+    let inputs = test_inputs(&directory, &names);
+    let mut plan = linear_plan(&directory, &inputs, &names, false);
+    Arc::get_mut(&mut plan).expect("test plan has one owner").compute.device = g_plan::Device::Cpu;
+    let run_directory = planned_run_directories(&plan).remove(0);
+    let manager = initialize_manager(plan, &inputs, &names, &single_chunk_plan(0..1));
+    manager.finish_interrupted("SIGTERM").expect("partial output persisted");
+    let manifest = read_manifest(&run_directory);
+    assert_eq!(manifest["execution_plan"]["jax_policy"]["linear_reduction_policy"], "independent_trait_reductions_v2");
+}
+
+#[test]
 fn linear_reordered_resume_preserves_four_columns_beyond_float32_precision() {
     let directory = TestDirectory::new("linear-reordered-precision");
     let names = [PRIMARY_PHENOTYPE, "trait_beta", "trait_gamma"];
@@ -76,7 +90,7 @@ fn linear_reordered_resume_preserves_four_columns_beyond_float32_precision() {
         assert_eq!(execution["output_writer"]["result_statistic_dtype"], "float64");
         assert_eq!(execution["genotype_summary_policy"], "float64_moments_exact_constant_dosage_v2");
         assert_eq!(execution["jax_policy"]["linear_loco_policy"], "scaled_prediction_full_null_variance_v1");
-        assert_eq!(execution["jax_policy"]["linear_reduction_policy"], "independent_trait_reductions_v2");
+        assert_eq!(execution["jax_policy"]["linear_reduction_policy"], "independent_trait_reductions_cuda4_v3");
         assert_eq!(execution["jax_policy"]["linear_variance_policy"], "explicit_residual_constant_intercept_v3");
         assert_eq!(execution["jax_policy"]["linear_score_status_policy"], "invalid_score_failed_f64_v1");
         assert_eq!(execution["jax_policy"]["linear_tail_policy"], "uniform_chisq_logtaileval_v2");

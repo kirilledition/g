@@ -151,6 +151,8 @@ pub enum OwnedGenotypeBuffer {
     /// Dosage values with shape `variants x samples`. Binary-trait inputs retain
     /// the original binary32 rounding contract before transfer to the backend.
     Dosage(Vec<f64>),
+    /// Binary-trait dosages with shape `variants x samples`, rounded after imputation.
+    BinaryDosage(Vec<f32>),
     /// BGEN probability pairs with shape `variants x samples x 2`.
     Packed8(PooledPacked8Buffer),
 }

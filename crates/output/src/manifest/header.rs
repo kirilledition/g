@@ -99,7 +99,11 @@ pub(crate) fn build_current_run_manifest_header_value_with_cache(
             jax_policy["linear_loco_policy"] = json!("scaled_prediction_full_null_variance_v1");
             jax_policy["linear_projection_policy"] = json!("centered_scaled_float64_qr_explicit_residual_v1");
             jax_policy["linear_residual_resolution"] = json!("relative_float64_dimension_epsilon_v1");
-            jax_policy["linear_reduction_policy"] = json!("independent_trait_reductions_v2");
+            // A different CUDA projection height can change the FP64 reduction order.
+            jax_policy["linear_reduction_policy"] = json!(match run_plan.compute.device {
+                g_plan::Device::Cpu => "independent_trait_reductions_v2",
+                g_plan::Device::Gpu => "independent_trait_reductions_cuda4_v3",
+            });
             jax_policy["linear_variance_policy"] = json!("explicit_residual_constant_intercept_v3");
             jax_policy["linear_score_status_policy"] = json!("invalid_score_failed_f64_v1");
             jax_policy["linear_tail_policy"] = json!("uniform_chisq_logtaileval_v2");
